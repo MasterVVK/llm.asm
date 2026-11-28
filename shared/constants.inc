@@ -108,6 +108,7 @@
 
 ; --- Limits ---
 %define MAX_THREADS         64
+%define MAX_LAYERS          64          ; size of the per-layer KV offset table
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192

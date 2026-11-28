@@ -178,6 +178,8 @@ model_init:
     mov     eax, [r15 + HDR_HIDDEN_DIM]
     mov     [rbx + CTX_HIDDEN_DIM], rax
     mov     eax, [r15 + HDR_N_LAYERS]
+    cmp     eax, MAX_LAYERS
+    ja      .err_bad_hdr
     mov     [rbx + CTX_N_LAYERS], rax
     mov     eax, [r15 + HDR_N_HEADS]
     mov     [rbx + CTX_N_HEADS], rax
@@ -311,13 +313,34 @@ model_init:
     ALLOC_BUF CTX_BUF_PROMPT, MAX_PROMPT_TOKENS * 4
     ALLOC_BUF CTX_BUF_GEN,    MAX_GEN_TOKENS * 4
 
-    ; KV-cache: each is n_layers * max_seq * kv_dim * 4 bytes
-    mov     rax, [rbx + CTX_N_LAYERS]
-    imul    rax, [rbx + CTX_MAX_SEQ]
+    ; KV-cache: max_seq * kv_dim * 4 bytes in K and in V for every layer
+    ; with attention (all Qwen3 layers, the six attention layers of LFM2);
+    ; g_kv_off[l] = byte offset of layer l in both caches
+    mov     rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_KV_DIM]
     shl     rax, 2
-    ALLOC_BUF CTX_BUF_K_CACHE, rax
-    ALLOC_BUF CTX_BUF_V_CACHE, rax
+    xor     ecx, ecx                    ; l
+    xor     edx, edx                    ; offset of the next layer with attention
+    lea     rdi, [rel g_kv_off]
+.kv_off_lp:
+    cmp     rcx, [rbx + CTX_N_LAYERS]
+    jae     .kv_off_done
+    mov     [rdi + rcx*8], rdx
+    cmp     dword [rbx + CTX_IS_LFM2], 0
+    je      .kv_off_take
+    mov     rsi, rcx                    ; LFM2: field 0 of the descriptor is 1
+    imul    rsi, [rbx + CTX_LAYER_STRIDE] ; for attention layers
+    add     rsi, [rbx + CTX_LAYERS_PTR]
+    cmp     qword [rsi], 0
+    je      .kv_off_next
+.kv_off_take:
+    add     rdx, rax
+.kv_off_next:
+    inc     rcx
+    jmp     .kv_off_lp
+.kv_off_done:
+    ALLOC_BUF CTX_BUF_K_CACHE, rdx
+    ALLOC_BUF CTX_BUF_V_CACHE, rdx
 
     ; Batched prefill buffers (MAX_BATCH tokens)
     mov     rax, [rbx + CTX_DIM]
@@ -521,7 +544,7 @@ transformer_forward:
     ;   [rsp + 104]= p_down_proj
     ;   [rsp + 112]= att_scale (float32)
     ;   [rsp + 116]= gqa_ratio (uint32)
-    ;   [rsp + 120]= layer_kv_base_bytes (l * max_seq * kv_dim * 4)
+    ;   [rsp + 120]= layer_kv_base_bytes (g_kv_off[l])
 
     mov     [rsp + 0], rsi              ; pos
     mov     [rsp + 8], rdx              ; compute_logits
@@ -753,11 +776,9 @@ transformer_forward:
     call    rope_apply_avx2
 
     ; --- 3e. Store K, V at contiguous cache[l, kv_h, pos, head_dim] ---
-    ; layer_kv_base_bytes = l * max_seq * kv_dim * 4
     mov     rax, [rsp + 16]             ; l
-    imul    rax, [rbx + CTX_MAX_SEQ]
-    imul    rax, [rbx + CTX_KV_DIM]
-    shl     rax, 2
+    lea     rcx, [rel g_kv_off]
+    mov     rax, [rcx + rax*8]          ; layer_kv_base_bytes
     mov     [rsp + 120], rax
 
 %if FAST_Q8
@@ -1857,10 +1878,9 @@ transformer_forward_batch:
     add     rcx, r10
     mov     [rsp + FB_TAPS], rcx
 .fb_kvbase:
-    mov     rax, [rsp + FB_LAYER]       ; layer_kv_base = l * max_seq * kv_dim * 4
-    imul    rax, [rbx + CTX_MAX_SEQ]
-    imul    rax, [rbx + CTX_KV_DIM]
-    shl     rax, 2
+    mov     rax, [rsp + FB_LAYER]
+    lea     rcx, [rel g_kv_off]
+    mov     rax, [rcx + rax*8]          ; layer_kv_base
     mov     [rsp + FB_KVBASE], rax
 
     ; Residual of the previous layer's FFN, input RMSNorm and quantization
@@ -2113,6 +2133,8 @@ section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
 g_use_hugepages: resd 1
+alignb 8
+g_kv_off: resq MAX_LAYERS               ; KV cache byte offset of each layer
 %if FAST_Q8
 %ifndef BARE_METAL
 alignb 8
