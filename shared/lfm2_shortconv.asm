@@ -3,12 +3,18 @@
 ; [oldest..newest][channel], previous B*x (two planes, initially zero), n.
 ; out[c] = C[c] * (w0*prev2 + w1*prev1 + w2*(B[c]*x[c])).
 ; No allocation, syscalls, AVX2 or FMA. Safe for n=0 and nonvector multiples.
+; lfm2_shortconv_strided takes a sixth argument, the plane stride in bytes of
+; BCx, kernel and history, so the batched prefill can run the same code on n
+; channels out of dim (out stays contiguous). Every lane is independent, so a
+; channel gets the same result in a call over all channels or over a part.
 bits 64
 default rel
 section .text
 global lfm2_shortconv_step
+global lfm2_shortconv_strided
 lfm2_shortconv_step:
     lea r9, [r8*4]
+lfm2_shortconv_strided:
     lea r10, [rsi+r9]           ; C
     lea r11, [r10+r9]           ; x
     xor eax, eax

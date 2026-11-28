@@ -629,8 +629,6 @@ run_tokens:
     jbe     .prefill_lp
     cmp     dword [rbp + CTX_FP16_SCALES], 0
     je      .prefill_lp
-    cmp     dword [rbp + CTX_IS_LFM2], 0    ; LFM2 has no batched pass yet
-    jne     .prefill_lp
 .prefill_blp:
     cmp     rbx, r12
     jae     .prefill_done

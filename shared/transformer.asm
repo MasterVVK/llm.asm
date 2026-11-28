@@ -47,6 +47,7 @@ extern tp_matmul_q8_0
 extern tp_gqa_attn
 %ifndef BARE_METAL
 extern tp_for
+extern lfm2_shortconv_strided
 extern matmul_q8_0_batch_range
 extern quantize_x_batch
 extern quantize_x_slot
@@ -1607,6 +1608,76 @@ mm_item:
     pop     rbx
     ret
 
+; void conv_item(uint64 i)
+; LFM2 short convolution layer, channels c0 = 32i .. c0 + 31: their rows of
+; the B, C and x planes of in_proj (rows c0, dim + c0, 2 dim + c0) for all
+; tokens, then per token t the convolution step of these channels with the
+; single-token code (lfm2_shortconv_strided, which also moves their history
+; on by one token) and the Q8_0 block of its 32 outputs in the slot of token
+; t in set q8b_x2. ab_taps: kernel, ab_hist: history of the layer.
+conv_item:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    lea     rbx, [rel g_ctx]
+    mov     r12, rdi
+    shl     r12, 5                      ; c0
+    xor     r13d, r13d                  ; plane
+.rows:
+    mov     r8, [rbx + CTX_DIM]
+    imul    r8, r13
+    add     r8, r12
+    lea     r9, [r8 + 32]
+    mov     rdi, [rel ab_w]
+    mov     rsi, [rel ab_x]
+    mov     rdx, [rbx + CTX_BUF_BGU]
+    mov     rcx, [rbx + CTX_DIM]
+    call    matmul_q8_0_batch_range
+    inc     r13
+    cmp     r13, 3
+    jb      .rows
+    lea     r14, [r12 * 4]              ; byte offset of channel c0
+    xor     r13d, r13d                  ; t
+.tok:
+    cmp     r13, [rel ab_b]
+    jae     .done
+    mov     r15, [rbx + CTX_DIM]        ; outputs of token t: BATT[t][c0..]
+    imul    r15, r13
+    shl     r15, 2
+    add     r15, [rbx + CTX_BUF_BATT]
+    add     r15, r14
+    mov     rdi, r15
+    mov     rsi, [rel g_mm_m4]          ; B, C, x of token t at channel c0
+    imul    rsi, r13
+    add     rsi, [rbx + CTX_BUF_BGU]
+    add     rsi, r14
+    mov     rdx, [rel ab_taps]
+    add     rdx, r14
+    mov     rcx, [rel ab_hist]
+    add     rcx, r14
+    mov     r8d, 32
+    mov     r9, [rbx + CTX_DIM]
+    shl     r9, 2                       ; plane stride
+    call    lfm2_shortconv_strided
+    mov     rdi, r15
+    mov     esi, 32
+    mov     rdx, r13
+    mov     rcx, r12
+    lea     r8, [rel q8b_x2]
+    call    quantize_x_slot
+    inc     r13
+    jmp     .tok
+.done:
+    vzeroupper
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; ----------------------------------------------------------------------------
 ; void transformer_forward_batch(const uint32 *toks, uint64 B, uint64 pos0,
 ;                                int compute_logits)
@@ -1637,6 +1708,7 @@ mm_item:
 %define FB_SAVE_Q    120
 %define FB_SAVE_ATT  128
 %define FB_PAIR      136                 ; 1 = batched attention kernel applies
+%define FB_TAPS      144                 ; LFM2 convolution kernel, 0 = attention
 
 transformer_forward_batch:
     push    rbx
@@ -1723,6 +1795,9 @@ transformer_forward_batch:
     ; Tensor pointers of layer l (same layout as transformer_forward)
     imul    rax, [rbx + CTX_LAYER_STRIDE]
     add     rax, [rbx + CTX_LAYERS_PTR]
+    mov     qword [rsp + FB_TAPS], 0
+    cmp     dword [rbx + CTX_IS_LFM2], 0
+    jne     .fb_desc
     mov     [rsp + FB_IN_NORM], rax
     mov     rcx, [rbx + CTX_DIM]
     shl     rcx, 2
@@ -1764,6 +1839,24 @@ transformer_forward_batch:
     add     rax, rcx
     ALIGN64 rax
     mov     [rsp + FB_DOWN], rax
+    jmp     .fb_kvbase
+.fb_desc:
+    ; LFM2: offsets of the validated ALF2 descriptor, as in transformer_forward
+    mov     r10, [rbx + CTX_MMAP_BASE]
+    RESOLVE FB_IN_NORM, 1
+    RESOLVE FB_POST_NORM, 2
+    RESOLVE FB_Q_NORM, 3
+    RESOLVE FB_K_NORM, 4
+    RESOLVE FB_QKV, 5                   ; Q/K/V or the convolution in_proj
+    RESOLVE FB_O, 8                     ; o_proj or out_proj
+    RESOLVE FB_GU, 10
+    RESOLVE FB_DOWN, 12
+    mov     rcx, [rax + 8*9]
+    test    rcx, rcx
+    jz      .fb_kvbase
+    add     rcx, r10
+    mov     [rsp + FB_TAPS], rcx
+.fb_kvbase:
     mov     rax, [rsp + FB_LAYER]       ; layer_kv_base = l * max_seq * kv_dim * 4
     imul    rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_KV_DIM]
@@ -1781,6 +1874,40 @@ transformer_forward_batch:
     mov     rsi, r12
     call    tp_for
 
+    cmp     qword [rsp + FB_TAPS], 0
+    je      .fb_attn_layer
+    ; LFM2 short convolution: in_proj rows of 32 channels for all tokens with
+    ; the convolution steps of those channels; history starts at zero at pos 0
+    mov     rax, [rsp + FB_QKV]
+    mov     [rel ab_w], rax
+    lea     rax, [rel q8b_x]
+    mov     [rel ab_x], rax
+    mov     rax, [rbx + CTX_DIM]
+    imul    rax, rax, 12                ; B, C, x planes per token
+    mov     [rel g_mm_m4], rax
+    mov     rax, [rsp + FB_TAPS]
+    mov     [rel ab_taps], rax
+    mov     rdi, [rsp + FB_LAYER]
+    imul    rdi, rdi, 2*1536*4
+    add     rdi, [rbx + CTX_CONV_CACHE]
+    mov     [rel ab_hist], rdi
+    cmp     qword [rsp + FB_POS0], 0
+    jne     .fb_conv
+    xor     eax, eax
+    mov     ecx, 2*1536*4/8
+    rep stosq
+.fb_conv:
+    lea     rdi, [rel conv_item]
+    mov     rsi, [rbx + CTX_DIM]
+    shr     rsi, 5                      ; 32 channels per item
+    call    tp_for
+    lea     rax, [rel q8b_x2]           ; out_proj reads the convolution outputs
+    mov     [rel ab_x], rax
+    mov     rax, [rbx + CTX_DIM]
+    mov     [rel ab_k], rax
+    jmp     .fb_proj
+
+.fb_attn_layer:
     ; Q, K, V by heads with QK-norm, RoPE and the KV cache at pos0 + t
     mov     rax, [rsp + FB_QKV]
     mov     [rel ab_w], rax
@@ -1870,14 +1997,15 @@ transformer_forward_batch:
 
     ; Output projection for the batch
 .fb_oproj:
-    mov     rax, [rsp + FB_O]
-    mov     [rel ab_w], rax
     lea     rax, [rel q8b_x]
     mov     [rel ab_x], rax
-    mov     rax, [rbx + CTX_BUF_BXB]
-    mov     [rel ab_o], rax
     mov     rax, [rbx + CTX_Q_DIM]
     mov     [rel ab_k], rax
+.fb_proj:
+    mov     rax, [rsp + FB_O]
+    mov     [rel ab_w], rax
+    mov     rax, [rbx + CTX_BUF_BXB]
+    mov     [rel ab_o], rax
     mov     rax, [rbx + CTX_DIM]
     shl     rax, 2
     mov     [rel g_mm_m4], rax
@@ -2000,6 +2128,8 @@ ab_w:      resq 1                       ; weights of the matmul items
 ab_x:      resq 1                       ; their input slot set (q8b_x / q8b_x2)
 ab_o:      resq 1                       ; output of mm_item
 ab_k:      resq 1                       ; K of mm_item
+ab_taps:   resq 1                       ; LFM2 convolution kernel of conv_item
+ab_hist:   resq 1                       ; and the history of its layer
 ab_scale:  resd 1                       ; 1 / sqrt(head_dim)
 alignb 64
 qkv_done:  resd 128                     ; halves done per head of qkv_item
