@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream requires AVX2 + FMA (Haswell or newer) and on these machines stops with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 21,128 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 25,144 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 23,488 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 27,032 bytes).
 
 ## What changed
 
@@ -86,6 +86,17 @@ Prefill of the 227-token prompt in batched passes, tokens per second (median of 
 | 4B | 16 | 50.9 | 33.1 | +54% |
 
 `--hugepages` copies the weights into 2 MiB transparent huge pages: +8% at 4 threads for 1.7B and 4B, no gain at 8–16 threads, so it is off by default.
+
+## LFM2-700M
+
+The port also runs one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md): ten short-convolution layers and six attention layers, with the prompt in the same batched passes and logits bit-identical to token-by-token prefill. Linux CLI on the same host, tokens per second, llama.cpp b12810 with the official Q8_0 GGUF (`results/lfm2-prefill.txt`):
+
+| Threads | Prefill, 232 tokens: this port | llama.cpp | Decode: this port | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 1 | 21.2 | 16.2 | 10.6 | 6.6 |
+| 4 | 77.9 | 58.9 | 34.2 | 25.8 |
+| 8 | 154.1 | 113.1 | 45.9 | 37.4 |
+| 16 | 272.0 | 195.6 | 49.1 | 39.2 |
 
 ## Limitations
 

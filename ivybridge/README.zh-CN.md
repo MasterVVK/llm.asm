@@ -4,7 +4,7 @@
 
 本项目将 [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm)（上游提交 `48feccb`）移植到不支持 AVX2 和 FMA 的 x86-64 处理器上。它只需要 AVX 和 F16C，因此可以在 Intel Ivy Bridge（2012 年）及更新的处理器上运行，包括至今仍常见于家庭实验室和 Proxmox 集群的至强 E5 v2 服务器。上游版本要求 AVX2 + FMA（Haswell 或更新），在这些机器上会以 `Illegal instruction`（Linux）或 `[FATAL] CPU lacks AVX2+FMA`（裸机操作系统）退出。
 
-上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，21,128 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，25,144 字节）。
+上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，23,488 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，27,032 字节）。
 
 ## 改动内容
 
@@ -86,6 +86,17 @@
 | 4B | 16 | 50.9 | 33.1 | +54% |
 
 `--hugepages` 会把权重复制到 2 MiB 透明大页中：1.7B 和 4B 在 4 线程时提升 8%，8–16 线程时没有提升，因此默认关闭。
+
+## LFM2-700M
+
+本移植版还能运行一个特定的 [LiquidAI/LFM2-700M 检查点](LFM2.md)（英文说明）：十个短卷积层和六个注意力层。提示词同样按批处理，logits 与逐 token 预填充逐位一致。同一台主机上的 Linux 版本，单位为 token/秒，llama.cpp b12810 使用官方 Q8_0 GGUF（`results/lfm2-prefill.txt`）：
+
+| 线程数 | 预填充 232 个 token：本移植版 | llama.cpp | 生成：本移植版 | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 1 | 21.2 | 16.2 | 10.6 | 6.6 |
+| 4 | 77.9 | 58.9 | 34.2 | 25.8 |
+| 8 | 154.1 | 113.1 | 45.9 | 37.4 |
+| 16 | 272.0 | 195.6 | 49.1 | 39.2 |
 
 ## 局限
 

@@ -16,6 +16,21 @@ make os-run MODEL=models/lfm2-q8.bin RAM=2G SMP=4 CMDLINE='ctx=4096 max_tokens=3
 
 The default export is 798,229,440 bytes for the pinned model. Matrices are row-split Q8 with FP16 scales; norms and the convolution taps are FP32. The export supports 1–4,096 context slots. That is an allocation limit, **not** a measured useful retrieval length. Chat supports user/assistant turns and reset. It does not expose the publisher’s full tool or system-message API. The existing byte/BPE path does not implement all upstream regex pre-tokenization boundaries; arbitrary text is not guaranteed to produce identical IDs.
 
+## Speed
+
+The prompt is processed in passes of up to 16 tokens, as for Qwen3 ([batched prefill](README.md#batched-prefill)). A short-convolution layer is a set of pool jobs of 32 channels each: a job computes its rows of the B, C and x planes of `in_proj` for all tokens of the pass, then runs the single-token convolution step on those channels token by token (which also moves their two-step history on) and quantizes the 32 outputs for `out_proj`. The six attention layers use the Q/K/V jobs of Qwen3 and attend token by token: skipping that attention in a test build changed nothing measurable on a 232-token prompt. Logits and output are bit-identical to token-by-token prefill at any thread count and batch size. The KV cache holds only the six attention layers, 160 MiB less at 4,096 tokens of context.
+
+Linux CLI on the Xeon E5-2696 v2 host of the [main results](README.md#results), tokens per second, median of 5 runs for prefill and of 3 for decode; llama.cpp b12810 with the official `LFM2-700M-Q8_0.gguf`, `llama-bench`, mean of 3 ([per-run data and prompts](results/lfm2-prefill.txt)):
+
+| Threads | Prefill, 32 tokens: this port | llama.cpp | Prefill, 232 tokens: this port | llama.cpp | Decode: this port | llama.cpp |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 20.2 | 15.8 | 21.2 | 16.2 | 10.6 | 6.6 |
+| 4 | 75.5 | 59.0 | 77.9 | 58.9 | 34.2 | 25.8 |
+| 8 | 144.5 | 110.3 ± 7.9 | 154.1 | 113.1 | 45.9 | 37.4 |
+| 16 | 252.6 | 209.7 ± 21 | 272.0 | 195.6 ± 20 | 49.1 | 39.2 |
+
+Token by token, prefill ran at 50–55 tok/s at 8–16 threads. The bootable guest still processes prompts token by token.
+
 ## Reproduce the checks
 
 ```sh

@@ -1,0 +1,56 @@
+# Batched prefill of LFM2-700M (ALF2 export of revision 86f49fc, Q8_0 with
+# FP16 scales), Linux CLI on the Xeon E5-2696 v2 host, 32-vCPU KVM guest.
+# asm-llm --batch 16 (default), 5 runs; llama.cpp b12810 with the official
+# LFM2-700M-Q8_0.gguf: llama-bench -p 32,232 -n 0 -r 3 (mean, sd).
+# Prompts: "Explain the difference between L1, L2, and L3 CPU caches and why
+# cache locality matters." (32 tokens with the LFM2 chat template) and the
+# text at the end of this file (232 tokens). Tokens per second.
+threads  asm_pp32                         asm_pp232                        llama_pp32      llama_pp232
+1        20.40 20.08 20.25 20.15 20.18    21.24 21.17 21.05 21.34 21.86    15.80 (0.47)    16.20 (0.14)
+4        73.45 76.39 75.54 76.91 74.96    76.85 77.93 76.95 78.71 78.94    59.00 (0.09)    58.93 (0.31)
+8        144.33 144.52 147.60 148.39 144.20  150.23 151.68 155.45 154.25 154.14  110.29 (7.86)  113.12 (1.77)
+16       225.21 255.33 228.60 265.04 252.64  272.03 257.20 267.68 280.44 280.24  209.66 (21.05)  195.56 (19.69)
+
+# Token by token (--batch 1, as in the ivybridge-avx1 branch): 49.9 / 51.9 tok/s
+# at 8 threads and 54.2 / 54.9 at 16 threads on the 32 / 232-token prompts.
+# Logits (--dump-logits) and output are bit-identical between --batch 1 and
+# batch sizes 3, 5 and 16 at 1, 3, 4, 8, 12 and 16 threads.
+
+# Decode, 64 tokens after "Explain how a CPU cache works in 3 concise
+# sentences.", 3 runs; ivybridge-avx1 = the branch before batched prefill;
+# llama-bench -p 0 -n 64 -r 3.
+threads  ports                  ivybridge-avx1         llama_tg64
+1        10.58 10.73 8.60       -                      6.58 (0.02)
+4        34.20 32.83 34.65      30.95 31.04 31.94      25.78 (0.33)
+8        45.82 46.40 45.89      44.39 43.41 44.42      37.44 (0.29)
+16       48.50 49.21 49.10      49.23 47.60 47.82      39.20 (0.20)
+
+# What else was tried, 232-token prompt unless noted:
+# - Attention of the six attention layers runs token by token (head_dim 64 and
+#   three query heads per kv head do not fit the paired-head kernel of Qwen3).
+#   A test build that skips it entirely against this version, alternating runs:
+#   4 threads 77.39 77.87 80.09 vs 80.06 77.23 78.09, 16 threads 284.10 274.14
+#   278.29 vs 277.75 280.71 275.03, so a batched attention kernel would not pay
+#   at this prompt length.
+# - Convolution jobs of 16 channels (two per Q8_0 block, the job that finishes
+#   second runs the steps, as the Q/K/V halves of Qwen3) instead of 32,
+#   alternating runs, medians of 5: 8 threads 142.33 vs 143.89 (32 tokens) and
+#   152.19 vs 152.38; 16 threads 226.22 vs 232.02 and 275.30 vs 280.99. Not used.
+
+# 232-token prompt:
+# You are reviewing the design of a small inference engine written in assembly.
+# The engine runs a transformer language model with grouped query attention,
+# rotary position embeddings, RMS normalization and a SwiGLU feed-forward block.
+# Weights are stored as signed 8-bit integers with one half-precision scale for
+# every block of thirty-two values, and activations are quantized the same way
+# before each matrix multiplication. During generation the engine is limited by
+# memory bandwidth, because every weight is read once per token. During prompt
+# processing it reads each weight row once for a group of tokens and multiplies
+# it with all of them, so the work becomes limited by arithmetic instead.
+# Explain which parts of the computation dominate the time in each phase, how
+# the cache hierarchy of a two-socket server with DDR3 memory affects the choice
+# of batch size and thread count, and what a register-blocked kernel changes
+# compared with a kernel that processes one row and one token at a time. Finish
+# with three concrete experiments that would show whether the engine is limited
+# by memory, by instruction throughput or by synchronization between threads.
+# (One line, no line breaks.)
