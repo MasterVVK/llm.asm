@@ -90,7 +90,7 @@ Prefill of the 227-token prompt in batched passes, tokens per second (median of 
 ## Limitations
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
-- Dense Qwen3 models only (0.6B, 1.7B and 4B tested): the architecture is hard-coded, the context is limited to 2048 tokens, and there is no GPU support or network API.
+- Dense Qwen3 models (0.6B, 1.7B and 4B tested) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, the Qwen3 context is limited to 2048 tokens, and there is no GPU support or network API.
 - **The bare-metal OS keeps all of its vCPUs at 100% even when idle**: worker cores wait in a `pause` loop and there is no `hlt`. On a shared hypervisor, run it only while you use it.
 - Under Linux, do not set `-t` above the number of free cores. The default is 32 threads, and on a busy machine throughput drops by more than an order of magnitude (upstream issues #9 and #10).
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported.

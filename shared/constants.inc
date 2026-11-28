@@ -43,6 +43,7 @@
 
 ; --- .asmbin Header Offsets (128 bytes) ---
 %define ASMBIN_MAGIC        0x4C4D5341  ; "ASML"
+%define ALF2_MAGIC          0x32464C41  ; "ALF2", LFM2 descriptor format
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
 %define HDR_FLAG_TIED_EMB   1
@@ -96,6 +97,14 @@
 %define TOK_ASSISTANT       77091
 %define TOK_NL              198
 %define TOK_NL2             271
+
+; --- Fixed LiquidAI/LFM2-700M vocabulary from the pinned tokenizer ---
+%define LFM_BOS             1
+%define LFM_IM_START        6
+%define LFM_IM_END          7
+%define LFM_USER            6423
+%define LFM_ASSISTANT       64015
+%define LFM_NL              708
 
 ; --- Limits ---
 %define MAX_THREADS         64
@@ -169,4 +178,6 @@
 %define CTX_BUF_BCOS        416         ; [MAX_BATCH][head_dim / 2]
 %define CTX_BUF_BSIN        424         ; [MAX_BATCH][head_dim / 2]
 %define CTX_BUF_BSCR        432         ; [MAX_BATCH][n_heads][max_seq] attention scores
-%define CTX_SIZE            448
+%define CTX_IS_LFM2         440         ; uint32: descriptor-based hybrid blocks
+%define CTX_CONV_CACHE      448         ; two F32 history planes per layer (LFM2 only)
+%define CTX_SIZE            456
