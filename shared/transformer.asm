@@ -45,7 +45,6 @@ extern saxpy_f32_avx2
 extern tp_matmul_q8_0
 %if FAST_Q8
 extern tp_gqa_attn
-%ifndef BARE_METAL
 extern tp_for
 extern lfm2_shortconv_strided
 extern matmul_q8_0_batch_range
@@ -55,7 +54,6 @@ extern g_mm_b
 extern g_mm_m4
 extern q8b_x
 extern q8b_x2
-%endif
 %endif
 
 section .text
@@ -67,9 +65,7 @@ global model_free
 global transformer_forward
 %if FAST_Q8
 global gqa_attn_range
-%ifndef BARE_METAL
 global transformer_forward_batch
-%endif
 %endif
 
 ; Helper macro: align reg up to 64 bytes
@@ -367,13 +363,11 @@ model_init:
     imul    rax, rax, MAX_BATCH
     ALLOC_BUF CTX_BUF_BCOS, rax
     ALLOC_BUF CTX_BUF_BSIN, rax
-%ifndef BARE_METAL
     mov     rax, [rbx + CTX_N_HEADS]
     imul    rax, [rbx + CTX_MAX_SEQ]
     shl     rax, 2                      ; scores of every head of every token
     imul    rax, rax, MAX_BATCH
     ALLOC_BUF CTX_BUF_BSCR, rax
-%endif
 
     cmp     dword [rbx + CTX_IS_LFM2], 0
     je      .arena_ready
@@ -398,11 +392,7 @@ model_init:
     dec     edx
     jnz     .reloc_lp
     lea     rcx, [rbx + CTX_BUF_BX]     ; and the batched prefill buffers
-%ifdef BARE_METAL
-    mov     edx, 7
-%else
     mov     edx, 8
-%endif
 .reloc2_lp:
     add     [rcx], rax
     add     rcx, 8
@@ -1179,7 +1169,6 @@ gqa_attn_range:
 %endif
 
 %if FAST_Q8
-%ifndef BARE_METAL
 ; ----------------------------------------------------------------------------
 ; void attn_pair_item(uint64 item)
 ; One chunk of the batched prefill attention: query heads h and h + 1 of token
@@ -2122,7 +2111,6 @@ transformer_forward_batch:
     pop     rbp
     pop     rbx
     ret
-%endif ; !BARE_METAL
 %endif ; FAST_Q8
 
 section .rodata
@@ -2136,7 +2124,6 @@ g_use_hugepages: resd 1
 alignb 8
 g_kv_off: resq MAX_LAYERS               ; KV cache byte offset of each layer
 %if FAST_Q8
-%ifndef BARE_METAL
 alignb 8
 ab_b:      resq 1                       ; tokens of the batched prefill pass
 ab_pos0:   resq 1                       ; position of the first token
@@ -2155,5 +2142,4 @@ ab_hist:   resq 1                       ; and the history of its layer
 ab_scale:  resd 1                       ; 1 / sqrt(head_dim)
 alignb 64
 qkv_done:  resd 128                     ; halves done per head of qkv_item
-%endif
 %endif

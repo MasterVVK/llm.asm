@@ -36,6 +36,7 @@ global tp_shutdown
 global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
+global tp_for
 %endif
 global g_smp_total_cpus
 global g_smp_online_cpus
@@ -561,6 +562,13 @@ ap_entry64:
     mov     r8, [rel tp_n_threads]
     cmp     r12, r8
     jae     .job_done
+%if FAST_Q8
+    cmp     qword [rel tp_K], -1        ; item job of tp_for
+    jne     .static_slice
+    call    tp_run_items
+    jmp     .job_done
+.static_slice:
+%endif
 
     ; Deterministic balanced row/head slice [r0, r1) for tid = r12
     mov     rcx, [rel tp_M]
@@ -791,6 +799,62 @@ tp_gqa_attn:
     mov     r8, rcx                     ; h1 = n_heads
     xor     ecx, ecx                    ; h0 = 0
     jmp     gqa_attn_range
+
+; ----------------------------------------------------------------------------
+; void tp_for(void (*fn)(uint64), uint64 n)
+; Runs fn(i) for every i < n on all cores, items claimed with LOCK XADD, as
+; tp_for of the Linux pool does; fn keeps the SysV callee-saved registers.
+; Every job of the batched prefill is such an item job (transformer.asm).
+; tp_K = -1 marks the job for the workers.
+; ----------------------------------------------------------------------------
+tp_for:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .for_single
+    mov     rbx, rax
+    mov     [rel tp_W], rdi             ; fn
+    mov     [rel tp_M], rsi             ; n
+    mov     qword [rel tp_K], -1
+    mov     dword [rel tp_next], 0
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+    call    tp_run_items
+    jmp     tp_matmul_q8_0.wait_workers
+.for_single:
+    mov     [rsp], rdi
+    mov     rbx, rsi
+    xor     r12d, r12d
+.for_lp:
+    cmp     r12, rbx
+    jae     .for_done
+    mov     rdi, r12
+    call    [rsp]
+    inc     r12
+    jmp     .for_lp
+.for_done:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; tp_run_items: claim the items of the published tp_for job until none remain
+tp_run_items:
+    push    rbx
+.lp:
+    mov     eax, 1
+    lock xadd dword [rel tp_next], eax
+    cmp     rax, [rel tp_M]
+    jae     .done
+    mov     rdi, rax
+    call    [rel tp_W]
+    jmp     .lp
+.done:
+    pop     rbx
+    ret
 %endif
 
 ; ============================================================================
@@ -899,6 +963,10 @@ tp_K:              resq 1
 
 alignb 64
 tp_done_arr:       resb OS_MAX_CPUS * 64
+
+alignb 64
+tp_next:           resd 1               ; next item of a tp_for job (own cache line)
+alignb 64
 
 alignb 64
 g_smp_apic_base:   resq 1

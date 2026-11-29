@@ -57,7 +57,6 @@ section .text
 global matmul_set_fp16
 %if FAST_Q8
 global quantize_x_q8_0
-%ifndef BARE_METAL
 global quantize_x_batch
 global quantize_x_slot
 global matmul_q8_0_batch_range
@@ -65,7 +64,6 @@ global q8b_x
 global q8b_x2
 global g_mm_b
 global g_mm_m4
-%endif
 %endif
 global dequant_row_q8_0
 global matmul_q8_0_range
@@ -442,7 +440,6 @@ align 16
     pop     rbx
     ret
 
-%ifndef BARE_METAL
 ; ----------------------------------------------------------------------------
 ; void quantize_x_batch(const float *X, uint64 K, uint64 B, uint64 x_stride_bytes)
 ; Quantizes B activation vectors into the per-token slots of set q8b_x with
@@ -664,7 +661,6 @@ align 16
     pop     rbp
     pop     rbx
     ret
-%endif ; !BARE_METAL
 
 %else
 %error "FAST_Q8=0 (FP32-activation path) is not ported to AVX1 / Ivy Bridge; build with FAST_Q8=1"
@@ -758,11 +754,9 @@ alignb 64
 q8_xa:        resb Q8_MAX_K
 alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
-%ifndef BARE_METAL
 alignb 64
 q8b_x:        resb Q8B_SET              ; slot sets of the batched prefill
 q8b_x2:       resb Q8B_SET
 g_mm_b:       resq 1
 g_mm_m4:      resq 1
-%endif
 %endif

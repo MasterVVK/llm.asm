@@ -41,6 +41,7 @@ extern smp_init
 extern tp_shutdown
 extern model_init
 extern transformer_forward
+extern transformer_forward_batch
 extern tok_continue_prompt
 extern tok_build_chat_prompt
 extern tok_write_stdout
@@ -101,6 +102,7 @@ kernel_main:
     mov     dword [rel opt_single_turn], 0
     mov     dword [rel opt_shutdown], 0
     mov     dword [rel opt_print_toks], 0
+    mov     qword [rel opt_batch], DEFAULT_BATCH
     mov     qword [rel g_chat_pos], 0
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
@@ -502,6 +504,32 @@ run_inference:
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
     xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
+    ; Batched prefill (fp16-scale models), as in the Linux build: up to
+    ; opt_batch tokens per weight pass, bit-identical to token by token
+    cmp     qword [rel opt_batch], 1
+    jbe     .prefill_lp
+    cmp     dword [rbp + CTX_FP16_SCALES], 0
+    je      .prefill_lp
+.prefill_blp:
+    cmp     rbx, r12
+    jae     .prefill_done
+    mov     rsi, r12
+    sub     rsi, rbx
+    cmp     rsi, [rel opt_batch]
+    jbe     .prefill_b_ok
+    mov     rsi, [rel opt_batch]
+.prefill_b_ok:
+    mov     r15, rsi                    ; tokens in this pass
+    lea     rdi, [r14 + rbx*4]
+    mov     rdx, r13                    ; pos0
+    lea     rax, [rbx + rsi]
+    xor     ecx, ecx
+    cmp     rax, r12
+    sete    cl                          ; logits only after the last pass
+    call    transformer_forward_batch
+    add     rbx, r15
+    add     r13, r15
+    jmp     .prefill_blp
 .prefill_lp:
     cmp     rbx, r12
     jae     .prefill_done
@@ -1297,10 +1325,25 @@ parse_cmdline:
     lea     rsi, [rel key_single_turn]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_batch
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_single_turn], eax
+    jmp     .tok_lp
+
+.chk_batch:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_batch]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    cmp     rax, MAX_BATCH
+    jbe     .st_batch
+    mov     eax, MAX_BATCH
+.st_batch:
+    mov     [rel opt_batch], rax
     jmp     .tok_lp
 
 .done:
@@ -1386,6 +1429,7 @@ key_temp:         db "temp", 0
 key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
+key_batch:        db "batch", 0
 
 msg_err_avx2:   db "[FATAL] CPU lacks AVX+F16C+XSAVE (use QEMU -cpu host)", 10, 0
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
@@ -1406,6 +1450,7 @@ g_active_cores:   resq 1
 g_chat_pos:       resq 1
 
 opt_max_tok:      resq 1
+opt_batch:        resq 1
 opt_ctx_len:      resq 1
 opt_req_threads:  resq 1
 opt_rng:          resq 1
