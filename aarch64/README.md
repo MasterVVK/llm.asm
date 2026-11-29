@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 17 KB static ELF (`build/asm-llm-arm64`). It uses the same model file (`.asmbin` v2), chat template, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 20 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
 
 ## What differs from the x86-64 code
 
@@ -102,17 +102,42 @@ Against the previous version in alternating runs, QK-norm, RoPE and the KV copy 
 
 What is left, 227-token prompt: attention takes 0.44 s of 4.3 s on 1×A76 (0.83 s before batched attention): about 0.13 s for the scores, 0.06 s for softmax and 0.25 s for the weighted sum of V, half of which waits for V rows from L2. On 4×A76 it takes about 0.15 s of the 1.0 s. Before the Q/K/V fusion the per-token steps took 0.11 s of 1.07 s on 4×A76 (0.20 s on one thread before that) and 0.38 s of 5.4 s on 4×A55 (0.82 s); on four A76 about as long as on one, which points to moving token rows between cores. The fusion removes that move for QK-norm, RoPE and the KV copy; fusing gate/up and the residual the same way did not pay off here.
 
+## LFM2-700M
+
+The port also runs LiquidAI/LFM2-700M from the ALF2 file of the x86-64 build ([LFM2.md](../ivybridge/LFM2.md); `scripts/export_lfm2.py` wrote the same 798,229,440 bytes on the board). The loader checks the fixed layout of the file field by field, like the x86-64 reader, and takes the tensor offsets from the layer descriptors (`lfm2.s`, `transformer.s`). Ten of the 16 layers are gated short convolutions: `in_proj` gives the B, C and x planes, and C times the convolution of B·x over the current and the two previous tokens goes to `out_proj`; the history is two planes per layer. The six attention layers have 24 query heads of 64 values over 8 kv heads, and only they get a KV cache slot.
+
+In the batched prefill, a convolution layer is one pool job per 32 channels: the job computes the rows of its channels in the three planes for all tokens of the pass with the 4 × 2 tile kernel, then runs the single-token convolution step on these channels token by token. Attention of LFM2 runs token by token within the pass, because the paired-head kernel expects heads of 128 values and an even number of query heads per kv head.
+
+Checks (`results/lfm2.txt`):
+
+- Logits and text are bit-identical between token-by-token and batched prefill (passes of 1, 3, 5, 6, 7 and 16 tokens) on 1×A76, 4×A76 (also with 2 and 3 threads), 4×A55 and all 8 cores. Qwen3-0.6B and 1.7B give the same logits as before.
+- `tests/lfm2_reference.py`, the NumPy reference on the original BF16 weights, now also runs against this build through the new `--tokens` option. The top-1 token matches at all three positions; the logit correlations are 0.999190, 0.999731 and 0.999601, against 0.999385, 0.999700 and 0.999563 for x86-64 ([LFM2.md](../ivybridge/LFM2.md#reproduce-the-checks)).
+- The prompt tokens are the same as on x86-64, and on the 232-token prompt so are all 16 generated tokens. On the 32-token prompt the 15th token differs: there the reference puts two candidates 0.038 apart, and this build picks the reference's first, the x86-64 build the second.
+- `tests/lfm2_shortconv.py` passes against `lfm2.s` built as a shared object. The layout check accepts the export and rejects 11 corrupted copies.
+
+Tokens per second on the CM3588, default DDR governor, each run started below 65 °C; median of 5 runs for prefill and of 3 for decode; llama.cpp b12810 with the official `LFM2-700M-Q8_0.gguf`, `llama-bench`, mean of 3:
+
+| Cores | Prefill, 32 tokens | llama.cpp | Prefill, 232 tokens | llama.cpp | Prefill, token by token | Decode | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4×A76 | 163.5 | 169.6 | **180.6** | 172.7 | 32 | **28.4** | 26.8 |
+| 1×A76 | 42.7 | 51.7 | 40.2 | 51.3 | 18.5 | 16.0 | 19.9 |
+| 4×A55 | 28.2 | 42.8 | 28.3 | 44.5 | 13 | 11.2 | 15.1 |
+
+On four A76 the port is level with llama.cpp on prompts (−4% on 32 tokens, +5% on 232) and 6% faster in decode. On one A76 and on the A55 it is slower: by 17–36% on prompts and 20–26% in decode. This is the same pattern as with Qwen3 (see [Findings](#findings)). Batched prefill is 2.2–5.6 times faster than token by token.
+
 ## Build and run
 
 ```bash
 aarch64/build.sh                     # on an AArch64 Linux machine (GNU as + ld)
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." -n 64 -t 4
+python3 scripts/export_lfm2.py --model-dir <LFM2-700M checkpoint> --out models/lfm2-q8.bin
+taskset -c 4-7 build/asm-llm-arm64 -m models/lfm2-q8.bin -p "..." -n 64
 aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.gguf> 3 out.csv
 (cd aarch64 && as -o ../build/kbench.o kbench.s && ld -static -o ../build/kbench ../build/kbench.o ../build/aarch64/matmul.o)
 taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # kernel cycles on an A76; use cpu0 and 0 for an A55
 ```
 
-The model file is the same `.asmbin` v2 as for x86-64 (`scripts/export_weights.py --scale-dtype fp16`).
+The model file is the same `.asmbin` v2 as for x86-64 (`scripts/export_weights.py --scale-dtype fp16`). LFM2-700M uses the ALF2 file of `scripts/export_lfm2.py`, also shared with x86-64. `--tokens <csv>` passes exact token IDs.
 
 ## License
 

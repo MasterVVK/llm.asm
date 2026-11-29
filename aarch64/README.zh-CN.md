@@ -2,7 +2,7 @@
 
 [English](README.md) · [Русский](README.ru.md) · **简体中文**
 
-本项目用 GNU `as` 和 `ld` 从零编写，把 [llm.asm](https://github.com/alesha-pro/llm.asm) 的 Linux 推理引擎（Qwen3-0.6B Q8_0）移植到 AArch64 汇编：不使用 C，不依赖 libc，生成 17 KB 的静态 ELF（`build/asm-llm-arm64`）。模型文件（`.asmbin` v2）、对话模板、分词器和输出格式与 x86-64 版本相同。
+本项目用 GNU `as` 和 `ld` 从零编写，把 [llm.asm](https://github.com/alesha-pro/llm.asm) 的 Linux 推理引擎（Qwen3-0.6B Q8_0）移植到 AArch64 汇编：不使用 C，不依赖 libc，生成 20 KB 的静态 ELF（`build/asm-llm-arm64`）。模型文件（`.asmbin` v2，以及 [LFM2-700M](#lfm2-700m) 使用的 ALF2）、对话模板、分词器和输出格式与 x86-64 版本相同。
 
 ## 与 x86-64 代码的区别
 
@@ -102,17 +102,42 @@ Qwen3-1.7B Q8_0 的生成速度（token/秒），测试方法同上：
 
 剩余差距（227 个 token 的提示词）：在 1×A76 上，注意力占 4.3 秒中的 0.44 秒（批量注意力之前为 0.83 秒），其中分数约 0.13 秒，softmax 约 0.06 秒，V 的加权求和约 0.25 秒，而这部分时间有一半在等待从 L2 读取 V 行。在 4×A76 上约占 1.0 秒中的 0.15 秒。在 Q/K/V 融合之前，逐 token 步骤在 4×A76 上占 1.07 秒中的 0.11 秒（之前单线程为 0.20 秒），在 4×A55 上占 5.4 秒中的 0.38 秒（之前为 0.82 秒）；在四个 A76 上的耗时与单个 A76 上几乎相同，说明时间花在核心之间搬运 token 行。融合消除了 QK 归一化、RoPE 和写入 KV 缓存的这部分搬运；同样融合 gate/up 和残差在这里没有收益。
 
+## LFM2-700M
+
+移植版也能运行 LiquidAI/LFM2-700M，使用与 x86-64 版本相同的 ALF2 文件（[LFM2.md](../ivybridge/LFM2.md)；在开发板上用 `scripts/export_lfm2.py` 导出，得到同样的 798,229,440 字节）。加载器与 x86-64 版本一样逐字段检查该文件的固定布局，并从各层描述符中读取张量偏移（`lfm2.s`、`transformer.s`）。16 层中有 10 层是带门控的短卷积：`in_proj` 输出 B、C、x 三个平面，B·x 在当前 token 和前两个 token 上做卷积，再乘以 C 后送入 `out_proj`；每层保存两个历史平面。6 个注意力层有 24 个查询头（每头 64 个值）和 8 个 kv 头，只有这些层分配 KV 缓存。
+
+批量预填充时，一个卷积层由若干线程池任务组成，每个任务负责 32 个通道：先用 4 × 2 分块内核为本批所有 token 计算这些通道在三个平面中的行，再逐 token 在这些通道上执行单 token 路径的卷积步骤。LFM2 的注意力在批内逐 token 计算，因为成对注意力头的内核要求每头 128 个值，且每个 kv 头对应偶数个查询头。
+
+检查（`results/lfm2.txt`）：
+
+- 逐 token 预填充与批量预填充（每批 1、3、5、6、7、16 个 token）在 1×A76、4×A76（也包括 2 个和 3 个线程）、4×A55 和全部 8 个核心上的 logits 与文本逐位一致。Qwen3-0.6B 和 1.7B 的 logits 与之前相同。
+- `tests/lfm2_reference.py`（基于原始 BF16 权重的 NumPy 参考实现）现在可通过新的 `--tokens` 选项对本版本运行。三个位置的 top-1 token 全部一致；logit 相关系数为 0.999190、0.999731 和 0.999601，x86-64 为 0.999385、0.999700 和 0.999563（[LFM2.md](../ivybridge/LFM2.md#reproduce-the-checks)）。
+- 提示词 token 与 x86-64 版本相同；在 232 个 token 的提示词上，生成的 16 个 token 也全部相同。在 32 个 token 的提示词上，第 15 个 token 不同：参考实现在该处的两个候选只相差 0.038，本版本与参考实现一样选择第一个，x86-64 版本选择第二个。
+- `tests/lfm2_shortconv.py` 对编译为共享库的 `lfm2.s` 通过。布局检查接受导出文件，并拒绝 11 个损坏的副本。
+
+CM3588 上的每秒 token 数，默认 DDR 调速器，每次运行都在 65 °C 以下开始；预填充取 5 次的中位数，生成取 3 次的中位数；llama.cpp b12810 使用官方 `LFM2-700M-Q8_0.gguf`，`llama-bench`，取 3 次平均：
+
+| 核心 | 预填充，32 个 token | llama.cpp | 预填充，232 个 token | llama.cpp | 逐 token 预填充 | 生成 | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4×A76 | 163.5 | 169.6 | **180.6** | 172.7 | 32 | **28.4** | 26.8 |
+| 1×A76 | 42.7 | 51.7 | 40.2 | 51.3 | 18.5 | 16.0 | 19.9 |
+| 4×A55 | 28.2 | 42.8 | 28.3 | 44.5 | 13 | 11.2 | 15.1 |
+
+在四个 A76 上，本移植版的预填充与 llama.cpp 持平（32 个 token 时 −4%，232 个 token 时 +5%），生成快 6%。在单个 A76 和 A55 上本移植版较慢：预填充慢 17–36%，生成慢 20–26%。这与 Qwen3 的情况相同（见[结论](#结论)）。批量预填充比逐 token 快 2.2–5.6 倍。
+
 ## 构建与运行
 
 ```bash
 aarch64/build.sh                     # 在 AArch64 Linux 机器上（GNU as + ld）
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." -n 64 -t 4
+python3 scripts/export_lfm2.py --model-dir <LFM2-700M 检查点> --out models/lfm2-q8.bin
+taskset -c 4-7 build/asm-llm-arm64 -m models/lfm2-q8.bin -p "..." -n 64
 aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.gguf> 3 out.csv
 (cd aarch64 && as -o ../build/kbench.o kbench.s && ld -static -o ../build/kbench ../build/kbench.o ../build/aarch64/matmul.o)
 taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # A76 上的内核周期数；A55 用 cpu0 和 0
 ```
 
-模型文件与 x86-64 版本相同，都是 `.asmbin` v2（`scripts/export_weights.py --scale-dtype fp16`）。
+模型文件与 x86-64 版本相同，都是 `.asmbin` v2（`scripts/export_weights.py --scale-dtype fp16`）。LFM2-700M 使用 `scripts/export_lfm2.py` 生成的 ALF2 文件，同样与 x86-64 通用。`--tokens <csv>` 可直接传入 token ID。
 
 ## 许可证
 

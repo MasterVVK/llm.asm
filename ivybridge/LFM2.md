@@ -1,6 +1,6 @@
 # LFM2-700M on Ivy Bridge
 
-This branch runs the original LiquidAI/LFM2-700M checkpoint in the static Linux executable and the Multiboot guest. The Qwen ASML reader remains available. The new ALF2 reader is specific to this model: 16 blocks (six grouped-query attention, ten gated depthwise convolutions), 1,536 hidden dimensions and tied embeddings. Each convolution retains two steps of state per channel. This is not generic support for the LFM family.
+This branch runs the original LiquidAI/LFM2-700M checkpoint in the static Linux executable and the Multiboot guest. The Qwen ASML reader remains available. The new ALF2 reader is specific to this model: 16 blocks (six grouped-query attention, ten gated depthwise convolutions), 1,536 hidden dimensions and tied embeddings. Each convolution retains two steps of state per channel. This is not generic support for the LFM family. The [AArch64 port](../aarch64/README.md#lfm2-700m) runs the same file.
 
 ## Build and run
 

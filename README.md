@@ -6,7 +6,7 @@
 >
 > This fork runs llm.asm on CPUs without AVX2/FMA, such as Xeon E5 v2, and on ARM (AArch64). · Этот форк запускает llm.asm на процессорах без AVX2/FMA, например Xeon E5 v2, и на ARM (AArch64). · 本分支让 llm.asm 可在不支持 AVX2/FMA 的处理器（如至强 E5 v2）以及 ARM（AArch64）上运行。
 
-[Native LFM2-700M support on Ivy Bridge](ivybridge/LFM2.md): Linux CLI with batched prefill and bare-metal guest, with export and reference checks. · Поддержка LFM2-700M на Ivy Bridge: Linux-версия с обработкой промпта пачками и загрузочная ОС, с проверкой экспорта и сверкой с эталоном. · 在 Ivy Bridge 上原生支持 LFM2-700M：支持批量预填充的 Linux 命令行版本和裸机系统，附导出检查与参考对比。
+Native LFM2-700M support [on Ivy Bridge](ivybridge/LFM2.md) and [on AArch64](aarch64/README.md#lfm2-700m): Linux CLI with batched prefill on both, bare-metal guest on x86-64, with export and reference checks. · Поддержка LFM2-700M на Ivy Bridge и [на AArch64](aarch64/README.ru.md#lfm2-700m): Linux-версия с обработкой промпта пачками на обеих архитектурах и загрузочная ОС на x86-64, с проверкой экспорта и сверкой с эталоном. · 在 Ivy Bridge 和 [AArch64](aarch64/README.zh-CN.md#lfm2-700m) 上原生支持 LFM2-700M：两种架构都有支持批量预填充的 Linux 命令行版本，x86-64 另有裸机系统，附导出检查与参考对比。
 
 **Three complete LLM projects written in 100% pure x86-64 NASM assembly.**
 Zero C, zero C++, zero Rust, zero libc, zero libm, zero runtime dependencies.
