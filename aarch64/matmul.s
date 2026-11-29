@@ -16,7 +16,8 @@
         .text
         .global quantize_x_q8_0, matmul_q8_0_range, dequant_row_q8_0
         .global dot_f32, saxpy_f32, q8_xq, q8_xs
-        .global repack_q8_0_4x4, matmul_q8_0_4x4_pf, matmul_q8_0_4x4_nopf
+        .global repack_q8_0_4x4, matmul_q8_0_4x4_a55, matmul_q8_0_4x4_pf1
+        .global matmul_q8_0_4x4_pf2, matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
         .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_pf, matmul_q8_0_4x4b_nopf
         .global g_mm_b, g_mm_m4
 
@@ -241,15 +242,22 @@ repack_q8_0_4x4:
         b       1b
 4:      ret
 
-// void matmul_q8_0_4x4_{pf,nopf}(const void *Wr x0, float *out x1, uint64 K x2,
+// void matmul_q8_0_4x4_{a55,pf1,pf2,pf3,pf}(const void *Wr x0, float *out x1, uint64 K x2,
 //                            uint64 r0 x3, uint64 r1 x4)   r0, r1 multiples of 4
 // Repacked layout: one SDOT-by-element multiplies 4 bytes of x with 4 bytes of
 // each of 4 rows, so x is loaded once per 4 rows and lanes are rows (no
 // horizontal reduction per row). Two blocks per iteration, loads interleaved
 // with independent SDOT chains for the in-order Cortex-A55.
-// Two variants: Cortex-A76 gains from software prefetch, while on the in-order
-// Cortex-A55 PRFM costs ~35% (measured), so A55 threads use the _nopf copy.
-        .macro MM4X4 name, pf
+// The variants differ only in software prefetch (pfn PRFM of type pfop,
+// pfdist bytes ahead, per 256 bytes of weights); the results are the same.
+// The best prefetch depends on how many A76 cores stream weights at once, so
+// tp_init gives the A76 threads the variant of their number: alone, two L2
+// prefetches 6 KB ahead (pf1; decode +33-37% against one L1 prefetch per line
+// 1 KB ahead); two, 2 KB ahead into L2 (pf2); three, two L1 streaming
+// prefetches 1.5 KB ahead (pf3); four or more, which saturate memory, four
+// 1 KB ahead (pf). A55 threads take one L2 prefetch 8 KB ahead (a55): more
+// PRFM costs the in-order core more than it gains (results/decode-prefetch.txt).
+        .macro MM4X4 name, pfn, pfop, pfdist
 \name:
         cmp     x4, x3
         b.ls    9f
@@ -306,11 +314,15 @@ repack_q8_0_4x4:
         add     v30.4s, v30.4s, v31.4s
         scvtf   v28.4s, v28.4s
         scvtf   v30.4s, v30.4s
-        .if \pf
-        prfm    pldl1keep, [x11, #PF_DIST]       // one prefetch per 64-byte line
-        prfm    pldl1keep, [x11, #(PF_DIST + 64)]
-        prfm    pldl1keep, [x11, #(PF_DIST + 128)]
-        prfm    pldl1keep, [x11, #(PF_DIST + 192)]
+        .if \pfn
+        prfm    #\pfop, [x11, #\pfdist]
+        .if \pfn > 1
+        prfm    #\pfop, [x11, #(\pfdist + 128)]
+        .endif
+        .if \pfn > 2
+        prfm    #\pfop, [x11, #(\pfdist + 64)]
+        prfm    #\pfop, [x11, #(\pfdist + 192)]
+        .endif
         .endif
         fmla    v24.4s, v28.4s, v20.4s
         fmla    v25.4s, v30.4s, v21.4s
@@ -325,8 +337,13 @@ repack_q8_0_4x4:
 
         .endm
 
-        MM4X4 matmul_q8_0_4x4_pf, 1
-        MM4X4 matmul_q8_0_4x4_nopf, 0
+        .equ    PLDL1STRM, 1
+        .equ    PLDL2KEEP, 2
+        MM4X4 matmul_q8_0_4x4_a55, 1, PLDL2KEEP, 8192
+        MM4X4 matmul_q8_0_4x4_pf1, 2, PLDL2KEEP, 6144
+        MM4X4 matmul_q8_0_4x4_pf2, 2, PLDL2KEEP, 2048
+        MM4X4 matmul_q8_0_4x4_pf3, 2, PLDL1STRM, 1536
+        MM4X4 matmul_q8_0_4x4_pf, 4, PLDL1STRM, 1024
 
 
 // Batched prefill GEMM, 4 rows x 4 tokens register tile on the repacked

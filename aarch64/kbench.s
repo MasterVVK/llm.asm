@@ -164,7 +164,7 @@ _start:
         ADR_L   x0, X
         mov     x1, x19
         bl      quantize_x_q8_0
-        ADR_L   x26, matmul_q8_0_4x4_nopf
+        ADR_L   x26, matmul_q8_0_4x4_a55
         cbz     x23, 14f
         ADR_L   x26, matmul_q8_0_4x4_pf
 14:     mul     x24, x22, x21

@@ -59,7 +59,19 @@ tp_init:
         cmp     x2, #0
         csel    x4, x4, x5, ne
         str     x4, [x1]
-5:      mov     x0, #0                  // main thread is tid 0
+5:      ADR_L   x1, tp_big_count        // kernel variant of the A76 threads: their
+        ldr     x2, [x1]                // number, 1..4 (big cores come first in
+        cmp     x20, x2                 // tp_cpu_list), as the GEMV prefetch
+        csel    x2, x20, x2, lo         // that streams best depends on it
+        mov     x3, #4
+        cmp     x2, #4
+        csel    x2, x2, x3, lo
+        mov     x3, #1
+        cmp     x2, #1
+        csel    x2, x2, x3, hs
+        ADR_L   x1, tp_big_variant
+        str     x2, [x1]
+        mov     x0, #0                  // main thread is tid 0
         bl      tp_pin_and_probe
         ADR_L   x1, tp_main_variant
         str     x0, [x1]
@@ -152,7 +164,8 @@ tp_build_cpu_list:
         ldp     x29, x30, [sp], #176
         ret
 
-// uint64 tp_pin_and_probe(uint64 tid x0) -> 1 = prefetching kernel, 0 = A55 kernel
+// uint64 tp_pin_and_probe(uint64 tid x0) -> kernel variant: 0 = A55, else the
+// number of A76 threads, 1..4 (tp_big_variant), the index into gemv_kernels
 // Pins the calling thread to tp_cpu_list[tid % count] and reads MIDR_EL1
 // (Linux emulates the read for EL0 and returns the current core's value).
 tp_pin_and_probe:
@@ -176,9 +189,12 @@ tp_pin_and_probe:
         ubfx    x0, x0, #4, #12         // part number
         mov     x1, #MIDR_PART_A55
         cmp     x0, x1
-        cset    x0, ne
-        cbnz    x0, 2f
-        ADR_L   x3, tp_n_little         // count A55 threads for the stats line
+        mov     x0, #0
+        b.eq    3f
+        ADR_L   x3, tp_big_variant
+        ldr     x0, [x3]
+        b       2f
+3:      ADR_L   x3, tp_n_little         // count A55 threads for the stats line
         mov     x4, #1
         ldadd   x4, x5, [x3]
 2:      add     sp, sp, #16
@@ -244,10 +260,9 @@ tp_run_chunks:
         b.eq    3f
         bl      matmul_q8_0_range
         b       1b
-3:      cbz     x21, 4f
-        bl      matmul_q8_0_4x4_pf
-        b       1b
-4:      bl      matmul_q8_0_4x4_nopf
+3:      ADR_L   x9, gemv_kernels        // the kernel variant of this core
+        ldr     x9, [x9, x21, lsl #3]
+        blr     x9
         b       1b
 2:      mov     x0, x2                  // attention head
         bl      gqa_attn_head
@@ -322,10 +337,9 @@ tp_matmul:
         add     x0, x0, x5              // repacked copy of the same matrix
         ADR_L   x6, tp_main_variant
         ldr     x6, [x6]
-        cbz     x6, 5f
-        bl      matmul_q8_0_4x4_pf
-        b       2f
-5:      bl      matmul_q8_0_4x4_nopf
+        ADR_L   x7, gemv_kernels
+        ldr     x7, [x7, x6, lsl #3]
+        blr     x7
         b       2f
 3:      bl      matmul_q8_0_range
         b       2f
@@ -418,6 +432,12 @@ tp_for:
         ldp     x29, x30, [sp], #48
         ret
 
+        .section .rodata
+        .balign 8
+gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3, 4+ A76 threads
+        .quad   matmul_q8_0_4x4_a55, matmul_q8_0_4x4_pf1, matmul_q8_0_4x4_pf2
+        .quad   matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
+
         .bss
         .balign 64
 tp_n_threads: .skip 8
@@ -437,6 +457,7 @@ tp_ab_b:    .skip 8                     // tokens of the batched prefill pass
         .balign 8
 g_mm_delta: .skip 8                     // repacked_base - mmap_base (0 = row kernel)
 tp_main_variant: .skip 8
+tp_big_variant: .skip 8                 // kernel variant of the A76 threads
 tp_cpu_count: .skip 8
 tp_big_count: .skip 8
 tp_chunk_shift: .skip 8                 // log2(rows per chunk); 0 = choose in tp_init
