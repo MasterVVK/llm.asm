@@ -2,13 +2,13 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 26 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 27 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
 
 ## What differs from the x86-64 code
 
 - `sdot` (ARMv8.2 dot product) multiplies signed bytes directly, so the x86 sign trick is not needed.
 - At load time the weights are repacked with 4 rows interleaved per 4-byte group, the idea behind llama.cpp's `q8_0_4x4`. One `sdot` by element then computes 4 rows, and x is loaded once per 4 rows. The repacked copy keeps the file offsets. `--norepack` switches to the plain row kernel.
-- There are two kernel variants: with software prefetch for Cortex-A76 and without it for Cortex-A55, where prefetch costs the in-order core about 35%. Every thread is pinned to one CPU of the `taskset` mask and reads `MIDR_EL1` to pick its variant. The main thread, which does all sequential work, is always placed on a big core.
+- The GEMV kernel comes in copies that differ only in software prefetch. Every thread is pinned to one CPU of the `taskset` mask and reads `MIDR_EL1`: A55 threads take the copy for the in-order core, A76 threads the copy for their number ([Decode prefetch](#decode-prefetch)). The main thread, which does all sequential work, is always placed on a big core.
 - Work is distributed dynamically: threads claim 16-row chunks with an LSE `ldadd`, so fast cores take more. The result does not depend on which thread computes which row.
 - Threads wait with `ldaxr` + `wfe`.
 - The repacked weights are placed on 2 MiB transparent huge pages (`madvise`) by default; `--nohugepages` turns this off.
@@ -40,11 +40,11 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 
 ## Findings
 
-- **Big cores.** llama.cpp is 12–16% faster on 1–2 A76; this port is 7–12% faster on 4 A76, where memory bandwidth is the limit and lower synchronization overhead pays off. 34 tok/s on 4 A76 is the best result on the board.
+- **Big cores.** llama.cpp is 12–16% faster on 1–2 A76; this port is 7–12% faster on 4 A76, where memory bandwidth is the limit and lower synchronization overhead pays off. 34 tok/s on 4 A76 is the best result on the board. With the prefetch chosen by the number of A76 threads ([Decode prefetch](#decode-prefetch)) the port is now also faster on one A76 (25.7 vs 23.0 tok/s) and 35 tok/s on four; on two A76 llama.cpp still leads by 9%.
 - **Little cores.** llama.cpp is 1.3–1.6× faster on A55 with DDR fixed.
 - **DDR frequency.** With the default governor, work on A55 cores alone keeps the memory at 534 MHz, while any A76 at work raises it to 2400 MHz. A55-only workloads are therefore memory-starved by default: on one A55 this port gains 49% when DDR is fixed.
 - **Mixing.** Adding A55 cores to the four A76 slows both engines down, because memory bandwidth is already saturated. Use the 4 big cores: with all cores allowed, `-t 4` picks the A76 automatically.
-- **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 10% faster than llama.cpp on a 227-token prompt (226 vs 206 tok/s); elsewhere llama.cpp is 1.03–1.29× faster (it was 2.3–5× with token-by-token prefill).
+- **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 16% faster than llama.cpp on a 227-token prompt (239 vs 206 tok/s); elsewhere llama.cpp is up to 1.16× faster (it was 2.3–5× with token-by-token prefill).
 
 ## Ollama and two OSes at once
 
@@ -103,6 +103,20 @@ Against the previous version in alternating runs, QK-norm, RoPE and the KV copy 
 
 What is left, 227-token prompt: attention takes 0.44 s of 4.3 s on 1×A76 (0.83 s before batched attention): about 0.13 s for the scores, 0.06 s for softmax and 0.25 s for the weighted sum of V, half of which waits for V rows from L2. On 4×A76 it takes about 0.15 s of the 1.0 s. Before the Q/K/V fusion the per-token steps took 0.11 s of 1.07 s on 4×A76 (0.20 s on one thread before that) and 0.38 s of 5.4 s on 4×A55 (0.82 s); on four A76 about as long as on one, which points to moving token rows between cores. The fusion removes that move for QK-norm, RoPE and the KV copy; fusing gate/up and the residual the same way did not pay off here.
 
+## Decode prefetch
+
+Decode streams every weight once per token, and how far ahead the GEMV kernel should prefetch depends on how many cores stream at once: a lone A76 cannot keep enough reads in flight with the prefetch tuned for four, which saturate the memory anyway. The kernel therefore has copies that differ only in software prefetch (the results are identical), and the A76 threads take the copy for their number: two L2 prefetches per 256 bytes of weights 6 KB ahead for one thread, 2 KB ahead for two, two L1 streaming prefetches 1.5 KB ahead for three, four of them 1 KB ahead for four. A55 threads take one L2 prefetch 8 KB ahead. Decode of 64 tokens, tokens per second, medians of 3 alternating runs (`results/decode-prefetch.txt`; llama.cpp as in [Results](#results) and [LFM2-700M](#lfm2-700m)):
+
+| Cores | Qwen3-0.6B: before | after | llama.cpp | LFM2-700M: before | after | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| 1×A76 | 19.6 | **25.7** | 23.0 | 16.0 | **21.6** | 19.9 |
+| 2×A76 | 27.8 | 28.8 | 31.5 | 24.1 | 26.1 | – |
+| 3×A76 | 32.9 | 33.6 | – | 28.1 | 29.1 | – |
+| 4×A76 | 34.0 | **34.9** | 30.5 | 28.4 | **29.1** | 26.8 |
+| 4×A55 | 12.8 | 14.1 | 16.0 | 11.3 | 11.6 | 15.1 |
+
+The sweeps in that file show the trade-off: on one A76, 8 KB ahead is already too far, and on four A76 every far L2 variant costs 1–3%.
+
 ## LFM2-700M
 
 The port also runs LiquidAI/LFM2-700M from the ALF2 file of the x86-64 build ([LFM2.md](../ivybridge/LFM2.md); `scripts/export_lfm2.py` wrote the same 798,229,440 bytes on the board). The loader checks the fixed layout of the file field by field, like the x86-64 reader, and takes the tensor offsets from the layer descriptors (`lfm2.s`, `transformer.s`). Ten of the 16 layers are gated short convolutions: `in_proj` gives the B, C and x planes, and C times the convolution of B·x over the current and the two previous tokens goes to `out_proj`; the history is two planes per layer. The six attention layers have 24 query heads of 64 values over 8 kv heads, and only they get a KV cache slot.
@@ -120,11 +134,11 @@ Tokens per second on the CM3588, default DDR governor, each run started below 65
 
 | Cores | Prefill, 32 tokens | llama.cpp | Prefill, 232 tokens | llama.cpp | Prefill, token by token | Decode | llama.cpp |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4×A76 | **177.4** | 169.6 | **186.0** | 172.7 | 32 | **28.4** | 26.8 |
-| 1×A76 | 44.6 | 51.7 | 43.2 | 51.3 | 18.5 | 16.0 | 19.9 |
-| 4×A55 | 32.2 | 42.8 | 32.4 | 44.5 | 13 | 11.2 | 15.1 |
+| 4×A76 | **177.4** | 169.6 | **186.0** | 172.7 | 32 | **29.1** | 26.8 |
+| 1×A76 | 44.6 | 51.7 | 43.2 | 51.3 | 18.5 | **21.6** | 19.9 |
+| 4×A55 | 32.2 | 42.8 | 32.4 | 44.5 | 13 | 11.6 | 15.1 |
 
-On four A76 the port is faster than llama.cpp on prompts (+5% on 32 tokens, +8% on 232) and in decode (+6%). On one A76 and on the A55 it is slower: by 14–27% on prompts and 20–26% in decode. This is the same pattern as with Qwen3 (see [Findings](#findings)). Batched prefill is 2.4–5.7 times faster than token by token. Prefill was measured with the 4 × 4 tile of [Batched prefill](#batched-prefill) (`results/prefill-tile44.txt`), decode and llama.cpp in `results/lfm2.txt`.
+On four A76 the port is faster than llama.cpp on prompts (+5% on 32 tokens, +8% on 232) and in decode (+9%). On one A76 it decodes 9% faster, while its prompt is 14–16% slower; on the A55 it is slower: by 25–27% on prompts and 23% in decode. Batched prefill is 2.4–5.7 times faster than token by token. Prefill was measured with the 4 × 4 tile of [Batched prefill](#batched-prefill) (`results/prefill-tile44.txt`), decode with the prefetch of [Decode prefetch](#decode-prefetch) (`results/decode-prefetch.txt`), llama.cpp in `results/lfm2.txt`.
 
 ## Build and run
 

@@ -1,0 +1,167 @@
+# Software prefetch of the GEMV (decode) kernel on the CM3588, default DDR
+# governor: decode of 64 tokens after "Explain how a CPU cache works in 3
+# concise sentences.", tokens per second, 3 runs each, alternating, every run
+# started below 65 C. Logits and text do not depend on the variant (identical
+# on 1-4 A76, 4 A55 and all 8 cores).
+#
+# Variant names: pfv_<op>_<count>_<distance> = count PRFM of type op
+# (0 PLDL1KEEP, 1 PLDL1STRM, 2 PLDL2KEEP) per 256 bytes of weights, distance
+# bytes ahead, in the A76 kernel; a55_<op>_<count>_<distance> the same in the
+# A55 kernel; base = before this change (four PLDL1KEEP 1 KB ahead on the A76,
+# none on the A55).
+
+# Result: the variant by the number of threads on A76 cores (tp_init), before
+# and after; all 8 = default threads (one per A76).
+cpus=4 LFM2: before 15.74 15.97 16.00 | after 21.45 21.63 21.66
+cpus=4 Qwen3: before 19.64 19.41 19.62 | after 25.55 26.18 25.69
+cpus=4-5 LFM2: before 23.86 24.12 24.11 | after 25.95 26.09 26.10
+cpus=4-5 Qwen3: before 27.70 27.83 27.90 | after 28.80 28.75 28.83
+cpus=4-6 LFM2: before 28.23 28.08 27.99 | after 29.06 29.08 29.10
+cpus=4-6 Qwen3: before 32.82 33.02 32.92 | after 34.03 33.64 33.63
+cpus=4-7 LFM2: before 28.48 28.33 28.42 | after 29.14 29.11 29.32
+cpus=4-7 Qwen3: before 34.01 33.97 33.56 | after 34.82 34.92 35.04
+cpus=0-3 LFM2: before 11.26 11.27 11.22 | after 11.56 11.56 11.45
+cpus=0-3 Qwen3: before 12.83 12.96 12.75 | after 14.11 14.12 14.18
+cpus=0-7 LFM2: before 28.29 28.36 28.47 | after 29.26 29.37 29.00
+cpus=0-7 Qwen3: before 33.05 34.02 33.63 | after 34.82 34.97 35.03
+
+# Sweeps on 1 (cpus=4), 2 (4-5), 3 (4-6) and 4 (4-7) A76 cores: a lone core
+# streams best with two L2 prefetches 6 KB ahead (8 KB is too far), two cores
+# 2 KB ahead, three with two L1 streaming prefetches 1.5 KB ahead, four with
+# four of them 1 KB ahead; the product of distance and cores stays near 4-6 KB.
+cpus=4 LFM2 base: 16.01 15.99 15.73
+cpus=4 LFM2 pfv_0_4_1024: 16.01 15.99 15.96
+cpus=4 LFM2 pfv_1_4_1024: 15.85 15.97 16.03
+cpus=4 LFM2 pfv_2_4_1024: 16.07 15.99 15.94
+cpus=4 LFM2 pfv_0_2_1024: 17.14 17.30 16.35
+cpus=4 LFM2 pfv_0_1_1024: 16.78 16.80 16.86
+cpus=4 LFM2 pfv_2_2_2048: 18.73 18.34 19.01
+cpus=4 LFM2 pfv_2_4_2048: 17.00 17.00 16.89
+cpus=4 Qwen3 base: 19.54 19.68 19.81
+cpus=4 Qwen3 pfv_0_4_1024: 19.47 19.17 19.73
+cpus=4 Qwen3 pfv_1_4_1024: 19.75 19.92 19.73
+cpus=4 Qwen3 pfv_2_4_1024: 18.76 18.47 18.79
+cpus=4 Qwen3 pfv_0_2_1024: 20.77 20.88 20.64
+cpus=4 Qwen3 pfv_0_1_1024: 19.61 20.00 20.01
+cpus=4 Qwen3 pfv_2_2_2048: 24.17 24.13 23.76
+cpus=4 Qwen3 pfv_2_4_2048: 20.60 20.42 20.46
+cpus=4-7 LFM2 base: 28.71 28.07 28.40
+cpus=4-7 LFM2 pfv_0_4_1024: 28.71 28.36 28.46
+cpus=4-7 LFM2 pfv_1_4_1024: 28.90 29.15 29.23
+cpus=4-7 LFM2 pfv_2_4_1024: 28.78 28.59 28.37
+cpus=4-7 LFM2 pfv_0_2_1024: 28.45 28.12 28.26
+cpus=4-7 LFM2 pfv_0_1_1024: 28.03 27.98 27.86
+cpus=4-7 LFM2 pfv_2_2_2048: 28.08 28.25 28.21
+cpus=4-7 LFM2 pfv_2_4_2048: 28.08 28.32 28.07
+cpus=4-7 Qwen3 base: 33.90 33.92 33.87
+cpus=4-7 Qwen3 pfv_0_4_1024: 33.83 33.88 33.81
+cpus=4-7 Qwen3 pfv_1_4_1024: 35.05 34.58 34.74
+cpus=4-7 Qwen3 pfv_2_4_1024: 34.03 34.36 34.18
+cpus=4-7 Qwen3 pfv_0_2_1024: 33.41 33.57 33.40
+cpus=4-7 Qwen3 pfv_0_1_1024: 33.44 33.61 33.67
+cpus=4-7 Qwen3 pfv_2_2_2048: 33.46 33.28 33.55
+cpus=4-7 Qwen3 pfv_2_4_2048: 33.50 33.02 32.84
+cpus=4 LFM2 base: 15.98 15.98 15.99
+cpus=4 LFM2 pfv_2_2_1536: 18.23 18.38 18.32
+cpus=4 LFM2 pfv_2_2_2048: 18.80 18.62 18.78
+cpus=4 LFM2 pfv_2_2_3072: 19.66 19.63 19.67
+cpus=4 LFM2 pfv_2_2_4096: 20.03 20.01 19.93
+cpus=4 LFM2 pfv_2_1_2048: 18.38 18.66 18.64
+cpus=4 LFM2 pfv_2_1_4096: 19.57 19.55 19.50
+cpus=4 LFM2 pfv_1_4_1024: 16.02 15.96 16.03
+cpus=4 LFM2 pfv_1_2_2048: 19.03 19.14 19.05
+cpus=4 Qwen3 base: 19.65 19.58 19.77
+cpus=4 Qwen3 pfv_2_2_1536: 22.98 23.09 23.10
+cpus=4 Qwen3 pfv_2_2_2048: 23.74 24.12 23.92
+cpus=4 Qwen3 pfv_2_2_3072: 24.69 24.82 24.41
+cpus=4 Qwen3 pfv_2_2_4096: 26.01 25.46 25.74
+cpus=4 Qwen3 pfv_2_1_2048: 22.97 23.22 24.01
+cpus=4 Qwen3 pfv_2_1_4096: 24.00 24.67 24.81
+cpus=4 Qwen3 pfv_1_4_1024: 19.78 19.90 19.85
+cpus=4 Qwen3 pfv_1_2_2048: 24.23 24.18 24.19
+cpus=4-5 LFM2 base: 23.91 24.03 24.02
+cpus=4-5 LFM2 pfv_2_2_1536: 26.02 25.96 25.97
+cpus=4-5 LFM2 pfv_2_2_2048: 26.10 26.18 26.03
+cpus=4-5 LFM2 pfv_2_2_3072: 25.37 25.48 25.29
+cpus=4-5 LFM2 pfv_2_2_4096: 25.11 24.93 24.95
+cpus=4-5 LFM2 pfv_2_1_2048: 25.65 25.92 25.99
+cpus=4-5 LFM2 pfv_2_1_4096: 24.66 24.28 24.58
+cpus=4-5 LFM2 pfv_1_4_1024: 24.26 24.33 23.95
+cpus=4-5 LFM2 pfv_1_2_2048: 25.94 26.01 25.93
+cpus=4-5 Qwen3 base: 27.91 27.77 27.68
+cpus=4-5 Qwen3 pfv_2_2_1536: 29.18 29.46 29.40
+cpus=4-5 Qwen3 pfv_2_2_2048: 29.02 28.91 28.95
+cpus=4-5 Qwen3 pfv_2_2_3072: 28.34 28.12 28.20
+cpus=4-5 Qwen3 pfv_2_2_4096: 27.73 27.67 27.71
+cpus=4-5 Qwen3 pfv_2_1_2048: 28.48 28.53 28.55
+cpus=4-5 Qwen3 pfv_2_1_4096: 27.86 27.77 28.01
+cpus=4-5 Qwen3 pfv_1_4_1024: 28.19 27.89 27.88
+cpus=4-5 Qwen3 pfv_1_2_2048: 27.88 28.40 28.23
+cpus=4-7 LFM2 base: 23.49 28.21 28.27
+cpus=4-7 LFM2 pfv_2_2_1536: 28.15 28.34 28.31
+cpus=4-7 LFM2 pfv_2_2_2048: 28.38 28.36 28.13
+cpus=4-7 LFM2 pfv_2_2_3072: 27.92 27.99 28.04
+cpus=4-7 LFM2 pfv_2_2_4096: 27.76 27.67 28.04
+cpus=4-7 LFM2 pfv_2_1_2048: 28.07 28.27 28.04
+cpus=4-7 LFM2 pfv_2_1_4096: 27.87 27.86 27.97
+cpus=4-7 LFM2 pfv_1_4_1024: 29.39 29.24 29.03
+cpus=4-7 LFM2 pfv_1_2_2048: 28.56 28.67 29.12
+cpus=4-7 Qwen3 base: 34.20 33.96 34.06
+cpus=4-7 Qwen3 pfv_2_2_1536: 33.98 33.61 33.43
+cpus=4-7 Qwen3 pfv_2_2_2048: 33.24 33.58 33.54
+cpus=4-7 Qwen3 pfv_2_2_3072: 32.88 33.51 33.42
+cpus=4-7 Qwen3 pfv_2_2_4096: 33.26 33.15 33.34
+cpus=4-7 Qwen3 pfv_2_1_2048: 33.28 33.04 33.43
+cpus=4-7 Qwen3 pfv_2_1_4096: 32.73 33.43 33.50
+cpus=4-7 Qwen3 pfv_1_4_1024: 34.48 34.80 35.14
+cpus=4-7 Qwen3 pfv_1_2_2048: 34.15 33.73 33.75
+cpus=4 LFM2 base: 15.76 16.00 15.88
+cpus=4 LFM2 pfv_2_2_4096: 19.89 20.04 20.02
+cpus=4 LFM2 pfv_2_2_6144: 21.81 21.75 21.70
+cpus=4 LFM2 pfv_2_2_8192: 16.81 16.53 16.79
+cpus=4 LFM2 pfv_2_4_4096: 18.91 19.04 19.01
+cpus=4 Qwen3 base: 19.80 19.78 19.43
+cpus=4 Qwen3 pfv_2_2_4096: 25.18 25.85 25.65
+cpus=4 Qwen3 pfv_2_2_6144: 26.29 25.80 26.33
+cpus=4 Qwen3 pfv_2_2_8192: 22.13 22.28 22.31
+cpus=4 Qwen3 pfv_2_4_4096: 23.16 23.06 23.04
+cpus=4-6 LFM2 base: 28.11 28.13 28.19
+cpus=4-6 LFM2 pfv_2_2_1536: 28.93 29.06 28.80
+cpus=4-6 LFM2 pfv_2_2_2048: 28.94 28.92 28.95
+cpus=4-6 LFM2 pfv_1_4_1024: 28.75 28.63 28.53
+cpus=4-6 LFM2 pfv_1_2_1536: 29.13 29.26 29.14
+cpus=4-6 LFM2 pfv_1_4_2048: 27.88 27.90 27.72
+cpus=4-6 Qwen3 base: 32.92 32.63 32.83
+cpus=4-6 Qwen3 pfv_2_2_1536: 32.99 33.45 33.61
+cpus=4-6 Qwen3 pfv_2_2_2048: 33.27 33.34 33.24
+cpus=4-6 Qwen3 pfv_1_4_1024: 33.44 32.94 33.56
+cpus=4-6 Qwen3 pfv_1_2_1536: 34.06 34.05 33.88
+cpus=4-6 Qwen3 pfv_1_4_2048: 30.96 31.08 31.00
+cpus=0-3 LFM2 base: 11.22 11.33 11.22
+cpus=0-3 LFM2 a55_2_1_4096: 11.58 11.61 11.63
+cpus=0-3 LFM2 a55_2_2_4096: 10.81 10.84 10.83
+cpus=0-3 LFM2 a55_2_2_2048: 11.33 11.31 11.26
+cpus=0-3 LFM2 a55_2_1_8192: 11.64 11.56 11.59
+cpus=0-3 LFM2 a55_2_2_8192: 11.11 11.16 11.16
+cpus=0-3 Qwen3 base: 12.83 12.92 12.97
+cpus=0-3 Qwen3 a55_2_1_4096: 13.51 13.58 13.33
+cpus=0-3 Qwen3 a55_2_2_4096: 12.99 12.94 12.92
+cpus=0-3 Qwen3 a55_2_2_2048: 14.19 14.15 14.18
+cpus=0-3 Qwen3 a55_2_1_8192: 13.88 13.87 13.89
+cpus=0-3 Qwen3 a55_2_2_8192: 13.68 13.69 13.73
+
+# A55 kernel, 4xA55 (cpus=0-3), first series: none = base
+LFM2 base: 11.38 11.54 11.38
+LFM2 a55_0_1_512: 9.71 9.68 8.78
+LFM2 a55_0_1_1024: 8.46 8.39 8.29
+LFM2 a55_0_1_2048: 8.33 8.38 8.18
+LFM2 a55_2_1_512: 10.45 10.40 10.42
+LFM2 a55_2_1_1024: 10.02 11.27 11.31
+LFM2 a55_2_1_2048: 11.28 11.32 11.10
+Qwen3 base: 12.84 12.97 12.89
+Qwen3 a55_0_1_512: 10.98 10.40 10.74
+Qwen3 a55_0_1_1024: 10.14 10.21 10.16
+Qwen3 a55_0_1_2048: 9.75 9.83 9.84
+Qwen3 a55_2_1_512: 12.41 12.35 12.49
+Qwen3 a55_2_1_1024: 13.47 13.38 13.46
+Qwen3 a55_2_1_2048: 13.62 13.48 13.49

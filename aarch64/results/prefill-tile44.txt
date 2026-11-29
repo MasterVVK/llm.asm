@@ -44,7 +44,8 @@ cpus=0-3 LFM2 short 32:32.19 32:32.01 32:32.27 32:31.97 32:32.22 | long 232:32.4
 cpus=0-3 Qwen3 short 34:45.77 34:44.88 34:45.12 34:46.35 34:46.04 | long 227:47.30 227:48.49 227:48.32 227:47.56 227:48.37
 
 # Tried and not used:
-# - GEMV prefetch distance (decode, 64 tokens, tok/s, 3 runs): 1024 bytes stays
+# - GEMV prefetch distance of the four PLDL1KEEP per 256 bytes (decode, 64
+#   tokens, tok/s, 3 runs; type and count were tuned later, results/decode-prefetch.txt): 1024 bytes stays
 #   the best. 1xA76: LFM2 512 15.60-15.84, 1024 15.82-15.95, 2048 15.13-15.23,
 #   4096 15.11-15.22; Qwen3 16.45-16.79, 19.41-19.48, 16.90-17.15, 19.01-19.48.
 #   4xA76: LFM2 28.42-28.80, 28.80-29.04, 28.08-28.61, 27.33-27.69; Qwen3
