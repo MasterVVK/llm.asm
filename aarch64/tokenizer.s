@@ -78,6 +78,8 @@ tok_encode_bpe:
 // uint64 tok_build_chat_prompt(const char *prompt x0, uint32 *out x1, uint64 max x2,
 //                              int raw x3, int think x4)
 // <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n[<think>\n\n</think>\n\n]
+// LFM2: <|startoftext|><|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n
+// (no think block); raw mode keeps the leading <|startoftext|>.
 tok_build_chat_prompt:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -90,6 +92,9 @@ tok_build_chat_prompt:
         mov     x23, x4
         bl      str_len
         mov     x1, x0
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_IS_LFM2]
+        cbnz    x9, 3f
         cbz     x22, 1f
         mov     x0, x19                 // raw: encode prompt as is
         mov     x2, x20
@@ -130,6 +135,42 @@ tok_build_chat_prompt:
         str     w5, [x7], #4
         add     x6, x6, #4
 2:      mov     x0, x6
+        b       9f
+3:      mov     x0, #0                  // LFM2
+        cmp     x21, #9
+        b.lo    9f
+        mov     w5, #LFM_BOS
+        str     w5, [x20]
+        cbz     x22, 4f
+        mov     x0, x19                 // raw: BOS + prompt as is
+        add     x2, x20, #4
+        sub     x3, x21, #1
+        bl      tok_encode_bpe
+        add     x0, x0, #1
+        b       9f
+4:      mov     w5, #LFM_IM_START
+        str     w5, [x20, #4]
+        mov     w5, #LFM_USER
+        str     w5, [x20, #8]
+        mov     w5, #LFM_NL
+        str     w5, [x20, #12]
+        mov     x0, x19
+        add     x2, x20, #16
+        sub     x3, x21, #9
+        bl      tok_encode_bpe
+        add     x6, x0, #4              // count so far
+        add     x7, x20, x6, lsl #2
+        mov     w5, #LFM_IM_END
+        str     w5, [x7], #4
+        mov     w5, #LFM_NL
+        str     w5, [x7], #4
+        mov     w5, #LFM_IM_START
+        str     w5, [x7], #4
+        mov     w5, #LFM_ASSISTANT
+        str     w5, [x7], #4
+        mov     w5, #LFM_NL
+        str     w5, [x7], #4
+        add     x0, x6, #5
 9:      ldr     x23, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]

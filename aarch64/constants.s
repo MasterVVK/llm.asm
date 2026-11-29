@@ -39,6 +39,7 @@
 
 // --- .asmbin header (128 bytes) ---
         .equ ASMBIN_MAGIC,      0x4C4D5341      // "ASML"
+        .equ ALF2_MAGIC,        0x32464C41      // "ALF2", LFM2 descriptor format
         .equ HDR_FLAG_FP16_SCALES, 4
         .equ HDR_MAGIC,         0
         .equ HDR_VERSION,       4
@@ -61,6 +62,7 @@
         .equ HDR_OFF_LAYERS,    80
         .equ HDR_LAYER_STRIDE,  88
         .equ HDR_OFF_FINAL_NORM, 96
+        .equ HDR_FILE_SIZE,     104
 
 // --- Tokenizer section ---
         .equ TOKH_OFF_B2T,      0
@@ -82,8 +84,17 @@
         .equ TOK_NL,            198
         .equ TOK_NL2,           271
 
+// --- Fixed LiquidAI/LFM2-700M vocabulary from the pinned tokenizer ---
+        .equ LFM_BOS,           1
+        .equ LFM_IM_START,      6
+        .equ LFM_IM_END,        7
+        .equ LFM_USER,          6423
+        .equ LFM_ASSISTANT,     64015
+        .equ LFM_NL,            708
+
 // --- Limits ---
         .equ MAX_THREADS,       64
+        .equ MAX_LAYERS,        64              // size of the per-layer KV offset table
         .equ WORKER_STACK_SIZE, 65536
         .equ MAX_PROMPT_TOKENS, 8192
         .equ MAX_GEN_TOKENS,    8192
@@ -154,7 +165,9 @@
         .equ CTX_BUF_BCOS,      384             // [MAX_BATCH][head_dim / 2]
         .equ CTX_BUF_BSIN,      392
         .equ CTX_BUF_BSCR,      400             // [MAX_BATCH][n_heads][max_seq] attention scores
-        .equ CTX_N_BUFS,        25
+        .equ CTX_BUF_CONV,      408             // LFM2: two f32 history planes per layer
+        .equ CTX_N_BUFS,        26
+        .equ CTX_IS_LFM2,       416             // 1 = ALF2 descriptors (LFM2-700M)
         .equ CTX_SIZE,          448
 
 // adrp + add for a symbol in a static executable

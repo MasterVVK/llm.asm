@@ -20,6 +20,7 @@
         .equ O_T3,      104
         .equ O_NOREPACK, 112
         .equ O_BATCH,   120
+        .equ O_TOKENS,  128
 
 
         .text
@@ -81,6 +82,7 @@ _start:
         FLAG    flg_norepack, .Lopt_norepack
         FLAG    flg_chunk, .Lopt_chunk
         FLAG    flg_batch, .Lopt_batch
+        FLAG    flg_tokens, .Lopt_tokens
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -135,6 +137,9 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_NOREPACK]
         b       .Lnext
+.Lopt_tokens: NEXT_ARG x0
+        str     x0, [x24, #O_TOKENS]
+        b       .Lnext
 .Lopt_dump: NEXT_ARG x0
         str     x0, [x24, #O_DUMP]
 .Lnext: add     x21, x21, #1
@@ -178,13 +183,17 @@ _start:
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
         ADR_L   x25, g_ctx
+        ldr     x0, [x24, #O_TOKENS]
+        cbnz    x0, 30f
         ldr     x0, [x24, #O_PROMPT]
         ldr     x1, [x25, #CTX_BUF_PROMPT]
         mov     x2, #MAX_PROMPT_TOKENS
         ldr     x3, [x24, #O_RAW]
         ldr     x4, [x24, #O_THINK]
         bl      tok_build_chat_prompt
-        mov     x23, x0                 // n_prompt
+        b       31f
+30:     bl      parse_tokens
+31:     mov     x23, x0                 // n_prompt
         cbnz    x23, 2f
         ERR     msg_err_prompt
 2:      ldr     x0, [x25, #CTX_MAX_SEQ]
@@ -335,6 +344,39 @@ _start:
         mov     x0, #0
         b       sys_exit_group
 
+// uint64 parse_tokens(const char *csv x0) — comma-separated token IDs into
+// buf_prompt, at most MAX_PROMPT_TOKENS; 0 if an ID is outside the vocabulary
+parse_tokens:
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_BUF_PROMPT]
+        ldr     x5, [x9, #CTX_VOCAB_SIZE]
+        mov     x4, #0                  // count
+        mov     x3, #10
+1:      ldrb    w2, [x0]
+        cbz     w2, 8f
+        cmp     x4, #MAX_PROMPT_TOKENS
+        b.hs    8f
+        mov     x6, #0
+2:      ldrb    w2, [x0]
+        sub     w2, w2, #'0'
+        cmp     w2, #9
+        b.hi    3f
+        madd    x6, x6, x3, x2
+        add     x0, x0, #1
+        b       2b
+3:      cmp     x6, x5
+        b.hs    9f
+        str     w6, [x1, x4, lsl #2]
+        add     x4, x4, #1
+        ldrb    w2, [x0]
+        cbz     w2, 8f
+        add     x0, x0, #1              // separator
+        b       1b
+8:      mov     x0, x4
+        ret
+9:      mov     x0, #0
+        ret
+
 // write_stat(label x1, count x2, t_start x3, t_end x4, passes x5):
 // "<label><count> tok in <ms> ms (<passes*1e9/dt>" to stderr
 write_stat:
@@ -424,6 +466,7 @@ flg_norepack: .asciz "--norepack"
 flg_nohp: .asciz "--nohugepages"
 flg_chunk: .asciz "--chunk-shift"
 flg_batch: .asciz "--batch"
+flg_tokens: .asciz "--tokens"
 msg_little: .asciz ", a55="
 msg_load: .asciz "[asm-llm] load   : "
 msg_ms_nl: .asciz " ms\n"
@@ -439,16 +482,17 @@ msg_ms_open: .asciz " ms ("
 msg_tps_end: .asciz " tok/s)\n"
 msg_tps_thr: .asciz " tok/s, threads="
 msg_close_nl: .asciz ")\n"
-msg_err_model: .asciz "error: failed to load .asmbin v2 model\n"
-msg_err_prompt: .asciz "error: empty prompt\n"
+msg_err_model: .asciz "error: failed to load the model (.asmbin v2 or ALF2)\n"
+msg_err_prompt: .asciz "error: empty prompt or invalid token ID\n"
 msg_usage:
-        .ascii "asm-llm (pure AArch64 NEON+SDOT Qwen3-0.6B Q8_0, zero libc)\n"
-        .ascii "Usage: asm-llm -m <model.asmbin> [options]\n"
+        .ascii "asm-llm (pure AArch64 NEON+SDOT Qwen3 / LFM2-700M Q8_0, zero libc)\n"
+        .ascii "Usage: asm-llm -m <model.asmbin or LFM2 ALF2 .bin> [options]\n"
         .ascii "  -p <prompt>          Prompt text (default: Hello!)\n"
         .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
         .ascii "  -t <threads>         Threads (default: one per big core of the taskset mask)\n"
         .ascii "  -c <ctx_len>         KV cache length (default: 2048)\n"
         .ascii "  --think | --raw      Qwen3 reasoning mode | no chat template\n"
+        .ascii "  --tokens <csv>       Pass exact comma-separated token IDs\n"
         .ascii "  --print-tokens       Print PROMPT_TOKENS/GEN_TOKENS to stderr\n"
         .ascii "  --dump-logits <path> Dump float32 logits after prefill\n"
         .ascii "  --nohugepages        Do not request 2 MiB pages (default: on)\n"
@@ -459,4 +503,4 @@ msg_usage:
 
         .bss
         .balign 8
-opts:   .skip   128
+opts:   .skip   136

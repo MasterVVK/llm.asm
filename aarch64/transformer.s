@@ -1,8 +1,10 @@
 // ============================================================================
-// transformer.s — model loader + Qwen3-0.6B forward pass (AArch64 port)
+// transformer.s — model loader + Qwen3 / LFM2-700M forward pass (AArch64 port)
 // Same structure as shared/transformer.asm: fused QKV and gate+up matmuls,
 // per-head QK-norm, split-half RoPE, head-major KV cache, parallel GQA.
-// Only .asmbin v2 (fp16 block scales) is supported.
+// Supported: .asmbin v2 (fp16 block scales) and the fixed ALF2 layout of
+// LiquidAI/LFM2-700M, whose short-convolution layers take the place of
+// attention in 10 of 16 layers (lfm2.s); only attention layers get KV slots.
 // ============================================================================
         .include "constants.s"
 
@@ -69,15 +71,29 @@ model_init:
         bl      sys_close
         cmn     x23, #4096
         b.hi    .Lerr_mmap
-        // header checks: magic, version 2 with fp16 scales
+        // header checks: ALF2 (LFM2-700M, fixed layout, fp16 scales) or
+        // .asmbin version 2 with fp16 scales
+        cmp     x21, #128
+        b.lo    .Lerr_hdr
+        str     xzr, [x19, #CTX_IS_LFM2]
         ldr     w0, [x23, #HDR_MAGIC]
-        ldr     w1, =ASMBIN_MAGIC
+        ldr     w1, =ALF2_MAGIC
+        cmp     w0, w1
+        b.ne    5f
+        mov     x0, x23
+        mov     x1, x21
+        bl      lfm2_validate
+        cbnz    w0, .Lerr_hdr
+        mov     x0, #1
+        str     x0, [x19, #CTX_IS_LFM2]
+        b       6f
+5:      ldr     w1, =ASMBIN_MAGIC
         cmp     w0, w1
         b.ne    .Lerr_hdr
         ldr     w0, [x23, #HDR_VERSION]
         cmp     w0, #2
         b.ne    .Lerr_hdr
-        str     x23, [x19, #CTX_MMAP_BASE]
+6:      str     x23, [x19, #CTX_MMAP_BASE]
         str     x21, [x19, #CTX_MMAP_SIZE]
         .irp f, DIM, HIDDEN_DIM, N_LAYERS, N_HEADS, N_KV_HEADS, HEAD_DIM, VOCAB_SIZE, HT_MASK, EOS_1, EOS_2
         ldr     w0, [x23, #HDR_\f]
@@ -87,6 +103,9 @@ model_init:
         str     w0, [x19, #CTX_RMS_EPS]
         ldr     w0, [x23, #HDR_ROPE_THETA]
         str     w0, [x19, #CTX_ROPE_THETA]
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x0, #MAX_LAYERS
+        b.hi    .Lerr_hdr
         ldr     x0, [x23, #HDR_LAYER_STRIDE]
         str     x0, [x19, #CTX_LAYER_STRIDE]
         ldr     w0, [x23, #HDR_MAX_SEQ_LEN]
@@ -165,14 +184,38 @@ model_init:
         lsr     x1, x1, #1
         ALLOC   CTX_BUF_COS, x1
         ALLOC   CTX_BUF_SIN, x1
-        ldr     x1, [x19, #CTX_N_LAYERS]
-        ldr     x2, [x19, #CTX_MAX_SEQ]
-        mul     x1, x1, x2
+        // KV cache slots: every layer of Qwen3, only the attention layers of
+        // LFM2 (descriptor field 0); g_kv_off[l] = byte offset of layer l
+        ldr     x1, [x19, #CTX_MAX_SEQ]
         ldr     x2, [x19, #CTX_KV_DIM]
         mul     x1, x1, x2
-        lsl     x1, x1, #2
-        ALLOC   CTX_BUF_K_CACHE, x1
-        ALLOC   CTX_BUF_V_CACHE, x1
+        lsl     x1, x1, #2              // bytes of one layer slot
+        ADR_L   x3, g_kv_off
+        mov     x4, #0                  // layer
+        mov     x5, #0                  // offset of the next slot
+        ldr     x6, [x19, #CTX_LAYERS_PTR]
+        ldr     x7, [x19, #CTX_IS_LFM2]
+50:     ldr     x8, [x19, #CTX_N_LAYERS]
+        cmp     x4, x8
+        b.hs    52f
+        str     x5, [x3, x4, lsl #3]
+        cbz     x7, 51f
+        ldr     x8, [x19, #CTX_LAYER_STRIDE]
+        mul     x8, x4, x8
+        ldr     x8, [x6, x8]
+        cbz     x8, 53f                 // short convolution: no slot
+51:     add     x5, x5, x1
+53:     add     x4, x4, #1
+        b       50b
+52:     ALLOC   CTX_BUF_K_CACHE, x5
+        ALLOC   CTX_BUF_V_CACHE, x5
+        mov     x1, #0                  // LFM2 convolution history
+        cbz     x7, 54f
+        ldr     x1, [x19, #CTX_N_LAYERS]
+        ldr     x2, [x19, #CTX_DIM]
+        mul     x1, x1, x2
+        lsl     x1, x1, #3              // two f32 planes of dim per layer
+54:     ALLOC   CTX_BUF_CONV, x1
         mov     x1, #(MAX_PROMPT_TOKENS * 4)
         ALLOC   CTX_BUF_PROMPT, x1
         mov     x1, #(MAX_GEN_TOKENS * 4)
@@ -291,6 +334,8 @@ repack_model:
         ldr     x22, [x19, #CTX_HEAD_DIM]
         add     x26, x21, x21, lsr #4   // dim row stride
         mov     x23, #0                 // layer
+        ldr     x0, [x19, #CTX_IS_LFM2]
+        cbnz    x0, 20f
 2:      ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x23, x0
         b.hs    3f
@@ -338,6 +383,47 @@ repack_model:
         bl      repack_q8_0_4x4
         add     x23, x23, #1
         b       2b
+20:     // LFM2: the matrices at the file offsets of the validated descriptors
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x23, x0
+        b.hs    3f
+        ldr     x0, [x19, #CTX_LAYER_STRIDE]
+        ldr     x1, [x19, #CTX_LAYERS_PTR]
+        madd    x25, x23, x0, x1        // descriptor of layer l
+        ldr     x24, [x19, #CTX_MMAP_BASE]
+        ldr     x0, [x25]               // 1 = attention, 0 = short convolution
+        ldr     x2, [x19, #CTX_Q_DIM]
+        ldr     x3, [x19, #CTX_KV_DIM]
+        add     x2, x2, x3, lsl #1      // q, k, v rows
+        add     x3, x21, x21, lsl #1    // or B, C, x rows of in_proj
+        cmp     x0, #0
+        csel    x2, x2, x3, ne
+        ldr     x0, [x25, #(8 * 5)]
+        add     x0, x0, x24
+        add     x1, x0, x20
+        mov     x3, x21
+        bl      repack_q8_0_4x4
+        ldr     x0, [x25, #(8 * 8)]     // o_proj / out_proj, K = q_dim = dim
+        add     x0, x0, x24
+        add     x1, x0, x20
+        mov     x2, x21
+        mov     x3, x21
+        bl      repack_q8_0_4x4
+        ldr     x0, [x25, #(8 * 10)]    // gate + up
+        add     x0, x0, x24
+        add     x1, x0, x20
+        ldr     x2, [x19, #CTX_HIDDEN_DIM]
+        lsl     x2, x2, #1
+        mov     x3, x21
+        bl      repack_q8_0_4x4
+        ldr     x0, [x25, #(8 * 12)]    // down
+        add     x0, x0, x24
+        add     x1, x0, x20
+        mov     x2, x21
+        ldr     x3, [x19, #CTX_HIDDEN_DIM]
+        bl      repack_q8_0_4x4
+        add     x23, x23, #1
+        b       20b
 3:      ldr     x0, [x19, #CTX_EMB_PTR] // tied embeddings / LM head
         add     x1, x0, x20
         ldr     x2, [x19, #CTX_VOCAB_SIZE]
@@ -366,6 +452,7 @@ repack_model:
         .equ F_O,         144
         .equ F_GATE_UP,   152
         .equ F_DOWN,      160
+        .equ F_TAPS,      168             // LFM2 convolution kernel, 0 = attention
         .equ F_SIZE,      176
 transformer_forward:
         stp     x29, x30, [sp, #-F_SIZE]!
@@ -417,6 +504,9 @@ transformer_forward:
         ldr     x0, [x19, #CTX_LAYER_STRIDE]
         ldr     x1, [x19, #CTX_LAYERS_PTR]
         madd    x0, x24, x0, x1
+        ldr     x1, [x19, #CTX_IS_LFM2]
+        cbnz    x1, .Ldesc
+        str     xzr, [sp, #F_TAPS]
         str     x0, [sp, #F_IN_NORM]
         add     x0, x0, x21, lsl #2
         str     x0, [sp, #F_Q_NORM]
@@ -443,6 +533,28 @@ transformer_forward:
         madd    x0, x6, x1, x0
         ALIGN64 x0
         str     x0, [sp, #F_DOWN]
+        b       .Lin_norm
+.Ldesc: // LFM2: absolute file offsets of the validated ALF2 descriptor;
+        // nonzero taps select the short convolution instead of attention
+        ldr     x9, [x19, #CTX_MMAP_BASE]
+        .macro  RESOLVE slot, k
+        ldr     x1, [x0, #(8 * \k)]
+        add     x1, x1, x9
+        str     x1, [sp, #\slot]
+        .endm
+        RESOLVE F_IN_NORM, 1
+        RESOLVE F_POST_NORM, 2
+        RESOLVE F_Q_NORM, 3
+        RESOLVE F_K_NORM, 4
+        RESOLVE F_QKV, 5
+        RESOLVE F_O, 8
+        RESOLVE F_GATE_UP, 10
+        RESOLVE F_DOWN, 12
+        ldr     x1, [x0, #(8 * 9)]
+        cbz     x1, 60f
+        add     x1, x1, x9
+60:     str     x1, [sp, #F_TAPS]
+.Lin_norm:
         // input RMSNorm
         ldr     x0, [x19, #CTX_BUF_XB]
         ldr     x1, [x19, #CTX_BUF_X]
@@ -450,7 +562,34 @@ transformer_forward:
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
-        // fused Q + K + V
+        ldr     x0, [sp, #F_TAPS]
+        cbz     x0, .Lattn
+        // LFM2 short convolution: B, C, x = in_proj(xb) into the FFN scratch
+        // (3 dim <= 2 hidden_dim, consumed before gate/up), the step with the
+        // history of layer l (zeroed at position 0) into buf_att_out
+        ldr     x0, [sp, #F_QKV]
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_BUF_GATE]
+        add     x3, x21, x21, lsl #1
+        mov     x4, x21
+        bl      tp_matmul
+        lsl     x0, x21, #3
+        ldr     x1, [x19, #CTX_BUF_CONV]
+        madd    x25, x24, x0, x1
+        cbnz    x20, 62f
+        mov     x0, x25
+        lsl     x1, x21, #3
+61:     stp     xzr, xzr, [x0], #16
+        subs    x1, x1, #16
+        b.ne    61b
+62:     ldr     x0, [x19, #CTX_BUF_ATT_OUT]
+        ldr     x1, [x19, #CTX_BUF_GATE]
+        ldr     x2, [sp, #F_TAPS]
+        mov     x3, x25
+        mov     x4, x21
+        bl      lfm2_shortconv_step
+        b       .Lo_proj
+.Lattn: // fused Q + K + V
         ldr     x0, [sp, #F_QKV]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_Q]
@@ -495,12 +634,10 @@ transformer_forward:
         ldr     x3, [x19, #CTX_N_KV_HEADS]
         mov     x4, x22
         bl      rope_apply
-        // K, V -> head-major cache[l, kv_h, pos, head_dim]
+        // K, V -> head-major cache[slot of l, kv_h, pos, head_dim]
         ldr     x0, [x19, #CTX_MAX_SEQ]
-        ldr     x1, [x19, #CTX_KV_DIM]
-        mul     x2, x24, x0
-        mul     x2, x2, x1
-        lsl     x2, x2, #2              // layer_kv_base
+        ADR_L   x9, g_kv_off
+        ldr     x2, [x9, x24, lsl #3]   // layer_kv_base
         ADR_L   x9, tp_kv_base
         str     x2, [x9]
         lsl     x3, x22, #2             // head_bytes
@@ -534,7 +671,8 @@ transformer_forward:
         // parallel GQA attention over heads
         ldr     x0, [x19, #CTX_N_HEADS]
         bl      tp_attn
-        // output projection + residual
+.Lo_proj:
+        // output projection + residual (K = q_dim = dim for LFM2)
         ldr     x0, [sp, #F_O]
         ldr     x1, [x19, #CTX_BUF_ATT_OUT]
         ldr     x2, [x19, #CTX_BUF_XB]
@@ -836,6 +974,65 @@ silu_item:
         ldp     x29, x30, [sp], #48
         ret
 
+// void conv_item(uint64 i x0, uint64 variant x1)
+// LFM2 short convolution of channels c0 = 32 i .. c0 + 31 for the batch: the
+// rows of these channels in the B, C and x planes of in_proj (fb_w, output
+// fb_o = buf_bgu, token stride g_mm_m4) for all tokens, then for each token in
+// order the convolution step of the single-token path on these channels
+// (lfm2_shortconv_strided, history fb_hist, kernel fb_taps) into buf_batt.
+// Channels are independent, so the split does not change any result.
+conv_item:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x19, g_ctx
+        lsl     x20, x0, #5             // c0
+        PICK_KERNEL x21
+        ldr     x22, [x19, #CTX_DIM]
+        mov     x23, #0                 // plane B, C, x
+1:      madd    x3, x23, x22, x20       // r0
+        add     x4, x3, #32
+        ADR_L   x0, fb_w
+        ldr     x0, [x0]
+        ADR_L   x1, fb_o
+        ldr     x1, [x1]
+        mov     x2, x22
+        blr     x21
+        add     x23, x23, #1
+        cmp     x23, #3
+        b.lo    1b
+        mov     x23, #0                 // t
+        ADR_L   x9, tp_ab_b
+        ldr     x24, [x9]
+2:      cmp     x23, x24
+        b.hs    9f
+        madd    x0, x23, x22, x20
+        ldr     x1, [x19, #CTX_BUF_BATT]
+        add     x0, x1, x0, lsl #2      // out: channel c0 of token t
+        ADR_L   x9, g_mm_m4
+        ldr     x9, [x9]
+        ADR_L   x1, fb_o
+        ldr     x1, [x1]
+        madd    x1, x23, x9, x1
+        add     x1, x1, x20, lsl #2     // B of channel c0, token t
+        ADR_L   x9, fb_taps
+        ldr     x2, [x9]
+        add     x2, x2, x20, lsl #2
+        ADR_L   x9, fb_hist
+        ldr     x3, [x9]
+        add     x3, x3, x20, lsl #2
+        mov     x4, #32
+        lsl     x5, x22, #2             // plane stride
+        bl      lfm2_shortconv_strided
+        add     x23, x23, #1
+        b       2b
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
 // void transformer_forward_batch(const uint32 *toks x0, uint64 B x1, uint64 pos0 x2,
 //                                int compute_logits x3)
 // Prompt prefill of B <= MAX_BATCH tokens at pos0 .. pos0 + B - 1: weights are
@@ -844,7 +1041,9 @@ silu_item:
 // quantization and SwiGLU are pool jobs over the tokens (norm_item,
 // silu_item), the attention of all tokens is one pool job (attn_pair_item),
 // and token t attends to 0 .. pos0 + t after the whole batch is in the KV
-// cache. Bit-identical to B transformer_forward calls.
+// cache. LFM2 short-convolution layers run conv_item instead of Q/K/V and
+// attention; LFM2 attention (head_dim 64, 3 query heads per kv head) takes the
+// per-token path. Bit-identical to B transformer_forward calls.
         .equ FB_TOKS,     96
         .equ FB_POS0,     104
         .equ FB_LOGITS,   112
@@ -862,6 +1061,7 @@ silu_item:
         .equ FB_PAIR,     208             // 1 = batched attention kernel applies
         .equ FB_DIM_N,    216             // mm_item chunks of a dim-row matrix
         .equ FB_GU_N,     224             // mm_item chunks of gate + up
+        .equ FB_TAPS,     232             // LFM2 convolution kernel, 0 = attention
         .equ FB_SZ,       240
 transformer_forward_batch:
         stp     x29, x30, [sp, #-FB_SZ]!
@@ -949,6 +1149,9 @@ transformer_forward_batch:
         ldr     x0, [x19, #CTX_LAYER_STRIDE]
         ldr     x1, [x19, #CTX_LAYERS_PTR]
         madd    x0, x24, x0, x1
+        ldr     x1, [x19, #CTX_IS_LFM2]
+        cbnz    x1, 63f
+        str     xzr, [sp, #FB_TAPS]
         str     x0, [sp, #FB_IN_NORM]
         add     x0, x0, x21, lsl #2
         str     x0, [sp, #FB_Q_NORM]
@@ -974,11 +1177,22 @@ transformer_forward_batch:
         madd    x0, x6, x1, x0
         ALIGN64 x0
         str     x0, [sp, #FB_DOWN]
-        ldr     x0, [x19, #CTX_MAX_SEQ]
-        ldr     x1, [x19, #CTX_KV_DIM]
-        mul     x2, x24, x0
-        mul     x2, x2, x1
-        lsl     x2, x2, #2
+        b       64f
+63:     ldr     x9, [x19, #CTX_MMAP_BASE]   // LFM2 descriptor, as in transformer_forward
+        RESOLVE FB_IN_NORM, 1
+        RESOLVE FB_POST_NORM, 2
+        RESOLVE FB_Q_NORM, 3
+        RESOLVE FB_K_NORM, 4
+        RESOLVE FB_QKV, 5
+        RESOLVE FB_O, 8
+        RESOLVE FB_GU, 10
+        RESOLVE FB_DOWN, 12
+        ldr     x1, [x0, #(8 * 9)]
+        cbz     x1, 65f
+        add     x1, x1, x9
+65:     str     x1, [sp, #FB_TAPS]
+64:     ADR_L   x9, g_kv_off
+        ldr     x2, [x9, x24, lsl #3]
         ADR_L   x9, tp_kv_base
         str     x2, [x9]
         // residual of the previous layer's FFN, input RMSNorm and quantization
@@ -992,7 +1206,40 @@ transformer_forward_batch:
         ADR_L   x0, norm_item
         mov     x1, x20
         bl      tp_for
-        // Q, K, V by heads with QK-norm, RoPE and the KV cache at pos0 + t
+        ldr     x0, [sp, #FB_TAPS]
+        cbz     x0, 70f
+        // LFM2 short convolution: in_proj rows and the step of 32 channels for
+        // all tokens per chunk (conv_item) into buf_batt, then its quantization
+        // for out_proj (the q8b slots hold the input until every chunk is done)
+        ldr     x0, [sp, #FB_QKV]
+        ldr     x1, [x19, #CTX_BUF_BGU]
+        add     x2, x21, x21, lsl #1    // B, C, x rows
+        mov     x3, x21
+        bl      fb_mm
+        ldr     x0, [sp, #FB_TAPS]
+        ADR_L   x9, fb_taps
+        str     x0, [x9]
+        lsl     x0, x21, #3
+        ldr     x1, [x19, #CTX_BUF_CONV]
+        madd    x0, x24, x0, x1         // history planes of layer l
+        ADR_L   x9, fb_hist
+        str     x0, [x9]
+        ldr     x1, [sp, #FB_POS0]
+        cbnz    x1, 72f
+        lsl     x1, x21, #3
+71:     stp     xzr, xzr, [x0], #16
+        subs    x1, x1, #16
+        b.ne    71b
+72:     ADR_L   x0, conv_item
+        lsr     x1, x21, #5
+        bl      tp_for
+        ldr     x0, [x19, #CTX_BUF_BATT]
+        mov     x1, x21
+        mov     x2, x20
+        lsl     x3, x21, #2
+        bl      quantize_x_batch
+        b       81f
+70:     // Q, K, V by heads with QK-norm, RoPE and the KV cache at pos0 + t
         ldr     x0, [sp, #FB_QKV]
         ldr     x1, [x19, #CTX_BUF_BQKV]
         ldr     x2, [sp, #FB_QKVM]
@@ -1454,3 +1701,6 @@ fb_w:     .skip 8                       // repacked weights of the matmul items
 fb_o:     .skip 8                       // output of mm_item
 fb_m:     .skip 8                       // rows of the matrix
 fb_k:     .skip 8                       // K of the matrix
+fb_taps:  .skip 8                       // LFM2 convolution kernel of conv_item
+fb_hist:  .skip 8                       // its history planes
+g_kv_off: .skip 8 * MAX_LAYERS          // KV cache byte offset of each layer
