@@ -6,7 +6,9 @@
         .include "constants.s"
 
         .section .rodata
-        .include "unicode_table.s"      // uc_ranges, UC_N_RANGES
+        .include "unicode_table.s"      // uc_ranges, nfc_ccc, nfc_decomp, nfc_comp
+        .equ NFC_SEG, 256               // code points of one starter + its marks
+        .equ NFC_MAX_IN, 131072         // longest text NFC is applied to (an argv string)
         .balign 4
 added_qwen3: .word 151643, 151668       // <|endoftext|> .. </think>
 added_lfm2:  .word 0, 13, 16, 500, 64011, 64011, 64014, 64014, 64394, 64399
@@ -84,7 +86,9 @@ tok_encode_bpe:
 
 // (x0 = tokens, x1 = 1 if out is full) = plain_encode(x0 = text, x1 = len,
 //     x2 = out, x3 = tokens already in out, x4 = max)
-// Pre-tokenizer pieces of a text without added tokens, BPE per piece.
+// Pre-tokenizer pieces of a text without added tokens, BPE per piece. For
+// Qwen3, whose tokenizer.json normalizes with NFC, the text is normalized
+// first (nfc_normalize); only bytes from 0xC3 on (U+00C0 and up) can change.
 plain_encode:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -95,6 +99,26 @@ plain_encode:
         mov     x21, x2
         mov     x22, x3
         mov     x23, x4
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_IS_LFM2]
+        cbnz    x9, 1f                  // LFM2 has no normalizer
+        mov     x9, #NFC_MAX_IN
+        cmp     x20, x9
+        b.hi    1f
+        mov     x9, #0
+10:     cmp     x9, x20
+        b.hs    1f                      // nothing NFC could change
+        ldrb    w10, [x19, x9]
+        cmp     w10, #0xC3
+        b.hs    11f
+        add     x9, x9, #1
+        b       10b
+11:     mov     x0, x19
+        mov     x1, x20
+        ADR_L   x2, nfc_buf
+        bl      nfc_normalize
+        mov     x20, x0
+        ADR_L   x19, nfc_buf
 1:      cbz     x20, 2f
         mov     x0, x19
         mov     x1, x20
@@ -119,6 +143,358 @@ plain_encode:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
+        ret
+
+// uint64 nfc_normalize(const uint8 *in x0, uint64 len x1, uint8 *out x2) -> x0 = bytes
+// NFC of UTF-8 text as the normalizer of the Qwen3 tokenizer.json computes it
+// (UAX #15 with the data of the tokenizers library, unicode_table.s): every
+// character is decomposed (Hangul algorithmically), the non-starters after a
+// starter are kept in canonical order, and when the next starter comes they
+// are composed with it, then that starter with the next one. A malformed byte
+// ends the segment and is copied as it is. out needs 3 * len bytes. Runs of
+// more than NFC_SEG - 1 non-starters are not reordered across that limit.
+// State of the helpers: x21 = output position, x22 = code points in nfc_seg,
+// x23 = nfc_seg (entries ccc << 24 | cp).
+nfc_normalize:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0                 // input position
+        add     x20, x0, x1             // input end
+        mov     x21, x2
+        mov     x24, x2                 // output start
+        mov     x22, #0
+        ADR_L   x23, nfc_seg
+1:      cmp     x19, x20
+        b.hs    3f
+        mov     x0, x19
+        sub     x1, x20, x19
+        bl      char_info               // w10 = code point, x11 = bytes
+        cmn     w10, #1
+        b.eq    2f
+        add     x19, x19, x11
+        mov     w0, w10
+        bl      nfc_expand
+        b       1b
+2:      bl      nfc_flush
+        bl      nfc_emit
+        ldrb    w9, [x19], #1
+        strb    w9, [x21], #1
+        b       1b
+3:      bl      nfc_flush
+        bl      nfc_emit
+        sub     x0, x21, x24
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void nfc_expand(uint32 cp w0): its full canonical decomposition into nfc_feed
+nfc_expand:
+        stp     x29, x30, [sp, #-32]!
+        stp     x25, x26, [sp, #16]
+        mov     w9, #0xAC00
+        sub     w10, w0, w9
+        mov     w11, #11172
+        cmp     w10, w11
+        b.hs    5f
+        mov     w11, #28                // Hangul syllable: L V [T]
+        udiv    w12, w10, w11
+        msub    w25, w12, w11, w10      // T index
+        mov     w11, #21
+        udiv    w13, w12, w11           // L index
+        msub    w26, w13, w11, w12      // V index
+        mov     w9, #0x1100
+        add     w0, w13, w9
+        bl      nfc_feed
+        mov     w9, #0x1161
+        add     w0, w26, w9
+        bl      nfc_feed
+        cbz     w25, 9f
+        mov     w9, #0x11A7
+        add     w0, w25, w9
+        bl      nfc_feed
+        b       9f
+5:      mov     w25, w0
+        bl      nfc_find
+        cbz     x0, 7f
+        mov     x26, x0
+        ubfx    x0, x26, #18, #18       // first
+        bl      nfc_expand
+        and     x0, x26, #0x3FFFF       // second
+        cbz     x0, 9f
+        bl      nfc_expand
+        b       9f
+7:      mov     w0, w25
+        bl      nfc_feed
+9:      ldp     x25, x26, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void nfc_feed(uint32 cp w0): one code point of the decomposed stream
+nfc_feed:
+        stp     x29, x30, [sp, #-32]!
+        stp     x25, x26, [sp, #16]
+        mov     w25, w0
+        bl      nfc_class
+        cbnz    w0, 4f
+        bl      nfc_flush               // a starter: compose the segment first
+        cmp     x22, #1
+        b.ne    2f
+        ldr     w0, [x23]
+        tst     w0, #0xFF000000
+        b.ne    2f
+        mov     w1, w25                 // then starter + starter (Hangul, some vowel signs)
+        bl      nfc_pair
+        cbz     w0, 2f
+        str     w0, [x23]
+        b       9f
+2:      bl      nfc_emit
+        str     w25, [x23]
+        mov     x22, #1
+        b       9f
+4:      mov     w26, w0                 // its class
+        cmp     x22, #NFC_SEG
+        b.lo    5f
+        bl      nfc_flush               // overlong run of marks
+        bl      nfc_emit
+5:      mov     x9, #0                  // never before a starter in front
+        cbz     x22, 6f
+        ldr     w10, [x23]
+        tst     w10, #0xFF000000
+        b.ne    6f
+        mov     x9, #1
+6:      mov     x10, x22                // stable insertion by class
+7:      cmp     x10, x9
+        b.ls    8f
+        sub     x11, x10, #1
+        ldr     w12, [x23, x11, lsl #2]
+        lsr     w13, w12, #24
+        cmp     w13, w26
+        b.ls    8f
+        str     w12, [x23, x10, lsl #2]
+        mov     x10, x11
+        b       7b
+8:      orr     w12, w25, w26, lsl #24
+        str     w12, [x23, x10, lsl #2]
+        add     x22, x22, #1
+9:      ldp     x25, x26, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void nfc_flush(void): compose the starter of the segment with its marks; a
+// mark is blocked when a mark kept before it has the same or a higher class
+nfc_flush:
+        cbz     x22, 9f
+        ldr     w9, [x23]
+        tst     w9, #0xFF000000
+        b.ne    9f                      // no starter in front
+        stp     x29, x30, [sp, #-48]!
+        stp     x25, x26, [sp, #16]
+        stp     x27, x28, [sp, #32]
+        mov     w25, w9                 // the starter
+        mov     x26, #1                 // entries kept
+        mov     w27, #0                 // class of the last kept mark
+        mov     x28, #1
+1:      cmp     x28, x22
+        b.hs    5f
+        ldr     w9, [x23, x28, lsl #2]
+        cmp     x26, #1
+        b.eq    2f
+        lsr     w10, w9, #24
+        cmp     w27, w10
+        b.hs    3f
+2:      mov     w0, w25
+        and     w1, w9, #0xFFFFFF
+        bl      nfc_pair
+        cbz     w0, 3f
+        mov     w25, w0
+        add     x28, x28, #1
+        b       1b
+3:      ldr     w9, [x23, x28, lsl #2]
+        str     w9, [x23, x26, lsl #2]
+        add     x26, x26, #1
+        lsr     w27, w9, #24
+        add     x28, x28, #1
+        b       1b
+5:      str     w25, [x23]
+        mov     x22, x26
+        ldp     x27, x28, [sp, #32]
+        ldp     x25, x26, [sp, #16]
+        ldp     x29, x30, [sp], #48
+9:      ret
+
+// void nfc_emit(void): the segment as UTF-8 at x21, then empty. Clobbers x9-x12.
+nfc_emit:
+        mov     x9, #0
+1:      cmp     x9, x22
+        b.hs    8f
+        ldr     w10, [x23, x9, lsl #2]
+        and     w10, w10, #0xFFFFFF
+        cmp     w10, #0x80
+        b.hs    2f
+        strb    w10, [x21], #1
+        b       7f
+2:      cmp     w10, #0x800
+        b.hs    3f
+        lsr     w11, w10, #6
+        orr     w11, w11, #0xC0
+        strb    w11, [x21], #1
+        and     w11, w10, #0x3F
+        orr     w11, w11, #0x80
+        strb    w11, [x21], #1
+        b       7f
+3:      mov     w12, #0x10000
+        cmp     w10, w12
+        b.hs    4f
+        lsr     w11, w10, #12
+        orr     w11, w11, #0xE0
+        strb    w11, [x21], #1
+        ubfx    w11, w10, #6, #6
+        orr     w11, w11, #0x80
+        strb    w11, [x21], #1
+        and     w11, w10, #0x3F
+        orr     w11, w11, #0x80
+        strb    w11, [x21], #1
+        b       7f
+4:      lsr     w11, w10, #18
+        orr     w11, w11, #0xF0
+        strb    w11, [x21], #1
+        ubfx    w11, w10, #12, #6
+        orr     w11, w11, #0x80
+        strb    w11, [x21], #1
+        ubfx    w11, w10, #6, #6
+        orr     w11, w11, #0x80
+        strb    w11, [x21], #1
+        and     w11, w10, #0x3F
+        orr     w11, w11, #0x80
+        strb    w11, [x21], #1
+7:      add     x9, x9, #1
+        b       1b
+8:      mov     x22, #0
+        ret
+
+// uint32 nfc_class(uint32 cp w0) -> w0 = canonical combining class (as the
+// tokenizers library has it). Clobbers x9-x14.
+nfc_class:
+        cmp     w0, #0x300
+        b.lo    8f
+        lsr     w9, w0, #18
+        cbnz    w9, 8f
+        ADR_L   x9, nfc_ccc
+        ldr     w10, [x9]
+        cmp     w0, w10, lsr #14
+        b.lo    8f
+        mov     w11, #0                 // the last run with first <= cp is in [lo, hi)
+        mov     w12, #NFC_N_CCC
+1:      add     w13, w11, #1
+        cmp     w13, w12
+        b.hs    3f
+        add     w13, w11, w12
+        lsr     w13, w13, #1
+        ldr     w10, [x9, w13, uxtw #2]
+        cmp     w0, w10, lsr #14
+        b.lo    2f
+        mov     w11, w13
+        b       1b
+2:      mov     w12, w13
+        b       1b
+3:      ldr     w10, [x9, w11, uxtw #2]
+        sub     w13, w0, w10, lsr #14   // cp - first
+        ubfx    w14, w10, #8, #6        // count - 1
+        cmp     w13, w14
+        b.hi    8f
+        and     w0, w10, #0xFF
+        ret
+8:      mov     w0, #0
+        ret
+
+// uint64 nfc_find(uint32 cp w0) -> x0 = its nfc_decomp entry, or 0. Clobbers x9-x14.
+nfc_find:
+        cmp     w0, #0xC0
+        b.lo    8f
+        lsr     w9, w0, #18
+        cbnz    w9, 8f
+        ADR_L   x9, nfc_decomp
+        mov     w11, #0
+        mov     w12, #NFC_N_DECOMP
+1:      cmp     w11, w12
+        b.hs    8f
+        add     w13, w11, w12
+        lsr     w13, w13, #1
+        ldr     x10, [x9, w13, uxtw #3]
+        lsr     x14, x10, #36
+        cmp     w14, w0
+        b.eq    7f
+        b.lo    2f
+        mov     w12, w13
+        b       1b
+2:      add     w11, w13, #1
+        b       1b
+7:      mov     x0, x10
+        ret
+8:      mov     x0, #0
+        ret
+
+// uint32 nfc_pair(uint32 a w0, uint32 b w1) -> w0 = primary composite, or 0.
+// Clobbers x7, x9-x15.
+nfc_pair:
+        mov     w9, #0x1100             // Hangul L + V
+        sub     w10, w0, w9
+        cmp     w10, #19
+        b.hs    2f
+        mov     w9, #0x1161
+        sub     w11, w1, w9
+        cmp     w11, #21
+        b.hs    8f
+        mov     w12, #588
+        mul     w10, w10, w12
+        mov     w12, #28
+        madd    w10, w11, w12, w10
+        mov     w9, #0xAC00
+        add     w0, w10, w9
+        ret
+2:      mov     w9, #0xAC00             // Hangul LV + T
+        sub     w10, w0, w9
+        mov     w12, #11172
+        cmp     w10, w12
+        b.hs    4f
+        mov     w12, #28
+        udiv    w13, w10, w12
+        msub    w13, w13, w12, w10
+        cbnz    w13, 8f
+        mov     w9, #0x11A8
+        sub     w11, w1, w9
+        cmp     w11, #27
+        b.hs    8f
+        add     w0, w0, w11
+        add     w0, w0, #1
+        ret
+4:      ubfiz   x15, x0, #18, #32       // key a << 18 | b
+        orr     x15, x15, x1
+        ADR_L   x9, nfc_comp
+        ADR_L   x10, nfc_decomp
+        mov     w11, #0                 // [lo, hi)
+        mov     w12, #NFC_N_COMP
+5:      cmp     w11, w12
+        b.hs    8f
+        add     w13, w11, w12
+        lsr     w13, w13, #1
+        ldrh    w14, [x9, w13, uxtw #1]
+        ldr     x14, [x10, x14, lsl #3]
+        and     x7, x14, #0xFFFFFFFFF   // first << 18 | second of the entry
+        cmp     x7, x15
+        b.eq    7f
+        b.lo    6f
+        mov     w12, w13
+        b       5b
+6:      add     w11, w13, #1
+        b       5b
+7:      lsr     x0, x14, #36
+        ret
+8:      mov     w0, #0
         ret
 
 // uint64 pretok_len(const uint8 *p x0, uint64 rem x1) -> x0 = bytes of the
@@ -637,3 +1013,6 @@ tok_write_stdout:
 
         .bss
 tok_first: .skip 256
+        .balign 4
+nfc_seg: .skip 4 * NFC_SEG
+nfc_buf: .skip 3 * NFC_MAX_IN

@@ -11,12 +11,14 @@
 expect and classes need the tokenizers package; run needs only Python. The
 corpus: paragraphs of this repository's text and sources, random strings over
 letters, digits, whitespace, punctuation, combining marks, CJK and emoji, long
-numbers, runs of spaces and tabs, and added tokens inside text. Qwen3 texts
-that its NFC normalizer would change are left out: the engine does not
-normalize. In raw mode the LFM2 engine starts with <|startoftext|> (ID 1).
+numbers, runs of spaces and tabs, added tokens inside text, and text for the
+NFC normalizer of Qwen3: decomposed (NFD) paragraphs, random runs of bases and
+combining marks, Hangul jamo, singletons and composition exclusions. In raw
+mode the LFM2 engine starts with <|startoftext|> (ID 1).
 """
 import glob
 import json
+import unicodedata
 import os
 import random
 import re
@@ -49,6 +51,17 @@ def corpus():
     plain = list(texts)
     for _ in range(600):
         texts.append(rng.choice(plain)[:rng.randint(0, 60)] + rng.choice(added) + rng.choice(plain)[:rng.randint(0, 60)])
+    # NFC: decomposed text, marks in every order, Hangul jamo, singletons, exclusions
+    texts += [unicodedata.normalize('NFD', t) for t in plain[:400]]
+    marks = [chr(c) for c in range(0x300, 0x370)] + list('\u0483\u0591\u05b0\u05c4\u0610\u064b\u0670\u093c\u094d'
+                                                       '\u0951\u09bc\u0e38\u0e48\u0f71\u0f80\u302a\u3099\u1dc0\u20d0\u0345')
+    bases = list('aeiouyAEIOUYcnsxzCNSZ \u0438\u0435\u0418\u0415\u03b1\u03c9\u0915\u0b47\u0dd9\u304b\u30cf') + \
+        [chr(c) for c in (0x1100, 0x1112, 0x1161, 0x1175, 0x11a8, 0x11c2, 0xac00, 0xac01, 0xd7a3, 0x212b, 0x2126,
+                          0x0958, 0x0344, 0x0f73, 0x2adc, 0x1e9b, 0xf900, 0x2f800, 0x0b3e, 0x0dcf, 0x0dca)]
+    for _ in range(1500):
+        texts.append(''.join(rng.choice(bases) + ''.join(rng.choice(marks) for _ in range(rng.randint(0, 4)))
+                             for _ in range(rng.randint(1, 8))))
+    texts += ['Ångström Ω K ﬁ é é ẹ́ ệ Việt Nam ᾂ ἄν', 'й й ё ё Ё', '한국어 한국어 \u1112\u1161\u11ab', 'क़ क़ ড় ਲ਼']
     return [t for t in texts if t and '\0' not in t]
 
 
@@ -56,16 +69,11 @@ def expect(tokenizer_json, out):
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(tokenizer_json)
     norm = tok.normalizer
-    items = []
-    skipped = 0
-    for text in corpus():
-        if norm is not None and norm.normalize_str(text) != text:
-            skipped += 1
-            continue
-        items.append({'text': text, 'ids': tok.encode(text, add_special_tokens=False).ids})
+    items = [{'text': t, 'ids': tok.encode(t, add_special_tokens=False).ids} for t in corpus()]
+    changed = sum(1 for it in items if norm is not None and norm.normalize_str(it['text']) != it['text'])
     with open(out, 'w') as f:
         json.dump(items, f)
-    print(f'{len(items)} texts written to {out}, {skipped} left out (changed by NFC)')
+    print(f'{len(items)} texts written to {out}, {changed} of them changed by the normalizer')
 
 
 def run(engine, model, expected, options):
@@ -94,7 +102,8 @@ def classes():
     pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
     split = pre_tokenizers.Split(Regex(pattern), behavior='isolated')
     with open(os.path.join(ROOT, 'shared', 'unicode_table.inc')) as f:
-        table = [int(v, 16) for v in re.findall(r'0x([0-9A-F]{8})', f.read())]
+        block = f.read().split('\nuc_ranges:\n')[1].split(':')[0]
+        table = [int(v, 16) for v in re.findall(r'0x([0-9A-F]{8})', block)]
     mine = bytearray(0x110000)
     for v in table:
         first = v >> 14

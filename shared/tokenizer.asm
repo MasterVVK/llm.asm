@@ -13,7 +13,10 @@ default rel
 %include "constants.inc"
 
 section .rodata
-%include "unicode_table.inc"            ; uc_ranges, UC_N_RANGES
+%include "unicode_table.inc"            ; uc_ranges, nfc_ccc, nfc_decomp, nfc_comp
+
+%define NFC_SEG     256                 ; code points of one starter + its marks
+%define NFC_MAX_IN  131072              ; longest text NFC is applied to (an argv string)
 
 extern g_ctx
 extern sys_write_all
@@ -115,7 +118,9 @@ tok_encode_bpe:
 ; ----------------------------------------------------------------------------
 ; (rax = tokens, edx = 1 if out is full) = plain_encode(rdi = text, rsi = len,
 ;     rdx = out_toks, rcx = tokens already in out, r8 = max_toks)
-; Pre-tokenizer pieces of a text without added tokens, BPE per piece.
+; Pre-tokenizer pieces of a text without added tokens, BPE per piece. For
+; Qwen3, whose tokenizer.json normalizes with NFC, the text is normalized
+; first (nfc_normalize); only bytes from 0xC3 on (U+00C0 and up) can change.
 ; ----------------------------------------------------------------------------
 plain_encode:
     push    rbx
@@ -130,6 +135,25 @@ plain_encode:
     mov     r13, rdx
     mov     r14, rcx
     mov     r15, r8
+    cmp     dword [rel g_ctx + CTX_IS_LFM2], 0
+    jne     .lp                         ; LFM2 has no normalizer
+    cmp     r12, NFC_MAX_IN
+    ja      .lp
+    xor     eax, eax
+.scan:
+    cmp     rax, r12
+    jae     .lp                         ; nothing NFC could change
+    cmp     byte [rbx + rax], 0xC3
+    jae     .nfc
+    inc     rax
+    jmp     .scan
+.nfc:
+    mov     rdi, rbx
+    mov     rsi, r12
+    lea     rdx, [rel nfc_buf]
+    call    nfc_normalize
+    lea     rbx, [rel nfc_buf]
+    mov     r12, rax
 .lp:
     test    r12, r12
     jz      .ok
@@ -162,6 +186,435 @@ plain_encode:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 nfc_normalize(const uint8 *in, uint64 len, uint8 *out) -> rax = bytes
+; NFC of UTF-8 text as the normalizer of the Qwen3 tokenizer.json computes it
+; (UAX #15 with the data of the tokenizers library, unicode_table.inc): every
+; character is decomposed (Hangul algorithmically), the non-starters after a
+; starter are kept in canonical order, and when the next starter comes they
+; are composed with it, then that starter with the next one. A malformed byte
+; ends the segment and is copied as it is. out needs 3 * len bytes. Runs of
+; more than NFC_SEG - 1 non-starters are not reordered across that limit.
+; State of the helpers: r13 = output position, r14 = code points in nfc_seg,
+; r15 = nfc_seg (entries ccc << 24 | cp).
+; ----------------------------------------------------------------------------
+nfc_normalize:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     rbx, rdi                    ; input position
+    lea     r12, [rdi + rsi]            ; input end
+    mov     r13, rdx
+    mov     rbp, rdx                    ; output start
+    xor     r14d, r14d
+    lea     r15, [rel nfc_seg]
+.lp:
+    cmp     rbx, r12
+    jae     .end
+    mov     rdi, rbx
+    mov     rsi, r12
+    sub     rsi, rbx
+    call    char_info                   ; eax = code point, edx = bytes
+    cmp     eax, -1
+    je      .raw
+    add     rbx, rdx
+    mov     edi, eax
+    call    nfc_expand
+    jmp     .lp
+.raw:
+    call    nfc_flush
+    call    nfc_emit
+    mov     al, [rbx]
+    mov     [r13], al
+    inc     r13
+    inc     rbx
+    jmp     .lp
+.end:
+    call    nfc_flush
+    call    nfc_emit
+    mov     rax, r13
+    sub     rax, rbp
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; void nfc_expand(uint32 cp edi): its full canonical decomposition into nfc_feed
+nfc_expand:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    lea     eax, [rdi - 0xAC00]
+    cmp     eax, 11172
+    jae     .table
+    xor     edx, edx                    ; Hangul syllable: L V [T]
+    mov     ecx, 28
+    div     ecx
+    mov     r12d, edx                   ; T index
+    xor     edx, edx
+    mov     ecx, 21
+    div     ecx
+    mov     ebx, edx                    ; V index
+    lea     edi, [rax + 0x1100]
+    call    nfc_feed
+    lea     edi, [rbx + 0x1161]
+    call    nfc_feed
+    test    r12d, r12d
+    jz      .ret
+    lea     edi, [r12 + 0x11A7]
+    call    nfc_feed
+    jmp     .ret
+.table:
+    mov     ebx, edi
+    call    nfc_find
+    test    rax, rax
+    jz      .leaf
+    mov     rbx, rax
+    mov     rdi, rax
+    shr     rdi, 18
+    and     edi, 0x3FFFF
+    call    nfc_expand
+    mov     edi, ebx
+    and     edi, 0x3FFFF
+    test    edi, edi
+    jz      .ret
+    call    nfc_expand
+    jmp     .ret
+.leaf:
+    mov     edi, ebx
+    call    nfc_feed
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; void nfc_feed(uint32 cp edi): one code point of the decomposed stream
+nfc_feed:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     ebx, edi
+    call    nfc_class
+    test    eax, eax
+    jnz     .mark
+    call    nfc_flush                   ; a starter: compose the segment first
+    cmp     r14, 1
+    jne     .new
+    mov     edi, [r15]
+    test    edi, 0xFF000000
+    jnz     .new
+    mov     esi, ebx                    ; then starter + starter (Hangul, some vowel signs)
+    call    nfc_pair
+    test    eax, eax
+    jz      .new
+    mov     [r15], eax
+    jmp     .ret
+.new:
+    call    nfc_emit
+    mov     [r15], ebx
+    mov     r14d, 1
+    jmp     .ret
+.mark:
+    mov     r12d, eax                   ; its class
+    cmp     r14, NFC_SEG
+    jb      .room
+    call    nfc_flush                   ; overlong run of marks
+    call    nfc_emit
+.room:
+    xor     ecx, ecx                    ; never before a starter in front
+    test    r14, r14
+    jz      .ins
+    test    dword [r15], 0xFF000000
+    jnz     .ins
+    mov     ecx, 1
+.ins:
+    mov     rdx, r14                    ; stable insertion by class
+.shift:
+    cmp     rdx, rcx
+    jbe     .put
+    mov     eax, [r15 + rdx*4 - 4]
+    mov     r8d, eax
+    shr     r8d, 24
+    cmp     r8d, r12d
+    jbe     .put
+    mov     [r15 + rdx*4], eax
+    dec     rdx
+    jmp     .shift
+.put:
+    shl     r12d, 24
+    or      r12d, ebx
+    mov     [r15 + rdx*4], r12d
+    inc     r14
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; void nfc_flush(void): compose the starter of the segment with its marks; a
+; mark is blocked when a mark kept before it has the same or a higher class
+nfc_flush:
+    test    r14, r14
+    jz      .out
+    test    dword [r15], 0xFF000000
+    jnz     .out                        ; no starter in front
+    push    rbx
+    push    rbp
+    push    r12
+    sub     rsp, 16
+    mov     ebx, [r15]                  ; the starter
+    mov     r12d, 1                     ; entries kept
+    mov     dword [rsp], 0              ; class of the last kept mark
+    mov     ebp, 1
+.lp:
+    cmp     rbp, r14
+    jae     .done
+    mov     eax, [r15 + rbp*4]
+    mov     [rsp + 4], eax
+    cmp     r12d, 1
+    je      .try
+    shr     eax, 24
+    cmp     [rsp], eax
+    jae     .keep
+.try:
+    mov     edi, ebx
+    mov     esi, [rsp + 4]
+    and     esi, 0xFFFFFF
+    call    nfc_pair
+    test    eax, eax
+    jz      .keep
+    mov     ebx, eax
+    inc     rbp
+    jmp     .lp
+.keep:
+    mov     eax, [rsp + 4]
+    mov     [r15 + r12*4], eax
+    inc     r12d
+    shr     eax, 24
+    mov     [rsp], eax
+    inc     rbp
+    jmp     .lp
+.done:
+    mov     [r15], ebx
+    mov     r14d, r12d
+    add     rsp, 16
+    pop     r12
+    pop     rbp
+    pop     rbx
+.out:
+    ret
+
+; void nfc_emit(void): the segment as UTF-8 at r13, then empty
+nfc_emit:
+    xor     ecx, ecx
+.lp:
+    cmp     rcx, r14
+    jae     .done
+    mov     eax, [r15 + rcx*4]
+    and     eax, 0xFFFFFF
+    cmp     eax, 0x80
+    jae     .two
+    mov     [r13], al
+    inc     r13
+    jmp     .next
+.two:
+    cmp     eax, 0x800
+    jae     .three
+    mov     edx, eax
+    shr     edx, 6
+    or      edx, 0xC0
+    mov     [r13], dl
+    and     eax, 0x3F
+    or      eax, 0x80
+    mov     [r13 + 1], al
+    add     r13, 2
+    jmp     .next
+.three:
+    cmp     eax, 0x10000
+    jae     .four
+    mov     edx, eax
+    shr     edx, 12
+    or      edx, 0xE0
+    mov     [r13], dl
+    mov     edx, eax
+    shr     edx, 6
+    and     edx, 0x3F
+    or      edx, 0x80
+    mov     [r13 + 1], dl
+    and     eax, 0x3F
+    or      eax, 0x80
+    mov     [r13 + 2], al
+    add     r13, 3
+    jmp     .next
+.four:
+    mov     edx, eax
+    shr     edx, 18
+    or      edx, 0xF0
+    mov     [r13], dl
+    mov     edx, eax
+    shr     edx, 12
+    and     edx, 0x3F
+    or      edx, 0x80
+    mov     [r13 + 1], dl
+    mov     edx, eax
+    shr     edx, 6
+    and     edx, 0x3F
+    or      edx, 0x80
+    mov     [r13 + 2], dl
+    and     eax, 0x3F
+    or      eax, 0x80
+    mov     [r13 + 3], al
+    add     r13, 4
+.next:
+    inc     rcx
+    jmp     .lp
+.done:
+    xor     r14d, r14d
+    ret
+
+; uint32 nfc_class(uint32 cp edi) -> eax = canonical combining class
+; (as the tokenizers library has it); clobbers ecx, edx, r8-r10
+nfc_class:
+    xor     eax, eax
+    cmp     edi, 0x300
+    jb      .ret
+    cmp     edi, 0x3FFFF
+    ja      .ret
+    lea     r8, [rel nfc_ccc]
+    mov     ecx, [r8]
+    shr     ecx, 14
+    cmp     edi, ecx
+    jb      .ret
+    xor     r9d, r9d                    ; the last run with first <= cp is in [lo, hi)
+    mov     r10d, NFC_N_CCC
+.bs:
+    lea     ecx, [r9 + 1]
+    cmp     ecx, r10d
+    jae     .found
+    lea     ecx, [r9 + r10]
+    shr     ecx, 1
+    mov     edx, [r8 + rcx*4]
+    shr     edx, 14
+    cmp     edx, edi
+    ja      .hi
+    mov     r9d, ecx
+    jmp     .bs
+.hi:
+    mov     r10d, ecx
+    jmp     .bs
+.found:
+    mov     ecx, [r8 + r9*4]
+    mov     edx, ecx
+    shr     edx, 14
+    mov     r10d, edi
+    sub     r10d, edx                   ; cp - first
+    mov     edx, ecx
+    shr     edx, 8
+    and     edx, 0x3F                   ; count - 1
+    cmp     r10d, edx
+    ja      .ret
+    movzx   eax, cl
+.ret:
+    ret
+
+; uint64 nfc_find(uint32 cp edi) -> rax = its nfc_decomp entry, or 0
+nfc_find:
+    xor     eax, eax
+    cmp     edi, 0xC0
+    jb      .ret
+    cmp     edi, 0x3FFFF
+    ja      .ret
+    lea     r8, [rel nfc_decomp]
+    xor     r9d, r9d
+    mov     r10d, NFC_N_DECOMP
+.bs:
+    cmp     r9d, r10d
+    jae     .ret
+    lea     ecx, [r9 + r10]
+    shr     ecx, 1
+    mov     rdx, [r8 + rcx*8]
+    shr     rdx, 36
+    cmp     edx, edi
+    je      .hit
+    jb      .lo
+    mov     r10d, ecx
+    jmp     .bs
+.lo:
+    lea     r9d, [rcx + 1]
+    jmp     .bs
+.hit:
+    mov     rax, [r8 + rcx*8]
+.ret:
+    ret
+
+; uint32 nfc_pair(uint32 a edi, uint32 b esi) -> eax = primary composite, or 0
+nfc_pair:
+    lea     eax, [rdi - 0x1100]         ; Hangul L + V
+    cmp     eax, 19
+    jae     .lvt
+    lea     ecx, [rsi - 0x1161]
+    cmp     ecx, 21
+    jae     .none
+    imul    eax, eax, 21 * 28
+    imul    ecx, ecx, 28
+    lea     eax, [rax + rcx + 0xAC00]
+    ret
+.lvt:
+    lea     eax, [rdi - 0xAC00]         ; Hangul LV + T
+    cmp     eax, 11172
+    jae     .table
+    xor     edx, edx
+    mov     ecx, 28
+    div     ecx
+    test    edx, edx
+    jnz     .none
+    lea     ecx, [rsi - 0x11A8]
+    cmp     ecx, 27
+    jae     .none
+    lea     eax, [rdi + rcx + 1]
+    ret
+.table:
+    mov     r11d, edi
+    shl     r11, 18
+    or      r11, rsi                    ; key a << 18 | b
+    lea     r8, [rel nfc_comp]
+    lea     r9, [rel nfc_decomp]
+    xor     ecx, ecx                    ; [lo, hi)
+    mov     r10d, NFC_N_COMP
+.bs:
+    cmp     ecx, r10d
+    jae     .none
+    lea     edx, [rcx + r10]
+    shr     edx, 1
+    movzx   eax, word [r8 + rdx*2]
+    mov     rax, [r9 + rax*8]
+    mov     rdi, rax
+    shl     rdi, 28
+    shr     rdi, 28                     ; first << 18 | second of the entry
+    cmp     rdi, r11
+    je      .hit
+    jb      .lo
+    mov     r10d, edx
+    jmp     .bs
+.lo:
+    lea     ecx, [rdx + 1]
+    jmp     .bs
+.hit:
+    shr     rax, 36
+    ret
+.none:
+    xor     eax, eax
     ret
 
 ; ----------------------------------------------------------------------------
@@ -856,3 +1309,6 @@ added_lfm2:     dd 0, 13, 16, 500, 64011, 64011, 64014, 64014, 64394, 64399
 
 section .bss
 tok_first:      resb 256
+alignb 4
+nfc_seg:        resd NFC_SEG
+nfc_buf:        resb 3 * NFC_MAX_IN
