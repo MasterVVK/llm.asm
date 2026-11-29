@@ -69,6 +69,23 @@ def load_safetensors_header(path: str):
     return hdr, data_offset
 
 
+def read_tensor_f32(f, hdr, data_offset: int, name: str) -> np.ndarray:
+    meta = hdr[name]
+    dtype = meta["dtype"]
+    shape = tuple(meta["shape"])
+    start, end = meta["data_offsets"]
+    f.seek(data_offset + start)
+    raw = f.read(end - start)
+    if dtype == "BF16":
+        u16 = np.frombuffer(raw, dtype=np.uint16)
+        return (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
+    if dtype == "F32":
+        return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+    if dtype == "F16":
+        return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
+    raise ValueError(f"Unsupported dtype {dtype} for tensor {name}")
+
+
 class Checkpoint:
     """BF16/F16/F32 safetensors checkpoint, single file or sharded (model.safetensors.index.json)."""
 
@@ -94,19 +111,7 @@ class Checkpoint:
     def read(self, name: str) -> np.ndarray:
         path, meta, data_offset = self.tensors[name]
         f = self.files.get(path) or self.files.setdefault(path, open(path, "rb"))
-        dtype = meta["dtype"]
-        shape = tuple(meta["shape"])
-        start, end = meta["data_offsets"]
-        f.seek(data_offset + start)
-        raw = f.read(end - start)
-        if dtype == "BF16":
-            u16 = np.frombuffer(raw, dtype=np.uint16)
-            return (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
-        if dtype == "F32":
-            return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
-        if dtype == "F16":
-            return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
-        raise ValueError(f"Unsupported dtype {dtype} for tensor {name}")
+        return read_tensor_f32(f, {name: meta}, data_offset, name)
 
 
 def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> bytes:
