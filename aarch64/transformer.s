@@ -748,10 +748,8 @@ transformer_forward:
 // the x86-64 build does, measured slower here (results/prefill-fused.txt).
 
         .macro  PICK_KERNEL reg         // batch kernel for variant x1; clobbers x10
-        ADR_L   \reg, matmul_q8_0_4x4b_nopf
-        ADR_L   x10, matmul_q8_0_4x4b_pf
-        cmp     x1, #0
-        csel    \reg, \reg, x10, eq
+        ADR_L   x10, batch_kernels
+        ldr     \reg, [x10, x1, lsl #3]
         .endm
 
 // fb_mm(W x0, out x1, M x2, K x3): matrix of the next matmul job

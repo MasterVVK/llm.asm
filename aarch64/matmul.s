@@ -9,16 +9,13 @@
 // ============================================================================
         .include "constants.s"
 
-        .ifndef PF_DIST
-        .equ    PF_DIST, 1024           // software prefetch distance in bytes
-        .endif
-
         .text
         .global quantize_x_q8_0, matmul_q8_0_range, dequant_row_q8_0
         .global dot_f32, saxpy_f32, q8_xq, q8_xs
         .global repack_q8_0_4x4, matmul_q8_0_4x4_a55, matmul_q8_0_4x4_pf1
         .global matmul_q8_0_4x4_pf2, matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
-        .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_pf, matmul_q8_0_4x4b_nopf
+        .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1
+        .global matmul_q8_0_4x4b_pf2, matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
         .global g_mm_b, g_mm_m4
 
 // void quantize_x_q8_0(const float *x x0, uint64 K x1)
@@ -356,7 +353,12 @@ repack_q8_0_4x4:
 // MM4X4. g_mm_b tokens, out[t] at out + t * g_mm_m4; missing tokens of the
 // last group of four are computed on token A's slots and not stored.
 // Kernel alone, data in L1, cycles per row, token and block: A55 8.1 -> 6.5,
-// A76 1.92 -> 1.82 against the previous 4 x 2 tile.
+// A76 1.92 -> 1.82 against the previous 4 x 2 tile. As for the GEMV, the
+// copies differ only in prefetch (two L2 prefetches per block, pfdist bytes
+// ahead), by the number of A76 threads: the first pass over a row group waits
+// for its weights from DRAM otherwise (prefill +19% on one A76 with 12 KB
+// against L1 prefetch 1 KB ahead, +2-4% on four with 3 KB); no prefetch on
+// the A55 (results/prefill-prefetch.txt).
 //   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
 //   acc of even / odd blocks   v28 w scales   v29 fp16 w scales   v30-31 x scales
 // BLK4: one block of the 4 x 4 tile, software-pipelined for the in-order
@@ -430,7 +432,7 @@ repack_q8_0_4x4:
         fmla    \a3\().4s, v19.4s, v31.4s
         .endm
 
-        .macro MM4X4B name, pf
+        .macro MM4X4B name, pfn, pfop, pfdist
 \name:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -497,14 +499,14 @@ repack_q8_0_4x4:
         ldr     q14, [x25], #16
 3:      ldr     q29, [x12], #16         // fp16 scales: 4 rows x 2 blocks
         BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h"
-        .if \pf
-        prfm    pldl1keep, [x11, #PF_DIST]
-        prfm    pldl1keep, [x11, #(PF_DIST + 64)]
+        .if \pfn
+        prfm    #\pfop, [x11, #\pfdist]
+        prfm    #\pfop, [x11, #(\pfdist + 64)]
         .endif
         BLK4    v24, v25, v26, v27, "fcvtl2 v28.4s, v29.8h"
-        .if \pf
-        prfm    pldl1keep, [x11, #PF_DIST]
-        prfm    pldl1keep, [x11, #(PF_DIST + 64)]
+        .if \pfn
+        prfm    #\pfop, [x11, #\pfdist]
+        prfm    #\pfop, [x11, #(\pfdist + 64)]
         .endif
         subs    x17, x17, #1
         b.ne    3b
@@ -544,8 +546,11 @@ repack_q8_0_4x4:
         ret
         .endm
 
-        MM4X4B matmul_q8_0_4x4b_pf, 1
-        MM4X4B matmul_q8_0_4x4b_nopf, 0
+        MM4X4B matmul_q8_0_4x4b_a55, 0, 0, 0
+        MM4X4B matmul_q8_0_4x4b_pf1, 2, PLDL2KEEP, 12288
+        MM4X4B matmul_q8_0_4x4b_pf2, 2, PLDL2KEEP, 6144
+        MM4X4B matmul_q8_0_4x4b_pf3, 2, PLDL2KEEP, 4096
+        MM4X4B matmul_q8_0_4x4b_pf, 2, PLDL2KEEP, 3072
 
 // void quantize_x_batch(const float *X x0, uint64 K x1, uint64 B x2, uint64 stride x3)
 quantize_x_batch:

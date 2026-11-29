@@ -110,7 +110,7 @@ _start:
         lsl     x1, x20, #2
         ADR_L   x0, g_mm_m4
         str     x1, [x0]
-        ADR_L   x26, matmul_q8_0_4x4b_nopf
+        ADR_L   x26, matmul_q8_0_4x4b_a55
         cbz     x23, 9f
         ADR_L   x26, matmul_q8_0_4x4b_pf
 9:      ADR_L   x0, W
