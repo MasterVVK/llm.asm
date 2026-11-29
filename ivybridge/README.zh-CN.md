@@ -4,7 +4,7 @@
 
 本项目将 [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm)（上游提交 `48feccb`）移植到不支持 AVX2 和 FMA 的 x86-64 处理器上。它只需要 AVX 和 F16C，因此可以在 Intel Ivy Bridge（2012 年）及更新的处理器上运行，包括至今仍常见于家庭实验室和 Proxmox 集群的至强 E5 v2 服务器。上游版本要求 AVX2 + FMA（Haswell 或更新），在这些机器上会以 `Illegal instruction`（Linux）或 `[FATAL] CPU lacks AVX2+FMA`（裸机操作系统）退出。
 
-上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，23,488 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，27,032 字节）。
+上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，28,544 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，31,908 字节）。
 
 ## 改动内容
 
@@ -98,6 +98,12 @@
 | 8 | 154.1 | 113.1 | 45.9 | 37.4 |
 | 16 | 272.0 | 195.6 | 49.1 | 39.2 |
 
+## 分词器
+
+现在分词器在 BPE 前后的处理与模型在 Hugging Face 中的分词器一致（`shared/tokenizer.asm`；AArch64 版本使用相同算法）。首先从文本中取出添加的 token，例如 `<|im_end|>`、`<think>` 或 LFM2 的 `python` token。其余文本按 `tokenizer.json` 中的预分词规则切成片段：带前导空格的单词、数字（Qwen3 每次一位，LFM2 最多三位）、标点和连续的空白字符。每个片段单独做 BPE。上游对整段文本做 BPE，合并会跨越这些边界：在 `x  y` 中两个空格合成一个 token，而不是把第二个空格留给后面的单词；长数字的各位会跨组合并；`python3` 得不到添加的 token。该规则一次正向扫描即可判定，不需要正则引擎。它所需的 Unicode 类别（字母、数字、空白）来自一张 3.4 KB 的表 `shared/unicode_table.inc`，由 `scripts/gen_unicode_table.py` 生成；该表在每个码位上都与 tokenizers 库的类别一致。
+
+测试语料共 3,883 段文本：本仓库英文、俄文和中文的文档与源码段落，由字母、数字、空白、标点、组合附加符号、汉字和表情符号组成的随机字符串，长数字，连续的空格和制表符，以及夹在文本中的添加 token。现在对每段文本，引擎输出的 ID 都与 `Tokenizer.encode(text)` 相同，Qwen3 和 LFM2-700M 均如此，x86-64 和 AArch64 均如此（`tests/tokenizer_check.py`；`--tokenize` 输出提示词的 token ID 后退出）。修改之前，Qwen3 的 3,793 段文本中有 1,795 段、LFM2 的 3,883 段中有 2,080 段的 ID 不同。Qwen3 的 NFC 规范化尚未实现：语料中有 90 段会被 NFC 改变的随机字符串（例如分解形式的重音字母）未计入 Qwen3 的检查，这类文本的 ID 仍可能不同。这里所有测量用的提示词分词结果与之前相同，因此 logits 不变。8 KB 的提示词现在约 10 毫秒即可完成分词，之前需要 0.45 秒。
+
 ## 局限
 
 - 预填充（见上文）在 227 个 token 的提示词上，1–16 线程均快于 llama.cpp（16 线程时快 32%）；在 34 个 token 的提示词上，16 线程时与 llama.cpp 持平。
@@ -105,6 +111,7 @@
 - **裸机操作系统即使空闲也会让所有 vCPU 保持 100% 占用**：工作核心在 `pause` 循环中等待，没有使用 `hlt`。在共享的虚拟化主机上，只在使用时运行它。
 - 在 Linux 下，`-t` 不要超过空闲核心数。默认是 32 个线程，在繁忙的机器上吞吐量会下降一个数量级以上（上游 issue #9 和 #10）。
 - FP16 块缩放因子需要 F16C，因此不支持 Sandy Bridge（至强 E5 v1）。
+- 分词器不做 Qwen3 的 NFC 规范化（见[分词器](#分词器)）。
 
 ## 复现
 
@@ -118,6 +125,8 @@ nasm -f elf64 -DFAST_Q8=1 -Ishared/ ivybridge/kbench.asm -o build/kbench.o
 ld --gc-sections -z noexecstack build/kbench.o build/matmul.o -o build/kbench
 python3 ivybridge/kbench.py build/kbench   # 内核每行、每个 token、每个块的周期数
 # 模型导出：见 01-qwen3-inference/README.md
+python3 tests/tokenizer_check.py expect /path/to/Qwen3-0.6B/tokenizer.json build/tok-qwen3.json   # 需要 tokenizers 包
+python3 tests/tokenizer_check.py run build/asm-llm models/qwen3-0.6b-q8_0.asmbin build/tok-qwen3.json -t 1 -c 16
 ivybridge/bench.sh build/asm-llm models/qwen3-0.6b-q8_0.asmbin /path/to/llama-bench /path/to/Qwen3-0.6B-Q8_0.gguf "1 4 8 16" 3 out.csv
 ```
 

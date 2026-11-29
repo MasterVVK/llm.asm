@@ -14,7 +14,7 @@ build/asm-llm -m models/lfm2-q8.bin --chat -c 4096 -t 4 -n 32
 make os-run MODEL=models/lfm2-q8.bin RAM=2G SMP=4 CMDLINE='ctx=4096 max_tokens=32'
 ```
 
-The default export is 798,229,440 bytes for the pinned model. Matrices are row-split Q8 with FP16 scales; norms and the convolution taps are FP32. The export supports 1–4,096 context slots. That is an allocation limit, **not** a measured useful retrieval length. Chat supports user/assistant turns and reset. It does not expose the publisher’s full tool or system-message API. The existing byte/BPE path does not implement all upstream regex pre-tokenization boundaries; arbitrary text is not guaranteed to produce identical IDs.
+The default export is 798,229,440 bytes for the pinned model. Matrices are row-split Q8 with FP16 scales; norms and the convolution taps are FP32. The export supports 1–4,096 context slots. That is an allocation limit, **not** a measured useful retrieval length. Chat supports user/assistant turns and reset. It does not expose the publisher’s full tool or system-message API. The tokenizer takes the added tokens and the pre-tokenizer pattern of the pinned `tokenizer.json` into account and gives the IDs of the Hugging Face tokenizer on every text of the `tests/tokenizer_check.py` corpus ([Tokenizer](README.md#tokenizer)).
 
 ## Speed
 
@@ -41,6 +41,8 @@ python3 tests/lfm2_export.py /path/to/checkpoint/model.safetensors models/lfm2-q
 python3 tests/lfm2_engine.py build/asm-llm models/lfm2-q8.bin
 python3 tests/lfm2_chat.py build/asm-llm models/lfm2-q8.bin
 OPENBLAS_NUM_THREADS=1 python3 tests/lfm2_reference.py build/asm-llm models/lfm2-q8.bin /path/to/checkpoint/model.safetensors
+python3 tests/tokenizer_check.py expect /path/to/checkpoint/tokenizer.json build/tok-lfm2.json
+python3 tests/tokenizer_check.py run build/asm-llm models/lfm2-q8.bin build/tok-lfm2.json -t 1 -c 16
 ```
 
 The independent full-sequence NumPy reference reads the original BF16 weights. For one 16-token input and two subsequent greedy steps, the native and reference top-1 IDs matched at all three positions (full-vocabulary logit correlations 0.999385, 0.999700, 0.999563). The chat check compares a cached continuation with a fresh replay of the same whole token history; clearing the session must reproduce the first turn’s IDs.
