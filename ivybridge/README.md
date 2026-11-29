@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream requires AVX2 + FMA (Haswell or newer) and on these machines stops with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 28,544 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 31,908 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 28,544 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 37,540 bytes).
 
 ## What changed
 
@@ -59,6 +59,8 @@ Prefill, Qwen3-0.6B, tokens per second (5 runs; llama.cpp b12810, `llama-bench -
 Against the previous version in alternating runs (medians of 5), running these steps inside the matrix passes adds 5–22% on the 34-token prompt at 4–16 threads (16 threads: 205 → 249 tok/s) and 0.5–5% on the 227-token one (301 → 316 at 16 threads); one thread and Qwen3-1.7B / 4B stay within ±1.3%. The per-token steps in the pool added 5–16% at 8–16 threads before that, and batched attention 3–8% on the 227-token prompt. The first batched version (one row and one token at a time, fixed slices, 8 tokens per pass) reached 20 / 70 / 125–130 / 141–183 tok/s on the 227-token prompt at 1 / 4 / 8 / 16 threads.
 
 On the short prompt at 16 threads the port is now level with llama.cpp (249 vs 248 ± 19 tok/s).
+
+The bootable OS runs the same passes (`batch=n` on the kernel command line, default 16; `batch=1` = token by token): its pool claims the items of a pass through the same atomic counter. In a KVM guest with 8 vCPUs on the same host, prefill of the 20–35-token prompts of `/bench` and of a two-turn chat went from 68–70 to 180–197 tok/s for Qwen3-0.6B and from 51 to 142–152 tok/s for LFM2-700M. The prompt and generated IDs are the same as token by token, also in the second turn, which continues the KV cache (`results/os-batched-prefill.txt`, `ivybridge/qemu_check.py`).
 
 ## Larger Qwen3 models
 

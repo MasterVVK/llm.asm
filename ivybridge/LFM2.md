@@ -29,7 +29,7 @@ Linux CLI on the Xeon E5-2696 v2 host of the [main results](README.md#results), 
 | 8 | 144.5 | 110.3 ± 7.9 | 154.1 | 113.1 | 45.9 | 37.4 |
 | 16 | 252.6 | 209.7 ± 21 | 272.0 | 195.6 ± 20 | 49.1 | 39.2 |
 
-Token by token, prefill ran at 50–55 tok/s at 8–16 threads. The bootable guest still processes prompts token by token.
+Token by token, prefill ran at 50–55 tok/s at 8–16 threads. The bootable guest processes the prompt in the same passes (`batch=` on its command line; [batched prefill](README.md#batched-prefill)).
 
 ## Reproduce the checks
 

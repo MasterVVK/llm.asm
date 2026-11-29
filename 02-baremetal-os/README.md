@@ -171,6 +171,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `think=0\|1` | `0` | Enable or disable Qwen3 reasoning mode |
 | `raw=0\|1` | `0` | Skip Qwen3 chat template |
 | `single_turn=0\|1` | `0` | Disable multi-turn KV-cache retention (`0` = multi-turn chat by default) |
+| `batch=N` | `16` | Prompt tokens per weight pass (`1` = token by token; fp16-scale models) |
 | `temp=F` | `0.0` | Sampling temperature (`0.0` = greedy) |
 | `topp=F` | `0.95` | Top-p threshold |
 | `seed=N` | `42` | PRNG seed |

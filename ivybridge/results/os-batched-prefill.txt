@@ -1,0 +1,62 @@
+# Batched prefill in the bare-metal OS (02-baremetal-os, batch= on the kernel command line).
+# KVM guest on the Xeon E5-2696 v2 host of the main results: QEMU of Debian 12, -cpu host, -smp 8, 3 GiB,
+# ivybridge/qemu_check.py: /bench twice, /clear, then a two-turn chat (max_tokens=48). Per sequence: kind, IDs,
+# first 16 hex digits of the SHA-256 of the comma-separated IDs; then the prefill line of each prompt.
+# /bench hashes are those of the token-by-token guest before this change (LFM2 309ecc25... / 9df552fb...,
+# Qwen3 5eeb5aed... / 8fab669f...); batch=16 and batch=1 give the same IDs everywhere.
+== batch=16 lfm2-700m-alf2/lfm2-q8.bin
+all steps answered: True
+PROMPT_TOKENS 22 309ecc2556a39d83
+GEN_TOKENS 64 9df552fb37058754
+PROMPT_TOKENS 22 309ecc2556a39d83
+GEN_TOKENS 64 9df552fb37058754
+PROMPT_TOKENS 20 f0431dc1c6d49b1a
+GEN_TOKENS 44 398fc7c9a6e14cfb
+PROMPT_TOKENS 26 06ece68365b3c224
+GEN_TOKENS 13 a2b8923a39c79f92
+[asm-llm-os] prefill: 22 tok in 154.99 ms (141.95 tok/s)
+[asm-llm-os] prefill: 22 tok in 147.22 ms (149.44 tok/s)
+[asm-llm-os] prefill: 20 tok in 134.38 ms (148.84 tok/s)
+[asm-llm-os] prefill: 26 tok in 170.92 ms (152.12 tok/s)
+== batch=16 qwen3-0.6b-q8_0.asmbin
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932
+GEN_TOKENS 50 8fab669f200cc784
+PROMPT_TOKENS 25 5eeb5aedd111f932
+GEN_TOKENS 50 8fab669f200cc784
+PROMPT_TOKENS 23 8cb72d13fd6720a6
+GEN_TOKENS 22 b5cc211ed1077336
+PROMPT_TOKENS 35 b2004360686bac86
+GEN_TOKENS 9 48427baf853b32a1
+[asm-llm-os] prefill: 25 tok in 138.54 ms (180.45 tok/s)
+[asm-llm-os] prefill: 25 tok in 126.65 ms (197.40 tok/s)
+[asm-llm-os] prefill: 23 tok in 119.10 ms (193.11 tok/s)
+[asm-llm-os] prefill: 35 tok in 182.67 ms (191.60 tok/s)
+== batch=1 lfm2-700m-alf2/lfm2-q8.bin
+all steps answered: True
+PROMPT_TOKENS 22 309ecc2556a39d83
+GEN_TOKENS 64 9df552fb37058754
+PROMPT_TOKENS 22 309ecc2556a39d83
+GEN_TOKENS 64 9df552fb37058754
+PROMPT_TOKENS 20 f0431dc1c6d49b1a
+GEN_TOKENS 44 398fc7c9a6e14cfb
+PROMPT_TOKENS 26 06ece68365b3c224
+GEN_TOKENS 13 a2b8923a39c79f92
+[asm-llm-os] prefill: 22 tok in 435.60 ms (50.50 tok/s)
+[asm-llm-os] prefill: 22 tok in 430.22 ms (51.14 tok/s)
+[asm-llm-os] prefill: 20 tok in 395.36 ms (50.59 tok/s)
+[asm-llm-os] prefill: 26 tok in 512.84 ms (50.70 tok/s)
+== batch=1 qwen3-0.6b-q8_0.asmbin
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932
+GEN_TOKENS 50 8fab669f200cc784
+PROMPT_TOKENS 25 5eeb5aedd111f932
+GEN_TOKENS 50 8fab669f200cc784
+PROMPT_TOKENS 23 8cb72d13fd6720a6
+GEN_TOKENS 22 b5cc211ed1077336
+PROMPT_TOKENS 35 b2004360686bac86
+GEN_TOKENS 9 48427baf853b32a1
+[asm-llm-os] prefill: 25 tok in 370.31 ms (67.51 tok/s)
+[asm-llm-os] prefill: 25 tok in 357.22 ms (69.99 tok/s)
+[asm-llm-os] prefill: 23 tok in 335.45 ms (68.56 tok/s)
+[asm-llm-os] prefill: 35 tok in 517.71 ms (67.61 tok/s)

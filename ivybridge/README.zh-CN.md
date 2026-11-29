@@ -4,7 +4,7 @@
 
 本项目将 [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm)（上游提交 `48feccb`）移植到不支持 AVX2 和 FMA 的 x86-64 处理器上。它只需要 AVX 和 F16C，因此可以在 Intel Ivy Bridge（2012 年）及更新的处理器上运行，包括至今仍常见于家庭实验室和 Proxmox 集群的至强 E5 v2 服务器。上游版本要求 AVX2 + FMA（Haswell 或更新），在这些机器上会以 `Illegal instruction`（Linux）或 `[FATAL] CPU lacks AVX2+FMA`（裸机操作系统）退出。
 
-上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，28,544 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，31,908 字节）。
+上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，28,544 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，37,540 字节）。
 
 ## 改动内容
 
@@ -59,6 +59,8 @@
 与上一版交替运行对比（5 次的中位数），把这些步骤放进矩阵乘法批次内部后，34 个 token 的提示词在 4–16 线程提升 5–22%（16 线程从 205 提高到 249 token/秒），227 个 token 的提示词提升 0.5–5%（16 线程从 301 提高到 316）；单线程以及 Qwen3-1.7B / 4B 的差异在 ±1.3% 以内。在此之前，把逐 token 步骤交给线程池在 8–16 线程提升了 5–16%，批量注意力在 227 个 token 的提示词上提升了 3–8%。第一版批量预填充（每次处理一行和一个 token，线程使用固定区间，每批 8 个 token）在 227 个 token 的提示词上，1 / 4 / 8 / 16 线程分别为 20 / 70 / 125–130 / 141–183 token/秒。
 
 短提示词在 16 线程下，本移植版现在与 llama.cpp 持平（249 对 248 ± 19 token/秒）。
+
+可引导操作系统也使用相同的批次（内核命令行 `batch=n`，默认 16；`batch=1` 为逐 token）：它的线程池用同样的原子计数器分发批次中的任务。在同一主机上 8 个 vCPU 的 KVM 客户机中，`/bench` 和两轮对话的提示词（20–35 个 token）预填充速度提升：Qwen3-0.6B 从 68–70 提高到 180–197 token/秒，LFM2-700M 从 51 提高到 142–152 token/秒。提示词和生成的 token ID 与逐 token 处理完全相同，延续 KV 缓存的第二轮对话也是如此（`results/os-batched-prefill.txt`、`ivybridge/qemu_check.py`）。
 
 ## 更大的 Qwen3 模型
 
