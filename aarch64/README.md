@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 25 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 26 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
 
 ## What differs from the x86-64 code
 
@@ -83,21 +83,21 @@ Qwen3-1.7B Q8_0, decode in tokens per second, same method as above:
 
 ## Batched prefill
 
-Same scheme as the x86-64 build, 16 tokens per pass by default. The pass kernel is a 4 row × 2 token register tile on the repacked weights: the weight registers of each block serve both tokens, so per token the row group is read from L1 half as often. Per token the int32 SDOT sums are exact and the float steps are those of the single-token kernel, so the logits are bit-identical to token-by-token prefill on every core set.
+Same scheme as the x86-64 build, 16 tokens per pass by default. The pass kernel is a 4 row × 4 token register tile on the repacked weights: one load of a block's weights serves four tokens, and each token keeps one SDOT chain per block, so four independent chains cover the SDOT latency of the in-order A55; each half-block loads while the SDOTs of the other half run. Per token the int32 SDOT sums are exact and the float steps are those of the single-token kernel, so the logits are bit-identical to token-by-token prefill on every core set.
 
-Kernel alone, data in L1 (`aarch64/kbench.s`), cycles per row, token and 32-value block: A76 1.93 (was 2.35), A55 8.1 (was 11.0).
+Kernel alone, data in L1 (`aarch64/kbench.s`), cycles per row, token and 32-value block: A76 1.82, A55 6.5 (4 × 2 tile: 1.93 and 8.1; first version: 2.35 and 11.0). The A55 issues a 128-bit NEON operation every second cycle, which bounds this kernel at about 6.1 cycles there. Against the 4 × 2 tile, in alternating runs, prefill gained 3–9% on the A76 cores and 13–19% on four A55 (`results/prefill-tile44.txt`).
 
 Attention of a pass is one pool job per layer: a chunk is two query heads of one token, which read the same kv head. Scores are computed for 2 heads × 2 positions at once in 16 accumulators that keep the layout and reduction order of the single-token dot product, so every q and K load serves two products. Each 32-value output block of both heads stays in registers over all positions instead of a load and a store of the output per position. The chunks of one head pair follow each other, so its K and V rows stay in the 512 KB L2 of the core from token to token; in token-major order the same kernel gained nothing on one A76. The logits stay bit-identical.
 
 Between the matrix passes, residual adds, RMSNorm, activation quantization and SwiGLU run as pool jobs, with one token per chunk (SwiGLU: a quarter of a token), and the attention job quantizes its own outputs. QK-norm, RoPE and the KV copy run inside the Q/K/V pass: a chunk is one head for all tokens, and the core applies these steps to the rows it has just computed. Each step runs the single-token code, so the logits stay bit-identical. Running SwiGLU inside the gate/up pass and the residual add inside the projections, as tried on x86-64, measured slower on these cores (`results/prefill-fused.txt`).
 
-Prefill, Qwen3-0.6B, tokens per second (3 runs, each started below 65 °C; llama.cpp as above, `llama-bench -p 34,227`; `results/prefill-tiles.txt`, `results/prefill-attention.txt`, `results/prefill-steps.txt`, `results/prefill-fused.txt`):
+Prefill, Qwen3-0.6B, tokens per second (5 runs, each started below 65 °C; llama.cpp as above, `llama-bench -p 34,227`; `results/prefill-tile44.txt`, earlier steps in `results/prefill-tiles.txt`, `results/prefill-attention.txt`, `results/prefill-steps.txt`, `results/prefill-fused.txt`):
 
 | Cores | 34 tokens: token by token | 34 tokens: batched | 34 tokens: llama.cpp | 227 tokens: batched | 227 tokens: llama.cpp |
 |---|---:|---:|---:|---:|---:|
-| 4×A76 | 45 | 187–201 | 213 | 214–226 | 206 |
-| 1×A76 | 27 | 57–58 | 60 | 52–54 | 57 |
-| 4×A55 | 13 | 40–41 | 53 | 41.6–42.4 | 52 |
+| 4×A76 | 45 | 194–211 | 213 | **238–239** | 206 |
+| 1×A76 | 27 | 57–63 | 60 | 56–57 | 57 |
+| 4×A55 | 13 | 45–46 | 53 | 47–48.5 | 52 |
 
 Against the previous version in alternating runs, QK-norm, RoPE and the KV copy inside the Q/K/V pass add 7% on 4×A76 on the 34-token prompt (182 → 195 tok/s) and 2% on the 227-token one (221 → 226); one A76 and 4×A55 stay within −1…+4%. The per-token steps in the pool before that added 9% on 4×A76 and 7% on 4×A55 on the 227-token prompt, and batched attention 8–11%. The first batched version (one 4-row group and one token at a time) reached 150 / 47 / 29.5 tok/s on the 34-token prompt and 157 / 43 / 27.8 on the 227-token one.
 
@@ -120,11 +120,11 @@ Tokens per second on the CM3588, default DDR governor, each run started below 65
 
 | Cores | Prefill, 32 tokens | llama.cpp | Prefill, 232 tokens | llama.cpp | Prefill, token by token | Decode | llama.cpp |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4×A76 | 163.5 | 169.6 | **180.6** | 172.7 | 32 | **28.4** | 26.8 |
-| 1×A76 | 42.7 | 51.7 | 40.2 | 51.3 | 18.5 | 16.0 | 19.9 |
-| 4×A55 | 28.2 | 42.8 | 28.3 | 44.5 | 13 | 11.2 | 15.1 |
+| 4×A76 | **177.4** | 169.6 | **186.0** | 172.7 | 32 | **28.4** | 26.8 |
+| 1×A76 | 44.6 | 51.7 | 43.2 | 51.3 | 18.5 | 16.0 | 19.9 |
+| 4×A55 | 32.2 | 42.8 | 32.4 | 44.5 | 13 | 11.2 | 15.1 |
 
-On four A76 the port is level with llama.cpp on prompts (−4% on 32 tokens, +5% on 232) and 6% faster in decode. On one A76 and on the A55 it is slower: by 17–36% on prompts and 20–26% in decode. This is the same pattern as with Qwen3 (see [Findings](#findings)). Batched prefill is 2.2–5.6 times faster than token by token.
+On four A76 the port is faster than llama.cpp on prompts (+5% on 32 tokens, +8% on 232) and in decode (+6%). On one A76 and on the A55 it is slower: by 14–27% on prompts and 20–26% in decode. This is the same pattern as with Qwen3 (see [Findings](#findings)). Batched prefill is 2.4–5.7 times faster than token by token. Prefill was measured with the 4 × 4 tile of [Batched prefill](#batched-prefill) (`results/prefill-tile44.txt`), decode and llama.cpp in `results/lfm2.txt`.
 
 ## Build and run
 
