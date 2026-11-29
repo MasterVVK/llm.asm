@@ -2,7 +2,7 @@
 
 [English](README.md) · [Русский](README.ru.md) · **简体中文**
 
-本项目用 GNU `as` 和 `ld` 从零编写，把 [llm.asm](https://github.com/alesha-pro/llm.asm) 的 Linux 推理引擎（Qwen3-0.6B Q8_0）移植到 AArch64 汇编：不使用 C，不依赖 libc，生成 27 KB 的静态 ELF（`build/asm-llm-arm64`）。模型文件（`.asmbin` v2，以及 [LFM2-700M](#lfm2-700m) 使用的 ALF2）、对话模板、分词器和输出格式与 x86-64 版本相同。
+本项目用 GNU `as` 和 `ld` 从零编写，把 [llm.asm](https://github.com/alesha-pro/llm.asm) 的 Linux 推理引擎（Qwen3-0.6B Q8_0）移植到 AArch64 汇编：不使用 C，不依赖 libc，生成 48 KB 的静态 ELF（`build/asm-llm-arm64`）。模型文件（`.asmbin` v2，以及 [LFM2-700M](#lfm2-700m) 使用的 ALF2）、对话模板、分词器和输出格式与 x86-64 版本相同。
 
 ## 与 x86-64 代码的区别
 
@@ -18,7 +18,7 @@
 
 - 在 1×A76、4×A76、1×A55、4×A55 和全部 8 个核心上，logits 和输出文本逐位一致。
 - 与 x86-64 版本相比，预填充后 logits 的余弦相似度为 0.99971。两个 x86-64 版本彼此之间也相差同样的量级（0.99970）。64 个贪心解码 token 中前 15 个与 x86-64 输出一致，之后出现近似平局：该步有四个候选彼此相差不到 0.23。
-- 分词器使用与 x86-64 版本相同的算法和 Unicode 表（见[分词器](../ivybridge/README.zh-CN.md#分词器)），在 `tests/tokenizer_check.py` 的全部 3,793 段 Qwen3 文本和 3,883 段 LFM2 文本上给出与 Hugging Face 分词器相同的 ID。在开发板上运行这些检查时，`--norepack --nohugepages -t 1 -c 16` 可跳过权重复制。
+- 分词器使用与 x86-64 版本相同的算法和 Unicode 表（见[分词器](../ivybridge/README.zh-CN.md#分词器)），在 `tests/tokenizer_check.py` 的全部 5,835 段文本上对两个模型都给出与 Hugging Face 分词器相同的 ID，包括 Qwen3 的 NFC。在开发板上运行这些检查时，`--norepack --nohugepages -t 1 -c 16` 可跳过权重复制。
 
 ## 测试结果
 

@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream requires AVX2 + FMA (Haswell or newer) and on these machines stops with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 28,544 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 37,540 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 49,456 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 58,456 bytes).
 
 ## What changed
 
@@ -104,7 +104,9 @@ The port also runs one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md): ten sh
 
 The tokenizer now does what the Hugging Face tokenizer of the model does around BPE (`shared/tokenizer.asm`; the AArch64 build runs the same algorithm). Added tokens such as `<|im_end|>`, `<think>` or the `python` token of LFM2 are taken out of the text first. The rest is cut by the pre-tokenizer pattern of `tokenizer.json` into pieces: words with their leading space, digits (one at a time for Qwen3, up to three for LFM2), punctuation and runs of whitespace. Each piece is BPE-encoded on its own. Upstream applied BPE to the whole text, so merges crossed these boundaries: in `x  y` the two spaces became one token instead of leaving the second space to the word, the digits of a long number merged across groups, and `python3` did not get the added token. The pattern is evaluated in one forward pass without a regex engine. Its Unicode classes (letter, number, whitespace) come from a 3.4 KB table, `shared/unicode_table.inc`, written by `scripts/gen_unicode_table.py`; it matches the classes of the tokenizers library on every code point.
 
-The test corpus has 3,883 texts: paragraphs of this repository's documentation and sources in English, Russian and Chinese, random strings over letters, digits, whitespace, punctuation, combining marks, CJK and emoji, long numbers, runs of spaces and tabs, and added tokens inside text. On every text the engine now prints the IDs of `Tokenizer.encode(text)`, for Qwen3 and LFM2-700M, on x86-64 and AArch64 (`tests/tokenizer_check.py`; `--tokenize` prints the prompt IDs and exits). Before the change, the IDs differed on 1,795 of the 3,793 Qwen3 texts and on 2,080 of the 3,883 LFM2 texts. The NFC normalization of Qwen3 is not implemented: 90 random strings of the corpus that NFC would change (decomposed accents, for example) are left out for Qwen3, and such text can still get other IDs. The prompts of all measurements here tokenize as before, so their logits are unchanged. An 8 KB prompt now takes about 10 ms to tokenize instead of 0.45 s.
+The test corpus has 5,835 texts: paragraphs of this repository's documentation and sources in English, Russian and Chinese, random strings over letters, digits, whitespace, punctuation, combining marks, CJK and emoji, long numbers, runs of spaces and tabs, added tokens inside text, and text for the NFC normalizer of Qwen3 (decomposed paragraphs, random runs of bases and combining marks, Hangul jamo, singletons and composition exclusions; 1,456 texts that NFC changes). On every text the engine prints the IDs of `Tokenizer.encode(text)`, for Qwen3 and LFM2-700M, on x86-64 and AArch64 (`tests/tokenizer_check.py`; `--tokenize` prints the prompt IDs and exits). Before the pre-tokenizer change, the IDs differed on 1,795 of 3,793 Qwen3 texts and on 2,080 of 3,883 LFM2 texts of the first version of this corpus. The prompts of all measurements here tokenize as before, so their logits are unchanged. An 8 KB prompt now takes about 10 ms to tokenize instead of 0.45 s.
+
+For Qwen3, whose `tokenizer.json` normalizes with NFC, the text between added tokens is normalized first, as UAX #15 defines it: canonical decomposition (Hangul algorithmically), canonical order of the combining marks, canonical composition, in one pass that keeps one starter and its marks. The data is that of the tokenizers library, which is older than the Unicode 13 of Python: 59 marks from Unicode 10–13 are starters for it, and one decomposition (U+11938) is missing. `scripts/gen_unicode_table.py` takes it from the library itself (combining classes from how it orders marks, decompositions where they expand to its NFD, compositions where its NFC composes them): 19.7 KB in the binary, next to the 3.4 KB of classes. Text below U+00C0 skips the pass, since nothing there decomposes or combines; LFM2 has no normalizer.
 
 ## Limitations
 
@@ -113,7 +115,6 @@ The test corpus has 3,883 texts: paragraphs of this repository's documentation a
 - **The bare-metal OS keeps all of its vCPUs at 100% even when idle**: worker cores wait in a `pause` loop and there is no `hlt`. On a shared hypervisor, run it only while you use it.
 - Under Linux, do not set `-t` above the number of free cores. The default is 32 threads, and on a busy machine throughput drops by more than an order of magnitude (upstream issues #9 and #10).
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported.
-- The tokenizer does not apply the NFC normalization of Qwen3 ([Tokenizer](#tokenizer)).
 
 ## Reproduce
 

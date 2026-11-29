@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 27 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 48 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
 
 ## What differs from the x86-64 code
 
@@ -18,7 +18,7 @@ A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference e
 
 - Logits and text are bit-identical on 1×A76, 4×A76, 1×A55, 4×A55 and all 8 cores.
 - Against the x86-64 builds, the cosine similarity of the prefill logits is 0.99971. The two x86-64 builds differ from each other at the same level (0.99970). The first 15 of the 64 greedy tokens match the x86-64 output; then a near-tie flips: at that step four candidates lie within 0.23 of each other.
-- The tokenizer runs the algorithm and the Unicode table of the x86-64 build ([Tokenizer](../ivybridge/README.md#tokenizer)) and gives the IDs of the Hugging Face tokenizer on all 3,793 Qwen3 and 3,883 LFM2 texts of `tests/tokenizer_check.py`. On the board, `--norepack --nohugepages -t 1 -c 16` skips the copy of the weights for these runs.
+- The tokenizer runs the algorithm and the Unicode table of the x86-64 build ([Tokenizer](../ivybridge/README.md#tokenizer)) and gives the IDs of the Hugging Face tokenizer on all 5,835 texts of `tests/tokenizer_check.py` for both models, the NFC of Qwen3 included. On the board, `--norepack --nohugepages -t 1 -c 16` skips the copy of the weights for these runs.
 
 ## Results
 
