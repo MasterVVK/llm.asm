@@ -98,6 +98,8 @@ $(FAST_Q8_STAMP): | $(BUILD)
 $(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
+$(BUILD)/tokenizer.o: $(SHARED_DIR)/unicode_table.inc
+
 $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
@@ -129,7 +131,7 @@ $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm | $(OS_BUILD)
 $(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
+$(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/unicode_table.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/lfm2_%.o: $(SHARED_DIR)/lfm2_%.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)

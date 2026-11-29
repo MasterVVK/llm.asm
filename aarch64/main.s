@@ -21,6 +21,7 @@
         .equ O_NOREPACK, 112
         .equ O_BATCH,   120
         .equ O_TOKENS,  128
+        .equ O_TOKENIZE, 136
 
 
         .text
@@ -83,6 +84,7 @@ _start:
         FLAG    flg_chunk, .Lopt_chunk
         FLAG    flg_batch, .Lopt_batch
         FLAG    flg_tokens, .Lopt_tokens
+        FLAG    flg_tokenize, .Lopt_tokenize
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -140,6 +142,10 @@ _start:
 .Lopt_tokens: NEXT_ARG x0
         str     x0, [x24, #O_TOKENS]
         b       .Lnext
+.Lopt_tokenize:
+        mov     x0, #1
+        str     x0, [x24, #O_TOKENIZE]
+        b       .Lnext
 .Lopt_dump: NEXT_ARG x0
         str     x0, [x24, #O_DUMP]
 .Lnext: add     x21, x21, #1
@@ -196,7 +202,16 @@ _start:
 31:     mov     x23, x0                 // n_prompt
         cbnz    x23, 2f
         ERR     msg_err_prompt
-2:      ldr     x0, [x25, #CTX_MAX_SEQ]
+2:      ldr     x0, [x24, #O_TOKENIZE]
+        cbz     x0, 32f
+        ADR_L   x0, msg_empty           // --tokenize: the IDs to stdout, no model run
+        ldr     x1, [x25, #CTX_BUF_PROMPT]
+        mov     x2, x23
+        mov     x3, #1
+        bl      write_tok_csv
+        mov     x0, #0
+        b       sys_exit_group
+32:     ldr     x0, [x25, #CTX_MAX_SEQ]
         cmp     x23, x0
         csel    x23, x23, x0, ls
         ldr     x0, [x24, #O_PRINT]
@@ -204,6 +219,7 @@ _start:
         ADR_L   x0, msg_ptoks
         ldr     x1, [x25, #CTX_BUF_PROMPT]
         mov     x2, x23
+        mov     x3, #2
         bl      write_tok_csv
 3:      // ---------------- prefill ----------------
         bl      sys_clock_ns
@@ -306,6 +322,7 @@ _start:
         ADR_L   x0, msg_gtoks
         ldr     x1, [x25, #CTX_BUF_GEN]
         mov     x2, x28
+        mov     x3, #2
         bl      write_tok_csv
 9:      // ---------------- stats (stderr) ----------------
         ADR_L   x1, msg_prefill
@@ -416,34 +433,35 @@ write_stat:
         ldp     x29, x30, [sp], #48
         ret
 
-// write_tok_csv(label x0, const uint32 *toks x1, uint64 n x2) -> stderr
+// write_tok_csv(label x0, const uint32 *toks x1, uint64 n x2, int fd x3)
 write_tok_csv:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
+        stp     x21, x22, [sp, #32]
         mov     x19, x1
         mov     x20, x2
+        mov     x22, x3
         mov     x1, x0
-        mov     x0, #2
+        mov     x0, x22
         bl      write_cstr
         mov     x21, #0
 1:      cmp     x21, x20
         b.hs    3f
         cbz     x21, 2f
-        mov     x0, #2
+        mov     x0, x22
         ADR_L   x1, msg_comma
         mov     x2, #1
         bl      sys_write_all
-2:      mov     x0, #2
+2:      mov     x0, x22
         ldr     w1, [x19, x21, lsl #2]
         bl      write_u64
         add     x21, x21, #1
         b       1b
-3:      mov     x0, #2
+3:      mov     x0, x22
         ADR_L   x1, msg_nl
         mov     x2, #1
         bl      sys_write_all
-        ldr     x21, [sp, #32]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -467,6 +485,8 @@ flg_nohp: .asciz "--nohugepages"
 flg_chunk: .asciz "--chunk-shift"
 flg_batch: .asciz "--batch"
 flg_tokens: .asciz "--tokens"
+flg_tokenize: .asciz "--tokenize"
+msg_empty: .asciz ""
 msg_little: .asciz ", a55="
 msg_load: .asciz "[asm-llm] load   : "
 msg_ms_nl: .asciz " ms\n"
@@ -493,6 +513,7 @@ msg_usage:
         .ascii "  -c <ctx_len>         KV cache length (default: 2048)\n"
         .ascii "  --think | --raw      Qwen3 reasoning mode | no chat template\n"
         .ascii "  --tokens <csv>       Pass exact comma-separated token IDs\n"
+        .ascii "  --tokenize           Print the prompt token IDs to stdout and exit\n"
         .ascii "  --print-tokens       Print PROMPT_TOKENS/GEN_TOKENS to stderr\n"
         .ascii "  --dump-logits <path> Dump float32 logits after prefill\n"
         .ascii "  --nohugepages        Do not request 2 MiB pages (default: on)\n"
@@ -503,4 +524,4 @@ msg_usage:
 
         .bss
         .balign 8
-opts:   .skip   136
+opts:   .skip   144

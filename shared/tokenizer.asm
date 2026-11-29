@@ -2,13 +2,18 @@
 ; tokenizer.asm — Pure x86-64 BPE Encoder, UTF-8 Decoder & Qwen3 Chat Template
 ;
 ; Uses the pre-built Fibonacci-hashed open-addressing merge table directly
-; from the mmap'd .asmbin file (zero heap allocations, zero libc).
+; from the mmap'd .asmbin file (zero heap allocations, zero libc). Added
+; tokens and the pre-tokenizer split of tokenizer.json come before BPE, with
+; the Unicode letter/number/whitespace classes of unicode_table.inc.
 ; ============================================================================
 
 bits 64
 default rel
 
 %include "constants.inc"
+
+section .rodata
+%include "unicode_table.inc"            ; uc_ranges, UC_N_RANGES
 
 extern g_ctx
 extern sys_write_all
@@ -24,6 +29,13 @@ global tok_continue_prompt
 ; ----------------------------------------------------------------------------
 ; uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
 ; rdi = text, rsi = len, rdx = out_toks, rcx = max_toks -> rax = n_tokens
+; The pipeline of the model's tokenizer.json, as the Hugging Face tokenizer
+; runs it: added tokens (special tokens, <think> and the like, "python" of
+; LFM2) are taken from the text first, the longest one at the leftmost
+; position; the text between them is cut into pre-tokenizer pieces
+; (pretok_len) and every piece is BPE-encoded on its own. Encoding stops
+; before a piece that does not fit. Not done: the NFC normalization of Qwen3,
+; which leaves NFC text (nearly all text) unchanged.
 ; ----------------------------------------------------------------------------
 tok_encode_bpe:
     push    rbx
@@ -32,11 +44,559 @@ tok_encode_bpe:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 24                     ; [rsp] pos, [rsp+8] token, [rsp+16] bytes
+    mov     rbx, rdi                    ; text
+    mov     r12, rsi                    ; len
+    mov     r13, rdx                    ; out
+    mov     r14, rcx                    ; max
+    xor     r15d, r15d                  ; tokens written
+    xor     ebp, ebp                    ; start of the current plain segment
+    call    added_first_bytes
+    mov     qword [rsp], 0
+.scan:
+    mov     rax, [rsp]
+    cmp     rax, r12
+    jae     .tail
+    movzx   ecx, byte [rbx + rax]
+    lea     rdx, [rel tok_first]
+    cmp     byte [rdx + rcx], 0         ; can an added token start with this byte?
+    je      .next
+    lea     rdi, [rbx + rax]
+    mov     rsi, r12
+    sub     rsi, rax
+    call    added_match
+    test    edx, edx
+    jz      .next
+    mov     [rsp + 8], eax
+    mov     [rsp + 16], rdx
+    lea     rdi, [rbx + rbp]            ; the plain text before it
+    mov     rsi, [rsp]
+    sub     rsi, rbp
+    mov     rdx, r13
+    mov     rcx, r15
+    mov     r8, r14
+    call    plain_encode
+    mov     r15, rax
+    test    edx, edx
+    jnz     .done
+    cmp     r15, r14
+    jae     .done
+    mov     eax, [rsp + 8]
+    mov     [r13 + r15*4], eax
+    inc     r15
+    mov     rax, [rsp]
+    add     rax, [rsp + 16]
+    mov     [rsp], rax
+    mov     rbp, rax
+    jmp     .scan
+.next:
+    inc     qword [rsp]
+    jmp     .scan
+.tail:
+    lea     rdi, [rbx + rbp]
+    mov     rsi, r12
+    sub     rsi, rbp
+    mov     rdx, r13
+    mov     rcx, r15
+    mov     r8, r14
+    call    plain_encode
+    mov     r15, rax
+.done:
+    mov     rax, r15
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 
+; ----------------------------------------------------------------------------
+; (rax = tokens, edx = 1 if out is full) = plain_encode(rdi = text, rsi = len,
+;     rdx = out_toks, rcx = tokens already in out, r8 = max_toks)
+; Pre-tokenizer pieces of a text without added tokens, BPE per piece.
+; ----------------------------------------------------------------------------
+plain_encode:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     r14, rcx
+    mov     r15, r8
+.lp:
+    test    r12, r12
+    jz      .ok
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    pretok_len
+    mov     rbp, rax
+    lea     rcx, [r14 + rax]            ; a piece needs up to one ID per byte
+    cmp     rcx, r15
+    ja      .full
+    mov     rdi, rbx
+    mov     rsi, rbp
+    lea     rdx, [r13 + r14*4]
+    call    bpe_piece
+    add     r14, rax
+    add     rbx, rbp
+    sub     r12, rbp
+    jmp     .lp
+.ok:
+    xor     edx, edx
+    jmp     .ret
+.full:
+    mov     edx, 1
+.ret:
+    mov     rax, r14
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 pretok_len(const uint8 *p, uint64 rem) -> rax = bytes of the next
+; piece (rem >= 1) under the pre-tokenizer pattern of Qwen3 and LFM2:
+;   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,D} |
+;    ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+; D = 1 for Qwen3 and 3 for LFM2. The first alternative that matches wins and
+; each one is greedy, so one forward pass decides it without a regex engine.
+; The case-insensitive letters are the ASCII ones plus the long s (U+017F),
+; as in the Hugging Face tokenizers library.
+; ----------------------------------------------------------------------------
+pretok_len:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12, rsi
+    ; contractions
+    cmp     byte [rbx], 0x27
+    jne     .info0
+    cmp     r12, 1
+    jbe     .info0
+    movzx   eax, byte [rbx + 1]
+    or      eax, 0x20
+    mov     r13d, 2
+    cmp     eax, 's'
+    je      .ret13
+    cmp     eax, 't'
+    je      .ret13
+    cmp     eax, 'm'
+    je      .ret13
+    cmp     eax, 'd'
+    je      .ret13
+    cmp     r12, 2
+    jbe     .info0
+    mov     r13d, 3
+    movzx   ecx, byte [rbx + 2]
+    cmp     byte [rbx + 1], 0xC5        ; U+017F = C5 BF
+    jne     .ap2
+    cmp     ecx, 0xBF
+    je      .ret13
+.ap2:
+    or      ecx, 0x20
+    cmp     eax, 'l'
+    jne     .ap3
+    cmp     ecx, 'l'
+    je      .ret13
+.ap3:
+    cmp     ecx, 'e'
+    jne     .info0
+    cmp     eax, 'r'
+    je      .ret13
+    cmp     eax, 'v'
+    je      .ret13
+.info0:
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    char_info
+    mov     r13d, eax                   ; first code point
+    mov     r14, rdx                    ; its bytes
+    mov     r15d, ecx                   ; its class
+    ; letters, optionally after one character that is no CR/LF/letter/number
+    cmp     r15d, 1
+    je      .letters
+    cmp     r15d, 2
+    je      .digits
+    cmp     r13d, 10
+    je      .punct
+    cmp     r13d, 13
+    je      .punct
+    cmp     r12, r14
+    jbe     .punct
+    lea     rdi, [rbx + r14]
+    mov     rsi, r12
+    sub     rsi, r14
+    call    char_info
+    cmp     ecx, 1
+    jne     .punct
+.letters:
+    lea     rdi, [rbx + r14]
+    mov     rsi, r12
+    sub     rsi, r14
+    mov     edx, 1
+    mov     ecx, -1
+    call    class_run
+    add     rax, r14
+    jmp     .ret
+.digits:
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     edx, 2
+    mov     ecx, 1
+    mov     eax, 3
+    cmp     dword [rel g_ctx + CTX_IS_LFM2], 0
+    cmovne  ecx, eax
+    call    class_run
+    jmp     .ret
+.punct:
+    ; an optional space, other characters, then CR/LF
+    xor     ebp, ebp
+    test    r15d, r15d
+    jz      .punct_run
+    cmp     r13d, 0x20
+    jne     .space
+    cmp     r12, 1
+    jbe     .space
+    lea     rdi, [rbx + 1]
+    lea     rsi, [r12 - 1]
+    call    char_info
+    test    ecx, ecx
+    jnz     .space
+    mov     ebp, 1
+.punct_run:
+    lea     rdi, [rbx + rbp]
+    mov     rsi, r12
+    sub     rsi, rbp
+    xor     edx, edx
+    mov     ecx, -1
+    call    class_run
+    add     rax, rbp
+.punct_nl:
+    cmp     rax, r12
+    jae     .ret
+    movzx   ecx, byte [rbx + rax]
+    cmp     ecx, 10
+    je      .punct_nl1
+    cmp     ecx, 13
+    jne     .ret
+.punct_nl1:
+    inc     rax
+    jmp     .punct_nl
+.space:
+    ; whitespace: up to its last CR/LF if it has one; else all of it at the
+    ; end of the text or when it is one character; else all but the last
+    xor     r14d, r14d                  ; bytes scanned
+    xor     r15d, r15d                  ; end of the last CR/LF
+    xor     r13d, r13d                  ; characters
+.space_lp:
+    cmp     r14, r12
+    jae     .space_end
+    lea     rdi, [rbx + r14]
+    mov     rsi, r12
+    sub     rsi, r14
+    call    char_info
+    cmp     ecx, 3
+    jne     .space_end
+    inc     r13d
+    mov     ebp, edx                    ; bytes of the last one
+    add     r14, rdx
+    cmp     eax, 10
+    je      .space_nl
+    cmp     eax, 13
+    jne     .space_lp
+.space_nl:
+    mov     r15, r14
+    jmp     .space_lp
+.space_end:
+    mov     rax, r15
+    test    r15, r15
+    jnz     .ret
+    mov     rax, r14
+    cmp     r14, r12
+    jae     .ret
+    cmp     r13d, 1
+    jbe     .ret
+    sub     rax, rbp
+    jmp     .ret
+.ret13:
+    mov     eax, r13d
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 class_run(const uint8 *p, uint64 rem, uint32 class edx, uint32 max ecx)
+; -> rax = bytes of the longest prefix of at most ecx characters of that class
+; ----------------------------------------------------------------------------
+class_run:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13d, edx
+    mov     r15d, ecx
+    xor     r14d, r14d
+.lp:
+    test    r15d, r15d
+    jz      .done
+    cmp     r14, r12
+    jae     .done
+    lea     rdi, [rbx + r14]
+    mov     rsi, r12
+    sub     rsi, r14
+    call    char_info
+    cmp     ecx, r13d
+    jne     .done
+    add     r14, rdx
+    dec     r15d
+    jmp     .lp
+.done:
+    mov     rax, r14
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; (eax = code point, edx = bytes, ecx = class) = char_info(rdi = p, rsi = rem >= 1)
+; UTF-8 decoding; a malformed or cut sequence is one byte of class 0. Class
+; from uc_ranges (binary search): 0 other, 1 letter, 2 number, 3 whitespace.
+; Clobbers r8-r11.
+; ----------------------------------------------------------------------------
+char_info:
+    movzx   eax, byte [rdi]
+    mov     edx, 1
+    cmp     eax, 0x80
+    jb      .class
+    cmp     eax, 0xC2
+    jb      .bad
+    mov     ecx, 1
+    and     eax, 0x1F
+    cmp     byte [rdi], 0xE0
+    jb      .cont
+    mov     ecx, 2
+    and     eax, 0x0F
+    cmp     byte [rdi], 0xF0
+    jb      .cont
+    mov     ecx, 3
+    and     eax, 0x07
+    cmp     byte [rdi], 0xF5
+    jae     .bad
+.cont:
     cmp     rsi, rcx
-    jbe     .len_ok
-    mov     rsi, rcx
-.len_ok:
+    jbe     .bad
+.cont_lp:
+    movzx   r8d, byte [rdi + rdx]
+    mov     r9d, r8d
+    and     r9d, 0xC0
+    cmp     r9d, 0x80
+    jne     .bad
+    shl     eax, 6
+    and     r8d, 0x3F
+    or      eax, r8d
+    inc     edx
+    dec     ecx
+    jnz     .cont_lp
+.class:
+    xor     ecx, ecx
+    cmp     eax, 0x3FFFF
+    ja      .ret
+    lea     r8, [rel uc_ranges]
+    mov     r9d, [r8]
+    shr     r9d, 14
+    cmp     eax, r9d
+    jb      .ret
+    xor     r10d, r10d                  ; last entry with first <= cp is in [lo, hi)
+    mov     r11d, UC_N_RANGES
+.bs:
+    lea     r9d, [r10 + 1]
+    cmp     r9d, r11d
+    jae     .found
+    lea     r9d, [r10 + r11]
+    shr     r9d, 1
+    mov     ecx, [r8 + r9*4]
+    shr     ecx, 14
+    cmp     ecx, eax
+    ja      .bs_hi
+    mov     r10d, r9d
+    jmp     .bs
+.bs_hi:
+    mov     r11d, r9d
+    jmp     .bs
+.found:
+    mov     ecx, [r8 + r10*4]
+    mov     r9d, ecx
+    shr     r9d, 14
+    mov     r11d, eax
+    sub     r11d, r9d                   ; cp - first
+    mov     r9d, ecx
+    shr     r9d, 2
+    and     r9d, 0xFFF                  ; count - 1
+    and     ecx, 3
+    cmp     r11d, r9d
+    jbe     .ret
+    xor     ecx, ecx
+.ret:
+    ret
+.bad:
+    mov     eax, -1
+    mov     edx, 1
+    xor     ecx, ecx
+    ret
+
+; ----------------------------------------------------------------------------
+; (r8 = first/last ID pairs, r9 = pair count) of the added tokens of the model
+; (special tokens and the other added_tokens of tokenizer.json; checked by the
+; exporters)
+; ----------------------------------------------------------------------------
+added_ranges:
+    lea     r8, [rel added_qwen3]
+    mov     r9d, 1
+    cmp     dword [rel g_ctx + CTX_IS_LFM2], 0
+    je      .ret
+    lea     r8, [rel added_lfm2]
+    mov     r9d, 5
+.ret:
+    ret
+
+; void added_first_bytes(void) — tok_first[b] = 1 if an added token starts with b
+added_first_bytes:
+    lea     rdi, [rel tok_first]
+    xor     eax, eax
+    mov     ecx, 32
+    rep stosq
+    call    added_ranges
+    lea     r10, [rel g_ctx]
+    mov     r11, [r10 + CTX_TOK_BYTES_PTR]
+    mov     r10, [r10 + CTX_TOK_OFFS_PTR]
+    lea     rdi, [rel tok_first]
+.pair:
+    test    r9d, r9d
+    jz      .ret
+    mov     ecx, [r8]
+.id:
+    cmp     ecx, [r8 + 4]
+    ja      .pair_next
+    mov     eax, [r10 + rcx*4]
+    cmp     eax, [r10 + rcx*4 + 4]
+    jae     .id_next
+    movzx   eax, byte [r11 + rax]
+    mov     byte [rdi + rax], 1
+.id_next:
+    inc     ecx
+    jmp     .id
+.pair_next:
+    add     r8, 8
+    dec     r9d
+    jmp     .pair
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; (eax = token, edx = bytes, 0 if none) = added_match(rdi = p, rsi = rem):
+; the longest added token whose text starts at p
+; ----------------------------------------------------------------------------
+added_match:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi
+    mov     r12, rsi
+    xor     r13d, r13d                  ; best bytes
+    xor     r14d, r14d                  ; best token
+    call    added_ranges
+    lea     r10, [rel g_ctx]
+    mov     r11, [r10 + CTX_TOK_BYTES_PTR]
+    mov     r10, [r10 + CTX_TOK_OFFS_PTR]
+.pair:
+    test    r9d, r9d
+    jz      .done
+    mov     ecx, [r8]
+    mov     r15d, [r8 + 4]
+.id:
+    cmp     ecx, r15d
+    ja      .pair_next
+    mov     eax, [r10 + rcx*4]
+    mov     edx, [r10 + rcx*4 + 4]
+    sub     edx, eax                    ; length of its text
+    jz      .id_next
+    cmp     rdx, r12
+    ja      .id_next
+    cmp     edx, r13d
+    jbe     .id_next
+    lea     rsi, [r11 + rax]
+    xor     ebp, ebp
+.cmp:
+    movzx   eax, byte [rsi + rbp]
+    cmp     al, [rbx + rbp]
+    jne     .id_next
+    inc     ebp
+    cmp     ebp, edx
+    jb      .cmp
+    mov     r13d, edx
+    mov     r14d, ecx
+.id_next:
+    inc     ecx
+    jmp     .id
+.pair_next:
+    add     r8, 8
+    dec     r9d
+    jmp     .pair
+.done:
+    mov     eax, r14d
+    mov     edx, r13d
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 bpe_piece(const uint8 *piece, uint64 len, uint32 *out_toks)
+; rdi = piece, rsi = len, rdx = out_toks (room for len IDs) -> rax = n_tokens
+; Byte -> base token, then repeatedly the lowest-rank merge (the first pair on
+; equal ranks), as the Hugging Face BPE model does within one piece.
+; ----------------------------------------------------------------------------
+bpe_piece:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
     test    rsi, rsi
     jz      .ret_zero
 
@@ -288,3 +848,11 @@ tok_write_stdout:
     jmp     sys_write_all               ; tail call!
 .ret:
     ret
+
+section .rodata
+align 4
+added_qwen3:    dd 151643, 151668       ; <|endoftext|> .. </think>
+added_lfm2:     dd 0, 13, 16, 500, 64011, 64011, 64014, 64014, 64394, 64399
+
+section .bss
+tok_first:      resb 256

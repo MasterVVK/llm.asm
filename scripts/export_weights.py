@@ -144,6 +144,40 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     return row_packed.tobytes()
 
 
+# The engine's tokenizer (shared/tokenizer.asm, aarch64/tokenizer.s) runs this
+# pre-tokenizer pattern, with \p{N} for Qwen3 and \p{N}{1,3} for LFM2, and
+# takes these added tokens out of the text first; it would encode text of
+# another tokenizer.json differently from the Hugging Face tokenizer.
+PRETOKENIZER = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}%s| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+QWEN3_ADDED = list(range(151643, 151669))
+
+
+def check_tokenizer(tok_json_path: str, digits: str, added_ids: list) -> None:
+    with open(tok_json_path, "r", encoding="utf-8") as f:
+        tok = json.load(f)
+    pre = tok.get("pre_tokenizer") or {}
+    steps = pre.get("pretokenizers") or [{}, {}]
+    model = tok["model"]
+    added = tok.get("added_tokens", [])
+    ok = (
+        pre.get("type") == "Sequence"
+        and len(steps) == 2
+        and steps[0].get("type") == "Split"
+        and steps[0].get("pattern", {}).get("Regex") == PRETOKENIZER % digits
+        and steps[0].get("behavior") == "Isolated"
+        and not steps[0].get("invert")
+        and steps[1].get("type") == "ByteLevel"
+        and not steps[1].get("use_regex")
+        and model.get("type") == "BPE"
+        and not model.get("ignore_merges")
+        and not model.get("byte_fallback")
+        and sorted(a["id"] for a in added) == added_ids
+        and not any(a["lstrip"] or a["rstrip"] or a["single_word"] for a in added)
+    )
+    if not ok:
+        raise ValueError("tokenizer.json differs from the tokenizer the engine implements")
+
+
 def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
     with open(tok_json_path, "r", encoding="utf-8") as f:
         tj = json.load(f)
@@ -268,6 +302,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     ck = Checkpoint(model_dir)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    check_tokenizer(tok_path, "", QWEN3_ADDED)
     tok_blob = build_tokenizer_blob(tok_path, vocab_size)
 
     with open(out_path, "wb") as out:

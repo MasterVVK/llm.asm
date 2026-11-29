@@ -12,7 +12,7 @@ import struct
 import tempfile
 from pathlib import Path
 import numpy as np
-from export_weights import build_tokenizer_blob, HT_MASK, pad64, load_safetensors_header, quantize_matrix_q8_0_row_split, read_tensor_f32
+from export_weights import build_tokenizer_blob, check_tokenizer, HT_MASK, pad64, load_safetensors_header, quantize_matrix_q8_0_row_split, read_tensor_f32
 
 DESCRIPTOR = struct.Struct('<16Q')
 HEADER = struct.Struct('<4s9I2f4I6Q16s')
@@ -24,6 +24,7 @@ def export(src, filename, ctx):
               'vocab_size':65536,'conv_L_cache':3,'conv_bias':False,'full_attn_idxs':[2,5,8,10,12,14],'bos_token_id':1,'eos_token_id':7}
     if any(c.get(k)!=v for k,v in expected.items()) or not c.get('tie_word_embeddings',True) or not 1<=ctx<=4096:
         raise ValueError('unsupported architecture or context')
+    check_tokenizer(str(src/'tokenizer.json'),'{1,3}',list(range(14))+list(range(16,501))+[64011,64014]+list(range(64394,64400)))
     d,n,h,v,hd,kv=1536,16,6912,65536,64,512
     weights=src/'model.safetensors'
     hdr,base=load_safetensors_header(weights)

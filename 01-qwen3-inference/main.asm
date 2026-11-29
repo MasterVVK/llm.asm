@@ -60,6 +60,7 @@ _start:
     mov     dword [rel opt_chat], 0
     mov     dword [rel opt_has_prompt], 0
     mov     dword [rel opt_print_toks], 0
+    mov     dword [rel opt_tokenize], 0
     mov     qword [rel g_chat_pos], 0
     mov     qword [rel opt_tokens_csv], 0
     mov     qword [rel opt_dump_logits], 0
@@ -204,12 +205,21 @@ _start:
     lea     rsi, [rel flg_tokens]
     call    str_eq
     test    eax, eax
-    jz      .chk_temp
+    jz      .chk_tokenize
     inc     rbx
     cmp     rbx, r12
     jae     .usage
     mov     rax, [r13 + rbx*8]
     mov     [rel opt_tokens_csv], rax
+    jmp     .arg_next
+
+.chk_tokenize:
+    mov     rdi, r14
+    lea     rsi, [rel flg_tokenize]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_temp
+    mov     dword [rel opt_tokenize], 1
     jmp     .arg_next
 
 .chk_temp:
@@ -377,6 +387,14 @@ _start:
 .have_prompt:
     test    r12, r12
     jz      .err_prompt
+    cmp     dword [rel opt_tokenize], 0
+    je      .run_prompt
+    mov     rdi, [rbp + CTX_BUF_PROMPT] ; --tokenize: the IDs to stdout, no model run
+    mov     rsi, r12
+    mov     edx, 1
+    call    write_tok_csv
+    jmp     .shutdown
+.run_prompt:
     mov     rdi, r12
     call    run_tokens
     jmp     .shutdown
@@ -612,7 +630,8 @@ run_tokens:
     call    write_cstr
     mov     rdi, [rbp + CTX_BUF_PROMPT]
     mov     rsi, r12
-    call    write_tok_csv_stderr
+    mov     edx, 2
+    call    write_tok_csv
 
     ; ========================================================================
     ; PREFILL PHASE
@@ -791,7 +810,8 @@ run_tokens:
     call    write_cstr
     mov     rdi, [rbp + CTX_BUF_GEN]
     mov     rsi, r15
-    call    write_tok_csv_stderr
+    mov     edx, 2
+    call    write_tok_csv
 
     ; Print performance summary to stderr
 .print_stats:
@@ -976,35 +996,40 @@ pick_next_token:
     jmp     sample_top_p
 
 ; ----------------------------------------------------------------------------
-; void write_tok_csv_stderr(const uint32 *toks, uint64 count)
+; void write_tok_csv(const uint32 *toks, uint64 count, int fd)
 ; ----------------------------------------------------------------------------
-write_tok_csv_stderr:
+write_tok_csv:
     push    rbx
     push    r12
     push    r13
+    push    r14
+    sub     rsp, 8
     mov     r12, rdi
     mov     r13, rsi
+    mov     r14d, edx
     xor     ebx, ebx
 .lp:
     cmp     rbx, r13
     jae     .done
     test    rbx, rbx
     jz      .num
-    mov     edi, 2
+    mov     edi, r14d
     lea     rsi, [rel msg_comma]
     mov     edx, 1
     call    sys_write_all
 .num:
-    mov     edi, 2
+    mov     edi, r14d
     mov     esi, [r12 + rbx*4]
     call    write_u64
     inc     rbx
     jmp     .lp
 .done:
-    mov     edi, 2
+    mov     edi, r14d
     lea     rsi, [rel msg_nl]
     mov     edx, 1
     call    sys_write_all
+    add     rsp, 8
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -1026,6 +1051,7 @@ flg_hp:         db "--hugepages", 0
 flg_nohp:       db "--nohugepages", 0
 flg_batch:      db "--batch", 0
 flg_tokens:     db "--tokens", 0
+flg_tokenize:   db "--tokenize", 0
 flg_temp:       db "--temp", 0
 flg_topp:       db "--topp", 0
 flg_seed:       db "--seed", 0
@@ -1078,6 +1104,7 @@ msg_usage:
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
     db "  --raw                Do not wrap prompt in Qwen3 chat template", 10
     db "  --tokens <csv>       Pass exact comma-separated token IDs", 10
+    db "  --tokenize           Print the prompt token IDs to stdout and exit", 10
     db "  --temp <float>       Temperature (0.0 = greedy, default: 0.0)", 10
     db "  --batch <n>          Prompt tokens per weight pass (default: 16, 1 = per token)", 10
     db "  --hugepages          Copy weights to 2 MiB transparent huge pages", 10
@@ -1105,6 +1132,7 @@ opt_raw:          resd 1
 opt_chat:         resd 1
 opt_has_prompt:   resd 1
 opt_print_toks:   resd 1
+opt_tokenize:     resd 1
 tm_prefill_start: resq 1
 tm_prefill_end:   resq 1
 tm_decode_start:  resq 1
