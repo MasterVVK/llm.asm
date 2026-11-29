@@ -329,23 +329,98 @@ repack_q8_0_4x4:
         MM4X4 matmul_q8_0_4x4_nopf, 0
 
 
-// Batched prefill GEMM, 4 rows x 2 tokens register tile on the repacked
-// weights. Each block's weight registers serve both tokens, so the group is
-// read from L1 half as often per token. Per token the int32 SDOT sums are
-// exact (the split into accumulators does not matter) and the float sequence
-// is the GEMV one: scale = fp32(w scale) * x scale, acc_even/odd += sum *
-// scale (FMLA), out = acc_even + acc_odd, so results are bit-identical to
-// MM4X4. g_mm_b tokens, out[t] at out + t * g_mm_m4; an odd last token is
-// computed as both halves of the tile and stored once.
-//   v0-7 weights   v16-19 x (A: 16/17, B: 18/19)   v20-23 / v24-27 int sums
-//   of blocks b / b+1   v28-31 acc (A even, A odd, B even, B odd)   v8-14 scales
+// Batched prefill GEMM, 4 rows x 4 tokens register tile on the repacked
+// weights: one load of a block's weights serves four tokens, and each token
+// keeps one SDOT chain per block, so four independent chains cover the SDOT
+// latency of the in-order Cortex-A55. Per token the int32 SDOT sums are exact
+// (the split into chains does not matter) and the float steps are those of
+// the GEMV (scvtf, scale = fp32(w scale) * x scale, FMLA into the accumulator
+// of even or odd blocks, out = even + odd), so results are bit-identical to
+// MM4X4. g_mm_b tokens, out[t] at out + t * g_mm_m4; missing tokens of the
+// last group of four are computed on token A's slots and not stored.
+// Kernel alone, data in L1, cycles per row, token and block: A55 8.1 -> 6.5,
+// A76 1.92 -> 1.82 against the previous 4 x 2 tile.
+//   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
+//   acc of even / odd blocks   v28 w scales   v29 fp16 w scales   v30-31 x scales
+// BLK4: one block of the 4 x 4 tile, software-pipelined for the in-order
+// core: while the SDOTs of k-groups 0-3 run, the k-groups 4-7 of this block
+// load; while those of 4-7 run, k-groups 0-3 of the next block load (the loop
+// prologue loads the first ones; the last loads read 64 + 16 bytes past the
+// block, inside the scales and the slot padding, and are not used).
+        .macro  BLK4 a0, a1, a2, a3, cvt
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v19.4s, #0
+        sdot    v16.4s, v0.16b, v8.4b[0]
+        sdot    v17.4s, v0.16b, v10.4b[0]
+        ld1     {v4.16b, v5.16b, v6.16b, v7.16b}, [x11], #64
+        sdot    v18.4s, v0.16b, v12.4b[0]
+        sdot    v19.4s, v0.16b, v14.4b[0]
+        sdot    v16.4s, v1.16b, v8.4b[1]
+        sdot    v17.4s, v1.16b, v10.4b[1]
+        ldr     q9, [x13], #16
+        sdot    v18.4s, v1.16b, v12.4b[1]
+        sdot    v19.4s, v1.16b, v14.4b[1]
+        sdot    v16.4s, v2.16b, v8.4b[2]
+        sdot    v17.4s, v2.16b, v10.4b[2]
+        ldr     q11, [x23], #16
+        sdot    v18.4s, v2.16b, v12.4b[2]
+        sdot    v19.4s, v2.16b, v14.4b[2]
+        sdot    v16.4s, v3.16b, v8.4b[3]
+        sdot    v17.4s, v3.16b, v10.4b[3]
+        ldr     q13, [x24], #16
+        sdot    v18.4s, v3.16b, v12.4b[3]
+        sdot    v19.4s, v3.16b, v14.4b[3]
+        ldr     q15, [x25], #16
+        sdot    v16.4s, v4.16b, v9.4b[0]
+        sdot    v17.4s, v4.16b, v11.4b[0]
+        ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64
+        sdot    v18.4s, v4.16b, v13.4b[0]
+        sdot    v19.4s, v4.16b, v15.4b[0]
+        sdot    v16.4s, v5.16b, v9.4b[1]
+        sdot    v17.4s, v5.16b, v11.4b[1]
+        ldr     q8, [x13], #16
+        sdot    v18.4s, v5.16b, v13.4b[1]
+        sdot    v19.4s, v5.16b, v15.4b[1]
+        sdot    v16.4s, v6.16b, v9.4b[2]
+        sdot    v17.4s, v6.16b, v11.4b[2]
+        ldr     q10, [x23], #16
+        sdot    v18.4s, v6.16b, v13.4b[2]
+        sdot    v19.4s, v6.16b, v15.4b[2]
+        sdot    v16.4s, v7.16b, v9.4b[3]
+        sdot    v17.4s, v7.16b, v11.4b[3]
+        ldr     q12, [x24], #16
+        sdot    v18.4s, v7.16b, v13.4b[3]
+        sdot    v19.4s, v7.16b, v15.4b[3]
+        ldr     q14, [x25], #16
+        \cvt
+        ld1r    {v30.4s}, [x16], #4
+        ld1r    {v31.4s}, [x26], #4
+        scvtf   v16.4s, v16.4s
+        scvtf   v17.4s, v17.4s
+        fmul    v30.4s, v30.4s, v28.4s
+        fmul    v31.4s, v31.4s, v28.4s
+        scvtf   v18.4s, v18.4s
+        scvtf   v19.4s, v19.4s
+        fmla    \a0\().4s, v16.4s, v30.4s
+        fmla    \a1\().4s, v17.4s, v31.4s
+        ld1r    {v30.4s}, [x27], #4
+        ld1r    {v31.4s}, [x28], #4
+        fmul    v30.4s, v30.4s, v28.4s
+        fmul    v31.4s, v31.4s, v28.4s
+        fmla    \a2\().4s, v18.4s, v30.4s
+        fmla    \a3\().4s, v19.4s, v31.4s
+        .endm
+
         .macro MM4X4B name, pf
 \name:
-        stp     x29, x30, [sp, #-80]!
+        stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
         cmp     x4, x3
         b.ls    9f
         add     x5, x2, x2, lsr #4      // row_stride
@@ -364,124 +439,91 @@ repack_q8_0_4x4:
         ADR_L   x15, q8b_xs
         mov     x21, x1                 // out of token A
         mov     x22, x19                // tokens left
-2:      mov     x25, #XQ_STRIDE         // token B = A + 1
-        mov     x26, #XS_STRIDE
+2:      mov     x7, #XQ_STRIDE          // slots of tokens B, C, D: A + 1, 2, 3,
+        mov     x8, #XS_STRIDE          // or A itself past the last token
         cmp     x22, #2
-        b.hs    4f
-        mov     x25, #0                 // odd last token: B = A, not stored
-        mov     x26, #0
-4:      mov     x11, x10                // weights
-        add     x12, x10, x2, lsl #2    // fp16 scales
+        csel    x23, x7, xzr, hs
+        csel    x26, x8, xzr, hs
+        cmp     x22, #3
+        lsl     x24, x7, #1
+        lsl     x27, x8, #1
+        csel    x24, x24, xzr, hs
+        csel    x27, x27, xzr, hs
+        cmp     x22, #4
+        add     x25, x7, x7, lsl #1
+        add     x28, x8, x8, lsl #1
+        csel    x25, x25, xzr, hs
+        csel    x28, x28, xzr, hs
+        add     x23, x14, x23
+        add     x24, x14, x24
+        add     x25, x14, x25
+        add     x26, x15, x26
+        add     x27, x15, x27
+        add     x28, x15, x28
         mov     x13, x14
-        add     x23, x14, x25
         mov     x16, x15
-        add     x24, x15, x26
-        movi    v28.4s, #0
-        movi    v29.4s, #0
-        movi    v30.4s, #0
-        movi    v31.4s, #0
-        mov     x17, x9
-3:      ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // block b, k-groups 0..3
-        ldr     q16, [x13], #16
-        ldr     q18, [x23], #16
+        mov     x11, x10                // weights
+        add     x12, x10, x2, lsl #2    // fp16 scales
         movi    v20.4s, #0
         movi    v21.4s, #0
         movi    v22.4s, #0
         movi    v23.4s, #0
-        sdot    v20.4s, v0.16b, v16.4b[0]
-        sdot    v22.4s, v0.16b, v18.4b[0]
-        sdot    v21.4s, v1.16b, v16.4b[1]
-        sdot    v23.4s, v1.16b, v18.4b[1]
-        ld1     {v4.16b, v5.16b, v6.16b, v7.16b}, [x11], #64   // k-groups 4..7
-        sdot    v20.4s, v2.16b, v16.4b[2]
-        sdot    v22.4s, v2.16b, v18.4b[2]
-        ldr     q17, [x13], #16
-        sdot    v21.4s, v3.16b, v16.4b[3]
-        sdot    v23.4s, v3.16b, v18.4b[3]
-        ldr     q19, [x23], #16
-        sdot    v20.4s, v4.16b, v17.4b[0]
-        sdot    v22.4s, v4.16b, v19.4b[0]
-        ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // block b+1
-        sdot    v21.4s, v5.16b, v17.4b[1]
-        sdot    v23.4s, v5.16b, v19.4b[1]
-        ldr     q16, [x13], #16
-        sdot    v20.4s, v6.16b, v17.4b[2]
-        sdot    v22.4s, v6.16b, v19.4b[2]
-        ldr     q18, [x23], #16
-        sdot    v21.4s, v7.16b, v17.4b[3]
-        sdot    v23.4s, v7.16b, v19.4b[3]
         movi    v24.4s, #0
         movi    v25.4s, #0
         movi    v26.4s, #0
         movi    v27.4s, #0
-        ldr     q8, [x12], #16          // fp16 scales: 4 rows x 2 blocks
-        sdot    v24.4s, v0.16b, v16.4b[0]
-        sdot    v26.4s, v0.16b, v18.4b[0]
-        sdot    v25.4s, v1.16b, v16.4b[1]
-        sdot    v27.4s, v1.16b, v18.4b[1]
-        ld1     {v4.16b, v5.16b, v6.16b, v7.16b}, [x11], #64
-        add     v20.4s, v20.4s, v21.4s
-        add     v22.4s, v22.4s, v23.4s
-        sdot    v24.4s, v2.16b, v16.4b[2]
-        sdot    v26.4s, v2.16b, v18.4b[2]
-        ldr     q17, [x13], #16
-        fcvtl   v11.4s, v8.4h
-        fcvtl2  v12.4s, v8.8h
-        sdot    v25.4s, v3.16b, v16.4b[3]
-        sdot    v27.4s, v3.16b, v18.4b[3]
-        ldr     q19, [x23], #16
-        ldr     d9, [x16], #8           // x scales of A (b, b+1)
-        ldr     d10, [x24], #8          // x scales of B
-        scvtf   v20.4s, v20.4s
-        scvtf   v22.4s, v22.4s
-        sdot    v24.4s, v4.16b, v17.4b[0]
-        sdot    v26.4s, v4.16b, v19.4b[0]
-        fmul    v13.4s, v11.4s, v9.s[0]
-        fmul    v14.4s, v11.4s, v10.s[0]
-        sdot    v25.4s, v5.16b, v17.4b[1]
-        sdot    v27.4s, v5.16b, v19.4b[1]
-        fmla    v28.4s, v20.4s, v13.4s
-        fmla    v30.4s, v22.4s, v14.4s
-        sdot    v24.4s, v6.16b, v17.4b[2]
-        sdot    v26.4s, v6.16b, v19.4b[2]
-        fmul    v13.4s, v12.4s, v9.s[1]
-        fmul    v14.4s, v12.4s, v10.s[1]
-        sdot    v25.4s, v7.16b, v17.4b[3]
-        sdot    v27.4s, v7.16b, v19.4b[3]
-        add     v24.4s, v24.4s, v25.4s
-        add     v26.4s, v26.4s, v27.4s
+        mov     x17, x9
+        ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // k-groups 0-3 of block 0
+        ldr     q8, [x13], #16
+        ldr     q10, [x23], #16
+        ldr     q12, [x24], #16
+        ldr     q14, [x25], #16
+3:      ldr     q29, [x12], #16         // fp16 scales: 4 rows x 2 blocks
+        BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h"
         .if \pf
         prfm    pldl1keep, [x11, #PF_DIST]
         prfm    pldl1keep, [x11, #(PF_DIST + 64)]
-        prfm    pldl1keep, [x11, #(PF_DIST + 128)]
-        prfm    pldl1keep, [x11, #(PF_DIST + 192)]
         .endif
-        scvtf   v24.4s, v24.4s
-        scvtf   v26.4s, v26.4s
-        fmla    v29.4s, v24.4s, v13.4s
-        fmla    v31.4s, v26.4s, v14.4s
+        BLK4    v24, v25, v26, v27, "fcvtl2 v28.4s, v29.8h"
+        .if \pf
+        prfm    pldl1keep, [x11, #PF_DIST]
+        prfm    pldl1keep, [x11, #(PF_DIST + 64)]
+        .endif
         subs    x17, x17, #1
         b.ne    3b
-        fadd    v28.4s, v28.4s, v29.4s
-        str     q28, [x21]              // rows 4g .. 4g+3 of token A
-        cbz     x25, 5f
-        fadd    v30.4s, v30.4s, v31.4s
-        add     x21, x21, x20
-        str     q30, [x21]              // token B
-        add     x21, x21, x20
-        add     x14, x14, x25, lsl #1
-        add     x15, x15, x26, lsl #1
-        subs    x22, x22, #2
+        fadd    v20.4s, v20.4s, v24.4s  // rows 4g .. 4g+3 of tokens A-D
+        str     q20, [x21]
+        cmp     x22, #2
+        b.lo    5f
+        fadd    v21.4s, v21.4s, v25.4s
+        str     q21, [x21, x20]
+        cmp     x22, #3
+        b.lo    5f
+        fadd    v22.4s, v22.4s, v26.4s
+        add     x7, x21, x20, lsl #1
+        str     q22, [x7]
+        cmp     x22, #4
+        b.lo    5f
+        fadd    v23.4s, v23.4s, v27.4s
+        add     x7, x7, x20
+        str     q23, [x7]
+        add     x21, x7, x20            // out of the next token A
+        mov     x7, #XQ_STRIDE
+        add     x14, x14, x7, lsl #2
+        mov     x8, #XS_STRIDE
+        add     x15, x15, x8, lsl #2
+        subs    x22, x22, #4
         b.ne    2b
 5:      add     x1, x1, #16
         add     x10, x10, x6
         subs    x4, x4, #1
         b.ne    1b
-9:      ldp     x25, x26, [sp, #64]
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
+        ldp     x29, x30, [sp], #96
         ret
         .endm
 
