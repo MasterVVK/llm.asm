@@ -1,0 +1,46 @@
+# Work chunks on A55-only sets, CM3588, default DDR governor, tokens per
+# second, alternating runs started below 65 C (prefill: 232 / 227-token
+# prompts for LFM2 / Qwen3 unless marked, decode: 64 tokens).
+#
+# Before: chunks of 256 rows on A55-only sets. LFM2-700M has 1536-row
+# matrices (output projections, down), 6 chunks for 4 threads: two threads
+# run a second chunk while the other two wait (75% use of the cores); its
+# 13824-row gate/up gives 54 chunks, 13.5 per thread. Qwen3-0.6B (1024, 4096
+# and 6144 rows) splits evenly on 4 threads but not on 3.
+
+# 1. Rows per chunk on 4x A55 (--chunk-shift n = 2^n rows): smaller chunks
+# balance LFM2 but cost Qwen3 decode 4%, which streams best in long runs.
+LFM2 shift=8 prefill: 33.90 34.21 34.29 | decode: 9.76 10.01 9.75
+LFM2 shift=7 prefill: 37.24 38.20 38.23 | decode: 10.43 10.64 10.47
+LFM2 shift=6 prefill: 37.89 38.09 38.00 | decode: 10.35 10.32 9.76
+LFM2 shift=5 prefill: 37.92 37.68 37.87 | decode: 10.41 10.02 10.19
+Qwen3 shift=8 prefill: 50.60 50.34 49.79 | decode: 12.53 12.55 12.53
+Qwen3 shift=7 prefill: 50.25 50.57 50.17 | decode: 12.11 12.08 11.99
+Qwen3 shift=6 prefill: 50.38 49.59 50.01 | decode: 12.06 11.96 10.44
+Qwen3 shift=5 prefill: 49.87 50.28 49.90 | decode: 11.90 11.81 11.07
+
+# 2. Result: up to 256 rows, the fewest rounds of n chunks (n = threads) that
+# cover the matrix, chunks equal up to whole 4-row groups (tp_rows): 1536 rows
+# on 4 threads = 8 chunks of 192, 13824 = 56 of 248, Qwen3 unchanged on 4
+# threads; 1024 rows on 3 threads = 6 chunks of 172 instead of 4 of 256.
+# A76 and mixed sets keep 16-row chunks. Logits and text identical to the
+# previous build on 4, 3, 2 and 1 A55, 4 A76 and all 8 cores, batches of 16
+# and 5, --norepack, Qwen3-1.7B. Before | after, 3 alternating runs:
+cpus=0-3 LFM2 prefill 32/34: before 33.17 33.03 33.76 | after 37.32 37.22 37.23
+cpus=0-3 LFM2 prefill 232/227: before 34.13 34.00 34.24 | after 37.30 37.87 38.40
+cpus=0-3 LFM2 decode 64: before 9.92 9.80 9.82 | after 10.48 10.42 10.35
+cpus=0-3 Qwen3 prefill 32/34: before 48.65 48.64 47.23 | after 48.59 49.63 46.48
+cpus=0-3 Qwen3 prefill 232/227: before 50.55 49.99 50.70 | after 50.66 49.73 50.67
+cpus=0-3 Qwen3 decode 64: before 12.37 12.43 12.33 | after 12.35 12.41 12.39
+cpus=0-2 LFM2 prefill 32/34: before 28.43 28.48 28.80 | after 28.64 28.93 28.83
+cpus=0-2 LFM2 prefill 232/227: before 28.77 29.00 29.08 | after 29.04 28.61 28.27
+cpus=0-2 LFM2 decode 64: before 8.00 8.03 7.99 | after 8.05 8.01 8.00
+cpus=0-2 Qwen3 prefill 32/34: before 33.21 32.27 31.72 | after 36.00 36.65 35.40
+cpus=0-2 Qwen3 prefill 232/227: before 34.06 33.72 34.08 | after 38.15 37.95 38.52
+cpus=0-2 Qwen3 decode 64: before 8.86 8.88 8.86 | after 9.50 9.42 9.43
+cpus=4-7 LFM2 prefill 32/34: before 185.03 177.49 182.87 | after 174.35 178.55 173.83
+cpus=4-7 LFM2 prefill 232/227: before 200.08 199.67 199.50 | after 199.77 199.75 200.16
+cpus=4-7 LFM2 decode 64: before 29.86 29.93 29.32 | after 29.38 29.43 29.44
+cpus=4-7 Qwen3 prefill 32/34: before 207.03 210.17 215.55 | after 215.62 216.54 216.59
+cpus=4-7 Qwen3 prefill 232/227: before 243.52 235.62 245.12 | after 245.01 236.40 242.90
+cpus=4-7 Qwen3 decode 64: before 35.48 35.15 35.34 | after 35.00 35.38 35.35

@@ -1,0 +1,112 @@
+# A55 decode and the position of the activation buffers in the address
+# space, CM3588, tokens per second (decode of 32 or 64 tokens, prompt "Explain
+# how a CPU cache works in 3 concise sentences.").
+#
+# The NFC commit (5825d6d) added 20 KB of tables to .rodata, which moved the
+# .bss by 24 KB. Since then A55 decode was 12-18% slower per core with DDR
+# pinned at 2400 MHz, and with the default governor, which then settled at a
+# lower DDR frequency, up to half as fast on two A55 (7.0 -> 3.6 tok/s for
+# LFM2). The A76 did not change. Logits and text were not affected.
+
+# 1. Bisect, 1 and 2 A55, DDR pinned at 2400 MHz (performance governor),
+# LFM2, 2 runs each: 3ae4a52 (before NFC) | 5825d6d (NFC) | 231abdf
+cpus=0   4.06 4.10 | 3.34 3.35 | 3.58 3.57
+cpus=0-1 7.35 7.35 | 6.02 6.03 | 6.22 6.21
+# The same with the default governor (3ae4a52 | 231abdf | 231abdf + the
+# chunks and slot stride of this round):
+cpus=0   LFM2 2.86 2.85 | 2.19 2.19 | 2.21 2.22    Qwen3 3.44 3.46 | 2.94 2.93 | 2.83 2.85
+cpus=0-1 LFM2 7.02 7.05 | 3.57 3.53 | 3.73 3.60    Qwen3 8.12 8.13 | 4.53 5.32 | 4.48 4.64
+
+# 2. What moves it, 1x A55, DDR pinned, LFM2, 2 runs each. Size of the .bss
+# alone does not matter (a dummy 393 KB .bss array: fast), its start does:
+# dummy .rodata of n KB in the tokenizer of 3ae4a52, .bss start in brackets.
+pad=0  (0x417000) 4.03 4.05    pad=4  (0x418000) 4.05 4.06    pad=8  (0x419000) 4.08 4.08
+pad=12 (0x41a000) 4.09 4.09    pad=16 (0x41b000) 4.09 4.05    pad=20 (0x41c000) 3.34 3.33
+pad=24 (0x41d000) 3.57 3.57    pad=28 (0x41e000) 3.59 3.59    pad=32 (0x41f000) 3.78 3.78
+pad=40 (0x421000) 4.09 4.09    pad=48 (0x423000) 4.10 4.09    pad=64 (0x427000) 4.09 4.09
+# q8_xq (x of the GEMV) starts the .bss and q8_xs (its block scales) follows
+# 16 KB later: decode is slow exactly when the two lie on both sides of a
+# 64 KB boundary (0x420000 here). Linking the tokenizer last, or a 3 x 4 KB
+# NFC buffer instead of 3 x 128 KB, changed nothing (3.58, 3.58).
+
+# 3. Fix: q8_xq aligned to 64 KB (q8_xs in the same 64 KB region whatever the
+# size of the sections before), DDR pinned, 2 runs each:
+# 3ae4a52 | 231abdf + this round without the alignment | with it
+cpus=0   LFM2 4.02 4.01 | 3.51 3.51 | 4.02 4.02      Qwen3 4.93 4.95 | 4.29 4.32 | 4.96 4.97
+cpus=0-1 LFM2 7.29 7.38 | 6.23 6.28 | 7.34 7.33      Qwen3 8.55 8.57 | 7.58 7.59 | 8.55 8.54
+cpus=0-3 LFM2 12.07 12.08 | 10.90 10.88 | 12.68 12.73  Qwen3 15.05 15.21 | 12.98 12.97 | 15.11 15.14
+# Default governor, decode of 64 tokens and prefill of the 232 / 227-token
+# prompts, without | with the alignment, 3 alternating runs:
+cpus=0-3 LFM2 decode: before 10.41 10.39 10.39 | after 12.11 12.10 12.12 || prefill L: before 39.55 39.72 39.78 | after 38.41 37.99 38.17
+cpus=0-3 Qwen3 decode: before 12.12 12.14 12.08 | after 13.98 13.96 14.03 || prefill L: before 52.62 52.61 52.73 | after 52.21 51.78 51.90
+cpus=0-1 LFM2 decode: before 5.26 3.66 3.61 | after 6.96 6.85 6.98 
+cpus=0-1 Qwen3 decode: before 4.51 4.66 4.52 | after 7.89 7.89 7.89 
+cpus=0 LFM2 decode: before 2.21 2.21 2.18 | after 2.85 2.83 2.84 
+cpus=0 Qwen3 decode: before 2.75 2.77 2.76 | after 3.39 3.36 3.40 
+cpus=4 LFM2 decode: before 21.41 21.50 21.48 | after 21.65 21.71 21.12 || prefill L: before 51.17 51.04 51.06 | after 51.25 51.21 51.01
+cpus=4 Qwen3 decode: before 26.06 26.50 26.54 | after 26.32 26.20 26.02 || prefill L: before 65.47 64.67 64.62 | after 64.90 64.69 64.85
+cpus=4-7 LFM2 decode: before 29.81 29.00 29.29 | after 29.74 29.38 29.24 || prefill L: before 202.01 201.27 195.30 | after 201.46 201.53 203.02
+cpus=4-7 Qwen3 decode: before 35.04 34.81 34.62 | after 34.68 35.03 35.25 || prefill L: before 246.36 246.64 246.94 | after 245.22 246.36 237.30
+
+# 4. The slots of the batched prefill (q8b_xq, q8b_xs) moved with it and 4x
+# A55 prefill lost 1-4%. Placements, prefill of the long prompts, 3 runs:
+# final2 = before the alignment (q8b_xq at 0x420f40); BP_b0 = q8b_xq right
+# after q8_xs (0x434800); b1 = q8b_xq on the next 64 KB boundary (0x440000,
+# chosen); b2 = b1 + 0xf40; b3 = q8b_xs before q8b_xq; b4 = b1 with q8b_xs
+# also 64 KB aligned; b5 = q8b_xs on the boundary, q8b_xq after it.
+cpus=0-3 LFM2 final2: 39.82 39.52 39.54
+cpus=0-3 LFM2 BP_b0: 38.29 37.87 38.42
+cpus=0-3 LFM2 BP_b1: 39.40 39.34 39.71
+cpus=0-3 LFM2 BP_b2: 39.19 39.85 39.38
+cpus=0-3 LFM2 BP_b3: 36.93 37.27 37.18
+cpus=0-3 LFM2 BP_b4: 38.93 38.91 39.00
+cpus=0-3 LFM2 BP_b5: 36.60 36.65 37.10
+cpus=0-3 Qwen3 final2: 52.72 52.25 52.80
+cpus=0-3 Qwen3 BP_b0: 51.89 52.25 51.79
+cpus=0-3 Qwen3 BP_b1: 52.87 52.47 52.51
+cpus=0-3 Qwen3 BP_b2: 52.89 52.49 52.41
+cpus=0-3 Qwen3 BP_b3: 51.37 51.16 50.76
+cpus=0-3 Qwen3 BP_b4: 52.06 52.29 52.30
+cpus=0-3 Qwen3 BP_b5: 49.95 50.70 50.33
+cpus=4 LFM2 final2: 51.02 51.01 51.25
+cpus=4 LFM2 BP_b0: 51.10 51.30 51.55
+cpus=4 LFM2 BP_b1: 51.13 51.18 52.00
+cpus=4 LFM2 BP_b2: 51.13 51.13 51.45
+cpus=4 LFM2 BP_b3: 51.38 51.21 51.34
+cpus=4 LFM2 BP_b4: 50.98 51.11 51.23
+cpus=4 LFM2 BP_b5: 51.07 51.29 51.68
+cpus=4 Qwen3 final2: 63.26 64.91 65.07
+cpus=4 Qwen3 BP_b0: 65.42 65.06 65.83
+cpus=4 Qwen3 BP_b1: 64.91 65.23 65.33
+cpus=4 Qwen3 BP_b2: 65.38 64.64 64.77
+cpus=4 Qwen3 BP_b3: 64.97 65.21 65.39
+cpus=4 Qwen3 BP_b4: 64.70 64.56 65.08
+cpus=4 Qwen3 BP_b5: 65.12 64.76 65.17
+
+# 5. Final A/B of this round (equal A55 chunks, slot pad 1536, 64 KB
+# alignment) against the previous commit (00c82f1), decode of 64 tokens, 3
+# alternating runs. Default governor, each run started below 65 C:
+decode cpus=4-7 LFM2: before 29.12 29.96 29.98 | after 30.07 29.32 30.14
+decode cpus=4-7 Qwen3: before 34.93 34.92 34.97 | after 35.25 35.31 35.05
+decode cpus=4-5 LFM2: before 26.16 26.14 26.06 | after 26.09 26.10 26.18
+decode cpus=4-5 Qwen3: before 28.94 28.86 28.83 | after 28.80 29.00 28.82
+decode cpus=4 LFM2: before 21.60 21.60 21.59 | after 21.63 21.49 21.49
+decode cpus=4 Qwen3: before 26.09 26.04 25.93 | after 25.46 26.08 25.73
+decode cpus=0-3 LFM2: before 9.78 9.82 9.80 | after 12.20 12.26 11.17
+decode cpus=0-3 Qwen3: before 12.34 12.17 12.33 | after 13.95 14.20 14.21
+decode cpus=0-1 LFM2: before 3.60 3.58 3.52 | after 6.97 6.98 6.96
+decode cpus=0-1 Qwen3: before 4.53 4.53 4.50 | after 7.84 7.85 7.84
+decode cpus=0 LFM2: before 2.18 2.20 2.17 | after 2.83 2.83 2.84
+decode cpus=0 Qwen3: before 2.85 2.88 2.87 | after 3.37 3.39 3.38
+# DDR pinned at 2400 MHz; the SoC then stays at 66-77 C, so these runs
+# started below 75 C (prefill: 32 / 34 and 232 / 227-token prompts):
+ddr2400 decode cpus=0-3 LFM2: pre-NFC 11.77 11.69 11.53 | before 9.95 9.86 9.79 | after 12.48 12.28 12.23
+ddr2400 decode cpus=0-3 Qwen3: pre-NFC 14.10 14.19 14.14 | before 12.22 12.22 12.24 | after 14.11 14.11 14.05
+ddr2400 decode cpus=0-1 LFM2: pre-NFC 7.11 7.12 7.11 | before 6.01 6.01 6.02 | after 7.16 7.16 7.15
+ddr2400 decode cpus=0-1 Qwen3: pre-NFC 8.08 8.11 8.10 | before 7.21 7.22 7.22 | after 8.12 8.13 8.10
+ddr2400 decode cpus=0 LFM2: pre-NFC 3.99 3.99 3.98 | before 3.46 3.49 3.48 | after 3.99 3.99 3.99
+ddr2400 decode cpus=0 Qwen3: pre-NFC 4.78 4.78 4.78 | before 4.25 4.25 4.25 | after 4.79 4.79 4.79
+ddr2400 prefill cpus=0-3 LFM2 S: before 36.65 36.73 36.92 | after 42.97 43.03 42.78
+ddr2400 prefill cpus=0-3 LFM2 L: before 36.73 37.08 36.17 | after 43.03 43.38 43.20
+ddr2400 prefill cpus=0-3 Qwen3 S: before 56.31 54.59 54.69 | after 57.69 57.74 57.24
+ddr2400 prefill cpus=0-3 Qwen3 L: before 56.67 56.67 56.51 | after 58.74 58.82 58.79
