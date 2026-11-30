@@ -676,14 +676,20 @@ q8_consts:
         .float  0.007874015748031496, 127.0     // 1/127, 127
 
         .bss
-        .balign 64
+        // The GEMV reads x from q8_xq and its block scales from q8_xs. On the
+        // Cortex-A55, decode lost 12-18% per core whenever the two lay on both
+        // sides of a 64 KB boundary of the address space (as after 20 KB more
+        // .rodata moved the .bss); 64 KB alignment keeps them in one 64 KB
+        // region whatever the size of the sections before
+        // (results/a55-alignment.txt).
+        .balign 65536
 q8_xq:  .skip   Q8_MAX_K
         .balign 64
 q8_xs:  .skip   (Q8_MAX_K / 32) * 4
-        .balign 64
-q8b_xq: .skip   MAX_BATCH * XQ_STRIDE
-        .balign 64
-q8b_xs: .skip   MAX_BATCH * XS_STRIDE
+        .balign 65536                   // the same for the slots of the batched
+q8b_xq: .skip   MAX_BATCH * XQ_STRIDE   // prefill: 4x A55 prefill lost 1-7% at
+        .balign 64                      // other offsets of q8b_xq in its 64 KB
+q8b_xs: .skip   MAX_BATCH * XS_STRIDE   // region
         .balign 8
 g_mm_b: .skip   8
 g_mm_m4: .skip  8
