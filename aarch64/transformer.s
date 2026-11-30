@@ -752,8 +752,10 @@ transformer_forward:
         ldr     \reg, [x10, x1, lsl #3]
         .endm
 
-// fb_mm(W x0, out x1, M x2, K x3): matrix of the next matmul job
+// fb_mm(W x0, out x1, M x2, K x3) -> x0 = mm_item chunks: matrix of the next
+// matmul job and its rows per chunk (tp_rows)
 fb_mm:
+        stp     x29, x30, [sp, #-16]!
         ADR_L   x9, g_mm_delta
         ldr     x9, [x9]
         add     x0, x0, x9              // repacked copy of the matrix
@@ -765,9 +767,15 @@ fb_mm:
         str     x2, [x9]
         ADR_L   x9, fb_k
         str     x3, [x9]
-        lsl     x2, x2, #2
-        ADR_L   x9, g_mm_m4
-        str     x2, [x9]
+        lsl     x9, x2, #2
+        ADR_L   x10, g_mm_m4
+        str     x9, [x10]
+        mov     x0, x2
+        bl      tp_rows
+        ADR_L   x9, fb_rows
+        str     x0, [x9]
+        mov     x0, x1
+        ldp     x29, x30, [sp], #16
         ret
 
 // void norm_item(uint64 t x0)
@@ -905,17 +913,15 @@ qkv_item:
         ret
 
 // void mm_item(uint64 i x0, uint64 variant x1)
-// Rows of chunk i (2^tp_chunk_shift rows) of the matrix fb_w (fb_m rows,
-// K = fb_k) for all tokens into fb_o.
+// Rows of chunk i (fb_rows rows) of the matrix fb_w (fb_m rows, K = fb_k) for
+// all tokens into fb_o.
 mm_item:
         stp     x29, x30, [sp, #-16]!
         PICK_KERNEL x9
-        ADR_L   x10, tp_chunk_shift
+        ADR_L   x10, fb_rows
         ldr     x10, [x10]
-        lsl     x3, x0, x10             // r0
-        mov     x4, #1
-        lsl     x4, x4, x10
-        add     x4, x3, x4
+        mul     x3, x0, x10             // r0
+        add     x4, x3, x10
         ADR_L   x11, fb_m
         ldr     x11, [x11]
         cmp     x4, x11
@@ -1057,10 +1063,8 @@ conv_item:
         .equ FB_SAVE_Q,   192
         .equ FB_SAVE_ATT, 200
         .equ FB_PAIR,     208             // 1 = batched attention kernel applies
-        .equ FB_DIM_N,    216             // mm_item chunks of a dim-row matrix
-        .equ FB_GU_N,     224             // mm_item chunks of gate + up
-        .equ FB_TAPS,     232             // LFM2 convolution kernel, 0 = attention
-        .equ FB_SZ,       240
+        .equ FB_TAPS,     216             // LFM2 convolution kernel, 0 = attention
+        .equ FB_SZ,       224
 transformer_forward_batch:
         stp     x29, x30, [sp, #-FB_SZ]!
         stp     x19, x20, [sp, #16]
@@ -1127,18 +1131,6 @@ transformer_forward_batch:
         str     x20, [x9]
         ADR_L   x9, tp_ab_b
         str     x20, [x9]
-        ADR_L   x9, tp_chunk_shift      // mm_item chunks: ceil(M / rows)
-        ldr     x9, [x9]
-        mov     x10, #1
-        lsl     x10, x10, x9
-        sub     x10, x10, #1
-        add     x11, x21, x10
-        lsr     x11, x11, x9
-        str     x11, [sp, #FB_DIM_N]
-        ldr     x11, [x19, #CTX_HIDDEN_DIM]
-        add     x11, x10, x11, lsl #1
-        lsr     x11, x11, x9
-        str     x11, [sp, #FB_GU_N]
         mov     x24, #0                 // layer
 .Lfb_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
@@ -1309,8 +1301,8 @@ transformer_forward_batch:
         mov     x2, x21
         ldr     x3, [x19, #CTX_Q_DIM]
         bl      fb_mm
+        mov     x1, x0
         ADR_L   x0, mm_item
-        ldr     x1, [sp, #FB_DIM_N]
         bl      tp_for
         // residual, post-attention RMSNorm and quantization
         ldr     x0, [sp, #FB_POST_NORM]
@@ -1328,8 +1320,8 @@ transformer_forward_batch:
         lsl     x2, x2, #1
         mov     x3, x21
         bl      fb_mm
+        mov     x1, x0
         ADR_L   x0, mm_item
-        ldr     x1, [sp, #FB_GU_N]
         bl      tp_for
         ADR_L   x0, silu_item           // SwiGLU, a quarter of a token per chunk
         lsl     x1, x20, #2
@@ -1339,8 +1331,8 @@ transformer_forward_batch:
         mov     x2, x21
         ldr     x3, [x19, #CTX_HIDDEN_DIM]
         bl      fb_mm
+        mov     x1, x0
         ADR_L   x0, mm_item
-        ldr     x1, [sp, #FB_DIM_N]
         bl      tp_for
         add     x24, x24, #1
         b       .Lfb_layer
@@ -1697,6 +1689,7 @@ fb_qnorm: .skip 8                       // QK-norm weights of qkv_item
 fb_knorm: .skip 8
 fb_w:     .skip 8                       // repacked weights of the matmul items
 fb_o:     .skip 8                       // output of mm_item
+fb_rows:  .skip 8                       // rows per mm_item chunk
 fb_m:     .skip 8                       // rows of the matrix
 fb_k:     .skip 8                       // K of the matrix
 fb_taps:  .skip 8                       // LFM2 convolution kernel of conv_item

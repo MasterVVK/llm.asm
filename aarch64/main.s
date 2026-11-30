@@ -519,7 +519,7 @@ msg_usage:
         .ascii "  --nohugepages        Do not request 2 MiB pages (default: on)\n"
         .ascii "  --hugepages          (default) 2 MiB pages; with --norepack copies the file\n"
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved\n"
-        .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default 4; 8 on A55-only sets)\n"
+        .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default 4; A55-only sets: up to 256, as many per thread)\n"
         .asciz "  --batch <n>          Prompt tokens per weight pass (default 16, 1 = per token)\n"
 
         .bss

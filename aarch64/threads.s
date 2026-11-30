@@ -17,13 +17,14 @@
         .equ JOB_OUT,     16
         .equ JOB_K,       24
         .equ JOB_M,       32
+        .equ JOB_ROWS,    40
 
 
         .text
         .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift
         .global tp_main_variant
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
-        .global tp_for, tp_ab_b
+        .global tp_for, tp_ab_b, tp_rows
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
@@ -49,8 +50,9 @@ tp_init:
         ADR_L   x1, tp_n_threads
         str     x20, [x1]
         // chunk size: 16 rows if any thread sits on a big core (best for A76
-        // and for mixed sets), 256 rows when every thread is on an A55, which
-        // streams memory better in long runs (+23..27% measured on 4x A55)
+        // and for mixed sets); when every thread is on an A55, up to 256 rows,
+        // which stream memory better in long runs (+23..27% measured on 4x A55
+        // against 16), split so that every thread gets as many (tp_rows)
         ADR_L   x1, tp_chunk_shift
         ldr     x4, [x1]
         cbnz    x4, 5f                  // set by --chunk-shift
@@ -59,6 +61,9 @@ tp_init:
         cmp     x2, #0
         csel    x4, x4, x5, ne
         str     x4, [x1]
+        cset    x5, eq
+        ADR_L   x1, tp_chunk_even
+        str     x5, [x1]
 5:      ADR_L   x1, tp_big_count        // kernel variant of the A76 threads: their
         ldr     x2, [x1]                // number, 1..4 (big cores come first in
         cmp     x20, x2                 // tp_cpu_list), as the GEMV prefetch
@@ -243,13 +248,10 @@ tp_run_chunks:
         b.eq    2f
         cmp     w7, #4
         b.eq    7f
-        // matmul rows [c*CH, min((c+1)*CH, M))
-        ADR_L   x5, tp_chunk_shift
-        ldr     x5, [x5]
-        lsl     x3, x2, x5              // r0 = chunk << shift
-        mov     x4, #1
-        lsl     x4, x4, x5
-        add     x4, x3, x4
+        // matmul rows [c * rows, min((c + 1) * rows, M))
+        ldr     x5, [x19, #JOB_ROWS]
+        mul     x3, x2, x5              // r0
+        add     x4, x3, x5
         ldr     x6, [x19, #JOB_M]
         cmp     x4, x6
         csel    x4, x4, x6, lo
@@ -355,18 +357,48 @@ tp_matmul:
         str     x20, [x0, #JOB_OUT]
         str     x22, [x0, #JOB_K]
         str     x21, [x0, #JOB_M]
-        ADR_L   x5, tp_chunk_shift
-        ldr     x5, [x5]
-        mov     x1, #1
-        lsl     x1, x1, x5
-        sub     x1, x1, #1
-        add     x1, x21, x1
-        lsr     x1, x1, x5              // chunks = ceil(M / rows)
-        str     w1, [x0, #JOB_NCHUNKS]
+        mov     x0, x21
+        bl      tp_rows
+        ADR_L   x2, tp_job
+        str     x0, [x2, #JOB_ROWS]
+        str     w1, [x2, #JOB_NCHUNKS]
         bl      tp_dispatch
 2:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// tp_rows(M x0) -> rows per work chunk x0, chunks x1 of an M-row matrix.
+// 2^tp_chunk_shift rows, or on A55-only sets with the automatic size: the
+// fewest rounds of n chunks of at most 2^shift rows that cover M, chunks as
+// equal as whole 4-row groups allow. M = 1536 on 4 threads: 8 chunks of 192
+// rows instead of 6 of 256, of which two threads would run a second one
+// while the others wait. Leaf; clobbers x9-x12.
+tp_rows:
+        ADR_L   x9, tp_chunk_shift
+        ldr     x9, [x9]
+        ADR_L   x10, tp_chunk_even
+        ldr     x10, [x10]
+        cbnz    x10, 1f
+        mov     x10, #1
+        lsl     x10, x10, x9            // rows
+        b       2f
+1:      ADR_L   x10, tp_n_threads
+        ldr     x10, [x10]
+        lsl     x11, x10, x9            // rows of one round at most
+        add     x12, x0, x11
+        sub     x12, x12, #1
+        udiv    x12, x12, x11           // rounds
+        mul     x12, x12, x10           // chunks
+        add     x10, x0, x12
+        sub     x10, x10, #1
+        udiv    x10, x10, x12           // ceil(M / chunks)
+        add     x10, x10, #3
+        and     x10, x10, #~3           // whole 4-row groups
+2:      add     x1, x0, x10
+        sub     x1, x1, #1
+        udiv    x1, x1, x10             // chunks = ceil(M / rows)
+        mov     x0, x10
         ret
 
 // void tp_attn(uint64 n_heads x0) — attention params are in tp_kv_base/tp_pos/tp_scale/tp_gqa
@@ -465,6 +497,7 @@ tp_big_variant: .skip 8                 // kernel variant of the A76 threads
 tp_cpu_count: .skip 8
 tp_big_count: .skip 8
 tp_chunk_shift: .skip 8                 // log2(rows per chunk); 0 = choose in tp_init
+tp_chunk_even: .skip 8                  // 1: equal chunks of up to 2^shift rows (tp_rows)
 tp_n_little: .skip 8
 tp_cpu_list: .skip 64
 tp_little_tmp: .skip 64
