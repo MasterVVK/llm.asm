@@ -1,0 +1,133 @@
+# Prefetch of the next row group's scales, CM3588, default DDR governor,
+# tokens per second, alternating runs started below 65 C. Decode: 64 tokens of
+# "Explain how a CPU cache works in 3 concise sentences."; prefill: the 227 /
+# 232 and 34 / 32-token prompts of Qwen3 / LFM2. Prefetch does not change any
+# result (logits checked for every variant).
+#
+# The repacked weights of a 4-row group are its quants (4 x K bytes) followed
+# by its fp16 scales (K / 8 bytes). The A55 copy of the GEMV prefetches one
+# line per 256 bytes 8 KB ahead, so the scale lines of the next groups are
+# mostly not fetched ahead, and the in-order A55 stalls on their load.
+
+# 1. First tries on the A55 GEMV: an L3 prefetch (PLDL3KEEP) 16 / 24 / 32 KB
+# ahead on top of the L2 one (x_l3_*), L3 instead of L2 16 KB ahead
+# (x_only3_16), two L2 prefetches per 256 bytes (x_l2x2), L2 12 KB ahead
+# (x_l2_12); x_base = the current copy. Nothing pays on all core sets, 2 runs:
+cpus=0 Qwen3 x_base: 3.46 3.38
+cpus=0 Qwen3 x_l3_16: 3.41 3.39
+cpus=0 Qwen3 x_l3_24: 3.38 3.36
+cpus=0 Qwen3 x_l3_32: 3.18 3.19
+cpus=0 Qwen3 x_only3_16: 3.39 3.38
+cpus=0 Qwen3 x_l2x2: 3.11 3.10
+cpus=0 Qwen3 x_l2_12: 3.39 3.43
+cpus=0 LFM2 x_base: 2.84 2.85
+cpus=0 LFM2 x_l3_16: 2.99 2.98
+cpus=0 LFM2 x_l3_24: 2.77 2.75
+cpus=0 LFM2 x_l3_32: 2.85 2.82
+cpus=0 LFM2 x_only3_16: 2.98 2.97
+cpus=0 LFM2 x_l2x2: 2.54 2.52
+cpus=0 LFM2 x_l2_12: 2.83 2.82
+cpus=0-1 Qwen3 x_base: 7.83 7.83
+cpus=0-1 Qwen3 x_l3_16: 7.73 7.77
+cpus=0-1 Qwen3 x_l3_24: 7.73 7.80
+cpus=0-1 Qwen3 x_l3_32: 7.65 7.77
+cpus=0-1 Qwen3 x_only3_16: 7.71 7.75
+cpus=0-1 Qwen3 x_l2x2: 7.74 7.78
+cpus=0-1 Qwen3 x_l2_12: 7.87 7.85
+cpus=0-1 LFM2 x_base: 7.07 7.05
+cpus=0-1 LFM2 x_l3_16: 7.27 7.24
+cpus=0-1 LFM2 x_l3_24: 6.80 6.83
+cpus=0-1 LFM2 x_l3_32: 7.03 7.01
+cpus=0-1 LFM2 x_only3_16: 7.19 7.19
+cpus=0-1 LFM2 x_l2x2: 6.81 6.79
+cpus=0-1 LFM2 x_l2_12: 7.05 7.04
+cpus=0-3 Qwen3 x_base: 14.41 14.29
+cpus=0-3 Qwen3 x_l3_16: 14.11 14.03
+cpus=0-3 Qwen3 x_l3_24: 13.93 13.77
+cpus=0-3 Qwen3 x_l3_32: 13.69 13.74
+cpus=0-3 Qwen3 x_only3_16: 13.92 13.86
+cpus=0-3 Qwen3 x_l2x2: 14.10 14.03
+cpus=0-3 Qwen3 x_l2_12: 14.25 14.29
+cpus=0-3 LFM2 x_base: 12.44 12.30
+cpus=0-3 LFM2 x_l3_16: 12.30 12.54
+cpus=0-3 LFM2 x_l3_24: 11.98 11.93
+cpus=0-3 LFM2 x_l3_32: 12.11 12.12
+cpus=0-3 LFM2 x_only3_16: 12.35 12.21
+cpus=0-3 LFM2 x_l2x2: 11.96 10.72
+cpus=0-3 LFM2 x_l2_12: 12.22 12.26
+
+# 2. The A55 GEMV with prfm pldl2keep, [x12, x8] once per block pair, x8 =
+# 1, 2 or 4 group strides (s_1, s_2, s_3); s_base = without. 3 runs:
+cpus=0 Qwen3 s_base: 3.43 3.39 3.41
+cpus=0 Qwen3 s_1: 3.48 3.48 3.47
+cpus=0 Qwen3 s_2: 3.47 3.47 3.45
+cpus=0 Qwen3 s_3: 3.44 3.45 3.43
+cpus=0 LFM2 s_base: 2.82 2.84 2.82
+cpus=0 LFM2 s_1: 3.02 3.05 3.03
+cpus=0 LFM2 s_2: 3.04 3.03 3.02
+cpus=0 LFM2 s_3: 3.13 3.03 3.02
+cpus=0-1 Qwen3 s_base: 7.91 7.98 7.95
+cpus=0-1 Qwen3 s_1: 8.45 8.38 8.44
+cpus=0-1 Qwen3 s_2: 8.45 8.39 8.38
+cpus=0-1 Qwen3 s_3: 8.32 8.38 8.25
+cpus=0-1 LFM2 s_base: 7.04 7.04 7.05
+cpus=0-1 LFM2 s_1: 7.69 7.65 7.68
+cpus=0-1 LFM2 s_2: 7.73 7.70 7.74
+cpus=0-1 LFM2 s_3: 7.62 7.66 7.62
+cpus=0-3 Qwen3 s_base: 14.25 14.38 14.41
+cpus=0-3 Qwen3 s_1: 15.23 14.93 15.19
+cpus=0-3 Qwen3 s_2: 15.15 14.99 14.91
+cpus=0-3 Qwen3 s_3: 14.87 15.09 15.14
+cpus=0-3 LFM2 s_base: 12.43 12.39 12.13
+cpus=0-3 LFM2 s_1: 13.40 13.22 13.12
+cpus=0-3 LFM2 s_2: 13.27 13.14 13.08
+cpus=0-3 LFM2 s_3: 13.12 13.03 13.02
+
+# 3. The same for the other copies, against G0 = s_1: G1 = also the four A76
+# GEMV copies (decode -1.5..-3.7%: rejected), G2 = also the A55 copy of the
+# prefill kernel (prfm [x12, x6], 1 group ahead; prefill +7-8.5%: taken),
+# G3 = the four A76 prefill copies (-2.2..+1.8%: rejected). 3 runs, before | after:
+decode cpus=4 Qwen3 G0 | G1:  26.02 26.08 25.74 |  25.18 25.18 25.32
+decode cpus=4 LFM2 G0 | G1:  21.52 21.52 21.68 |  21.48 21.58 21.56
+decode cpus=4-5 Qwen3 G0 | G1:  33.83 33.80 34.22 |  33.62 33.32 32.83
+decode cpus=4-5 LFM2 G0 | G1:  27.70 27.58 27.38 |  27.51 26.69 27.37
+decode cpus=4-6 Qwen3 G0 | G1:  34.29 34.45 33.98 |  33.40 32.90 33.44
+decode cpus=4-6 LFM2 G0 | G1:  29.03 28.92 29.13 |  28.06 28.09 28.19
+decode cpus=4-7 Qwen3 G0 | G1:  35.10 34.93 34.35 |  33.79 33.85 33.88
+decode cpus=4-7 LFM2 G0 | G1:  29.32 29.27 28.96 |  28.15 28.29 28.19
+prefill cpus=0-3 Qwen3 G0 | G2:  52.52 52.38 52.51 |  56.56 56.52 56.65
+prefill cpus=0-3 Qwen3 G0 | G2:  50.62 51.21 47.88 |  53.40 56.14 54.85
+prefill cpus=0-3 LFM2 G0 | G2:  39.65 39.29 39.38 |  42.73 42.38 42.93
+prefill cpus=0-3 LFM2 G0 | G2:  39.24 39.02 38.01 |  41.58 41.78 42.20
+prefill cpus=4 Qwen3 G0 | G3:  64.98 65.29 64.84 |  64.42 65.39 64.69
+prefill cpus=4 LFM2 G0 | G3:  51.09 51.41 51.20 |  51.67 51.16 51.24
+prefill cpus=4-5 Qwen3 G0 | G3:  135.34 134.73 135.20 |  134.31 133.45 133.43
+prefill cpus=4-5 LFM2 G0 | G3:  109.31 109.24 109.49 |  109.58 109.67 109.59
+prefill cpus=4-7 Qwen3 G0 | G3:  246.41 245.41 244.85 |  250.11 248.91 249.90
+prefill cpus=4-7 LFM2 G0 | G3:  203.26 195.66 203.19 |  198.16 198.82 198.82
+
+# 4. Result (A55 GEMV and A55 prefill copy with the scale prefetch, the A76
+# copies unchanged) against the previous build, 3 alternating runs. Logits
+# and text equal to the references on 1, 2, 4 A55, 1, 2, 4 A76, all 8 cores,
+# batches of 16 and 5, Qwen3-1.7B and --norepack. final5 = 5 runs of the
+# result on 4x A55 (34 / 32-token and 227 / 232-token prompts):
+decode cpus=0-3 Qwen3: before 14.13 14.04 13.97 | after 14.82 14.85 14.82
+decode cpus=0-3 LFM2: before 12.20 12.22 12.21 | after 13.23 13.25 13.20
+decode cpus=0-1 Qwen3: before 7.83 7.80 7.83 | after 8.30 8.28 8.34
+decode cpus=0-1 LFM2: before 6.94 6.98 6.96 | after 7.62 7.60 7.62
+decode cpus=0 Qwen3: before 3.38 3.39 3.39 | after 3.51 3.50 3.49
+decode cpus=0 LFM2: before 2.83 2.85 2.86 | after 3.03 3.03 3.02
+decode cpus=4-7 Qwen3: before 34.89 35.15 35.13 | after 35.41 35.53 34.63
+decode cpus=4-7 LFM2: before 29.31 29.51 29.42 | after 29.15 29.59 29.14
+decode cpus=4 Qwen3: before 25.85 25.94 25.86 | after 25.62 25.82 26.28
+decode cpus=4 LFM2: before 21.39 21.44 21.65 | after 21.45 21.52 21.50
+prefill cpus=0-3 Qwen3 L: before 52.67 52.55 52.62 | after 56.78 56.61 56.93
+prefill cpus=0-3 Qwen3 S: before 48.43 50.43 51.46 | after 55.66 55.82 55.98
+prefill cpus=0-3 LFM2 L: before 39.31 39.87 39.57 | after 42.85 42.73 42.84
+prefill cpus=0-3 LFM2 S: before 39.03 38.94 38.74 | after 41.96 41.91 41.63
+prefill cpus=4-7 Qwen3 L: before 244.80 235.78 246.59 | after 243.68 237.02 247.60
+prefill cpus=4-7 Qwen3 S: before 216.39 218.43 217.57 | after 211.27 216.84 208.94
+prefill cpus=4-7 LFM2 L: before 202.69 202.52 201.70 | after 201.88 202.25 202.55
+prefill cpus=4-7 LFM2 S: before 181.77 180.06 180.22 | after 184.58 180.63 185.38
+final5 cpus=0-3 LFM2 short 41.54 41.76 41.95 42.49 42.25 | long 42.85 42.79 42.63 42.88 42.50
+final5 cpus=0-3 Qwen3 short 53.86 56.25 53.24 55.70 55.33 | long 56.56 55.82 56.98 56.57 56.85
