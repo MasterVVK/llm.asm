@@ -29,6 +29,7 @@
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
 // taskset mask, or one per allowed CPU when the mask has only A55 cores.
+// Returns when every worker runs pinned on its CPU.
 tp_init:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -130,11 +131,29 @@ tp_init:
         cbz     x0, worker_main         // child: x19 = tid, sp = new stack
         cmp     x0, #0
         b.lt    2f
+        // The new thread inherits the one-CPU mask of this thread, so it
+        // could only start once this thread was preempted, about 20 ms into
+        // the first job of the prompt. Move it to its own CPU now.
+        mov     x1, x19
+        bl      tp_pin
         add     x19, x19, #1
         b       1b
 2:      ADR_L   x1, tp_n_threads        // run with the workers we got
         str     x19, [x1]
-3:      ldp     x19, x20, [sp, #16]
+3:      ADR_L   x1, tp_n_threads        // wait until every worker is pinned
+        ldr     x2, [x1]
+        sub     w2, w2, #1
+        ADR_L   x1, tp_ready
+10:     ldaxr   w0, [x1]
+        cmp     w0, w2
+        b.hs    11f
+        .ifdef NOWFE
+        yield
+        .else
+        wfe
+        .endif
+        b       10b
+11:     ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 
@@ -202,28 +221,38 @@ tp_build_cpu_list:
         ldp     x29, x30, [sp], #176
         ret
 
-// uint64 tp_pin_and_probe(uint64 tid x0) -> kernel variant: 0 = A55, else the
-// number of A76 threads, 1..4 (tp_big_variant), the index into gemv_kernels
-// Pins the calling thread to tp_cpu_list[tid % count] and reads MIDR_EL1
-// (Linux emulates the read for EL0 and returns the current core's value).
-tp_pin_and_probe:
+// void tp_pin(uint64 thread id x0 (0 = the calling thread), uint64 tid x1)
+// Pins the thread to tp_cpu_list[tid % count]. Leaf; clobbers x0-x8.
+tp_pin:
         sub     sp, sp, #16
         ADR_L   x3, tp_cpu_count
         ldr     x4, [x3]
         cbz     x4, 1f
-        udiv    x5, x0, x4
-        msub    x5, x5, x4, x0
+        udiv    x5, x1, x4
+        msub    x5, x5, x4, x1
         ADR_L   x3, tp_cpu_list
         ldrb    w6, [x3, x5]
         mov     x7, #1
         lsl     x7, x7, x6
         str     x7, [sp]
-        mov     x0, #0                  // this thread
         mov     x1, #8
         mov     x2, sp
         mov     x8, #SYS_sched_setaffinity
         svc     #0
-1:      mrs     x0, midr_el1
+1:      add     sp, sp, #16
+        ret
+
+// uint64 tp_pin_and_probe(uint64 tid x0) -> kernel variant: 0 = A55, else the
+// number of A76 threads, 1..4 (tp_big_variant), the index into gemv_kernels
+// Pins the calling thread to tp_cpu_list[tid % count] and reads MIDR_EL1
+// (Linux emulates the read for EL0 and returns the current core's value).
+tp_pin_and_probe:
+        stp     x29, x30, [sp, #-16]!
+        mov     x1, x0
+        mov     x0, #0                  // this thread
+        bl      tp_pin
+        ldp     x29, x30, [sp], #16
+        mrs     x0, midr_el1
         ubfx    x0, x0, #4, #12         // part number
         mov     x1, #MIDR_PART_A55
         cmp     x0, x1
@@ -235,14 +264,17 @@ tp_pin_and_probe:
 3:      ADR_L   x3, tp_n_little         // count A55 threads for the stats line
         mov     x4, #1
         ldadd   x4, x5, [x3]
-2:      add     sp, sp, #16
-        ret
+2:      ret
 
 // Worker: wait for a new generation, run chunks, report done, repeat.
 worker_main:
         mov     x0, x19
         bl      tp_pin_and_probe
         mov     x23, x0                 // kernel variant of this core
+        ADR_L   x1, tp_ready            // pinned: tp_init may return
+        mov     w2, #1
+        ldaddal w2, w3, [x1]
+        sev
         mov     w20, #0                 // last seen generation
         ADR_L   x21, tp_gen
         ADR_L   x22, tp_done
@@ -542,3 +574,5 @@ tp_pchunk_even: .skip 8
 tp_n_little: .skip 8
 tp_cpu_list: .skip 64
 tp_little_tmp: .skip 64
+        .balign 8
+tp_ready:   .skip 8                     // workers pinned and waiting (tp_init)
