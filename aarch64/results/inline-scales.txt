@@ -88,3 +88,35 @@ prefill cpus=4 LFM2 L: before 51.32 51.13 51.12 | after 52.14 52.23 51.97
 # DDR during decode (governor dmc_ondemand, MHz / load %): 1x A55 Qwen3 now
 # 1320-2400 / 21-45 (534 / 27-34 before), 2x A55 1968 / 22 (1320 / 26),
 # 4x A55 2400 / 33-37 (2400 / 26).
+
+# 4. Prefetch of the A76 GEMV copies for one stream: pf1 (one thread) and
+# pf2 (two threads) variants v<n>_<count>_<distance> (count L2 prefetches per
+# block pair, distance bytes ahead) against the build (inl2: pf1 2 x 6144,
+# pf2 2 x 2048), decode, 3 runs:
+cpus=4 Qwen3 inl2: 27.21 25.66 26.78
+cpus=4 Qwen3 v1_2_4096: 27.26 26.99 27.18
+cpus=4 Qwen3 v1_2_8192: 24.24 23.67 23.76
+cpus=4 Qwen3 v1_4_6144: 25.49 25.36 25.46
+cpus=4 Qwen3 v1_4_4096: 25.02 25.33 24.90
+cpus=4 LFM2 inl2: 23.20 23.37 23.40
+cpus=4 LFM2 v1_2_4096: 23.38 23.55 23.45
+cpus=4 LFM2 v1_2_8192: 20.31 20.35 20.24
+cpus=4 LFM2 v1_4_6144: 22.14 22.13 22.16
+cpus=4 LFM2 v1_4_4096: 21.76 21.71 21.71
+cpus=4-5 Qwen3 inl2: 33.46 33.80 34.00
+cpus=4-5 Qwen3 v2_2_3072: 32.27 33.45 33.58
+cpus=4-5 Qwen3 v2_2_4096: 33.83 33.78 34.01
+cpus=4-5 Qwen3 v2_4_2048: 33.56 33.39 33.52
+cpus=4-5 Qwen3 v2_4_3072: 34.77 34.40 34.22
+cpus=4-5 LFM2 inl2: 28.83 28.84 28.60
+cpus=4-5 LFM2 v2_2_3072: 28.46 28.25 28.15
+cpus=4-5 LFM2 v2_2_4096: 28.52 28.86 28.05
+cpus=4-5 LFM2 v2_4_2048: 28.74 28.55 28.62
+cpus=4-5 LFM2 v2_4_3072: 29.36 29.29 29.43
+# Confirmation, 5 alternating runs; vc = pf1 2 x 4096 and pf2 4 x 3072:
+decode cpus=4 Qwen3: before 26.81 26.36 27.02 27.05 26.90 | after 26.85 26.81 26.74 27.13 27.15
+decode cpus=4 LFM2: before 23.28 23.36 23.22 23.16 23.43 | after 23.48 23.57 21.62 23.36 23.30
+decode cpus=4-5 Qwen3: before 33.78 33.58 34.06 33.71 33.78 | after 34.71 34.31 33.87 34.35 34.56
+decode cpus=4-5 LFM2: before 28.65 28.75 28.82 28.65 28.73 | after 29.54 29.77 29.42 29.29 29.41
+# Result: pf2 four L2 prefetches 3 KB ahead (+1.7..2.4% on two A76); pf1
+# keeps 6 KB (4 KB within the noise).

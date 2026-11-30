@@ -73,13 +73,13 @@ Both guests together deliver less than the A76 guest alone. Within seconds the A
 
 Without `-t` the engine starts one thread per big core of the `taskset` mask, or one per allowed CPU when the mask has only A55 cores. A plain run on the whole board therefore lands on the four A76: 34.4 tok/s instead of 28.6 with all 8 cores. Work chunks are 16 rows when any big core takes part. On A55-only sets they are up to 256 rows long, which stream memory better (12.8 instead of 10.3 tok/s on 4×A55 against 16 rows), and every thread gets as many: the 1536-row matrices of LFM2-700M made 6 chunks for 4 threads, so two threads ran a second chunk while the other two waited. With 8 chunks of 192 rows LFM2 on 4×A55 gained 11–12% in prefill and 6% in decode, and Qwen3-0.6B on 3×A55 (1024-row matrices) 11–12% and 7% (`results/a55-chunks.txt`). On A76-only sets the best size depends on the number of threads: two A76 lost 15% in decode with 16-row chunks (Qwen3-0.6B: 33.6 instead of 28.7 tok/s with chunks of 256, LFM2-700M: 27.5 instead of 25.9) and 4–5% in prefill, so they take equal chunks of up to 256 rows; three take 32 rows for decode (+2% for Qwen3) and equal chunks of up to 256 rows for prefill (+1.5–2%); one and four keep 16 rows, where larger chunks did not pay (`results/a76-chunks.txt`). `--chunk-shift n` sets 2^n rows for experiments.
 
-Qwen3-1.7B Q8_0, decode in tokens per second, same method as above:
+Qwen3-1.7B Q8_0, decode in tokens per second, same method as above (this port now and in its first version; prefill of the 34-token prompt now 22.6 / 81 / 19.4 tok/s and of the 227-token one 23.0 / 93 / 20 on 1×A76 / 4×A76 / 4×A55, `results/qwen3-1.7b.txt`):
 
-| Cores | This port | llama.cpp | Ollama |
-|---|---:|---:|---:|
-| 1×A76 | 7.1 | 8.4 | 8.6 |
-| 4×A76 | **11.7** | 10.8 | 11.1 |
-| 4×A55 | 5.3 | 6.4 | 6.0 |
+| Cores | This port | first version | llama.cpp | Ollama |
+|---|---:|---:|---:|---:|
+| 1×A76 | **9.9** | 7.1 | 8.4 | 8.6 |
+| 4×A76 | **13.0** | 11.7 | 10.8 | 11.1 |
+| 4×A55 | **7.7** | 5.3 | 6.4 | 6.0 |
 
 ## Batched prefill
 
@@ -107,7 +107,7 @@ What is left, 227-token prompt: attention takes 0.44 s of 4.3 s on 1×A76 (0.83 
 
 ## Decode prefetch
 
-Decode streams every weight once per token, and how far ahead the GEMV kernel should prefetch depends on how many cores stream at once: a lone A76 cannot keep enough reads in flight with the prefetch tuned for four, which saturate the memory anyway. The kernel therefore has copies that differ only in software prefetch (the results are identical), and the A76 threads take the copy for their number: two L2 prefetches per 256 bytes of weights 6 KB ahead for one thread, 2 KB ahead for two, two L1 streaming prefetches 1.5 KB ahead for three, four of them 1 KB ahead for four. A55 threads take one L2 prefetch 8 KB ahead. (A prefetch of the next row group's scales added 3–10% on the A55 for a while, `results/scale-prefetch.txt`; the scales now sit in the weight stream, see [Weights in one stream](#weights-in-one-stream).) Decode of 64 tokens, tokens per second, medians of 3 alternating runs (`results/decode-prefetch.txt`; llama.cpp as in [Results](#results) and [LFM2-700M](#lfm2-700m)):
+Decode streams every weight once per token, and how far ahead the GEMV kernel should prefetch depends on how many cores stream at once: a lone A76 cannot keep enough reads in flight with the prefetch tuned for four, which saturate the memory anyway. The kernel therefore has copies that differ only in software prefetch (the results are identical), and the A76 threads take the copy for their number: two L2 prefetches per 256 bytes of weights 6 KB ahead for one thread, four 3 KB ahead for two (two 2 KB ahead before [Weights in one stream](#weights-in-one-stream), +2% now), two L1 streaming prefetches 1.5 KB ahead for three, four of them 1 KB ahead for four. A55 threads take one L2 prefetch 8 KB ahead. (A prefetch of the next row group's scales added 3–10% on the A55 for a while, `results/scale-prefetch.txt`; the scales now sit in the weight stream, see [Weights in one stream](#weights-in-one-stream).) Decode of 64 tokens, tokens per second, medians of 3 alternating runs (`results/decode-prefetch.txt`; llama.cpp as in [Results](#results) and [LFM2-700M](#lfm2-700m)):
 
 | Cores | Qwen3-0.6B: before | after | llama.cpp | LFM2-700M: before | after | llama.cpp |
 |---|---:|---:|---:|---:|---:|---:|

@@ -1,0 +1,13 @@
+# Qwen3-1.7B Q8_0 on the CM3588, build of 30.11.2026 (weights in one stream,
+# equal A55 chunks, chunks by the number of A76 threads), default DDR
+# governor, runs started below 65 C, tokens per second, 3 runs each. Prompts:
+# "Explain the difference between L1, L2, and L3 CPU caches and why cache
+# locality matters." (34 tokens, then 64 generated) and the 227-token prompt
+# of ivybridge/results/lfm2-prefill.txt (-n 1). Logits and text equal to the
+# previous build (d6bf5491... / 8c10c965... for the 227-token prompt, -n 4).
+# First version (decode): 7.1 / 11.7 / 5.3 on 1x A76 / 4x A76 / 4x A55;
+# llama.cpp b12810 8.4 / 10.8 / 6.4, Ollama 0.32.5 8.6 / 11.1 / 6.0 (README).
+cpus=4    prefill 34 tokens: 22.63 22.90 22.62 | decode 64 tokens: 9.86 9.91 9.91 | prefill 227 tokens: 22.92 23.02 22.97
+cpus=4-5  prefill 34 tokens: 48.41 47.82 48.18 | decode 64 tokens: 12.67 12.67 12.68 | prefill 227 tokens: 50.53 50.41 50.41
+cpus=4-7  prefill 34 tokens: 81.64 81.18 80.33 | decode 64 tokens: 12.96 13.03 12.97 | prefill 227 tokens: 92.53 92.81 92.66
+cpus=0-3  prefill 34 tokens: 19.40 19.41 19.50 | decode 64 tokens: 7.60 7.70 7.69 | prefill 227 tokens: 19.69 20.11 20.05
