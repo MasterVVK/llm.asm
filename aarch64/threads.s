@@ -21,7 +21,7 @@
 
 
         .text
-        .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift
+        .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift, tp_batch
         .global tp_main_variant
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
         .global tp_for, tp_ab_b, tp_rows, tp_rows_pf
@@ -55,10 +55,11 @@ tp_init:
         // - A55 only: equal chunks of up to 256 rows, which stream memory
         //   better in long runs (+23..27% on 4x A55 against 16 rows);
         // - A76 and A55 together: 16 rows, claimed freely, so the A76 take more;
-        // - A76 only: 16 rows on one and on four threads; on two, equal chunks
-        //   of up to 256 rows for decode and prefill; on three, 32 rows for
-        //   decode and equal chunks of up to 256 for prefill. With 16-row
-        //   chunks, two A76 decoded 16% slower (results/a76-chunks.txt).
+        // - A76 only: 16 rows on one thread, and on four for decode (32 rows
+        //   for the prefill items, +1%); on two, equal chunks of up to 256
+        //   rows for decode and prefill; on three, 32 rows for decode and
+        //   equal chunks of up to 256 for prefill. With 16-row chunks, two
+        //   A76 decoded 16% slower (results/a76-chunks.txt).
         // --chunk-shift n sets 2^n rows everywhere.
         ADR_L   x1, tp_chunk_shift
         ldr     x4, [x1]
@@ -86,10 +87,14 @@ tp_init:
         mov     x7, #1
         b       8f
 71:     cmp     x20, #3
-        b.ne    8f
+        b.ne    72f
         mov     x4, #CH_SHIFT_3         // three A76
         mov     x6, #PF_SHIFT_3
         mov     x7, #1
+        b       8f
+72:     cmp     x20, #4
+        b.lo    8f                      // one A76
+        mov     x6, #PF_SHIFT_4         // four A76
 8:      ADR_L   x1, tp_chunk_shift
         str     x4, [x1]
         ADR_L   x1, tp_chunk_even
@@ -98,7 +103,20 @@ tp_init:
         str     x6, [x1]
         ADR_L   x1, tp_pchunk_even
         str     x7, [x1]
-5:      ADR_L   x1, tp_big_count        // kernel variant of the A76 threads: their
+5:      ADR_L   x1, tp_big_count        // tokens per prefill pass (constants.s):
+        ldr     x2, [x1]                // BATCH_A76 on one or four A76, else
+        mov     x3, #DEFAULT_BATCH      // DEFAULT_BATCH
+        cbz     x2, 12f                 // A55 only
+        cmp     x20, x2
+        b.hi    12f                     // some threads on A55
+        cmp     x20, #2
+        b.eq    12f
+        cmp     x20, #3
+        b.eq    12f
+        mov     x3, #BATCH_A76
+12:     ADR_L   x1, tp_batch
+        str     x3, [x1]
+        ADR_L   x1, tp_big_count        // kernel variant of the A76 threads: their
         ldr     x2, [x1]                // number, 1..4 (big cores come first in
         cmp     x20, x2                 // tp_cpu_list), as the GEMV prefetch
         csel    x2, x20, x2, lo         // that streams best depends on it
@@ -576,3 +594,4 @@ tp_cpu_list: .skip 64
 tp_little_tmp: .skip 64
         .balign 8
 tp_ready:   .skip 8                     // workers pinned and waiting (tp_init)
+tp_batch:   .skip 8                     // tokens per prefill pass for this core set

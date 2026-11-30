@@ -22,6 +22,7 @@
         .equ O_BATCH,   120
         .equ O_TOKENS,  128
         .equ O_TOKENIZE, 136
+        .equ O_MERGE,   144
 
 
         .text
@@ -59,8 +60,7 @@ _start:
         mov     x0, #128
         str     x0, [x24, #O_MAX_TOK]
         str     xzr, [x24, #O_THREADS]  // 0 = auto (big cores of the taskset mask)
-        mov     x0, #DEFAULT_BATCH
-        str     x0, [x24, #O_BATCH]
+        str     xzr, [x24, #O_BATCH]   // 0 = by the core set (tp_batch)
         mov     x0, #2048
         str     x0, [x24, #O_CTX]
         mov     x0, #1
@@ -188,6 +188,14 @@ _start:
         bl      write_cstr
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
+        ldr     x0, [x24, #O_BATCH]     // tokens per pass: unless --batch, the
+        cbnz    x0, 33f                 // choice of tp_init, and a last pass of
+        ADR_L   x1, tp_batch            // up to BATCH_MERGE tokens joins the
+        ldr     x0, [x1]                // one before
+        str     x0, [x24, #O_BATCH]
+        mov     x0, #BATCH_MERGE
+        str     x0, [x24, #O_MERGE]
+33:
         ADR_L   x25, g_ctx
         ldr     x0, [x24, #O_TOKENS]
         cbnz    x0, 30f
@@ -235,8 +243,13 @@ _start:
         b.hs    5f
         sub     x1, x23, x26
         ldr     x0, [x24, #O_BATCH]
-        cmp     x1, x0
-        csel    x1, x1, x0, ls          // tokens in this pass
+        ldr     x2, [x24, #O_MERGE]
+        add     x2, x2, x0
+        cmp     x2, #MAX_BATCH
+        mov     x3, #MAX_BATCH
+        csel    x2, x2, x3, ls
+        cmp     x1, x2
+        csel    x1, x1, x0, ls          // tokens in this pass: the rest if it fits
         mov     x27, x1
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         add     x0, x0, x26, lsl #2
@@ -520,8 +533,8 @@ msg_usage:
         .ascii "  --hugepages          (default) 2 MiB pages; with --norepack copies the file\n"
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved\n"
         .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default: by core type and thread count)\n"
-        .asciz "  --batch <n>          Prompt tokens per weight pass (default 16, 1 = per token)\n"
+        .asciz "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76, else 16; 1 = per token)\n"
 
         .bss
         .balign 8
-opts:   .skip   144
+opts:   .skip   152

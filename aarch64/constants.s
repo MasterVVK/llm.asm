@@ -99,11 +99,21 @@
         .equ MAX_PROMPT_TOKENS, 8192
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
-        .equ MAX_BATCH,         16              // prompt tokens per weight pass
+        .equ MAX_BATCH,         32              // prompt tokens per weight pass, at most
+        // Tokens per pass unless --batch (tp_init, main.s): 24 on one or four
+        // A76, 2-6% faster there than 16, which stays best on the A55 and on
+        // two or three A76; and a last pass of up to BATCH_MERGE tokens joins
+        // the one before (34 tokens at 16: 16 + 18 instead of 16 + 16 + 2).
         .ifndef DEFAULT_BATCH
-        .equ DEFAULT_BATCH,     16              // best on A76 (64 KB L1D) and A55 alike
+        .equ DEFAULT_BATCH,     16
         .endif
-        // per-token int8 slot of the batched prefill; +1536 starts the 16 slots
+        .ifndef BATCH_A76
+        .equ BATCH_A76,         24
+        .endif
+        .ifndef BATCH_MERGE
+        .equ BATCH_MERGE,       8
+        .endif
+        // per-token int8 slot of the batched prefill; +1536 starts the slots
         // 24 cache sets apart, so the activations of a pass spread over the
         // 4-way L1 (+64 put them one set apart, and the 16 rows of a 1536-wide
         // pass crowded into 39 sets: reloaded from L2 for every row group)
@@ -135,6 +145,9 @@
         .endif
         .ifndef PF_SHIFT_3
         .equ PF_SHIFT_3,        8               // prefill items equal chunks of up to 256
+        .endif
+        .ifndef PF_SHIFT_4
+        .equ PF_SHIFT_4,        5               // four A76 threads: prefill items 32 rows
         .endif
 
 // --- Runtime context (g_ctx) ---
