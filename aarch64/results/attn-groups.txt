@@ -1,0 +1,140 @@
+# Batched prefill: attention by token groups and chunks of positions, expf
+# inline in softmax and SwiGLU, plain loads of the x scales in the 4 x 4
+# kernel. CM3588, default DDR governor, tokens per second, runs started below
+# 65 C (60 C in section 4). Prompts: the 227 / 232-token (L) and the
+# 34 / 32-token (S) prompts of Qwen3-0.6B / LFM2-700M.
+# None of it changes a result: logits and text equal to the references on
+# 1, 2, 3, 4 A76, 1 and 4 A55 and all 8 cores, in passes of 16, 7 and 5
+# tokens, Qwen3-1.7B on 4 A76 and 4 A55, LFM2 on the 232-token prompt and
+# with --norepack.
+
+# 1. Profile of the build before (4f387ad), one run each: time per kind of
+# pool job (tp_for), ms and share of the prefill. mm = matrix passes,
+# qkv = Q/K/V pass with QK-norm, RoPE and KV copy, conv = LFM2 in_proj and
+# short convolution; attn = batched attention (Qwen3), attn_tok = per-token
+# attention (LFM2); norm = residual + RMSNorm + quantization; silu = SwiGLU +
+# quantization; serial = everything outside the pool jobs.
+Qwen3 L, 1x A76 (66.0 tok/s): mm 2035 (59.2%), qkv 779 (22.7%), attn 495 (14.4%), silu 94 (2.7%), norm 25 (0.7%), serial 10
+Qwen3 L, 4x A76 (249.7):      mm 521 (57.3%),  qkv 200 (21.9%), attn 133 (14.6%), norm 25 (2.7%), silu 24 (2.7%), serial 8
+Qwen3 L, 4x A55 (58.7):       mm 2241 (57.9%), qkv 869 (22.5%), attn 563 (14.5%), silu 133 (3.4%), norm 45 (1.2%), serial 18
+LFM2 L, 1x A76 (52.4):  mm 3517 (79.4%), conv 473 (10.7%), qkv 157 (3.5%), attn_tok 130 (2.9%), silu 119 (2.7%), norm 25, serial 12
+LFM2 L, 4x A76 (204.9): mm 868 (76.6%),  conv 117 (10.3%), qkv 40 (3.6%),  attn_tok 36 (3.2%),  silu 31 (2.7%),  norm 30, serial 10
+LFM2 L, 4x A55 (44.4):  mm 4129 (79.0%), conv 512 (9.8%),  qkv 177 (3.4%), attn_tok 179 (3.4%), silu 162 (3.1%), norm 44, serial 25
+# The matrix passes run at 15-16 multiply-adds per cycle on one A76, 87-93%
+# of the kernel alone with data in L1 (section 5). Qwen3 attention: 2.95 G
+# multiply-adds in 495 ms on one A76, 2.6 per cycle.
+
+# 2. Attention of the build before, Qwen3 L on one A76, cycles per position
+# and head pair (2.28 GHz; 5.80 M positions per head pair over all layers).
+# A chunk was two query heads of one token; the 16 chunks of a head pair ran
+# one after the other, so its K and V rows (116 KB each at 227 positions)
+# could stay in the 512 KB L2.
+#                         scores  softmax  sum over V  quantize   (ms)
+#   first run               211      53       216         16
+#                         scores  sum over V   (cycles per position)
+#   first run              81-85    81-93   (118-123 for chunks of > 200 positions)
+#   same chunks again      70       62      (70)
+#   each chunk 4 times     65       48      (50)
+# Micro-benchmark, the two loops alone on synthetic data (K and V rows like
+# the cache, kept for R repetitions):
+#   positions 16 / 48 / 96 / 160 / 227: scores 49.7 / 52.3 / 52.8 / 64.0 / 63.7,
+#   sum over V 35.9 / 33.6 / 33.0 / 43.1 / 42.8
+#   16 chunks of 227 .. 212 positions after an 8 MB flush, scores then values
+#   per chunk: scores 67.5, sum over V 50.2
+#   subnormal softmax weights (4.6e-41), also with flush-to-zero: no change
+# The loops reach about 4 (scores) and 6 (sum over V) multiply-adds per cycle
+# with K and V in L2, but in the prefill waited for K/V rows: the chunks of
+# one head pair read the same rows 16 times, on four threads from four cores.
+# Now a chunk is two heads of a group of tokens and walks the positions in
+# chunks of K or V rows: scores, then (after softmax) the sums over V of every
+# token of the group are computed on one chunk of rows while it is in L1.
+
+# 3. Group size TG and chunk of positions C (C on the A55 in brackets), Qwen3 L,
+# 3 runs each in turn, first version of the grouped kernel:
+cpus=4   before 65.83 65.46 64.55 | TG8 C32(16) 65.71 66.69 67.19 | TG16 C32(16) 67.18 67.95 67.74 | TG4 C32(16) 66.19 65.52 66.80 | TG8 C64(32) 66.90 69.59 67.48 | TG8 C16(8) 66.90 66.09 66.56
+cpus=4-7 before 247.04 236.27 247.48 | TG8 C32(16) 258.04 259.01 257.75 | TG16 C32(16) 258.56 258.97 260.87 | TG4 C32(16) 257.72 255.39 253.26 | TG8 C64(32) 257.42 258.69 253.94 | TG8 C16(8) 258.67 258.97 259.40
+cpus=0-3 before 58.63 58.48 58.38 | TG8 C32(16) 59.82 59.63 60.20 | TG16 C32(16) 60.16 59.80 60.21 | TG4 C32(16) 59.49 58.89 59.57 | TG8 C64(32) 59.62 60.42 60.10 | TG8 C16(8) 59.06 58.93 59.07
+# Kept: C 32 (16 on the A55); TG 16 with one or two threads, 8 with more, so
+# that three threads or a mixed set still get chunks enough to share (16
+# with 8 head pairs; with TG 16 a lone A55 chunk would hold up all 8 cores).
+
+# 4. Step by step, 3 runs each in turn (cool-down to 65 C): before; + groups
+# (TG 16, C 32 / 16); + expf inline in softmax and SwiGLU (constants loaded
+# once per call, two vectors interleaved: the same operations per lane);
+# + plain LDR S loads of the x scales and FMUL by element instead of LD1R
+# loads and FMUL (the same products):
+cpus=4 Qwen3 L:   65.67 65.48 64.72 | 66.65 67.55 66.80 | 69.11 67.51 67.85 | 71.13 73.03 72.77
+cpus=4 LFM2 L:    52.40 51.89 51.94 | 51.99 51.79 52.16 | 52.26 52.29 52.32 | 55.10 55.54 55.42
+cpus=4-7 Qwen3 L: 247.52 249.69 249.37 | 259.47 257.56 260.06 | 261.94 260.06 260.17 | 275.12 272.84 274.32
+cpus=4-7 LFM2 L:  205.14 205.26 196.53 | 205.18 205.51 197.02 | 202.34 197.54 205.69 | 214.43 215.71 216.94
+cpus=0-3 Qwen3 L: 58.47 58.63 58.59 | 60.11 59.90 59.66 | 60.40 60.37 60.45 | 60.71 61.00 61.23
+cpus=0-3 LFM2 L:  44.33 44.38 44.70 | 44.17 44.67 44.25 | 44.37 44.41 44.73 | 45.35 44.84 45.13
+# LFM2 has no batched attention (head_dim 64, 3 query heads per kv head).
+
+# 5. The 4 x 4 kernel alone with data in L1 (aarch64/kbench.py), cycles per
+# row, token and 32-value block, LD1R / LDR S for the x scales:
+A76 K=1024 M=16 B=8:   1.86 / 1.72
+A76 K=1024 M=16 B=16:  1.86 / 1.73
+A76 K=3072 M=8 B=16:   1.90 / 1.77
+A76 K=1024 M=128 B=16: 1.78 / 1.65
+A55 K=1024 M=16 B=8:   5.91 / 5.81
+A55 K=1024 M=16 B=16:  6.08 / 5.99
+A55 K=3072 M=8 B=16:   6.80 / 6.62
+A55 K=1024 M=128 B=16: 6.20 / 6.10
+# On the A76, LD1R takes a SIMD issue slot besides the load: 4 per block of
+# the 4 x 4 tile, next to 32 SDOT and 16 other SIMD operations. The GEMV
+# already loads its x scales as a pair and multiplies by element.
+
+# 6. Final, before (4f387ad) / after, alternating runs started below 65 C:
+# 5 runs for 4x A76, 1x A76 and 4x A55, 3 runs for the others.
+prefill cpus=4-7 Qwen3 L: before 235.44 246.87 245.85 248.26 246.67 | after 273.12 272.07 270.84 273.47 274.13
+prefill cpus=4-7 Qwen3 S: before 211.38 209.74 219.39 202.96 214.58 | after 226.00 222.13 211.63 229.70 212.38
+prefill cpus=4-7 LFM2 L:  before 196.64 204.35 203.36 204.72 196.31 | after 215.30 215.93 216.86 213.87 215.57
+prefill cpus=4-7 LFM2 S:  before 186.46 177.22 186.48 188.38 172.15 | after 180.13 196.79 197.62 189.90 179.95
+prefill cpus=4 Qwen3 L:   before 65.10 64.88 65.08 64.85 65.61 | after 71.73 71.87 71.04 71.67 71.36
+prefill cpus=4 Qwen3 S:   before 67.33 70.28 69.81 66.79 68.41 | after 70.17 75.23 74.48 74.45 71.78
+prefill cpus=4 LFM2 L:    before 52.45 52.27 51.99 51.80 51.80 | after 55.94 56.11 55.30 55.13 55.62
+prefill cpus=4 LFM2 S:    before 54.79 53.50 53.69 53.34 55.71 | after 56.47 57.70 56.45 56.79 59.22
+prefill cpus=0-3 Qwen3 L: before 58.65 58.48 58.45 58.62 58.78 | after 61.22 60.85 60.87 60.66 60.52
+prefill cpus=0-3 Qwen3 S: before 58.68 57.98 59.82 57.83 60.42 | after 61.34 59.48 59.83 61.18 58.37
+prefill cpus=0-3 LFM2 L:  before 44.60 44.38 44.63 44.55 44.39 | after 44.84 45.23 44.75 45.24 45.34
+prefill cpus=0-3 LFM2 S:  before 43.80 44.33 43.66 44.02 43.74 | after 44.40 43.69 43.63 44.25 44.14
+prefill cpus=4-5 Qwen3 L: before 138.28 138.77 138.41 | after 152.89 152.94 153.32
+prefill cpus=4-5 LFM2 L:  before 110.90 110.87 111.13 | after 118.72 118.90 118.19
+prefill cpus=4-6 Qwen3 L: before 195.93 197.79 195.80 | after 217.82 216.70 215.18
+prefill cpus=4-6 LFM2 L:  before 159.60 161.78 161.62 | after 172.99 172.96 172.57
+prefill cpus=0-7 Qwen3 L: before 245.85 247.55 247.74 | after 273.14 261.11 272.41
+prefill cpus=0-7 LFM2 L:  before 204.81 203.45 203.46 | after 216.27 216.83 216.60
+decode cpus=4 Qwen3:      before 27.07 26.98 26.83 | after 27.16 27.18 27.05
+decode cpus=4 LFM2:       before 23.26 23.41 23.42 | after 23.27 23.50 23.51
+decode cpus=4-7 Qwen3:    before 35.65 35.75 35.53 | after 35.78 35.72 35.72
+decode cpus=4-7 LFM2:     before 30.04 29.85 29.72 | after 30.03 29.80 30.21
+decode cpus=0-3 Qwen3:    before 19.24 19.24 19.11 | after 19.16 19.37 19.44
+decode cpus=0-3 LFM2:     before 16.79 16.80 16.96 | after 15.00 17.18 15.96
+# Medians: Qwen3 L +10.7% on 4x A76, +10.1% on one A76, +10.5% on two,
+# +10.6% on three, +3.8% on 4x A55; LFM2 L +6.0%, +7.0%, +7.0%, +7.0%,
+# +1.5%. Decode is unchanged (expf inline touches only SwiGLU and softmax).
+# 4x A55 decode again, 6 runs each in turn (A55-only decode depends on the
+# DDR clock the governor settles at, in both builds):
+decode cpus=0-3 LFM2:  before 16.82 16.79 16.62 14.95 16.81 16.91 | after 16.79 15.93 16.94 16.90 17.16 15.89
+decode cpus=0-3 Qwen3: before 18.79 19.03 18.60 18.83 19.03 19.03 | after 19.17 16.91 18.93 19.32 19.00 18.88
+
+# 7. Qwen3-1.7B prefill, 3 runs each in turn:
+prefill 1.7B cpus=4 S:   before 24.19 22.59 22.42 | after 24.45 23.90 24.05
+prefill 1.7B cpus=4 L:   before 22.93 23.05 22.96 | after 24.53 24.82 24.59
+prefill 1.7B cpus=4-7 S: before 80.05 81.90 80.45 | after 83.97 85.59 85.65
+prefill 1.7B cpus=4-7 L: before 92.86 93.05 92.79 | after 94.96 99.67 99.68
+prefill 1.7B cpus=0-3 S: before 19.50 19.34 19.56 | after 19.68 19.54 20.00
+prefill 1.7B cpus=0-3 L: before 20.00 20.12 20.08 | after 20.48 20.40 20.50
+
+# 8. Profile after, as in section 1 (ms and share of the prefill):
+Qwen3 L, 1x A76 (71.2 tok/s): mm 1950 (61.2%), qkv 750 (23.5%), attn 374 (11.7%), silu 72 (2.3%), norm 26 (0.8%), serial 15
+Qwen3 L, 4x A76 (274.0):      mm 494 (59.7%),  qkv 190 (22.9%), attn 91 (11.0%),  norm 26 (3.1%), silu 19 (2.3%), serial 8
+Qwen3 L, 4x A55 (60.6):       mm 2207 (58.9%), qkv 861 (23.0%), attn 496 (13.2%), silu 108 (2.9%), norm 45 (1.2%), serial 31
+LFM2 L, 1x A76 (55.5):  mm 3348 (80.1%), conv 438 (10.5%), qkv 147 (3.5%), attn_tok 114 (2.7%), silu 95 (2.3%), norm 25, serial 12
+LFM2 L, 4x A76 (216.0): mm 825 (76.8%),  conv 111 (10.3%), qkv 39 (3.6%),  attn_tok 35 (3.3%),  silu 25 (2.3%),  norm 30, serial 10
+LFM2 L, 4x A55 (45.4):  mm 4035 (78.9%), conv 503 (9.8%),  qkv 176 (3.4%), attn_tok 172 (3.4%), silu 154 (3.0%), norm 49, serial 25
+# Qwen3 gate/up on one A76: 40.0 G multiply-adds in 1067 ms, 16.4 per cycle,
+# 89% of the kernel alone (18.5 per cycle at 1.73 cycles per row, token and
+# block). The residual adds with RMSNorm (norm) take as long on four A76 as
+# on one.
