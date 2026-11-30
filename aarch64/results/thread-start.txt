@@ -1,0 +1,119 @@
+# Worker threads moved to their CPUs by the main thread. CM3588, default DDR
+# governor, tokens per second, runs started below 65 C, builds in turn.
+# Prompts: the 34 / 32-token (S) and 227 / 232-token (L) prompts of
+# Qwen3-0.6B / LFM2-700M. Logits and text equal to the references on 1, 2, 3,
+# 4 A76, 1, 4 A55 and all 8 cores, passes of 16 and 7 tokens, Qwen3-1.7B on
+# 4x A76 and 4x A55, LFM2, and with -t 8 and -t 6 on all 8 cores.
+
+# 1. Profile by pool job, Qwen3-0.6B, L prompt (15 passes of 16 tokens), wall
+# time of the main thread per job type, ms. Before:
+#                               4x A76   8 threads (4x A76 + 4x A55)
+matrix gate/up                   285.3   259.4
+matrix Q/K/V with QK-norm, RoPE  198.2   203.1
+matrix down                      136.5   154.8
+attention                         95.7   138.0
+matrix output projection          93.2    87.2
+SwiGLU                            19.3    24.3
+residual + RMSNorm, 839 jobs       9.7    24.7
+RMSNorm of layer 0, first pass    22.0    19.3   (one job)
+total                            867.9   918.9
+# The first job of the prompt took 22 ms. tp_init pins the main thread to the
+# first big core and then creates the workers; a new thread inherits the
+# one-CPU mask, so it could only start when the scheduler preempted the main
+# thread, which was already running that job. Now the main thread moves each
+# worker to its CPU right after clone() (sched_setaffinity on its thread ID),
+# and tp_init returns when every worker runs pinned. After, same prompt:
+#                               4x A76   1x A76   4x A55
+matrix passes (4)                  685     2715     2128
+attention                           92      376      483
+SwiGLU                              19       72      105
+residual + RMSNorm                 9.3     25.9     28.8
+RMSNorm of layer 0, first pass    0.03     0.08     0.14
+total                              812     3198     2761
+# The residual adds with RMSNorm, which seemed to take as long on four A76 as
+# on one (0.03 s), take 0.01 s on four: most of it was the wait for the
+# workers. One A76 has no workers and is unchanged.
+
+# 2. Prefill, the previous build against workers moved by the main thread,
+# 4 runs each in turn:
+prefill cpus=4-7 Qwen3 S: before 221.90 217.38 230.15 231.62 | after 260.06 258.81 259.63 255.73
+prefill cpus=4-5 Qwen3 S: before 143.56 144.73 142.97 142.33 | after 151.03 157.03 155.88 157.87
+prefill cpus=0-3 Qwen3 S: before 84.75 85.27 83.46 82.92 | after 85.12 91.57 88.40 85.55
+prefill cpus=0-7 -t 8 Qwen3 S: before 186.50 240.80 189.47 235.34 | after 213.94 77.72 257.92 257.41
+prefill cpus=4-7 Qwen3 L: before 273.84 271.29 274.09 275.18 | after 279.03 280.52 280.00 279.32
+prefill cpus=4-5 Qwen3 L: before 153.44 153.08 153.35 153.76 | after 154.39 154.25 154.23 154.55
+prefill cpus=0-3 Qwen3 L: before 80.92 83.43 80.60 80.41 | after 80.29 80.77 82.70 82.19
+prefill cpus=0-7 -t 8 Qwen3 L: before 246.83 267.21 270.99 266.42 | after 278.69 269.64 298.23 285.94
+prefill cpus=4-7 LFM2 S: before 198.78 191.91 203.22 192.21 | after 220.08 220.30 219.46 221.13
+prefill cpus=4-5 LFM2 S: before 114.87 114.43 114.84 115.35 | after 120.60 120.90 120.42 120.83
+prefill cpus=0-3 LFM2 S: before 63.47 63.85 62.67 64.23 | after 65.48 67.65 63.56 65.74
+prefill cpus=0-7 -t 8 LFM2 S: before 14.02 227.96 218.86 230.19 | after 259.53 199.81 251.12 213.43
+prefill cpus=4-7 LFM2 L: before 205.75 216.57 206.87 217.28 | after 220.08 220.24 220.73 220.50
+prefill cpus=4-5 LFM2 L: before 118.75 118.94 118.52 119.26 | after 119.87 119.64 119.95 119.98
+prefill cpus=0-3 LFM2 L: before 64.45 63.61 64.65 64.12 | after 64.17 63.58 63.88 63.43
+prefill cpus=0-7 -t 8 LFM2 L: before 238.10 240.68 225.98 215.31 | after 225.03 242.64 219.18 212.32
+# Medians: S prompt +15% / +13% on 4x A76 (Qwen3 226 -> 259, LFM2 196 ->
+# 220), +9% / +5% on two A76, +3% on four A55; L prompt +2% / +4% on 4x A76,
+# within 1% elsewhere. Decode is timed after the prompt and does not change.
+
+# 3. Final build, 5 runs (Qwen3-1.7B: 3), prefill:
+prefill cpus=4-7 Qwen3 S: 257.12 258.52 259.35 256.93 258.19
+prefill cpus=4 Qwen3 S:   72.77 72.39 75.38 75.54 82.78
+prefill cpus=0-3 Qwen3 S: 85.92 90.29 89.26 87.73 86.27
+prefill cpus=4-7 Qwen3 L: 279.59 278.55 278.86 278.88 279.32
+prefill cpus=4 Qwen3 L:   71.92 71.41 71.90 71.22 71.06
+prefill cpus=0-3 Qwen3 L: 82.68 82.11 81.61 80.66 81.89
+prefill cpus=4-7 LFM2 S:  220.72 219.94 220.26 218.69 220.92
+prefill cpus=4 LFM2 S:    58.67 57.46 57.84 59.81 58.95
+prefill cpus=0-3 LFM2 S:  66.21 65.82 64.55 66.15 65.92
+prefill cpus=4-7 LFM2 L:  220.06 221.18 220.20 220.65 220.35
+prefill cpus=4 LFM2 L:    55.28 55.07 55.28 55.41 56.18
+prefill cpus=0-3 LFM2 L:  64.43 64.43 63.21 64.06 64.51
+prefill cpus=4-7 1.7B S:  89.38 87.97 88.79
+prefill cpus=4 1.7B S:    24.58 24.39 24.30
+prefill cpus=0-3 1.7B S:  28.25 28.10 27.75
+prefill cpus=4-7 1.7B L:  100.79 100.46 100.64
+prefill cpus=4 1.7B L:    24.81 24.59 24.80
+prefill cpus=0-3 1.7B L:  28.16 28.01 28.26
+# Token by token (--batch 1), S prompt:
+token-by-token cpus=4-7 Qwen3: 49.49 49.48 48.71
+token-by-token cpus=4 Qwen3:   37.67 37.29 37.69
+token-by-token cpus=0-3 Qwen3: 28.37 28.33 28.82
+token-by-token cpus=4-7 LFM2:  35.01 35.25 35.45
+token-by-token cpus=4 LFM2:    27.11 27.00 26.73
+token-by-token cpus=0-3 LFM2:  21.41 21.48 21.62
+
+# 4. Tried and not taken.
+# a) A76 and A55 together. Prefill with -t 8 on all 8 cores against 4x A76,
+# 3 runs each (before the fix):
+prefill Qwen3 L: 4xA76 277.83 275.69 273.58 | 8 cores 231.17 236.47 266.55 | -t 6 274.95 261.60 272.21
+prefill Qwen3 S: 4xA76 231.43 229.10 231.35 | 8 cores 204.98 179.94 211.00 | -t 6 228.46 232.17 225.74
+prefill LFM2 L:  4xA76 217.80 218.56 207.87 | 8 cores 236.98 210.79 233.26 | -t 6 230.01 229.95 231.16
+prefill LFM2 S:  4xA76 197.90 199.50 192.91 | 8 cores 162.19 212.29 197.11 | -t 6 207.81 208.44 196.74
+# In the profile (section 1) attention, RMSNorm and SwiGLU jobs got slower
+# with the A55 in, the down projection too. A variant in which the A55 threads
+# take only the chunks of the matrix jobs, and only while more than MIX_R
+# chunks per A76 thread are left, and sit out decode (mixN = MIX_R of N), with
+# the fix, 5 runs each in turn:
+prefill Qwen3 L: 4xA76 273.83 278.14 279.16 278.10 281.23 | t8 279.22 276.66 277.94 215.31 274.46 | mix0 287.94 280.67 267.29 277.76 284.25 | mix3 299.51 279.55 293.36 265.29 267.16 | mix6 291.51 261.27 273.64 271.21 274.08
+prefill Qwen3 S: 4xA76 257.47 259.54 259.32 187.53 259.33 | t8 281.11 282.30 268.78 235.99 236.10 | mix0 210.53 278.35 257.37 241.57 274.75 | mix3 282.33 221.64 273.54 270.03 227.90 | mix6 272.10 262.49 279.54 246.33 270.45
+prefill LFM2 L:  4xA76 220.68 218.23 220.47 220.16 219.51 | t8 152.80 234.44 238.38 240.18 204.88 | mix0 70.74 238.27 218.04 233.05 237.18 | mix3 233.31 237.07 210.21 238.87 231.36 | mix6 167.65 239.19 239.97 221.36 236.82
+prefill LFM2 S:  4xA76 219.94 219.68 220.40 220.16 221.01 | t8 208.66 214.39 259.45 256.48 251.59 | mix0 243.21 145.64 231.83 214.71 241.00 | mix3 243.56 236.88 227.84 195.52 209.80 | mix6 254.54 246.13 211.43 210.03 254.50
+decode Qwen3: 4xA76 35.94 35.62 36.16 | t8 28.47 28.68 29.02 | mix3 30.00 33.83 33.26
+decode LFM2:  4xA76 30.58 30.39 30.47 | t8 24.78 22.79 23.83 | mix3 28.72 28.89 27.64
+# Medians against 4x A76: -t 8 -1% / +4% for Qwen3 (L / S), +6% / +14% for
+# LFM2; the variants no better; single runs down to 70-150 tok/s whenever
+# another process takes one of the 8 cores that every job waits for. Decode
+# with -t 8 stays below 4x A76 either way.
+# b) The buffer arena mapped with MAP_POPULATE (no page faults on the first
+# KV cache writes), -c 512, 3 runs each in turn, load time (ms) and prefill:
+cpus=4-7 Qwen3 S: before 255.84 251.79 260.92 | populated 265.85 266.37 265.07 (load 199-201 -> 236-299 ms)
+cpus=0-3 Qwen3 S: before 87.85 85.21 90.34 | populated 81.18 80.35 87.50
+cpus=4-7 Qwen3 L: before 266.33 279.54 278.68 | populated 283.77 283.79 283.54
+cpus=0-3 Qwen3 L: before 80.88 82.27 82.04 | populated 83.01 83.07 81.81
+cpus=4-7 LFM2 S:  before 219.96 217.82 221.08 | populated 222.55 222.78 222.61
+cpus=0-3 LFM2 S:  before 65.25 66.70 62.94 | populated 62.84 65.75 66.46
+cpus=4-7 LFM2 L:  before 220.00 216.12 220.35 | populated 220.23 220.90 220.54
+cpus=0-3 LFM2 L:  before 64.14 63.58 64.48 | populated 64.60 64.35 64.22
+# +1.5-3% for Qwen3 on 4x A76, nothing for LFM2 (6 attention layers); with
+# the default -c 2048 the populated arena would hold about 470 MB more.
