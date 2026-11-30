@@ -103,7 +103,11 @@
         .ifndef DEFAULT_BATCH
         .equ DEFAULT_BATCH,     16              // best on A76 (64 KB L1D) and A55 alike
         .endif
-        .equ XQ_STRIDE,         (Q8_MAX_K + 64) // per-token int8 slot (+64: no L1 aliasing)
+        // per-token int8 slot of the batched prefill; +1536 starts the 16 slots
+        // 24 cache sets apart, so the activations of a pass spread over the
+        // 4-way L1 (+64 put them one set apart, and the 16 rows of a 1536-wide
+        // pass crowded into 39 sets: reloaded from L2 for every row group)
+        .equ XQ_STRIDE,         (Q8_MAX_K + 1536)
         .equ XS_STRIDE,         ((Q8_MAX_K / 32) * 4 + 64)
         .ifndef CH_SHIFT
         .equ CH_SHIFT,          4               // 16 rows per dynamically claimed chunk
