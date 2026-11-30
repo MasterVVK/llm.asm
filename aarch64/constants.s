@@ -112,6 +112,18 @@
         .ifndef CH_SHIFT
         .equ CH_SHIFT,          4               // 16 rows per dynamically claimed chunk
         .endif
+        .ifndef ATT_TG_SHIFT                    // batched attention: 2^n tokens per
+        .equ ATT_TG_SHIFT,      4               // chunk with one or two threads,
+        .endif
+        .ifndef ATT_TG_SHIFT_MANY
+        .equ ATT_TG_SHIFT_MANY, 3               // with more threads
+        .endif
+        .ifndef ATT_CHUNK
+        .equ ATT_CHUNK,         32              // K/V rows walked at once (even)
+        .endif
+        .ifndef ATT_CHUNK_LITTLE
+        .equ ATT_CHUNK_LITTLE,  16              // the same on an A55
+        .endif
         .ifndef CH_SHIFT_LITTLE
         .equ CH_SHIFT_LITTLE,   8               // 256 rows when only A55 cores work
         .endif

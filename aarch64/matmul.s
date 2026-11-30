@@ -371,9 +371,9 @@ repack_q8_0_4x4:
 // ahead), by the number of A76 threads: the first pass over a row group waits
 // for its weights from DRAM otherwise (prefill +19% on one A76 with 12 KB
 // against L1 prefetch 1 KB ahead, +2-4% on four with 3 KB); no prefetch on
-// the A55 (results/prefill-prefetch.txt). The scales of a block pair are
-// read from behind its quants (x11 + 192 at the top of the loop), and the
-// load of the next pair's first k-groups skips them.
+// the A55 (results/prefill-prefetch.txt). The fp16 scales of a block pair
+// precede its quants: the loop prologue loads those of pair 0, the second
+// block those of the next pair just before its first k-groups.
 //   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
 //   acc of even / odd blocks   v28 w scales   v29 fp16 w scales   v30-31 x scales
 // BLK4: one block of the 4 x 4 tile, software-pipelined for the in-order
@@ -433,20 +433,20 @@ repack_q8_0_4x4:
         sdot    v19.4s, v7.16b, v15.4b[3]
         ldr     q14, [x25], #16
         \cvt
-        ld1r    {v30.4s}, [x16], #4
-        ld1r    {v31.4s}, [x26], #4
+        ldr     s30, [x16], #4          // x scales: plain loads (LD1R also
+        ldr     s31, [x26], #4          // takes a SIMD slot on the A76)
         scvtf   v16.4s, v16.4s
         scvtf   v17.4s, v17.4s
-        fmul    v30.4s, v30.4s, v28.4s
-        fmul    v31.4s, v31.4s, v28.4s
+        fmul    v30.4s, v28.4s, v30.s[0]
+        fmul    v31.4s, v28.4s, v31.s[0]
         scvtf   v18.4s, v18.4s
         scvtf   v19.4s, v19.4s
         fmla    \a0\().4s, v16.4s, v30.4s
         fmla    \a1\().4s, v17.4s, v31.4s
-        ld1r    {v30.4s}, [x27], #4
-        ld1r    {v31.4s}, [x28], #4
-        fmul    v30.4s, v30.4s, v28.4s
-        fmul    v31.4s, v31.4s, v28.4s
+        ldr     s30, [x27], #4
+        ldr     s31, [x28], #4
+        fmul    v30.4s, v28.4s, v30.s[0]
+        fmul    v31.4s, v28.4s, v31.s[0]
         fmla    \a2\().4s, v18.4s, v30.4s
         fmla    \a3\().4s, v19.4s, v31.4s
         .endm

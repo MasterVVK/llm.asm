@@ -4,52 +4,101 @@
 // multiply-add like the upstream AVX2+FMA build.
 //
 // Register convention inside this port: every SIMD register is caller-saved.
-// expf_neon clobbers only v0-v7, so callers keep their state in v16-v31.
 // ============================================================================
         .include "constants.s"
 
         .text
-        .global expf_neon, rmsnorm, rope_apply, softmax, silu_mul, vec_add
+        .global rmsnorm, rope_apply, softmax, silu_mul, vec_add
         .global argmax_f32, fast_sincos_f64, log_f64, exp_f64
         .global init_rope_freqs, compute_rope_cs
 
-// v0.4s = expf(v0.4s); x < -87.33654 -> 0, x > 88.37626 clamped.
-// Clobbers v0-v7, x9.
-expf_neon:
+// expf on 4 lanes, inline: x < -87.33654 -> 0, x > 88.37626 clamped;
+// k = round-half-even(x * log2e), r = x - k * ln2 (in two parts), 2^k times a
+// degree-6 Taylor polynomial of r. EXP_CONSTS loads the constants into
+// v20-v31 once per call of the user (x9 clobbered); EXP1 / EXP2 compute one /
+// two vectors, the two interleaved step by step so that the latency of one
+// chain hides behind the other. Temporaries per vector: keep-mask m, k, k as
+// an integer ki, polynomial p, q.
+        .macro  EXP_CONSTS
         ADR_L   x9, expf_consts
-        ld1r    {v4.4s}, [x9], #4       // exp_lo
-        fcmge   v5.4s, v0.4s, v4.4s     // keep-mask
-        fmax    v0.4s, v0.4s, v4.4s
-        ld1r    {v4.4s}, [x9], #4       // exp_hi
-        fmin    v0.4s, v0.4s, v4.4s
-        ld1r    {v4.4s}, [x9], #4       // log2e
-        fmul    v1.4s, v0.4s, v4.4s
-        frintn  v1.4s, v1.4s            // k_f = round-half-even(x * log2e)
-        fcvtzs  v2.4s, v1.4s            // k_i
-        ld1r    {v4.4s}, [x9], #4       // ln2_hi
-        fmls    v0.4s, v1.4s, v4.4s
-        ld1r    {v4.4s}, [x9], #4       // ln2_lo
-        fmls    v0.4s, v1.4s, v4.4s     // r
-        ld1r    {v3.4s}, [x9], #4       // c6
-        ld1r    {v4.4s}, [x9], #4       // c5
-        fmla    v4.4s, v3.4s, v0.4s
-        ld1r    {v3.4s}, [x9], #4       // c4
-        fmla    v3.4s, v4.4s, v0.4s
-        ld1r    {v4.4s}, [x9], #4       // c3
-        fmla    v4.4s, v3.4s, v0.4s
-        ld1r    {v3.4s}, [x9], #4       // c2
-        fmla    v3.4s, v4.4s, v0.4s
-        ld1r    {v6.4s}, [x9], #4       // 1.0
-        mov     v4.16b, v6.16b
-        fmla    v4.4s, v3.4s, v0.4s
-        mov     v3.16b, v6.16b
-        fmla    v3.4s, v4.4s, v0.4s     // poly
-        movi    v7.4s, #127
-        add     v2.4s, v2.4s, v7.4s
-        shl     v2.4s, v2.4s, #23       // 2^k
-        fmul    v0.4s, v3.4s, v2.4s
-        and     v0.16b, v0.16b, v5.16b  // flush underflowed lanes to 0
-        ret
+        ld1r    {v20.4s}, [x9], #4      // exp_lo
+        ld1r    {v21.4s}, [x9], #4      // exp_hi
+        ld1r    {v22.4s}, [x9], #4      // log2e
+        ld1r    {v23.4s}, [x9], #4      // ln2_hi
+        ld1r    {v24.4s}, [x9], #4      // ln2_lo
+        ld1r    {v25.4s}, [x9], #4      // c6
+        ld1r    {v26.4s}, [x9], #4      // c5
+        ld1r    {v27.4s}, [x9], #4      // c4
+        ld1r    {v28.4s}, [x9], #4      // c3
+        ld1r    {v29.4s}, [x9], #4      // c2
+        ld1r    {v30.4s}, [x9], #4      // 1.0
+        movi    v31.4s, #127
+        .endm
+
+        .macro  EXP_STEP a, m, k, ki, p, q, s
+        .if \s == 0
+        fcmge   \m\().4s, \a\().4s, v20.4s
+        .elseif \s == 1
+        fmax    \a\().4s, \a\().4s, v20.4s
+        .elseif \s == 2
+        fmin    \a\().4s, \a\().4s, v21.4s
+        .elseif \s == 3
+        fmul    \k\().4s, \a\().4s, v22.4s
+        .elseif \s == 4
+        frintn  \k\().4s, \k\().4s
+        .elseif \s == 5
+        fcvtzs  \ki\().4s, \k\().4s
+        .elseif \s == 6
+        fmls    \a\().4s, \k\().4s, v23.4s
+        .elseif \s == 7
+        fmls    \a\().4s, \k\().4s, v24.4s
+        .elseif \s == 8
+        mov     \p\().16b, v26.16b
+        .elseif \s == 9
+        fmla    \p\().4s, v25.4s, \a\().4s
+        .elseif \s == 10
+        mov     \q\().16b, v27.16b
+        .elseif \s == 11
+        fmla    \q\().4s, \p\().4s, \a\().4s
+        .elseif \s == 12
+        mov     \p\().16b, v28.16b
+        .elseif \s == 13
+        fmla    \p\().4s, \q\().4s, \a\().4s
+        .elseif \s == 14
+        mov     \q\().16b, v29.16b
+        .elseif \s == 15
+        fmla    \q\().4s, \p\().4s, \a\().4s
+        .elseif \s == 16
+        mov     \p\().16b, v30.16b
+        .elseif \s == 17
+        fmla    \p\().4s, \q\().4s, \a\().4s
+        .elseif \s == 18
+        mov     \q\().16b, v30.16b
+        .elseif \s == 19
+        fmla    \q\().4s, \p\().4s, \a\().4s
+        .elseif \s == 20
+        add     \ki\().4s, \ki\().4s, v31.4s
+        .elseif \s == 21
+        shl     \ki\().4s, \ki\().4s, #23
+        .elseif \s == 22
+        fmul    \a\().4s, \q\().4s, \ki\().4s
+        .else
+        and     \a\().16b, \a\().16b, \m\().16b
+        .endif
+        .endm
+
+        .macro  EXP1 a, m, k, ki, p, q
+        .irp    s, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
+        EXP_STEP \a, \m, \k, \ki, \p, \q, \s
+        .endr
+        .endm
+
+        .macro  EXP2 a, am, ak, aki, ap, aq, b, bm, bk, bki, bp, bq
+        .irp    s, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
+        EXP_STEP \a, \am, \ak, \aki, \ap, \aq, \s
+        EXP_STEP \b, \bm, \bk, \bki, \bp, \bq, \s
+        .endr
+        .endm
 
 // void rmsnorm(float *out x0, const float *x x1, const float *w x2, uint64 n x3, float eps s0)
 // n multiple of 16; out may equal x.
@@ -117,100 +166,135 @@ rope_apply:
 3:      ret
 
 // void softmax(float *x x0, uint64 n x1)  (n >= 1)
+// max, exp(x - max) with the sum of the exponentials in 4 lanes per group of
+// 4 (a scalar tail after them), then x * (1 / sum). The max is taken over 4
+// lanes first (exact in any order); the exponentials are EXP2 / EXP1, two
+// groups at a time. Leaf, clobbers x2-x4, x9, v0-v31.
 softmax:
-        stp     x29, x30, [sp, #-48]!
-        stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
-        mov     x19, x0
-        mov     x20, x1
-        ldr     s16, [x19]
-        mov     x21, #1
-1:      cmp     x21, x20
-        b.hs    2f
-        ldr     s17, [x19, x21, lsl #2]
-        fmax    s16, s16, s17
-        add     x21, x21, #1
+        mov     x2, #0
+        ld1r    {v16.4s}, [x0]          // max
+        cmp     x1, #4
+        b.lo    2f
+1:      add     x3, x2, #4
+        cmp     x3, x1
+        b.hi    2f
+        add     x4, x0, x2, lsl #2
+        ldr     q0, [x4]
+        fmax    v16.4s, v16.4s, v0.4s
+        mov     x2, x3
         b       1b
-2:      dup     v16.4s, v16.s[0]        // max
-        movi    v17.4s, #0              // sum
-        mov     x21, #0
-3:      add     x2, x21, #4
-        cmp     x2, x20
-        b.hi    4f
-        add     x3, x19, x21, lsl #2
-        ldr     q0, [x3]
-        fsub    v0.4s, v0.4s, v16.4s
-        bl      expf_neon               // clobbers v0-v7 and x9 only
-        add     x3, x19, x21, lsl #2
-        str     q0, [x3]
-        fadd    v17.4s, v17.4s, v0.4s
-        mov     x21, x2
+2:      fmaxp   v16.4s, v16.4s, v16.4s
+        fmaxp   s16, v16.2s
+3:      cmp     x2, x1                  // tail of the max
+        b.hs    4f
+        ldr     s0, [x0, x2, lsl #2]
+        fmax    s16, s16, s0
+        add     x2, x2, #1
         b       3b
-4:      faddp   v17.4s, v17.4s, v17.4s
+4:      dup     v16.4s, v16.s[0]
+        movi    v17.4s, #0              // sum
+        EXP_CONSTS
+        mov     x2, #0
+5:      add     x3, x2, #8              // two groups of 4
+        cmp     x3, x1
+        b.hi    6f
+        add     x4, x0, x2, lsl #2
+        ldp     q0, q6, [x4]
+        fsub    v0.4s, v0.4s, v16.4s
+        fsub    v6.4s, v6.4s, v16.4s
+        EXP2    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11
+        stp     q0, q6, [x4]
+        fadd    v17.4s, v17.4s, v0.4s
+        fadd    v17.4s, v17.4s, v6.4s
+        mov     x2, x3
+        b       5b
+6:      add     x3, x2, #4              // one more group of 4
+        cmp     x3, x1
+        b.hi    7f
+        add     x4, x0, x2, lsl #2
+        ldr     q0, [x4]
+        fsub    v0.4s, v0.4s, v16.4s
+        EXP1    v0, v1, v2, v3, v4, v5
+        str     q0, [x4]
+        fadd    v17.4s, v17.4s, v0.4s
+        mov     x2, x3
+7:      faddp   v17.4s, v17.4s, v17.4s
         faddp   s17, v17.2s
-5:      cmp     x21, x20                // scalar tail
-        b.hs    6f
-        ldr     s0, [x19, x21, lsl #2]
+8:      cmp     x2, x1                  // scalar tail
+        b.hs    9f
+        ldr     s0, [x0, x2, lsl #2]
         fsub    s0, s0, s16
         dup     v0.4s, v0.s[0]
-        bl      expf_neon
-        str     s0, [x19, x21, lsl #2]
+        EXP1    v0, v1, v2, v3, v4, v5
+        str     s0, [x0, x2, lsl #2]
         fadd    s17, s17, s0
-        add     x21, x21, #1
-        b       5b
-6:      fmov    s18, #1.0
-        fdiv    s17, s18, s17           // inv_sum
-        mov     x21, #0
-7:      add     x2, x21, #4
-        cmp     x2, x20
-        b.hi    8f
-        add     x3, x19, x21, lsl #2
-        ldr     q0, [x3]
-        fmul    v0.4s, v0.4s, v17.s[0]
-        str     q0, [x3]
-        mov     x21, x2
-        b       7b
-8:      cmp     x21, x20
-        b.hs    9f
-        ldr     s0, [x19, x21, lsl #2]
-        fmul    s0, s0, s17
-        str     s0, [x19, x21, lsl #2]
-        add     x21, x21, #1
+        add     x2, x2, #1
         b       8b
-9:      ldr     x21, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
-        ret
+9:      fmov    s18, #1.0
+        fdiv    s17, s18, s17           // inv_sum
+        mov     x2, #0
+10:     add     x3, x2, #4
+        cmp     x3, x1
+        b.hi    11f
+        add     x4, x0, x2, lsl #2
+        ldr     q0, [x4]
+        fmul    v0.4s, v0.4s, v17.s[0]
+        str     q0, [x4]
+        mov     x2, x3
+        b       10b
+11:     cmp     x2, x1
+        b.hs    12f
+        ldr     s0, [x0, x2, lsl #2]
+        fmul    s0, s0, s17
+        str     s0, [x0, x2, lsl #2]
+        add     x2, x2, #1
+        b       11b
+12:     ret
 
 // void silu_mul(float *gate x0, const float *up x1, uint64 n x2)  (n multiple of 4)
 // e = exp(-|x|); num = x < 0 ? e : 1; gate = x * num / (1 + e) * up
+// e by EXP2 / EXP1, two groups of 4 at a time. Leaf, clobbers
+// x0-x2, x9, v0-v31.
 silu_mul:
-        stp     x29, x30, [sp, #-48]!
-        stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
-        mov     x19, x0
-        mov     x20, x1
-        mov     x21, x2
-        fmov    v18.4s, #1.0
-1:      cbz     x21, 2f
-        ldr     q16, [x19]
-        ldr     q17, [x20], #16
+        EXP_CONSTS
+1:      cmp     x2, #8
+        b.lo    2f
+        ldp     q16, q18, [x0]          // x
+        ldp     q17, q19, [x1], #32     // up
+        fabs    v0.4s, v16.4s
+        fabs    v6.4s, v18.4s
+        fneg    v0.4s, v0.4s
+        fneg    v6.4s, v6.4s
+        EXP2    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11   // e
+        cmlt    v12.4s, v16.4s, #0      // sign mask of x
+        cmlt    v13.4s, v18.4s, #0
+        bsl     v12.16b, v0.16b, v30.16b  // num
+        bsl     v13.16b, v6.16b, v30.16b
+        fadd    v0.4s, v0.4s, v30.4s    // 1 + e
+        fadd    v6.4s, v6.4s, v30.4s
+        fmul    v12.4s, v12.4s, v16.4s
+        fmul    v13.4s, v13.4s, v18.4s
+        fdiv    v12.4s, v12.4s, v0.4s
+        fdiv    v13.4s, v13.4s, v6.4s
+        fmul    v12.4s, v12.4s, v17.4s
+        fmul    v13.4s, v13.4s, v19.4s
+        stp     q12, q13, [x0], #32
+        sub     x2, x2, #8
+        b       1b
+2:      cbz     x2, 3f                  // 4 left
+        ldr     q16, [x0]
+        ldr     q17, [x1]
         fabs    v0.4s, v16.4s
         fneg    v0.4s, v0.4s
-        bl      expf_neon               // v0 = e
-        cmlt    v19.4s, v16.4s, #0      // sign mask of x
-        bsl     v19.16b, v0.16b, v18.16b  // num
-        fadd    v0.4s, v0.4s, v18.4s    // 1 + e
-        fmul    v19.4s, v19.4s, v16.4s
-        fdiv    v19.4s, v19.4s, v0.4s
-        fmul    v19.4s, v19.4s, v17.4s
-        str     q19, [x19], #16
-        sub     x21, x21, #4
-        b       1b
-2:      ldr     x21, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
-        ret
+        EXP1    v0, v1, v2, v3, v4, v5
+        cmlt    v12.4s, v16.4s, #0
+        bsl     v12.16b, v0.16b, v30.16b
+        fadd    v0.4s, v0.4s, v30.4s
+        fmul    v12.4s, v12.4s, v16.4s
+        fdiv    v12.4s, v12.4s, v0.4s
+        fmul    v12.4s, v12.4s, v17.4s
+        str     q12, [x0]
+3:      ret
 
 // void vec_add(float *dst x0, const float *src x1, uint64 n x2)  (n multiple of 8)
 vec_add:
@@ -464,7 +548,7 @@ compute_rope_cs:
         .section .rodata
         .balign 16
 iota4:  .word   0, 1, 2, 3
-expf_consts:                            // order matters: read sequentially by expf_neon
+expf_consts:                            // order matters: read sequentially by EXP_CONSTS
         .float  -87.3365447504000, 88.3762626647949, 1.4426950408889634
         .float  0.693359375, -0.000212194440
         .float  0.0013888889225199819, 0.008333333767950535, 0.0416666679084301
