@@ -177,9 +177,13 @@ matmul_q8_0_range:
 
 // void repack_q8_0_4x4(const void *src x0, void *dst x1, uint64 M x2, uint64 K x3)
 // Interleaves every 4 rows the way SDOT-by-element wants them (llama.cpp's
-// q8_0_4x4 idea). A 4-row group keeps its size and offset (4 * row_stride):
-//   [K/32 blocks x 128 B: for k-group g (4 bytes) -> rows 0..3, 4 B each]
-//   [K/32 blocks x 8 B: fp16 scales of rows 0..3]
+// q8_0_4x4 idea). A 4-row group keeps its size and offset (4 * row_stride),
+// as K/64 block pairs of 272 bytes, which the kernels read in address order:
+//   [16 B: fp16 scales of rows 0..3 of the first block, then of the second]
+//   [2 blocks x 128 B: for k-group g (4 bytes) -> rows 0..3, 4 B each]
+// The scales used to follow all quants of the group; as a separate stream
+// they cost the in-order A55 10-14% in decode, and the A55 prefetcher only
+// follows misses at a fixed stride (results/inline-scales.txt). K % 64 == 0.
 repack_q8_0_4x4:
         add     x5, x3, x3, lsr #4      // row_stride
         lsr     x6, x3, #5              // blocks per row
@@ -188,11 +192,17 @@ repack_q8_0_4x4:
         add     x7, x0, x5              // row 1
         add     x9, x7, x5              // row 2
         add     x10, x9, x5             // row 3
-        mov     x11, x1                 // dst weights
-        add     x12, x1, x3, lsl #2     // dst scales (after 4*K bytes)
+        mov     x11, x1                 // dst
         mov     x13, #0                 // block
 2:      cmp     x13, x6
         b.hs    3f
+        tst     x13, #1                 // a pair's first block: its scales at the
+        b.ne    21f                     // pair start, quants after the 16 B
+        mov     x12, x11
+        add     x11, x11, #16
+        b       22f
+21:     sub     x12, x11, #136          // second block: scales 8 B into the pair
+22:
         lsl     x14, x13, #5
         add     x15, x0, x14
         ldp     q0, q1, [x15]
@@ -254,12 +264,10 @@ repack_q8_0_4x4:
 // prefetches 1.5 KB ahead (pf3); four or more, which saturate memory, four
 // 1 KB ahead (pf). A55 threads take one L2 prefetch 8 KB ahead (a55): more
 // PRFM costs the in-order core more than it gains (results/decode-prefetch.txt).
-// The A55 copy also prefetches the fp16 scales of the next row group (spf = 1:
-// x8 = 1 group stride ahead of x12). They lie after the group's quants, where
-// one prefetch per 256 bytes mostly misses them and the in-order core stalls
-// on the load: A55 decode +2-9% (results/scale-prefetch.txt); on the A76
-// copies the same costs 1.5-4%.
-        .macro MM4X4 name, pfn, pfop, pfdist, spf=0
+// The fp16 scales of a block pair follow its quants in the same stream (see
+// repack_q8_0_4x4); as a separate stream after the group's quants they cost
+// the in-order A55 10-14% in decode (results/inline-scales.txt).
+        .macro MM4X4 name, pfn, pfop, pfdist
 \name:
         cmp     x4, x3
         b.ls    9f
@@ -271,19 +279,16 @@ repack_q8_0_4x4:
         sub     x4, x4, x3
         lsr     x4, x4, #2              // groups
         lsr     x9, x2, #6              // block pairs (K % 64 == 0)
-        .if \spf
-        lsl     x8, x6, #(\spf - 1)     // scales of the group spf groups ahead
-        .endif
         ADR_L   x14, q8_xq
         ADR_L   x15, q8_xs
-1:      mov     x11, x10                // weights
-        add     x12, x10, x2, lsl #2    // fp16 scales
+1:      mov     x11, x10                // weights (scales inline, see the repack)
         mov     x13, x14
         mov     x16, x15
         movi    v24.4s, #0
         movi    v25.4s, #0
         mov     x17, x9
-2:      ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // block b, k-groups 0..3
+2:      ldr     q26, [x11], #16         // fp16 scales: 4 rows x 2 blocks
+        ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // block b, k-groups 0..3
         ldp     q16, q17, [x13], #32    // x block b
         movi    v28.4s, #0
         movi    v29.4s, #0
@@ -303,7 +308,6 @@ repack_q8_0_4x4:
         sdot    v30.4s, v0.16b, v18.4b[0]
         sdot    v31.4s, v1.16b, v18.4b[1]
         ld1     {v4.16b, v5.16b, v6.16b, v7.16b}, [x11], #64
-        ldr     q26, [x12], #16         // fp16 scales: 4 rows x 2 blocks
         sdot    v30.4s, v2.16b, v18.4b[2]
         sdot    v31.4s, v3.16b, v18.4b[3]
         ldr     d27, [x16], #8          // x scales of both blocks
@@ -329,9 +333,6 @@ repack_q8_0_4x4:
         prfm    #\pfop, [x11, #(\pfdist + 192)]
         .endif
         .endif
-        .if \spf
-        prfm    pldl2keep, [x12, x8]
-        .endif
         fmla    v24.4s, v28.4s, v20.4s
         fmla    v25.4s, v30.4s, v21.4s
         subs    x17, x17, #1
@@ -347,7 +348,7 @@ repack_q8_0_4x4:
 
         .equ    PLDL1STRM, 1
         .equ    PLDL2KEEP, 2
-        MM4X4 matmul_q8_0_4x4_a55, 1, PLDL2KEEP, 8192, 1
+        MM4X4 matmul_q8_0_4x4_a55, 1, PLDL2KEEP, 8192
         MM4X4 matmul_q8_0_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4 matmul_q8_0_4x4_pf2, 2, PLDL2KEEP, 2048
         MM4X4 matmul_q8_0_4x4_pf3, 2, PLDL1STRM, 1536
@@ -368,17 +369,19 @@ repack_q8_0_4x4:
 // copies differ only in prefetch (two L2 prefetches per block, pfdist bytes
 // ahead), by the number of A76 threads: the first pass over a row group waits
 // for its weights from DRAM otherwise (prefill +19% on one A76 with 12 KB
-// against L1 prefetch 1 KB ahead, +2-4% on four with 3 KB); on the A55 only
-// a prefetch of the next row group's scales, as in the GEMV (prefill +7-8%;
-// results/prefill-prefetch.txt, results/scale-prefetch.txt).
+// against L1 prefetch 1 KB ahead, +2-4% on four with 3 KB); no prefetch on
+// the A55 (results/prefill-prefetch.txt). The scales of a block pair are
+// read from behind its quants (x11 + 192 at the top of the loop), and the
+// load of the next pair's first k-groups skips them.
 //   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
 //   acc of even / odd blocks   v28 w scales   v29 fp16 w scales   v30-31 x scales
 // BLK4: one block of the 4 x 4 tile, software-pipelined for the in-order
 // core: while the SDOTs of k-groups 0-3 run, the k-groups 4-7 of this block
 // load; while those of 4-7 run, k-groups 0-3 of the next block load (the loop
-// prologue loads the first ones; the last loads read 64 + 16 bytes past the
-// block, inside the scales and the slot padding, and are not used).
-        .macro  BLK4 a0, a1, a2, a3, cvt
+// prologue loads the first ones; the last loads read 16 + 64 bytes past the
+// group, inside the next group, the next tensor or the padding of the
+// repacked buffer and of the slots, and are not used).
+        .macro  BLK4 a0, a1, a2, a3, cvt, skip=0
         movi    v16.4s, #0
         movi    v17.4s, #0
         movi    v18.4s, #0
@@ -406,6 +409,9 @@ repack_q8_0_4x4:
         ldr     q15, [x25], #16
         sdot    v16.4s, v4.16b, v9.4b[0]
         sdot    v17.4s, v4.16b, v11.4b[0]
+        .if \skip
+        ldr     q29, [x11], #16         // scales of the next pair
+        .endif
         ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64
         sdot    v18.4s, v4.16b, v13.4b[0]
         sdot    v19.4s, v4.16b, v15.4b[0]
@@ -444,7 +450,7 @@ repack_q8_0_4x4:
         fmla    \a3\().4s, v19.4s, v31.4s
         .endm
 
-        .macro MM4X4B name, pfn, pfop, pfdist, spf=0
+        .macro MM4X4B name, pfn, pfop, pfdist
 \name:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -493,8 +499,7 @@ repack_q8_0_4x4:
         add     x28, x15, x28
         mov     x13, x14
         mov     x16, x15
-        mov     x11, x10                // weights
-        add     x12, x10, x2, lsl #2    // fp16 scales
+        mov     x11, x10                // weights (scales inline)
         movi    v20.4s, #0
         movi    v21.4s, #0
         movi    v22.4s, #0
@@ -504,24 +509,22 @@ repack_q8_0_4x4:
         movi    v26.4s, #0
         movi    v27.4s, #0
         mov     x17, x9
+        ldr     q29, [x11], #16         // fp16 scales of pair 0
         ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // k-groups 0-3 of block 0
         ldr     q8, [x13], #16
         ldr     q10, [x23], #16
         ldr     q12, [x24], #16
         ldr     q14, [x25], #16
-3:      ldr     q29, [x12], #16         // fp16 scales: 4 rows x 2 blocks
-        BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h"
+3:      BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h"
         .if \pfn
         prfm    #\pfop, [x11, #\pfdist]
         prfm    #\pfop, [x11, #(\pfdist + 64)]
         .endif
-        BLK4    v24, v25, v26, v27, "fcvtl2 v28.4s, v29.8h"
+        fcvtl2  v28.4s, v29.8h          // before v29 takes the next pair's scales
+        BLK4    v24, v25, v26, v27, "", 1
         .if \pfn
         prfm    #\pfop, [x11, #\pfdist]
         prfm    #\pfop, [x11, #(\pfdist + 64)]
-        .endif
-        .if \spf
-        prfm    pldl2keep, [x12, x6]    // scales of the next group
         .endif
         subs    x17, x17, #1
         b.ne    3b
@@ -561,7 +564,7 @@ repack_q8_0_4x4:
         ret
         .endm
 
-        MM4X4B matmul_q8_0_4x4b_a55, 0, 0, 0, 1
+        MM4X4B matmul_q8_0_4x4b_a55, 0, 0, 0
         MM4X4B matmul_q8_0_4x4b_pf1, 2, PLDL2KEEP, 12288
         MM4X4B matmul_q8_0_4x4b_pf2, 2, PLDL2KEEP, 6144
         MM4X4B matmul_q8_0_4x4b_pf3, 2, PLDL2KEEP, 4096

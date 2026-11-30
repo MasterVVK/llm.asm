@@ -58,13 +58,17 @@ _start:
 2:      lsr     x10, x20, #2             // groups
         mov     x11, x26
 3:      cbz     x10, 5f
-        add     x12, x11, x19, lsl #2    // scales of the group
-        lsr     x13, x19, #3             // K/32 * 4 scales
-4:      bl      lcg
+        mov     x12, x11                 // scales of the group: 16 B before each
+        lsr     x13, x19, #6             // 256 B of a block pair (repack_q8_0_4x4)
+4:      mov     x14, #8
+41:     bl      lcg
         lsr     x0, x28, #40
         and     w0, w0, #0x3FF
         orr     w0, w0, #0x2000
         strh    w0, [x12], #2
+        subs    x14, x14, #1
+        b.ne    41b
+        add     x12, x12, #256
         subs    x13, x13, #1
         b.ne    4b
         add     x11, x11, x24, lsl #2
