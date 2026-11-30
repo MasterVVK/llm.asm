@@ -254,7 +254,12 @@ repack_q8_0_4x4:
 // prefetches 1.5 KB ahead (pf3); four or more, which saturate memory, four
 // 1 KB ahead (pf). A55 threads take one L2 prefetch 8 KB ahead (a55): more
 // PRFM costs the in-order core more than it gains (results/decode-prefetch.txt).
-        .macro MM4X4 name, pfn, pfop, pfdist
+// The A55 copy also prefetches the fp16 scales of the next row group (spf = 1:
+// x8 = 1 group stride ahead of x12). They lie after the group's quants, where
+// one prefetch per 256 bytes mostly misses them and the in-order core stalls
+// on the load: A55 decode +2-9% (results/scale-prefetch.txt); on the A76
+// copies the same costs 1.5-4%.
+        .macro MM4X4 name, pfn, pfop, pfdist, spf=0
 \name:
         cmp     x4, x3
         b.ls    9f
@@ -266,6 +271,9 @@ repack_q8_0_4x4:
         sub     x4, x4, x3
         lsr     x4, x4, #2              // groups
         lsr     x9, x2, #6              // block pairs (K % 64 == 0)
+        .if \spf
+        lsl     x8, x6, #(\spf - 1)     // scales of the group spf groups ahead
+        .endif
         ADR_L   x14, q8_xq
         ADR_L   x15, q8_xs
 1:      mov     x11, x10                // weights
@@ -321,6 +329,9 @@ repack_q8_0_4x4:
         prfm    #\pfop, [x11, #(\pfdist + 192)]
         .endif
         .endif
+        .if \spf
+        prfm    pldl2keep, [x12, x8]
+        .endif
         fmla    v24.4s, v28.4s, v20.4s
         fmla    v25.4s, v30.4s, v21.4s
         subs    x17, x17, #1
@@ -336,7 +347,7 @@ repack_q8_0_4x4:
 
         .equ    PLDL1STRM, 1
         .equ    PLDL2KEEP, 2
-        MM4X4 matmul_q8_0_4x4_a55, 1, PLDL2KEEP, 8192
+        MM4X4 matmul_q8_0_4x4_a55, 1, PLDL2KEEP, 8192, 1
         MM4X4 matmul_q8_0_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4 matmul_q8_0_4x4_pf2, 2, PLDL2KEEP, 2048
         MM4X4 matmul_q8_0_4x4_pf3, 2, PLDL1STRM, 1536
@@ -357,8 +368,9 @@ repack_q8_0_4x4:
 // copies differ only in prefetch (two L2 prefetches per block, pfdist bytes
 // ahead), by the number of A76 threads: the first pass over a row group waits
 // for its weights from DRAM otherwise (prefill +19% on one A76 with 12 KB
-// against L1 prefetch 1 KB ahead, +2-4% on four with 3 KB); no prefetch on
-// the A55 (results/prefill-prefetch.txt).
+// against L1 prefetch 1 KB ahead, +2-4% on four with 3 KB); on the A55 only
+// a prefetch of the next row group's scales, as in the GEMV (prefill +7-8%;
+// results/prefill-prefetch.txt, results/scale-prefetch.txt).
 //   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
 //   acc of even / odd blocks   v28 w scales   v29 fp16 w scales   v30-31 x scales
 // BLK4: one block of the 4 x 4 tile, software-pipelined for the in-order
@@ -432,7 +444,7 @@ repack_q8_0_4x4:
         fmla    \a3\().4s, v19.4s, v31.4s
         .endm
 
-        .macro MM4X4B name, pfn, pfop, pfdist
+        .macro MM4X4B name, pfn, pfop, pfdist, spf=0
 \name:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -508,6 +520,9 @@ repack_q8_0_4x4:
         prfm    #\pfop, [x11, #\pfdist]
         prfm    #\pfop, [x11, #(\pfdist + 64)]
         .endif
+        .if \spf
+        prfm    pldl2keep, [x12, x6]    // scales of the next group
+        .endif
         subs    x17, x17, #1
         b.ne    3b
         fadd    v20.4s, v20.4s, v24.4s  // rows 4g .. 4g+3 of tokens A-D
@@ -546,7 +561,7 @@ repack_q8_0_4x4:
         ret
         .endm
 
-        MM4X4B matmul_q8_0_4x4b_a55, 0, 0, 0
+        MM4X4B matmul_q8_0_4x4b_a55, 0, 0, 0, 1
         MM4X4B matmul_q8_0_4x4b_pf1, 2, PLDL2KEEP, 12288
         MM4X4B matmul_q8_0_4x4b_pf2, 2, PLDL2KEEP, 6144
         MM4X4B matmul_q8_0_4x4b_pf3, 2, PLDL2KEEP, 4096
