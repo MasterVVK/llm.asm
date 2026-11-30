@@ -347,9 +347,155 @@ repack_q8_0_4x4:
 
         .endm
 
+
+// MM4X4D: the GEMV for the A55, with 64-bit loads where they pay. The in-order
+// A55 issues one 128-bit SIMD operation per cycle and, in the same cycle, a
+// 64-bit load (LDR D / LDR X) or an INS from a general register, while a
+// 128-bit load takes two cycles of its own. Per block pair 26 SIMD operations
+// (16 SDOT, one chain per block, the two chains interleaved; 2 MOVI, 2 FCVTL,
+// 2 FMUL, 2 SCVTF, 2 FMLA) carry the x loads, the x scales, the prefetch and 5
+// of the 16 weight registers as LDR D + LDR X + INS (W4, W12 within the pair;
+// W5, W13, W6 inserted at the top of the next one); the other 11 weight
+// registers and the fp16 scales load as LDR Q between the SDOTs. All data of
+// the next pair loads during this one, never in the same issue pair as an
+// operation that reads the register: a first version did that for two weight
+// loads per pair and decoded at half the speed, and so did one prefetch per
+// cache line instead of one per pair (results/a55-loads.txt). The last pair
+// reads 272 bytes past the group (in the next group, the next tensor or the
+// tail of the 2 MB-aligned repacked buffer) and 64 + 8 past the x row and its
+// scales. The float steps are those of MM4X4: bit-identical. Kernel alone,
+// data in L1: 7.9 cycles per row and block against 10.7 for MM4X4.
+//   v0-7 / v8-15 weights of blocks b / b+1   v16-19 / v22, v23, v26, v31 x of
+//   blocks b / b+1, k-groups 0-1 .. 6-7   v28 / v30 int sums   v29 fp16 scales
+//   v20 / v21 scales   v27 x scales   v24 / v25 acc of even / odd blocks
+        .macro MM4X4D name, pfdist
+\name:
+        cmp     x4, x3
+        b.ls    9f
+        add     x5, x2, x2, lsr #4      // row_stride
+        lsl     x6, x5, #2              // group stride
+        lsr     x7, x3, #2
+        madd    x10, x7, x6, x0         // first group
+        add     x1, x1, x3, lsl #2
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        lsr     x9, x2, #6              // block pairs (K % 64 == 0)
+        ADR_L   x14, q8_xq
+        ADR_L   x15, q8_xs
+1:      mov     x11, x10                // pair 0 of the group, all but the
+        mov     x13, x14                // upper halves of W5, W13, W6
+        mov     x16, x15
+        movi    v24.4s, #0
+        movi    v25.4s, #0
+        mov     x17, x9
+        ldr     q29, [x11]
+        ldr     q0, [x11, #16]
+        ldr     q1, [x11, #32]
+        ldr     q2, [x11, #48]
+        ldr     q3, [x11, #64]
+        ldr     q4, [x11, #80]
+        ldr     d5, [x11, #96]
+        ldr     x3, [x11, #104]
+        ldr     d6, [x11, #112]
+        ldr     x7, [x11, #120]
+        ldr     q7, [x11, #128]
+        ldr     q8, [x11, #144]
+        ldr     q9, [x11, #160]
+        ldr     q10, [x11, #176]
+        ldr     q11, [x11, #192]
+        ldr     q12, [x11, #208]
+        ldr     d13, [x11, #224]
+        ldr     x5, [x11, #232]
+        ldr     q14, [x11, #240]
+        ldr     q15, [x11, #256]
+        ldr     d16, [x13]
+        ldr     d17, [x13, #8]
+        ldr     d18, [x13, #16]
+        ldr     d19, [x13, #24]
+        ldr     d22, [x13, #32]
+        ldr     d23, [x13, #40]
+        ldr     d26, [x13, #48]
+        ldr     d31, [x13, #56]
+        ldr     d27, [x16]
+2:      movi    v28.4s, #0
+        ins     v5.d[1], x3
+        movi    v30.4s, #0
+        ldr     x7, [x11, #120]         // upper half of W6
+        fcvtl   v20.4s, v29.4h
+        ins     v13.d[1], x5
+        fcvtl2  v21.4s, v29.8h
+        prfm    PLDL2KEEP, [x11, #\pfdist]
+        sdot    v28.4s, v0.16b, v16.4b[0]
+        subs    x17, x17, #1
+        sdot    v30.4s, v8.16b, v22.4b[0]
+        ins     v6.d[1], x7
+        ldr     q0, [x11, #288]         // from here on: the next pair
+        sdot    v28.4s, v1.16b, v16.4b[1]
+        ldr     x0, [x11, #360]
+        sdot    v30.4s, v9.16b, v22.4b[1]
+        ldr     d16, [x13, #64]
+        ldr     q8, [x11, #416]
+        sdot    v28.4s, v2.16b, v17.4b[0]
+        ldr     d22, [x13, #96]
+        sdot    v30.4s, v10.16b, v23.4b[0]
+        ldr     x2, [x11, #488]
+        ldr     q1, [x11, #304]
+        sdot    v28.4s, v3.16b, v17.4b[1]
+        ldr     x3, [x11, #376]
+        sdot    v30.4s, v11.16b, v23.4b[1]
+        ldr     d17, [x13, #72]
+        ldr     q9, [x11, #432]
+        sdot    v28.4s, v4.16b, v18.4b[0]
+        ldr     d23, [x13, #104]
+        sdot    v30.4s, v12.16b, v26.4b[0]
+        ldr     d4, [x11, #352]
+        ldr     q2, [x11, #320]
+        sdot    v28.4s, v5.16b, v18.4b[1]
+        ldr     d12, [x11, #480]
+        sdot    v30.4s, v13.16b, v26.4b[1]
+        ldr     d18, [x13, #80]
+        ldr     q10, [x11, #448]
+        sdot    v28.4s, v6.16b, v19.4b[0]
+        ldr     d26, [x13, #112]
+        sdot    v30.4s, v14.16b, v31.4b[0]
+        ins     v4.d[1], x0
+        ldr     q3, [x11, #336]
+        sdot    v28.4s, v7.16b, v19.4b[1]
+        ins     v12.d[1], x2
+        sdot    v30.4s, v15.16b, v31.4b[1]
+        ldr     d19, [x13, #88]
+        ldr     q11, [x11, #464]
+        fmul    v20.4s, v20.4s, v27.s[0]
+        ldr     d31, [x13, #120]
+        fmul    v21.4s, v21.4s, v27.s[1]
+        ldr     d5, [x11, #368]
+        scvtf   v28.4s, v28.4s
+        ldr     d6, [x11, #384]
+        scvtf   v30.4s, v30.4s
+        ldr     d27, [x16, #8]
+        ldr     q29, [x11, #272]
+        fmla    v24.4s, v28.4s, v20.4s
+        ldr     d13, [x11, #496]
+        fmla    v25.4s, v30.4s, v21.4s
+        ldr     x5, [x11, #504]
+        ldr     q14, [x11, #512]
+        ldr     q7, [x11, #400]
+        ldr     q15, [x11, #528]
+        add     x11, x11, #272
+        add     x13, x13, #64
+        add     x16, x16, #8
+        b.ne    2b
+        fadd    v24.4s, v24.4s, v25.4s
+        str     q24, [x1], #16          // rows 4g .. 4g+3
+        add     x10, x10, x6
+        subs    x4, x4, #1
+        b.ne    1b
+9:      ret
+        .endm
+
         .equ    PLDL1STRM, 1
         .equ    PLDL2KEEP, 2
-        MM4X4 matmul_q8_0_4x4_a55, 1, PLDL2KEEP, 8192
+        MM4X4D matmul_q8_0_4x4_a55, 8192
         MM4X4 matmul_q8_0_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4 matmul_q8_0_4x4_pf2, 4, PLDL2KEEP, 3072
         MM4X4 matmul_q8_0_4x4_pf3, 2, PLDL1STRM, 1536
@@ -365,23 +511,26 @@ repack_q8_0_4x4:
 // of even or odd blocks, out = even + odd), so results are bit-identical to
 // MM4X4. g_mm_b tokens, out[t] at out + t * g_mm_m4; missing tokens of the
 // last group of four are computed on token A's slots and not stored.
-// Kernel alone, data in L1, cycles per row, token and block: A55 8.1 -> 6.5,
-// A76 1.92 -> 1.82 against the previous 4 x 2 tile. As for the GEMV, the
-// copies differ only in prefetch (two L2 prefetches per block, pfdist bytes
-// ahead), by the number of A76 threads: the first pass over a row group waits
-// for its weights from DRAM otherwise (prefill +19% on one A76 with 12 KB
-// against L1 prefetch 1 KB ahead, +2-4% on four with 3 KB); no prefetch on
-// the A55 (results/prefill-prefetch.txt). The fp16 scales of a block pair
+// Kernel alone, data in L1, cycles per row, token and block: A76 1.73 (1.86
+// with LD1R for the x scales, 1.92 for the previous 4 x 2 tile); the A55 copy
+// loads in 64-bit halves (BLKD, d64): 3.6-3.9 against 6.0 for BLK4 (8.1 for
+// the 4 x 2 tile). As for the GEMV, the A76 copies differ only in prefetch
+// (two L2 prefetches per block, pfdist bytes ahead), by the number of A76
+// threads: the first pass over a row group waits for its weights from DRAM
+// otherwise (prefill +19% on one A76 with 12 KB against L1 prefetch 1 KB
+// ahead, +2-4% on four with 3 KB); no prefetch on the A55
+// (results/prefill-prefetch.txt). The fp16 scales of a block pair
 // precede its quants: the loop prologue loads those of pair 0, the second
 // block those of the next pair just before its first k-groups.
 //   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
 //   acc of even / odd blocks   v28 w scales   v29 fp16 w scales   v30-31 x scales
-// BLK4: one block of the 4 x 4 tile, software-pipelined for the in-order
-// core: while the SDOTs of k-groups 0-3 run, the k-groups 4-7 of this block
-// load; while those of 4-7 run, k-groups 0-3 of the next block load (the loop
-// prologue loads the first ones; the last loads read 16 + 64 bytes past the
-// group, inside the next group, the next tensor or the padding of the
-// repacked buffer and of the slots, and are not used).
+// BLK4 (the A76 copies): one block of the 4 x 4 tile, software-pipelined as
+// first written for the in-order A55: while the SDOTs of k-groups 0-3 run,
+// the k-groups 4-7 of this block load; while those of 4-7 run, k-groups 0-3
+// of the next block load (the loop prologue loads the first ones; the last
+// loads read 16 + 64 bytes past the group, inside the next group, the next
+// tensor or the padding of the repacked buffer and of the slots, and are not
+// used; BLKD reads as far).
         .macro  BLK4 a0, a1, a2, a3, cvt, skip=0
         movi    v16.4s, #0
         movi    v17.4s, #0
@@ -451,7 +600,127 @@ repack_q8_0_4x4:
         fmla    \a3\().4s, v19.4s, v31.4s
         .endm
 
-        .macro MM4X4B name, pfn, pfop, pfdist
+
+// BLKD: one block of the 4 x 4 tile for the A55, with every load 64 bits wide.
+// The A55 issues one 128-bit SIMD operation per cycle; a 64-bit LDR D / LDR X /
+// LDR S, or an INS from a general register, issues in the same cycle as one,
+// while a 128-bit load takes two cycles of its own (LDR Q, LD1 of 4 registers:
+// 8). So the 16 weight bytes of a k-group come as LDR D + LDR X and an INS
+// into the upper half, and x as 8-byte pairs of k-groups read through lanes 0
+// and 1 of the element operand. Per block 49 SIMD operations (32 SDOT, 4 MOVI,
+// FCVTL, 4 SCVTF, 4 FMUL, 4 FMLA) carry 37 loads and 8 INS, each placed after
+// the last read of its register and at least 3 operations before the first
+// use. W4-W7 hold the products of scales after their last SDOT.
+//   v0-7 weights W0-W7 (W0-W3 of the next block load during this one)
+//   v8/9, v10/11, v12/13, v14/15 x of tokens A-D: k-groups 0-1 / 2-3, then 4-5 / 6-7
+//   v16-19 int sums   v28 w scales   v29 fp16 w scales   v30-31 x scales
+//   x0, x2, x3, x5 upper halves of weights
+// q, s, nq: offsets from x11 of the quants and the fp16 scales of this block
+// and of the quants of the next one.
+        .macro  BLKD a0, a1, a2, a3, q, s, nq, last=0
+        movi    v16.4s, #0
+        ldr     d4, [x11, #(\q + 64)]
+        movi    v17.4s, #0
+        ldr     x0, [x11, #(\q + 72)]
+        movi    v18.4s, #0
+        ldr     d5, [x11, #(\q + 80)]
+        movi    v19.4s, #0
+        ldr     x2, [x11, #(\q + 88)]
+        sdot    v16.4s, v0.16b, v8.4b[0]
+        ldr     d6, [x11, #(\q + 96)]
+        sdot    v17.4s, v0.16b, v10.4b[0]
+        ldr     x3, [x11, #(\q + 104)]
+        sdot    v18.4s, v0.16b, v12.4b[0]
+        ldr     d7, [x11, #(\q + 112)]
+        sdot    v19.4s, v0.16b, v14.4b[0]
+        ldr     x5, [x11, #(\q + 120)]
+        sdot    v16.4s, v1.16b, v8.4b[1]
+        ldr     d29, [x11, #\s]         // fp16 w scales of this block
+        sdot    v17.4s, v1.16b, v10.4b[1]
+        ins     v4.d[1], x0
+        sdot    v18.4s, v1.16b, v12.4b[1]
+        ins     v5.d[1], x2
+        sdot    v19.4s, v1.16b, v14.4b[1]
+        ins     v6.d[1], x3
+        sdot    v16.4s, v2.16b, v9.4b[0]
+        ldr     d8, [x13], #8           // x: k-groups 4-5
+        sdot    v17.4s, v2.16b, v11.4b[0]
+        ldr     d10, [x23], #8
+        sdot    v18.4s, v2.16b, v13.4b[0]
+        ldr     d12, [x24], #8
+        sdot    v19.4s, v2.16b, v15.4b[0]
+        ldr     d14, [x25], #8
+        sdot    v16.4s, v3.16b, v9.4b[1]
+        ins     v7.d[1], x5
+        sdot    v17.4s, v3.16b, v11.4b[1]
+        ldr     s30, [x16], #4          // x scales of A and B
+        sdot    v18.4s, v3.16b, v13.4b[1]
+        ldr     s31, [x26], #4
+        sdot    v19.4s, v3.16b, v15.4b[1]
+        fcvtl   v28.4s, v29.4h
+        ldr     d9, [x13], #8           // x: k-groups 6-7
+        sdot    v16.4s, v4.16b, v8.4b[0]
+        ldr     d11, [x23], #8
+        sdot    v17.4s, v4.16b, v10.4b[0]
+        ldr     d13, [x24], #8
+        sdot    v18.4s, v4.16b, v12.4b[0]
+        ldr     d15, [x25], #8
+        sdot    v19.4s, v4.16b, v14.4b[0]
+        ldr     d0, [x11, #\nq]         // W0-W3 of the next block
+        sdot    v16.4s, v5.16b, v8.4b[1]
+        ldr     x0, [x11, #(\nq + 8)]
+        sdot    v17.4s, v5.16b, v10.4b[1]
+        ldr     d1, [x11, #(\nq + 16)]
+        sdot    v18.4s, v5.16b, v12.4b[1]
+        ldr     x2, [x11, #(\nq + 24)]
+        sdot    v19.4s, v5.16b, v14.4b[1]
+        ldr     d2, [x11, #(\nq + 32)]
+        fmul    v4.4s, v28.4s, v30.s[0] // scale = fp32(w scale) * x scale, A
+        ldr     x3, [x11, #(\nq + 40)]
+        sdot    v16.4s, v6.16b, v9.4b[0]
+        ldr     d3, [x11, #(\nq + 48)]
+        sdot    v17.4s, v6.16b, v11.4b[0]
+        ldr     x5, [x11, #(\nq + 56)]
+        sdot    v18.4s, v6.16b, v13.4b[0]
+        ldr     s30, [x27], #4          // x scale of C
+        sdot    v19.4s, v6.16b, v15.4b[0]
+        ldr     d8, [x13], #8           // x of the next block: k-groups 0-1
+        fmul    v5.4s, v28.4s, v31.s[0] // B
+        ldr     d10, [x23], #8
+        sdot    v16.4s, v7.16b, v9.4b[1]
+        ldr     d12, [x24], #8
+        sdot    v17.4s, v7.16b, v11.4b[1]
+        ldr     d14, [x25], #8
+        sdot    v18.4s, v7.16b, v13.4b[1]
+        ldr     s31, [x28], #4          // x scale of D
+        sdot    v19.4s, v7.16b, v15.4b[1]
+        ldr     d9, [x13], #8           // k-groups 2-3
+        fmul    v6.4s, v28.4s, v30.s[0] // C
+        ldr     d11, [x23], #8
+        scvtf   v16.4s, v16.4s
+        ldr     d13, [x24], #8
+        scvtf   v17.4s, v17.4s
+        ldr     d15, [x25], #8
+        fmul    v7.4s, v28.4s, v31.s[0] // D
+        ins     v0.d[1], x0
+        scvtf   v18.4s, v18.4s
+        ins     v1.d[1], x2
+        fmla    \a0\().4s, v16.4s, v4.4s
+        ins     v2.d[1], x3
+        scvtf   v19.4s, v19.4s
+        ins     v3.d[1], x5
+        fmla    \a1\().4s, v17.4s, v5.4s
+        .if \last
+        add     x11, x11, #272          // next block pair
+        .endif
+        fmla    \a2\().4s, v18.4s, v6.4s
+        .if \last
+        subs    x17, x17, #1
+        .endif
+        fmla    \a3\().4s, v19.4s, v7.4s
+        .endm
+
+        .macro MM4X4B name, pfn, pfop, pfdist, d64=0
 \name:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -510,6 +779,31 @@ repack_q8_0_4x4:
         movi    v26.4s, #0
         movi    v27.4s, #0
         mov     x17, x9
+        .if \d64
+        ldr     d0, [x11, #16]          // W0-W3 of block 0 in 64-bit halves
+        ldr     x0, [x11, #24]
+        ldr     d1, [x11, #32]
+        ldr     x2, [x11, #40]
+        ldr     d2, [x11, #48]
+        ldr     x3, [x11, #56]
+        ldr     d3, [x11, #64]
+        ldr     x5, [x11, #72]
+        ldr     d8, [x13], #8           // x of tokens A-D: k-groups 0-1, 2-3
+        ldr     d9, [x13], #8
+        ldr     d10, [x23], #8
+        ldr     d11, [x23], #8
+        ldr     d12, [x24], #8
+        ldr     d13, [x24], #8
+        ldr     d14, [x25], #8
+        ldr     d15, [x25], #8
+        ins     v0.d[1], x0
+        ins     v1.d[1], x2
+        ins     v2.d[1], x3
+        ins     v3.d[1], x5
+3:      BLKD    v20, v21, v22, v23, 16, 0, 144
+        BLKD    v24, v25, v26, v27, 144, 8, 288, 1
+        b.ne    3b
+        .else
         ldr     q29, [x11], #16         // fp16 scales of pair 0
         ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // k-groups 0-3 of block 0
         ldr     q8, [x13], #16
@@ -529,6 +823,7 @@ repack_q8_0_4x4:
         .endif
         subs    x17, x17, #1
         b.ne    3b
+        .endif
         fadd    v20.4s, v20.4s, v24.4s  // rows 4g .. 4g+3 of tokens A-D
         str     q20, [x21]
         cmp     x22, #2
@@ -565,7 +860,12 @@ repack_q8_0_4x4:
         ret
         .endm
 
-        MM4X4B matmul_q8_0_4x4b_a55, 0, 0, 0
+        MM4X4B matmul_q8_0_4x4b_a55, 0, 0, 0, 1
+        .ifdef KBCAND                   // for kbench (NEWK): BLK4 on the A55 and
+        .global matmul_q8_0_4x4t_nopf, matmul_q8_0_4x4t_pf  // BLKD on the A76
+        MM4X4B matmul_q8_0_4x4t_nopf, 0, 0, 0
+        MM4X4B matmul_q8_0_4x4t_pf, 2, PLDL2KEEP, 3072, 1
+        .endif
         MM4X4B matmul_q8_0_4x4b_pf1, 2, PLDL2KEEP, 12288
         MM4X4B matmul_q8_0_4x4b_pf2, 2, PLDL2KEEP, 6144
         MM4X4B matmul_q8_0_4x4b_pf3, 2, PLDL2KEEP, 4096

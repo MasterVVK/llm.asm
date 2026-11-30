@@ -6,7 +6,9 @@ Build (from aarch64/ after build.sh):
        as -o ../build/kbench.o kbench.s      (not in build/aarch64: build.sh links every .o there)
        ld -static -o ../build/kbench ../build/kbench.o ../build/aarch64/matmul.o
 Assemble with --defsym NEWK=1 to time candidate kernels named
-matmul_q8_0_4x4t_{pf,nopf} against the current ones and check the outputs.
+matmul_q8_0_4x4t_{pf,nopf} against the current ones and check the outputs;
+matmul.s assembled with --defsym KBCAND=1 provides BLK4 on the A55 and BLKD on
+the A76 as such candidates.
 """
 import struct, subprocess, sys
 
