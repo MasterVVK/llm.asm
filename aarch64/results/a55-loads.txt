@@ -1,0 +1,101 @@
+# A55: 64-bit loads in the batched kernel and the GEMV. CM3588, default DDR
+# governor, tokens per second, runs started below 65 C, each build in turn.
+# Prompts: the 227 / 232-token (L) and 34 / 32-token (S) prompts of
+# Qwen3-0.6B / LFM2-700M; decode: 64 tokens of "Explain how a CPU cache works
+# in 3 concise sentences.". Logits and text equal to the references on 1, 2,
+# 3, 4 A76, 1, 2, 4 A55, all 8 cores (also with -t 8, A55 and A76 together),
+# passes of 16, 7 and 5 tokens, Qwen3-1.7B, LFM2 on both prompts, --norepack.
+
+# 1. Single instructions in a loop of 64 (aarch64 micro-benchmark, cycles per
+# instruction; "k chains" = k independent accumulators; "+" = alternating).
+#                          A76    A55
+sdot, 1 chain              1.00   1.05   (back-to-back on one accumulator)
+sdot, 2 chains             0.50   2.00
+sdot, 4 / 8 / 16 chains    0.50   1.02
+fmla, 1 chain              2.00   3.99
+fmla, 8 chains             0.50   1.01
+scvtf (vector)             2.00   1.01
+fcvtl                      2.00   1.02
+fmul / fmul by element     0.50   1.01
+movi                       0.26   1.02
+ld1r                       0.51   1.01
+ldr s / ldr d / ldr x      0.50   1.00
+ldr q                      0.50   2.01
+ldp d                      1.00   2.01
+ldp q                      1.00   4.01
+ld1 of 4 registers         2.00   8.00
+# Pairs on the A55 (cycles per instruction; 0.5 = issued together):
+sdot + ldr d 0.52, + ldr s 0.52, + ldr x 0.52, + add 0.52, + ins (from x) 0.51,
++ fmov d[1] 0.51; sdot + ldr q 1.52, + ldp d 1.51, + ldp q 2.51, + ldp s 1.02,
++ ld1r 1.01, + ld1 lane 1.01
+# A block of the 4 x 4 tile as planned (57 SIMD operations of which 8 INS,
+# 37 64-bit loads, no dependencies): 56.7 cycles on the A55, 33.1 on the A76.
+# So the A55 runs one 128-bit SIMD operation per cycle, and a 64-bit load or
+# an INS from a general register issues with it, while a 128-bit load takes
+# two cycles per 16 bytes of its own. On the A76, SCVTF and FCVTL take two
+# cycles of a SIMD pipe: the 4 x 4 kernel is bound at about 1.56 cycles per
+# row, token and block there (32 SDOT, 4 FMUL, 4 FMLA, 4 SCVTF, 1 FCVTL per
+# block), and runs at 1.73.
+
+# 2. Batched kernel alone (kbench), cycles per row, token and block, the A55
+# copy with BLK4 / BLKD (64-bit loads):
+A55 K=1024 M=16 B=8:   5.83 / 3.58
+A55 K=1024 M=16 B=16:  5.99 / 3.78
+A55 K=3072 M=8 B=16:   6.57 / 4.68
+A55 K=1024 M=128 B=16: 6.09 / 3.93
+# BLKD on the A76: 2.19 / 2.19 / 2.20 / 2.20 against 1.73 / 1.73 / 1.77 / 1.65
+# for the A76 copies, which stay as they were. Outputs identical.
+
+# 3. Prefill, the pushed build (c9510ef) against BLKD:
+prefill cpus=0-3 Qwen3 L: before 61.26 60.50 61.10 60.96 61.16 | after 81.30 80.37 81.77 80.72 80.68
+prefill cpus=0-3 Qwen3 S: before 61.66 60.04 60.27 59.06 61.12 | after 84.32 84.10 81.76 77.35 84.74
+prefill cpus=0-3 LFM2 L:  before 45.04 44.91 44.96 45.13 44.67 | after 64.05 64.11 64.60 63.91 63.78
+prefill cpus=0-3 LFM2 S:  before 43.97 44.14 44.34 44.10 44.46 | after 63.22 63.34 61.20 65.41 64.51
+prefill cpus=0-1 Qwen3 L: before 31.43 31.36 31.45 | after 41.68 41.48 41.46
+prefill cpus=0-1 LFM2 L:  before 23.12 23.18 23.00 | after 32.56 32.41 32.30
+prefill cpus=0 Qwen3 L:   before 16.14 16.20 16.19 | after 21.68 21.53 21.65
+prefill cpus=0 LFM2 L:    before 11.98 11.90 11.81 | after 16.89 16.90 16.93
+prefill cpus=4-7 Qwen3 L: before 273.34 276.50 | after 273.07 271.49
+prefill cpus=4-7 LFM2 L:  before 216.72 216.11 | after 217.29 216.74
+
+# 4. GEMV alone (kbench), cycles per row and block: MM4X4 / MM4X4D, first
+# version / final:
+A55 K=1024 M=16:  10.63 / 8.00 / 7.89
+A55 K=1024 M=16:  10.72 / 7.86 / 7.94
+A55 K=3072 M=8:   11.11 / 8.60 / 8.60
+A55 K=1024 M=128: 11.98 / 10.03 / 9.88
+# The first version loaded two weight registers per block pair (and x) in the
+# same issue pair as the SDOT that last read them; the final one one slot
+# later. With data in L1 it made no difference; in decode, with the weights
+# from memory, it did (section 5).
+
+# 5. Decode: pushed build (ship), with BLKD only (d64), with BLKD and MM4X4D:
+# first version (v1), final (g2):
+decode cpus=0-3 Qwen3: ship 20.01 20.46 20.08 20.01 20.21 | d64 19.98 20.62 20.60 20.24 20.44 | v1 15.85 15.89 13.99 15.92 15.93
+decode cpus=0-3 LFM2:  ship 18.32 18.20 17.96 17.89 17.31 | d64 18.23 18.32 18.11 17.25 17.52 | v1 14.45 14.29 14.29 14.00 14.01
+decode cpus=0-1 Qwen3: ship 10.53 10.64 10.65 10.67 10.58 | d64 10.77 11.14 10.65 10.59 11.02 | v1 9.07 9.12 9.09 9.08 9.07
+decode cpus=0-1 LFM2:  ship 10.42 10.46 10.42 10.44 10.40 | d64 9.96 10.44 10.42 10.46 10.44 | v1 8.14 8.17 8.19 8.16 8.16
+decode cpus=0 Qwen3:   ship 6.29 6.70 6.35 | d64 6.36 6.37 6.34 | v1 3.02 3.07 2.97
+decode cpus=0 LFM2:    ship 5.48 5.52 5.77 | d64 5.50 5.61 5.76 | v1 2.71 2.68 2.70
+decode cpus=0-3 1.7B:  ship 7.84 7.68 7.72 | v1 5.88 5.83 5.87
+# One A55, 32 tokens, in turn: ship 6.56 6.61 | g2 8.09 8.09 | g2 with one
+# prefetch per cache line of the pair (5 instead of 1) 2.86 2.85.
+decode cpus=0-3 Qwen3: ship 19.00 19.28 19.14 18.93 19.15 | d64 19.33 19.31 19.01 19.03 19.31 | g2 20.37 20.17 17.63 19.88 20.51
+decode cpus=0-3 LFM2:  ship 14.90 17.11 16.98 17.04 16.91 | d64 17.04 16.96 17.14 17.13 17.09 | g2 17.92 18.03 17.94 18.21 18.15
+decode cpus=0-1 Qwen3: ship 10.49 10.41 10.48 10.46 10.55 | d64 10.38 10.52 10.51 10.52 10.49 | g2 12.36 12.38 12.47 12.32 12.04
+decode cpus=0-1 LFM2:  ship 10.35 10.25 10.24 10.22 10.30 | d64 10.30 10.30 10.25 10.30 10.28 | g2 11.71 11.70 11.68 11.67 11.70
+decode cpus=0 Qwen3:   ship 6.30 6.34 6.34 | d64 6.49 6.47 6.66 | g2 7.76 7.86 7.82
+decode cpus=0 LFM2:    ship 5.49 5.69 5.72 | d64 5.79 5.68 5.72 | g2 6.85 6.90 6.86
+decode cpus=0-3 1.7B:  ship 7.86 7.83 7.67 | g2 8.49 8.25 8.31
+# Medians, g2 against ship: Qwen3 +23% / +18% / +5% on 1 / 2 / 4 A55, LFM2
+# +21% / +14% / +6%, Qwen3-1.7B +6% on four. Four A55 are closer to the
+# memory limit.
+
+# 6. Final build (BLKD and MM4X4D) against the pushed one, prefill on 4x A55,
+# 3 runs each in turn:
+prefill cpus=0-3 Qwen3 L: before 60.73 60.05 61.01 | after 81.06 80.59 80.03
+prefill cpus=0-3 Qwen3 S: before 58.94 59.32 61.61 | after 78.32 76.90 83.89
+prefill cpus=0-3 LFM2 L:  before 45.36 44.78 45.28 | after 64.05 62.99 63.73
+prefill cpus=0-3 LFM2 S:  before 44.03 43.92 44.09 | after 63.64 64.09 61.37
+prefill cpus=0-3 1.7B L:  before 20.45 20.51 20.31 | after 27.97 28.14 28.00
+prefill cpus=0-3 1.7B S:  before 19.97 20.03 19.65 | after 27.34 27.90 27.85

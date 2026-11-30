@@ -41,10 +41,10 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 ## Findings
 
 - **Big cores.** llama.cpp is 12–16% faster on 1–2 A76; this port is 7–12% faster on 4 A76, where memory bandwidth is the limit and lower synchronization overhead pays off. 34 tok/s on 4 A76 is the best result on the board. With the prefetch chosen by the number of A76 threads ([Decode prefetch](#decode-prefetch)) the port is now also faster on one A76 (25.7 vs 23.0 tok/s) and 35 tok/s on four; with 256-row work chunks also on two (33.6 vs 31.5 tok/s, [Automatic threads](#automatic-threads-and-qwen3-17b)).
-- **Little cores.** llama.cpp was 1.3–1.6× faster on A55 with DDR fixed. With equal work chunks, 64 KB-aligned activation buffers ([A55 and the address of x](#a55-and-the-address-of-x)) and the weights in one stream ([Weights in one stream](#weights-in-one-stream)) this port is now faster with the default governor: Qwen3-0.6B decode 6.5 / 10.4 / 19.1 vs 4.8 / 9.7 / 16.0 tok/s on 1 / 2 / 4 A55.
+- **Little cores.** llama.cpp was 1.3–1.6× faster on A55 with DDR fixed. With equal work chunks, 64 KB-aligned activation buffers ([A55 and the address of x](#a55-and-the-address-of-x)) the weights in one stream ([Weights in one stream](#weights-in-one-stream)) and 64-bit loads ([A55: 64-bit loads](#a55-64-bit-loads)) this port is now faster with the default governor: Qwen3-0.6B decode 7.8 / 12.4 / 20.2 vs 4.8 / 9.7 / 16.0 tok/s on 1 / 2 / 4 A55, prefill 81 vs 52 on four.
 - **DDR frequency.** With the default governor, work on A55 cores alone keeps the memory at 534 MHz, while any A76 at work raises it to 2400 MHz. A55-only workloads were therefore memory-starved by default: on one A55 the first version gained 49% when DDR was fixed. The governor raises the clock once the DDR load passes 40%, which one A55 now reaches (1320–2400 MHz).
 - **Mixing.** Adding A55 cores to the four A76 slows both engines down, because memory bandwidth is already saturated. Use the 4 big cores: with all cores allowed, `-t 4` picks the A76 automatically.
-- **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 33% faster than llama.cpp on a 227-token prompt (273 vs 206 tok/s), on one A76 24–26% faster and on four A55 13–17% faster (61 vs 52–53; llama.cpp was 2.3–5× faster with token-by-token prefill).
+- **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 33% faster than llama.cpp on a 227-token prompt (273 vs 206 tok/s), on one A76 24–26% faster and on four A55 55–59% faster (81–84 vs 52–53; llama.cpp was 2.3–5× faster with token-by-token prefill).
 
 ## Ollama and two OSes at once
 
@@ -73,19 +73,19 @@ Both guests together deliver less than the A76 guest alone. Within seconds the A
 
 Without `-t` the engine starts one thread per big core of the `taskset` mask, or one per allowed CPU when the mask has only A55 cores. A plain run on the whole board therefore lands on the four A76: 34.4 tok/s instead of 28.6 with all 8 cores. Work chunks are 16 rows when any big core takes part. On A55-only sets they are up to 256 rows long, which stream memory better (12.8 instead of 10.3 tok/s on 4×A55 against 16 rows), and every thread gets as many: the 1536-row matrices of LFM2-700M made 6 chunks for 4 threads, so two threads ran a second chunk while the other two waited. With 8 chunks of 192 rows LFM2 on 4×A55 gained 11–12% in prefill and 6% in decode, and Qwen3-0.6B on 3×A55 (1024-row matrices) 11–12% and 7% (`results/a55-chunks.txt`). On A76-only sets the best size depends on the number of threads: two A76 lost 15% in decode with 16-row chunks (Qwen3-0.6B: 33.6 instead of 28.7 tok/s with chunks of 256, LFM2-700M: 27.5 instead of 25.9) and 4–5% in prefill, so they take equal chunks of up to 256 rows; three take 32 rows for decode (+2% for Qwen3) and equal chunks of up to 256 rows for prefill (+1.5–2%); one and four keep 16 rows, where larger chunks did not pay (`results/a76-chunks.txt`). `--chunk-shift n` sets 2^n rows for experiments.
 
-Qwen3-1.7B Q8_0, decode in tokens per second, same method as above (this port now and in its first version; prefill of the 34-token prompt now 24.1 / 86 / 19.7 tok/s and of the 227-token one 24.6 / 100 / 20.5 on 1×A76 / 4×A76 / 4×A55, `results/qwen3-1.7b.txt`, `results/attn-groups.txt`):
+Qwen3-1.7B Q8_0, decode in tokens per second, same method as above (this port now and in its first version; prefill of the 34-token prompt now 24.1 / 86 / 27.9 tok/s and of the 227-token one 24.6 / 100 / 28.0 on 1×A76 / 4×A76 / 4×A55, `results/qwen3-1.7b.txt`, `results/attn-groups.txt`, `results/a55-loads.txt`):
 
 | Cores | This port | first version | llama.cpp | Ollama |
 |---|---:|---:|---:|---:|
 | 1×A76 | **9.9** | 7.1 | 8.4 | 8.6 |
 | 4×A76 | **13.0** | 11.7 | 10.8 | 11.1 |
-| 4×A55 | **7.7** | 5.3 | 6.4 | 6.0 |
+| 4×A55 | **8.3** | 5.3 | 6.4 | 6.0 |
 
 ## Batched prefill
 
 Same scheme as the x86-64 build, 16 tokens per pass by default. The pass kernel is a 4 row × 4 token register tile on the repacked weights: one load of a block's weights serves four tokens, and each token keeps one SDOT chain per block, so four independent chains cover the SDOT latency of the in-order A55; each half-block loads while the SDOTs of the other half run. Per token the int32 SDOT sums are exact and the float steps are those of the single-token kernel, so the logits are bit-identical to token-by-token prefill on every core set.
 
-Kernel alone, data in L1 (`aarch64/kbench.s`), cycles per row, token and 32-value block: A76 1.73, A55 6.0 (with LD1R loads of the x scales: 1.86 and 6.1; 4 × 2 tile: 1.93 and 8.1; first version: 2.35 and 11.0). The A55 issues a 128-bit NEON operation about every second cycle, which bounds this kernel at about 6 cycles there. LD1R loaded the x scale of each token into all four lanes, and on the A76 it also takes a SIMD issue slot, four per block next to 32 SDOT and 16 other SIMD operations; plain LDR S loads and FMUL by element give the same products, and prefill gained 5–7% on the A76 cores and 1% on four A55 (`results/attn-groups.txt`). Against the 4 × 2 tile, in alternating runs, prefill gained 3–9% on the A76 cores and 13–19% on four A55 (`results/prefill-tile44.txt`). As with decode, the first pass over a row group waits for its weights from DRAM unless they are prefetched far enough ahead, and how far depends on how many A76 stream at once: the kernel has copies by that number, with two L2 prefetches per block 12 KB ahead for one thread, 6 KB for two, 4 KB for three and 3 KB for four (none on the A55; a prefetch of the next row group's scales gained 8–11% there until the scales moved into the weight stream, [Weights in one stream](#weights-in-one-stream)). That added 16–21% on one A76, 4–11% on two and 2–7% on three or four (`results/prefill-prefetch.txt`). The 16 activation slots of a pass are 16 KB plus a pad apart; with a 64-byte pad, slot t began t cache sets after slot 0, and the 16 rows of a 1536-wide pass crowded into 39 sets of the 4-way L1, to be reloaded from L2 for every row group. A 1536-byte pad spreads them over the cache: prefill +3–4% on 4×A55 and +2% for Qwen3 on one A76 (`results/prefill-slots.txt`).
+Kernel alone, data in L1 (`aarch64/kbench.s`), cycles per row, token and 32-value block: A76 1.73, A55 3.8 (A76 with LD1R loads of the x scales: 1.86; A55 with 128-bit loads: 6.0, see [A55: 64-bit loads](#a55-64-bit-loads); 4 × 2 tile: 1.93 and 8.1; first version: 2.35 and 11.0). On the A76, SCVTF and FCVTL take two cycles of a SIMD pipe, which bounds this kernel at about 1.56 cycles there. LD1R loaded the x scale of each token into all four lanes, and on the A76 it also takes a SIMD issue slot, four per block next to 32 SDOT and 16 other SIMD operations; plain LDR S loads and FMUL by element give the same products, and prefill gained 5–7% on the A76 cores and 1% on four A55 (`results/attn-groups.txt`). Against the 4 × 2 tile, in alternating runs, prefill gained 3–9% on the A76 cores and 13–19% on four A55 (`results/prefill-tile44.txt`). As with decode, the first pass over a row group waits for its weights from DRAM unless they are prefetched far enough ahead, and how far depends on how many A76 stream at once: the kernel has copies by that number, with two L2 prefetches per block 12 KB ahead for one thread, 6 KB for two, 4 KB for three and 3 KB for four (none on the A55; a prefetch of the next row group's scales gained 8–11% there until the scales moved into the weight stream, [Weights in one stream](#weights-in-one-stream)). That added 16–21% on one A76, 4–11% on two and 2–7% on three or four (`results/prefill-prefetch.txt`). The 16 activation slots of a pass are 16 KB plus a pad apart; with a 64-byte pad, slot t began t cache sets after slot 0, and the 16 rows of a 1536-wide pass crowded into 39 sets of the 4-way L1, to be reloaded from L2 for every row group. A 1536-byte pad spreads them over the cache: prefill +3–4% on 4×A55 and +2% for Qwen3 on one A76 (`results/prefill-slots.txt`).
 
 Attention of a pass is one pool job per layer. A chunk is two query heads, which read the same kv head, for a group of 16 consecutive tokens (8 when more than two threads share the job, so that the chunks still go round), and it walks the positions in chunks of 32 K or V rows (16 on an A55): the scores of every token of the group are computed on one chunk of K rows, and after softmax the sums over V on one chunk of V rows, while the chunk is in L1. Scores are computed for 2 heads × 2 positions at once in 16 accumulators that keep the layout and reduction order of the single-token dot product, so every q and K load serves two products. Each 32-value output block of both heads stays in registers over the positions of a chunk, and the next chunk goes on from the stored sums, so every output is accumulated over the positions in order; the logits stay bit-identical. Before, a chunk was the two heads of one token, and the 16 chunks of a head pair read the same K and V rows one after the other: on one A76 the sum over V took 81–93 cycles per position and head pair, against 48 when the same chunk ran again right away, so most of the time went into waiting for K/V rows from L2 or DRAM (on four threads, into four cores). With token groups prefill gained 2–4% on one A76 and four A55 and 4–5% on four A76. Softmax and SwiGLU now compute expf inline, two vectors at a time with the constants loaded once per call (+1–2% on one A76; `results/attn-groups.txt`).
 
@@ -97,7 +97,7 @@ Prefill, Qwen3-0.6B, tokens per second (5 runs, each started below 65 °C; llama
 |---|---:|---:|---:|---:|---:|
 | 4×A76 | 45 | **212–230** | 213 | **271–274** | 206 |
 | 1×A76 | 27 | **70–75** | 60 | **71–72** | 57 |
-| 4×A55 | 13 | **58–61** | 53 | **61** | 52 |
+| 4×A55 | 13 | **77–85** | 53 | **80–82** | 52 |
 
 On one A76 the 34-token prompt varies by about ±3% between sessions (`results/prefill-slots.txt`).
 
@@ -153,6 +153,28 @@ Decode of 64 tokens, tokens per second, medians of 3 alternating runs against th
 
 Prefill gained 3–6% on the A55 and up to 5% on the A76. On one A55 much of the gain is the memory clock: the default governor raises the DDR once its load passes 40%, and one A55 now gets it to 1320–2400 MHz instead of 534.
 
+## A55: 64-bit loads
+
+A micro-benchmark of single instructions (`results/a55-loads.txt`) showed where the A55 cores lose time. They issue one 128-bit SIMD operation per cycle, and a 64-bit load (LDR D, LDR X, LDR S) or an INS from a general register issues in the same cycle, but a 128-bit load (LDR Q, LDP, LD1 of several registers) takes two cycles per 16 bytes of its own; in the batched kernel those loads cost as much as the SDOTs. The A55 copy of the kernel therefore loads the 16 bytes of a weight k-group as LDR D + LDR X and an INS into the upper half, and x as 8-byte pairs of k-groups read through lanes 0 and 1 of the element operand: per block of the 4 × 4 tile, 49 SIMD operations carry 37 loads and 8 INS. Kernel alone with data in L1: 3.6–3.9 cycles per row, token and block instead of 6.0. The same scheme on an A76 needs 2.2 cycles instead of 1.7, so the A76 copies stay as they were.
+
+The A55 GEMV does the same for x, the scales and 5 of the 16 weight registers of a block pair; the other 11 come as LDR Q between the SDOTs, where they cost least (7.9 instead of 10.7 cycles per row and block). With the weights coming from memory, two details mattered more than the cycle count: a first version issued two weight loads per block pair in the same cycle as the SDOT that last read the register, and decoded at half the speed (3.0 instead of 6.3 tok/s on one A55); one prefetch per cache line instead of one per block pair did the same. Logits and text stay bit-identical.
+
+Tokens per second, medians of 3–5 alternating runs against the previous build; llama.cpp from [Results](#results) and [LFM2-700M](#lfm2-700m):
+
+| Cores | Qwen3-0.6B prefill, 227 tokens: before | after | llama.cpp | LFM2-700M prefill, 232 tokens: before | after | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| 1×A55 | 16.2 | **21.7** | – | 11.9 | **16.9** | – |
+| 2×A55 | 31.4 | **41.5** | – | 23.1 | **32.4** | – |
+| 4×A55 | 61.0 | **80.7** | 52 | 45.0 | **64.1** | 44.5 |
+
+| Cores | Qwen3-0.6B decode: before | after | llama.cpp | LFM2-700M decode: before | after | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| 1×A55 | 6.3 | **7.8** | 4.8 | 5.7 | **6.9** | – |
+| 2×A55 | 10.5 | **12.4** | 9.7 | 10.3 | **11.7** | – |
+| 4×A55 | 19.1 | **20.2** | 16.0 | 17.0 | **18.0** | 15.1 |
+
+On the shorter prompts four A55 went from 60 to 84 tok/s (Qwen3-0.6B, llama.cpp 53) and from 44 to 63 (LFM2-700M, llama.cpp 43); Qwen3-1.7B from 20.5 to 28.0 on the 227-token prompt and from 7.8 to 8.3 in decode. Decode gains least on four A55, which are closer to the memory limit; the A76 results are unchanged.
+
 ## LFM2-700M
 
 The port also runs LiquidAI/LFM2-700M from the ALF2 file of the x86-64 build ([LFM2.md](../ivybridge/LFM2.md); `scripts/export_lfm2.py` wrote the same 798,229,440 bytes on the board). The loader checks the fixed layout of the file field by field, like the x86-64 reader, and takes the tensor offsets from the layer descriptors (`lfm2.s`, `transformer.s`). Ten of the 16 layers are gated short convolutions: `in_proj` gives the B, C and x planes, and C times the convolution of B·x over the current and the two previous tokens goes to `out_proj`; the history is two planes per layer. The six attention layers have 24 query heads of 64 values over 8 kv heads, and only they get a KV cache slot.
@@ -172,9 +194,9 @@ Tokens per second on the CM3588, default DDR governor, each run started below 65
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 4×A76 | **189.9** | 169.6 | **215.6** | 172.7 | 32 | **30.0** | 26.8 |
 | 1×A76 | **56.8** | 51.7 | **55.6** | 51.3 | 18.5 | **23.2** | 19.9 |
-| 4×A55 | 44.1 | 42.8 | 45.2 | 44.5 | 13 | **16.9** | 15.1 |
+| 4×A55 | **63.3** | 42.8 | **64.1** | 44.5 | 13 | **18.0** | 15.1 |
 
-On four A76 the port is faster than llama.cpp on prompts (+12% on 32 tokens, +25% on 232) and in decode (+12%), on one A76 by 8–10% on prompts and 17% in decode. On four A55 it is level on prompts (+2–3%) and decodes 12% faster. Batched prefill is 3.0–6.7 times faster than token by token. Prefill was measured with the kernel and the attention of [Batched prefill](#batched-prefill) (`results/prefill-prefetch.txt`, `results/prefill-slots.txt`, `results/scale-prefetch.txt`, `results/attn-groups.txt`), decode with the prefetch of [Decode prefetch](#decode-prefetch), the alignment of [A55 and the address of x](#a55-and-the-address-of-x) and [Weights in one stream](#weights-in-one-stream) (`results/decode-prefetch.txt`, `results/a55-alignment.txt`, `results/inline-scales.txt`), llama.cpp in `results/lfm2.txt`.
+On four A76 the port is faster than llama.cpp on prompts (+12% on 32 tokens, +25% on 232) and in decode (+12%), on one A76 by 8–10% on prompts and 17% in decode. On four A55 it is 44–48% faster on prompts and decodes 19% faster. Batched prefill is 3.0–6.7 times faster than token by token. Prefill was measured with the kernel and the attention of [Batched prefill](#batched-prefill) (`results/prefill-prefetch.txt`, `results/prefill-slots.txt`, `results/scale-prefetch.txt`, `results/attn-groups.txt`, `results/a55-loads.txt`), decode with the prefetch of [Decode prefetch](#decode-prefetch), the alignment of [A55 and the address of x](#a55-and-the-address-of-x), [Weights in one stream](#weights-in-one-stream) and [A55: 64-bit loads](#a55-64-bit-loads) (`results/decode-prefetch.txt`, `results/a55-alignment.txt`, `results/inline-scales.txt`, `results/a55-loads.txt`), llama.cpp in `results/lfm2.txt`.
 
 ## Build and run
 
