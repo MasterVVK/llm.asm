@@ -1,0 +1,151 @@
+# Tokens per prefill pass. CM3588, default DDR governor, tokens per second,
+# runs started below 65 C, builds in turn. Prompts: the 227 / 232-token (L) and
+# 34 / 32-token (S) prompts of Qwen3-0.6B / LFM2-700M. Logits and text equal to
+# the references with 16, 24 and 32 tokens per pass, on 1, 2, 3, 4 A76, 1, 4
+# A55, all 8 cores (also -t 8 and -t 6), passes of 7 and 5 tokens,
+# Qwen3-1.7B on 4x A76 and 4x A55, LFM2 on both prompts, --norepack.
+
+# 1. A build with room for 32 tokens per pass (b16 / b24 / b32 = --batch 16 /
+# 24 / 32) against the current one (rdy16, 16 at most), 3 runs each:
+prefill cpus=4-7 Qwen3 L: rdy16 280.40 281.00 280.79 | b16 280.39 280.57 280.17 | b24 293.74 293.43 293.01 | b32 287.14 287.86 287.01
+prefill cpus=4 Qwen3 L:   rdy16 71.77 72.55 71.28 | b16 72.25 71.43 72.95 | b24 73.24 73.50 73.15 | b32 73.49 73.74 73.37
+prefill cpus=0-3 Qwen3 L: rdy16 81.06 82.44 83.64 | b16 81.89 83.50 82.59 | b24 81.85 81.46 81.96 | b32 80.64 81.04 80.17
+prefill cpus=4-5 Qwen3 L: rdy16 153.28 154.43 154.53 | b16 154.45 154.30 155.04 | b24 152.57 152.89 150.78 | b32 149.56 150.02 145.70
+prefill cpus=4-7 Qwen3 S: rdy16 259.12 258.37 259.95 | b16 259.11 259.56 259.60 | b24 284.00 282.87 281.50 | b32 261.81 254.52 267.11
+prefill cpus=4 Qwen3 S:   rdy16 75.83 75.96 74.24 | b16 69.99 74.99 73.94 | b24 79.19 77.06 76.12 | b32 70.61 73.40 72.01
+prefill cpus=0-3 Qwen3 S: rdy16 88.67 85.94 83.73 | b16 78.27 89.48 84.86 | b24 87.19 89.45 88.46 | b32 80.39 81.33 82.89
+prefill cpus=4-5 Qwen3 S: rdy16 151.87 150.81 151.69 | b16 151.21 156.01 150.20 | b24 156.32 156.03 151.02 | b32 153.11 148.21 152.16
+prefill cpus=4-7 LFM2 L:  rdy16 219.86 220.89 220.86 | b16 221.05 221.61 221.57 | b24 231.01 230.00 230.87 | b32 227.14 226.57 227.72
+prefill cpus=4 LFM2 L:    rdy16 55.48 55.88 55.15 | b16 55.64 55.66 55.10 | b24 56.52 56.41 56.50 | b32 57.63 57.35 57.42
+prefill cpus=0-3 LFM2 L:  rdy16 63.86 64.04 64.32 | b16 62.42 63.39 62.95 | b24 61.55 61.29 61.56 | b32 61.23 61.45 61.06
+prefill cpus=4-5 LFM2 L:  rdy16 119.80 119.82 119.32 | b16 119.83 119.95 119.76 | b24 118.18 117.65 118.01 | b32 112.41 111.33 112.34
+prefill cpus=4-7 LFM2 S:  rdy16 220.16 219.56 221.10 | b16 222.24 222.02 222.00 | b24 217.02 218.40 218.48 | b32 229.85 229.65 230.45
+prefill cpus=4 LFM2 S:    rdy16 59.27 57.52 56.35 | b16 57.16 56.57 56.70 | b24 57.04 58.84 58.67 | b32 57.55 58.00 58.50
+prefill cpus=0-3 LFM2 S:  rdy16 65.40 65.75 63.74 | b16 65.35 62.93 64.97 | b24 63.96 63.87 62.86 | b32 61.58 61.73 61.37
+prefill cpus=4-5 LFM2 S:  rdy16 121.23 120.59 121.03 | b16 120.28 120.36 120.95 | b24 120.55 120.12 120.26 | b32 119.82 117.59 121.61
+# Passes: 227 tokens = 14 x 16 + 3, 9 x 24 + 11 or 7 x 32 + 3; 34 = 16 + 16 +
+# 2, 24 + 10 or 32 + 2; 32 = 16 + 16, 24 + 8 or 32. Missing tokens of a group
+# of four are computed and not stored, so a pass costs as much compute as the
+# next multiple of 4, and every pass reads all the weights once.
+
+# 2. Profile by pool job, Qwen3 L prompt, ms (main thread wall time):
+#                       2x A76 b16  b24     4x A76 b16  b24
+matrix gate/up               484.7  493.0          274.4  258.2
+matrix Q/K/V                 352.1  356.4          191.3  181.4
+matrix down                  239.0  244.4          131.0  125.2
+attention                    168.4  172.3           91.9   88.0
+matrix output projection     158.5  162.0           89.2   86.0
+total                       1465.3 1490.3          813.7  774.5
+# On two A76, which take equal chunks of up to 256 rows, every job got 1-2%
+# slower with 24 tokens; on four, which claim 16-row chunks, the matrix jobs
+# 4-6% faster.
+
+# 3. Four A76: rows per chunk of the prefill items (--chunk-shift) against
+# tokens per pass, 3 runs each:
+prefill 4-7 Qwen3 L [--batch 16]: 279.43 279.57 279.72
+prefill 4-7 Qwen3 L [--batch 16 --chunk-shift 5]: 282.35 282.88 282.83
+prefill 4-7 Qwen3 L [--batch 16 --chunk-shift 6]: 284.20 284.03 284.42
+prefill 4-7 Qwen3 L [--batch 24]: 293.22 292.18 291.91
+prefill 4-7 Qwen3 L [--batch 24 --chunk-shift 5]: 295.01 295.29 295.74
+prefill 4-7 Qwen3 L [--batch 32 --chunk-shift 5]: 289.41 289.51 289.28
+prefill 4-7 Qwen3 S [--batch 16]: 259.45 259.54 259.70
+prefill 4-7 Qwen3 S [--batch 16 --chunk-shift 5]: 261.66 260.49 259.50
+prefill 4-7 Qwen3 S [--batch 16 --chunk-shift 6]: 262.05 260.78 259.90
+prefill 4-7 Qwen3 S [--batch 24]: 279.84 281.54 281.73
+prefill 4-7 Qwen3 S [--batch 24 --chunk-shift 5]: 286.92 286.50 283.87
+prefill 4-7 Qwen3 S [--batch 32 --chunk-shift 5]: 272.99 260.95 255.87
+prefill 4-7 LFM2 L [--batch 16]: 212.15 218.86 221.37
+prefill 4-7 LFM2 L [--batch 16 --chunk-shift 5]: 223.26 224.02 223.58
+prefill 4-7 LFM2 L [--batch 16 --chunk-shift 6]: 225.12 223.99 224.39
+prefill 4-7 LFM2 L [--batch 24]: 224.85 231.13 221.59
+prefill 4-7 LFM2 L [--batch 24 --chunk-shift 5]: 233.33 232.87 233.17
+prefill 4-7 LFM2 L [--batch 32 --chunk-shift 5]: 229.06 229.40 227.51
+prefill 4-7 LFM2 S [--batch 16]: 220.55 219.63 221.65
+prefill 4-7 LFM2 S [--batch 16 --chunk-shift 5]: 223.67 223.78 224.19
+prefill 4-7 LFM2 S [--batch 16 --chunk-shift 6]: 223.88 222.58 224.53
+prefill 4-7 LFM2 S [--batch 24]: 218.24 218.29 218.34
+prefill 4-7 LFM2 S [--batch 24 --chunk-shift 5]: 218.15 220.11 220.29
+prefill 4-7 LFM2 S [--batch 32 --chunk-shift 5]: 230.31 232.44 230.74
+
+# 4. Three A76, and a short last pass joined to the one before (--batch 18 on
+# 34 tokens = 18 + 16 instead of 16 + 16 + 2), 3 runs each:
+prefill 4-6 Qwen3 L [--batch 16]: 222.94 222.68 223.08
+prefill 4-6 Qwen3 L [--batch 24]: 225.43 224.14 224.24
+prefill 4-6 Qwen3 L [--batch 24 --chunk-shift 5]: 218.83 220.78 220.79
+prefill 4-6 Qwen3 S [--batch 16]: 220.04 220.45 216.96
+prefill 4-6 Qwen3 S [--batch 24]: 226.61 224.93 222.67
+prefill 4-6 Qwen3 S [--batch 24 --chunk-shift 5]: 215.53 215.27 217.56
+prefill 4-6 LFM2 L [--batch 16]: 171.61 176.80 176.79
+prefill 4-6 LFM2 L [--batch 24]: 177.53 176.84 177.56
+prefill 4-6 LFM2 L [--batch 24 --chunk-shift 5]: 174.39 174.79 174.73
+prefill 4-6 LFM2 S [--batch 16]: 177.02 177.70 177.62
+prefill 4-6 LFM2 S [--batch 24]: 171.16 172.00 172.54
+prefill 4-6 LFM2 S [--batch 24 --chunk-shift 5]: 169.44 169.32 170.51
+prefill 0-3 Qwen3 S [--batch 16]: 80.75 91.16 89.14
+prefill 0-3 Qwen3 S [--batch 18]: 88.41 85.52 89.25
+prefill 4-5 Qwen3 S [--batch 16]: 152.14 152.01 153.39
+prefill 4-5 Qwen3 S [--batch 18]: 157.98 157.49 158.43
+prefill 4 Qwen3 S [--batch 16]: 75.97 70.40 74.49
+prefill 4 Qwen3 S [--batch 18]: 75.67 75.62 75.18
+prefill 4 Qwen3 S [--batch 24]: 77.31 78.20 73.37
+prefill 4 LFM2 S [--batch 16]: 56.47 56.98 56.60
+prefill 4 LFM2 S [--batch 24]: 57.77 55.90 55.49
+prefill 4 LFM2 S [--batch 32]: 57.76 57.99 57.62
+# Taken: 24 tokens per pass on one and on four A76 (and 32-row chunks for the
+# prefill items on four), 16 elsewhere; unless --batch is given, a rest of up
+# to 8 tokens more than a pass goes in one pass (room for 32 tokens).
+
+# 5. The result against the previous build, 3 runs each in turn:
+prefill cpus=4-7 Qwen3 L: before 278.98 278.55 279.61 | after 294.38 285.42 294.77
+prefill cpus=4 Qwen3 L:   before 71.10 71.46 71.44 | after 72.78 72.93 73.08
+prefill cpus=4-5 Qwen3 L: before 153.70 154.02 154.07 | after 155.26 155.44 155.47
+prefill cpus=4-6 Qwen3 L: before 222.06 222.30 222.14 | after 224.07 223.75 223.69
+prefill cpus=0-3 Qwen3 L: before 81.43 82.40 81.39 | after 82.31 82.46 81.59
+prefill cpus=4-7 Qwen3 S: before 259.11 260.67 258.28 | after 285.95 286.93 286.71
+prefill cpus=4 Qwen3 S:   before 69.17 74.98 77.47 | after 77.80 77.41 77.18
+prefill cpus=4-5 Qwen3 S: before 152.23 152.33 152.40 | after 157.63 146.28 147.13
+prefill cpus=4-6 Qwen3 S: before 218.46 218.70 219.83 | after 224.66 228.40 228.43
+prefill cpus=0-3 Qwen3 S: before 81.25 86.29 89.27 | after 88.09 87.12 92.60
+prefill cpus=4-7 LFM2 L:  before 220.49 219.94 220.38 | after 232.78 232.85 232.72
+prefill cpus=4 LFM2 L:    before 55.26 54.68 55.27 | after 56.27 56.27 56.45
+prefill cpus=4-5 LFM2 L:  before 119.42 119.51 119.72 | after 120.29 120.22 120.08
+prefill cpus=4-6 LFM2 L:  before 176.42 175.71 176.11 | after 177.44 177.27 176.28
+prefill cpus=0-3 LFM2 L:  before 63.78 63.10 64.17 | after 62.35 63.19 62.39
+prefill cpus=4-7 LFM2 S:  before 220.50 220.57 221.47 | after 232.08 234.66 229.66
+prefill cpus=4 LFM2 S:    before 57.19 58.57 59.03 | after 58.01 58.13 58.81
+prefill cpus=4-5 LFM2 S:  before 121.11 119.90 120.85 | after 120.77 121.60 121.48
+prefill cpus=4-6 LFM2 S:  before 177.24 177.51 177.20 | after 178.35 177.30 178.16
+prefill cpus=0-3 LFM2 S:  before 63.71 65.49 66.11 | after 66.70 64.86 64.50
+decode cpus=4-7 Qwen3:    before 36.06 35.68 35.65 | after 28.20 36.03 35.75
+decode cpus=0-3 Qwen3:    before 21.22 21.01 21.13 | after 21.14 20.57 21.13
+decode cpus=0 Qwen3:      before 7.86 7.82 7.82 | after 7.85 7.86 7.84
+decode cpus=4-7 LFM2:     before 29.97 30.54 30.20 | after 30.57 30.43 30.46
+decode cpus=0-3 LFM2:     before 17.91 17.86 18.01 | after 17.48 17.40 17.48
+decode cpus=0 LFM2:       before 6.82 6.81 6.80 | after 6.74 6.75 6.77
+# 2x A76, S prompt, once more: section 6.
+
+# 6. LFM2 on the A55 with the new build. Decode on 4x A55, 5-6 runs each in
+# turn, every line a separate session:
+decode lfm2 0-3: rdy 19.01 18.98 18.60 18.48 18.62 | bat 18.91 18.45 18.18 18.08 18.11 | lay 19.11 18.67 18.24 18.12 17.99
+decode lfm2 0-3: rdy 17.69 19.20 19.54 19.02 18.52 | bat 17.96 18.89 18.92 18.51 18.54 | pad16 18.63 18.83 18.81 18.33 18.14 | a64 18.85 18.79 18.30 18.57 18.18
+decode lfm2 0-3: rdy 19.24 18.88 18.93 18.62 18.71 18.30 | bat 18.68 19.13 18.06 17.92 18.02 17.61 | bat --batch 16 19.08 18.67 18.25 18.22 17.83 17.33
+decode lfm2 0-3: rdy 19.59 18.68 17.98 17.78 18.00 18.09 | bat --batch 16 18.63 17.41 17.47 17.17 17.69 15.34 | q16 18.55 18.67 18.00 17.89 17.88 18.00 | ar16 18.61 17.71 17.67 17.98 18.07 17.98
+decode lfm2 0-3: rdy 18.78 18.99 18.92 19.14 18.49 18.51 | bat 18.61 18.90 18.91 17.97 17.84 17.78 | sep 18.65 18.58 18.59 18.04 17.92 18.04
+# rdy: the previous build; bat: the new one; lay: .bss after the slots at
+# the offsets in a 64 KB region of the previous build; pad16 / a64: the code
+# after main.s at its previous offsets in a cache line / matmul.s at 64 bytes;
+# q16: the new code with room for 16 tokens; ar16: room for 32 tokens in .bss
+# and for 16 in the arena; sep: the prefill buffers in a mapping of their own
+# below the weights. Medians: rdy 18.62 / 19.02 / 18.80 / 18.05 / 18.85, bat
+# 2-3% lower, as are lay, pad16, a64 and sep; q16 and ar16 equal rdy. So the
+# slowdown follows the size of the arena, which sets its place against the
+# model file mapped before it, not the code or .bss; Qwen3 does not move.
+# 1x A55: 6.84 -> 6.80, 6.87 -> 6.81 (-1%). Prefill of LFM2 on 4x A55:
+prefill lfm2 0-3 L: rdy 64.23 64.64 63.82 | bat 63.48 62.94 63.17 | lay 62.87 62.66 63.21
+prefill lfm2 0-3 S: rdy 64.79 65.06 63.43 | bat 65.28 65.04 65.10 | lay 62.32 62.35 62.84
+prefill lfm2 0-3 L: rdy 63.55 64.54 63.83 | bat 63.03 62.79 63.00 | pad16 63.14 63.25 63.01 | a64 64.48 62.81 62.21
+prefill lfm2 0-3 S: rdy 64.43 64.60 62.93 | bat 64.99 66.16 62.36 | pad16 65.23 62.90 67.73 | a64 64.98 62.69 62.57
+# 2x A76, S prompt (34 tokens: 16 + 18 instead of 16 + 16 + 2), 3 runs:
+prefill qwen3 4-5 S: rdy 151.79 151.64 150.68 | bat 156.38 157.03 156.79 | lay 155.98 157.73 148.72
+prefill qwen3 4-7 L: rdy 279.34 279.46 280.21 | bat 295.43 295.30 295.18 | lay 295.27 294.54 295.14
+prefill lfm2 4-7 S:  rdy 220.35 220.55 221.68 | bat 229.65 230.93 228.71 | lay 231.86 230.88 228.92
