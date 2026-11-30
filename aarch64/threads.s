@@ -24,7 +24,7 @@
         .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift
         .global tp_main_variant
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
-        .global tp_for, tp_ab_b, tp_rows
+        .global tp_for, tp_ab_b, tp_rows, tp_rows_pf
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
@@ -49,21 +49,54 @@ tp_init:
         csel    x20, x20, x1, le
         ADR_L   x1, tp_n_threads
         str     x20, [x1]
-        // chunk size: 16 rows if any thread sits on a big core (best for A76
-        // and for mixed sets); when every thread is on an A55, up to 256 rows,
-        // which stream memory better in long runs (+23..27% measured on 4x A55
-        // against 16), split so that every thread gets as many (tp_rows)
+        // Rows per work chunk (2^shift) and whether chunks are made equal
+        // across the threads (tp_rows), for decode and for the prefill items:
+        // - A55 only: equal chunks of up to 256 rows, which stream memory
+        //   better in long runs (+23..27% on 4x A55 against 16 rows);
+        // - A76 and A55 together: 16 rows, claimed freely, so the A76 take more;
+        // - A76 only: 16 rows on one and on four threads; on two, equal chunks
+        //   of up to 256 rows for decode and prefill; on three, 32 rows for
+        //   decode and equal chunks of up to 256 for prefill. With 16-row
+        //   chunks, two A76 decoded 16% slower (results/a76-chunks.txt).
+        // --chunk-shift n sets 2^n rows everywhere.
         ADR_L   x1, tp_chunk_shift
         ldr     x4, [x1]
-        cbnz    x4, 5f                  // set by --chunk-shift
-        mov     x4, #CH_SHIFT
-        mov     x5, #CH_SHIFT_LITTLE
-        cmp     x2, #0
-        csel    x4, x4, x5, ne
+        cbz     x4, 6f
+        ADR_L   x1, tp_pchunk_shift
         str     x4, [x1]
-        cset    x5, eq
+        b       5f
+6:      mov     x4, #CH_SHIFT           // decode shift, equal, prefill shift, equal
+        mov     x5, #0
+        mov     x6, #CH_SHIFT
+        mov     x7, #0
+        cbnz    x2, 7f
+        mov     x4, #CH_SHIFT_LITTLE    // A55 only
+        mov     x5, #1
+        mov     x6, #CH_SHIFT_LITTLE
+        mov     x7, #1
+        b       8f
+7:      cmp     x20, x2
+        b.hi    8f                      // some threads on A55
+        cmp     x20, #2
+        b.ne    71f
+        mov     x4, #CH_SHIFT_2         // two A76
+        mov     x5, #1
+        mov     x6, #CH_SHIFT_2
+        mov     x7, #1
+        b       8f
+71:     cmp     x20, #3
+        b.ne    8f
+        mov     x4, #CH_SHIFT_3         // three A76
+        mov     x6, #PF_SHIFT_3
+        mov     x7, #1
+8:      ADR_L   x1, tp_chunk_shift
+        str     x4, [x1]
         ADR_L   x1, tp_chunk_even
         str     x5, [x1]
+        ADR_L   x1, tp_pchunk_shift
+        str     x6, [x1]
+        ADR_L   x1, tp_pchunk_even
+        str     x7, [x1]
 5:      ADR_L   x1, tp_big_count        // kernel variant of the A76 threads: their
         ldr     x2, [x1]                // number, 1..4 (big cores come first in
         cmp     x20, x2                 // tp_cpu_list), as the GEMV prefetch
@@ -368,18 +401,24 @@ tp_matmul:
         ldp     x29, x30, [sp], #48
         ret
 
-// tp_rows(M x0) -> rows per work chunk x0, chunks x1 of an M-row matrix.
-// 2^tp_chunk_shift rows, or on A55-only sets with the automatic size: the
-// fewest rounds of n chunks of at most 2^shift rows that cover M, chunks as
-// equal as whole 4-row groups allow. M = 1536 on 4 threads: 8 chunks of 192
-// rows instead of 6 of 256, of which two threads would run a second one
-// while the others wait. Leaf; clobbers x9-x12.
+// tp_rows(M x0) -> rows per work chunk x0, chunks x1 of an M-row matrix for
+// decode (tp_rows_pf: for the prefill items). 2^shift rows, or with equal
+// chunks (tp_init): the fewest rounds of n chunks of at most 2^shift rows
+// that cover M, chunks as equal as whole 4-row groups allow. M = 1536 on 4
+// threads: 8 chunks of 192 rows instead of 6 of 256, of which two threads
+// would run a second one while the others wait. Leaf; clobbers x9-x12.
 tp_rows:
         ADR_L   x9, tp_chunk_shift
         ldr     x9, [x9]
         ADR_L   x10, tp_chunk_even
         ldr     x10, [x10]
-        cbnz    x10, 1f
+        b       3f
+tp_rows_pf:
+        ADR_L   x9, tp_pchunk_shift
+        ldr     x9, [x9]
+        ADR_L   x10, tp_pchunk_even
+        ldr     x10, [x10]
+3:      cbnz    x10, 1f
         mov     x10, #1
         lsl     x10, x10, x9            // rows
         b       2f
@@ -498,6 +537,8 @@ tp_cpu_count: .skip 8
 tp_big_count: .skip 8
 tp_chunk_shift: .skip 8                 // log2(rows per chunk); 0 = choose in tp_init
 tp_chunk_even: .skip 8                  // 1: equal chunks of up to 2^shift rows (tp_rows)
+tp_pchunk_shift: .skip 8                // the same for the prefill items
+tp_pchunk_even: .skip 8
 tp_n_little: .skip 8
 tp_cpu_list: .skip 64
 tp_little_tmp: .skip 64

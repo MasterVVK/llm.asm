@@ -753,7 +753,7 @@ transformer_forward:
         .endm
 
 // fb_mm(W x0, out x1, M x2, K x3) -> x0 = mm_item chunks: matrix of the next
-// matmul job and its rows per chunk (tp_rows)
+// matmul job and its rows per chunk (tp_rows_pf)
 fb_mm:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, g_mm_delta
@@ -771,7 +771,7 @@ fb_mm:
         ADR_L   x10, g_mm_m4
         str     x9, [x10]
         mov     x0, x2
-        bl      tp_rows
+        bl      tp_rows_pf
         ADR_L   x9, fb_rows
         str     x0, [x9]
         mov     x0, x1

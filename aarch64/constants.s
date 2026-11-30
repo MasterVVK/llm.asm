@@ -115,6 +115,15 @@
         .ifndef CH_SHIFT_LITTLE
         .equ CH_SHIFT_LITTLE,   8               // 256 rows when only A55 cores work
         .endif
+        .ifndef CH_SHIFT_2
+        .equ CH_SHIFT_2,        8               // two A76 threads: equal chunks of up to 256 rows
+        .endif
+        .ifndef CH_SHIFT_3
+        .equ CH_SHIFT_3,        5               // three A76 threads: decode 32 rows,
+        .endif
+        .ifndef PF_SHIFT_3
+        .equ PF_SHIFT_3,        8               // prefill items equal chunks of up to 256
+        .endif
 
 // --- Runtime context (g_ctx) ---
         .equ CTX_MMAP_BASE,     0
