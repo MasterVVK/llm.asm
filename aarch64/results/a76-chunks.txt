@@ -1,0 +1,185 @@
+# Work chunks on A76-only sets, CM3588, default DDR governor, tokens per
+# second, alternating runs started below 65 C. Decode: 64 tokens of "Explain
+# how a CPU cache works in 3 concise sentences."; prefill: the 227 / 232 (L)
+# and 34 / 32-token (S) prompts of Qwen3 / LFM2. Chunk sizes do not change any
+# result (a row is always computed whole by one thread with the same code).
+
+# 1. Decode vs rows per chunk (--chunk-shift n = 2^n rows; 16 rows was the
+# default for every A76 set). Two threads lose 14% with 16-row chunks;
+# three like 32 rows, four 16.
+cpus=4-5 Qwen3 shift=4: 28.72 28.90 28.57
+cpus=4-5 Qwen3 shift=5: 31.33 31.53 31.48
+cpus=4-5 Qwen3 shift=6: 32.71 32.42 32.07
+cpus=4-5 Qwen3 shift=8: 33.40 32.98 33.59
+cpus=4-5 Qwen3 shift=10: 30.87 30.21 30.15
+cpus=4-5 LFM2 shift=4: 26.13 26.07 26.04
+cpus=4-5 LFM2 shift=5: 27.08 27.26 27.02
+cpus=4-5 LFM2 shift=6: 27.06 27.41 27.47
+cpus=4-5 LFM2 shift=8: 27.73 26.40 27.53
+cpus=4-5 LFM2 shift=10: 26.53 26.45 26.13
+cpus=4-6 Qwen3 shift=4: 34.01 33.77 34.02
+cpus=4-6 Qwen3 shift=5: 34.57 34.54 34.59
+cpus=4-6 Qwen3 shift=6: 33.61 33.74 33.32
+cpus=4-6 Qwen3 shift=8: 33.21 32.79 33.34
+cpus=4-6 Qwen3 shift=10: 29.03 29.05 29.14
+cpus=4-6 LFM2 shift=4: 29.18 29.11 29.29
+cpus=4-6 LFM2 shift=5: 29.21 29.33 29.27
+cpus=4-6 LFM2 shift=6: 28.49 28.78 28.76
+cpus=4-6 LFM2 shift=8: 28.00 28.28 28.42
+cpus=4-6 LFM2 shift=10: 26.44 26.22 26.52
+cpus=4-7 Qwen3 shift=4: 35.08 35.18 35.10
+cpus=4-7 Qwen3 shift=5: 34.62 34.23 34.51
+cpus=4-7 Qwen3 shift=6: 32.69 32.78 32.59
+cpus=4-7 Qwen3 shift=8: 32.06 32.38 31.59
+cpus=4-7 Qwen3 shift=10: 26.95 26.92 27.21
+cpus=4-7 LFM2 shift=4: 29.41 29.48 29.40
+cpus=4-7 LFM2 shift=5: 27.86 28.28 28.21
+cpus=4-7 LFM2 shift=6: 26.99 27.10 26.78
+cpus=4-7 LFM2 shift=8: 26.16 26.30 26.30
+cpus=4-7 LFM2 shift=10: 24.73 24.38 24.51
+
+# 2. Prefill vs rows per chunk, same option (chunks not equalized: Qwen3's
+# 1024-row matrices make 4 chunks of 256 for 3 threads).
+cpus=4-5 Qwen3 L shift=4: 129.15 129.73 129.19
+cpus=4-5 Qwen3 L shift=5: 132.11 132.13 132.20
+cpus=4-5 Qwen3 L shift=6: 133.84 134.14 133.86
+cpus=4-5 Qwen3 L shift=8: 135.56 135.25 134.80
+cpus=4-5 Qwen3 S shift=4: 122.14 126.47 125.30
+cpus=4-5 Qwen3 S shift=5: 128.92 128.04 126.55
+cpus=4-5 Qwen3 S shift=6: 130.16 126.31 129.94
+cpus=4-5 Qwen3 S shift=8: 132.55 132.81 130.91
+cpus=4-5 LFM2 L shift=4: 104.32 104.30 103.86
+cpus=4-5 LFM2 L shift=5: 105.94 106.63 106.55
+cpus=4-5 LFM2 L shift=6: 107.83 107.99 107.64
+cpus=4-5 LFM2 L shift=8: 108.48 109.06 108.98
+cpus=4-5 LFM2 S shift=4: 101.36 101.44 100.81
+cpus=4-5 LFM2 S shift=5: 103.21 103.58 102.63
+cpus=4-5 LFM2 S shift=6: 104.19 104.55 104.22
+cpus=4-5 LFM2 S shift=8: 105.77 106.55 104.74
+cpus=4-6 Qwen3 L shift=4: 182.30 180.75 181.31
+cpus=4-6 Qwen3 L shift=5: 181.64 180.94 181.16
+cpus=4-6 Qwen3 L shift=6: 177.85 178.26 179.65
+cpus=4-6 Qwen3 L shift=8: 165.21 163.44 163.52
+cpus=4-6 Qwen3 S shift=4: 164.45 164.12 161.23
+cpus=4-6 Qwen3 S shift=5: 164.92 169.06 161.99
+cpus=4-6 Qwen3 S shift=6: 157.50 158.28 162.64
+cpus=4-6 Qwen3 S shift=8: 150.23 148.12 146.91
+cpus=4-6 LFM2 L shift=4: 153.26 155.09 153.18
+cpus=4-6 LFM2 L shift=5: 155.06 157.42 155.03
+cpus=4-6 LFM2 L shift=6: 156.03 158.84 155.62
+cpus=4-6 LFM2 L shift=8: 157.83 157.36 157.69
+cpus=4-6 LFM2 S shift=4: 140.96 142.18 140.30
+cpus=4-6 LFM2 S shift=5: 145.68 142.00 140.96
+cpus=4-6 LFM2 S shift=6: 142.60 145.92 141.46
+cpus=4-6 LFM2 S shift=8: 145.47 143.93 144.99
+
+# 3. Prefill with equal chunks of up to 2^n rows on every A76-only set
+# (achN = PF_SHIFT n; final4 = 16 rows, the previous build) and decode with
+# 256 equal rows on two threads and 32 on three (ach8 vs final4), 3 runs:
+prefill cpus=4 Qwen3 L final4: 62.94 65.06 65.13
+prefill cpus=4 Qwen3 L ach4: 64.06 65.36 65.33
+prefill cpus=4 Qwen3 L ach6: 64.44 64.76 65.03
+prefill cpus=4 Qwen3 L ach8: 64.86 65.26 65.19
+prefill cpus=4 Qwen3 S final4: 69.96 67.00 69.98
+prefill cpus=4 Qwen3 S ach4: 69.87 70.94 69.33
+prefill cpus=4 Qwen3 S ach6: 67.66 69.63 71.86
+prefill cpus=4 Qwen3 S ach8: 69.39 70.83 70.47
+prefill cpus=4 LFM2 L final4: 50.98 51.38 51.56
+prefill cpus=4 LFM2 L ach4: 51.23 50.90 51.23
+prefill cpus=4 LFM2 L ach6: 51.60 50.92 51.04
+prefill cpus=4 LFM2 L ach8: 51.21 51.04 51.16
+prefill cpus=4 LFM2 S final4: 52.06 55.94 53.76
+prefill cpus=4 LFM2 S ach4: 53.06 52.90 52.32
+prefill cpus=4 LFM2 S ach6: 53.30 52.86 53.06
+prefill cpus=4 LFM2 S ach8: 53.84 52.33 52.32
+prefill cpus=4-5 Qwen3 L final4: 130.03 129.98 129.90
+prefill cpus=4-5 Qwen3 L ach4: 130.14 130.05 129.73
+prefill cpus=4-5 Qwen3 L ach6: 133.97 133.88 133.75
+prefill cpus=4-5 Qwen3 L ach8: 134.78 135.00 134.68
+prefill cpus=4-5 Qwen3 S final4: 124.61 124.29 124.78
+prefill cpus=4-5 Qwen3 S ach4: 124.97 124.66 122.06
+prefill cpus=4-5 Qwen3 S ach6: 128.62 129.77 130.11
+prefill cpus=4-5 Qwen3 S ach8: 130.56 132.03 130.49
+prefill cpus=4-5 LFM2 L final4: 104.16 104.32 104.30
+prefill cpus=4-5 LFM2 L ach4: 104.37 104.31 104.27
+prefill cpus=4-5 LFM2 L ach6: 107.92 107.77 107.97
+prefill cpus=4-5 LFM2 L ach8: 108.93 109.16 108.94
+prefill cpus=4-5 LFM2 S final4: 100.82 100.95 101.49
+prefill cpus=4-5 LFM2 S ach4: 101.55 101.16 101.23
+prefill cpus=4-5 LFM2 S ach6: 104.48 104.37 103.94
+prefill cpus=4-5 LFM2 S ach8: 105.53 105.44 105.17
+prefill cpus=4-6 Qwen3 L final4: 182.49 181.03 180.26
+prefill cpus=4-6 Qwen3 L ach4: 180.36 180.34 180.66
+prefill cpus=4-6 Qwen3 L ach6: 180.29 180.13 180.20
+prefill cpus=4-6 Qwen3 L ach8: 183.83 185.58 183.83
+prefill cpus=4-6 Qwen3 S final4: 162.64 169.32 162.73
+prefill cpus=4-6 Qwen3 S ach4: 162.65 164.14 161.81
+prefill cpus=4-6 Qwen3 S ach6: 161.00 168.20 173.61
+prefill cpus=4-6 Qwen3 S ach8: 168.48 165.42 174.05
+prefill cpus=4-6 LFM2 L final4: 154.66 152.84 153.00
+prefill cpus=4-6 LFM2 L ach4: 152.93 151.99 152.78
+prefill cpus=4-6 LFM2 L ach6: 157.95 156.37 156.16
+prefill cpus=4-6 LFM2 L ach8: 157.29 157.65 158.75
+prefill cpus=4-6 LFM2 S final4: 142.60 142.89 140.91
+prefill cpus=4-6 LFM2 S ach4: 148.83 139.87 142.09
+prefill cpus=4-6 LFM2 S ach6: 151.54 145.90 143.21
+prefill cpus=4-6 LFM2 S ach8: 147.52 144.44 143.35
+prefill cpus=4-7 Qwen3 L final4: 234.99 246.07 246.11
+prefill cpus=4-7 Qwen3 L ach4: 245.89 236.58 244.30
+prefill cpus=4-7 Qwen3 L ach6: 249.42 248.16 246.93
+prefill cpus=4-7 Qwen3 L ach8: 250.01 249.19 240.12
+prefill cpus=4-7 Qwen3 S final4: 217.96 221.46 209.73
+prefill cpus=4-7 Qwen3 S ach4: 217.99 214.75 200.37
+prefill cpus=4-7 Qwen3 S ach6: 214.54 220.07 210.77
+prefill cpus=4-7 Qwen3 S ach8: 208.17 189.18 213.16
+prefill cpus=4-7 LFM2 L final4: 201.84 202.13 201.89
+prefill cpus=4-7 LFM2 L ach4: 201.47 200.61 201.69
+prefill cpus=4-7 LFM2 L ach6: 198.00 202.57 202.60
+prefill cpus=4-7 LFM2 L ach8: 199.87 203.95 204.08
+prefill cpus=4-7 LFM2 S final4: 184.51 185.22 180.28
+prefill cpus=4-7 LFM2 S ach4: 184.08 180.41 174.61
+prefill cpus=4-7 LFM2 S ach6: 186.01 182.20 174.28
+prefill cpus=4-7 LFM2 S ach8: 186.11 179.41 186.10
+decode cpus=4-5 Qwen3: before 28.65 28.58 28.69 | after 34.13 33.96 33.39
+decode cpus=4-5 LFM2: before 26.03 25.97 25.99 | after 27.50 27.40 27.34
+decode cpus=4-6 Qwen3: before 34.14 33.68 33.68 | after 34.41 34.50 34.32
+decode cpus=4-6 LFM2: before 29.15 29.28 29.18 | after 29.16 29.10 28.96
+decode cpus=4-7 Qwen3: before 35.10 35.19 35.15 | after 35.07 35.12 35.14
+decode cpus=4-7 LFM2: before 29.34 29.11 29.31 | after 29.45 29.32 29.41
+decode cpus=4 Qwen3: before 26.03 25.52 26.28 | after 25.07 26.25 25.95
+decode cpus=4 LFM2: before 20.91 21.51 21.45 | after 21.46 21.52 21.49
+decode cpus=0-7 Qwen3: before 34.47 34.96 34.65 | after 34.93 34.95 35.08
+decode cpus=0-7 LFM2: before 29.34 29.47 28.90 | after 29.45 29.41 29.38
+# Prefill gains on two and three threads (+1.5..4.8%); on one and four the
+# differences stay within the noise of these prompts (4x A76, 34 tokens:
+# 189-221 for one build), so one and four threads keep 16-row chunks.
+
+# 4. Result: two A76 threads take equal chunks of up to 256 rows for decode
+# and prefill; three take 32-row chunks for decode and equal chunks of up to
+# 256 rows for prefill; one and four keep 16 rows. Logits and text equal to
+# the references on 1-4 A76, 4 A55, all 8 cores, -t 3 on four A76, Qwen3-1.7B
+# and --norepack. Against the previous build (final4), 3 alternating runs:
+prefill cpus=4-5 Qwen3 L: before 129.55 129.89 130.11 | after 135.12 135.31 135.60
+prefill cpus=4-5 Qwen3 S: before 125.75 125.47 125.99 | after 131.60 131.74 130.92
+decode cpus=4-5 Qwen3: before 28.65 28.63 28.71 | after 33.60 33.60 34.28
+prefill cpus=4-5 LFM2 L: before 104.24 104.28 104.39 | after 109.02 108.82 109.02
+prefill cpus=4-5 LFM2 S: before 101.72 100.96 101.64 | after 105.67 103.81 105.36
+decode cpus=4-5 LFM2: before 26.03 25.93 25.86 | after 27.50 27.10 27.55
+prefill cpus=4-6 Qwen3 L: before 180.82 180.56 180.73 | after 183.48 182.89 184.74
+prefill cpus=4-6 Qwen3 S: before 165.50 166.68 170.33 | after 172.89 165.39 167.42
+decode cpus=4-6 Qwen3: before 34.14 33.75 33.97 | after 34.70 34.52 34.63
+prefill cpus=4-6 LFM2 L: before 155.11 153.06 155.58 | after 159.29 158.50 157.80
+prefill cpus=4-6 LFM2 S: before 141.37 138.72 143.30 | after 143.77 142.78 143.30
+decode cpus=4-6 LFM2: before 29.21 29.33 29.37 | after 29.29 29.10 29.08
+prefill cpus=4-7 Qwen3 L: before 235.53 247.13 244.54 | after 245.08 245.55 236.26
+prefill cpus=4-7 Qwen3 S: before 215.66 217.60 201.34 | after 184.25 207.83 201.37
+decode cpus=4-7 Qwen3: before 34.93 35.13 35.12 | after 34.85 35.13 35.23
+prefill cpus=4-7 LFM2 L: before 202.19 202.20 196.29 | after 201.39 202.08 202.07
+prefill cpus=4-7 LFM2 S: before 180.67 179.90 173.90 | after 179.96 190.59 185.37
+decode cpus=4-7 LFM2: before 29.56 29.74 29.03 | after 29.67 29.51 29.39
+prefill cpus=4 Qwen3 L: before 65.07 65.56 64.79 | after 65.08 64.74 66.30
+prefill cpus=4 Qwen3 S: before 67.32 71.10 67.37 | after 68.35 75.62 67.77
+decode cpus=4 Qwen3: before 25.74 26.29 26.26 | after 26.14 26.00 26.29
+prefill cpus=4 LFM2 L: before 51.08 51.12 50.75 | after 51.24 51.23 51.08
+prefill cpus=4 LFM2 S: before 52.45 54.00 55.14 | after 52.72 52.37 52.19
+decode cpus=4 LFM2: before 21.66 21.64 21.47 | after 21.70 21.62 21.51

@@ -9,7 +9,7 @@ A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference e
 - `sdot` (ARMv8.2 dot product) multiplies signed bytes directly, so the x86 sign trick is not needed.
 - At load time the weights are repacked with 4 rows interleaved per 4-byte group, the idea behind llama.cpp's `q8_0_4x4`. One `sdot` by element then computes 4 rows, and x is loaded once per 4 rows. The repacked copy keeps the file offsets. `--norepack` switches to the plain row kernel.
 - The GEMV and prefill kernels come in copies that differ only in software prefetch. Every thread is pinned to one CPU of the `taskset` mask and reads `MIDR_EL1`: A55 threads take the copy for the in-order core, A76 threads the copy for their number ([Decode prefetch](#decode-prefetch)). The main thread, which does all sequential work, is always placed on a big core.
-- Work is distributed dynamically: threads claim chunks of rows with an LSE `ldadd`, so fast cores take more (16 rows; on A55-only sets equal chunks of up to 256 rows). The result does not depend on which thread computes which row.
+- Work is distributed dynamically: threads claim chunks of rows with an LSE `ldadd`, so fast cores take more (16 rows; equal chunks of up to 256 rows on A55-only sets and on two A76, see [Automatic threads](#automatic-threads-and-qwen3-17b)). The result does not depend on which thread computes which row.
 - Threads wait with `ldaxr` + `wfe`.
 - The repacked weights are placed on 2 MiB transparent huge pages (`madvise`) by default; `--nohugepages` turns this off.
 - Not ported: interactive chat, sampling (greedy only), the bare-metal OS and `FAST_Q8=0`.
@@ -40,7 +40,7 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 
 ## Findings
 
-- **Big cores.** llama.cpp is 12–16% faster on 1–2 A76; this port is 7–12% faster on 4 A76, where memory bandwidth is the limit and lower synchronization overhead pays off. 34 tok/s on 4 A76 is the best result on the board. With the prefetch chosen by the number of A76 threads ([Decode prefetch](#decode-prefetch)) the port is now also faster on one A76 (25.7 vs 23.0 tok/s) and 35 tok/s on four; on two A76 llama.cpp still leads by 9%.
+- **Big cores.** llama.cpp is 12–16% faster on 1–2 A76; this port is 7–12% faster on 4 A76, where memory bandwidth is the limit and lower synchronization overhead pays off. 34 tok/s on 4 A76 is the best result on the board. With the prefetch chosen by the number of A76 threads ([Decode prefetch](#decode-prefetch)) the port is now also faster on one A76 (25.7 vs 23.0 tok/s) and 35 tok/s on four; with 256-row work chunks also on two (33.6 vs 31.5 tok/s, [Automatic threads](#automatic-threads-and-qwen3-17b)).
 - **Little cores.** llama.cpp was 1.3–1.6× faster on A55 with DDR fixed. With equal work chunks and 64 KB-aligned activation buffers ([A55 and the address of x](#a55-and-the-address-of-x)) it is 1.13–1.42× faster with the default governor and 1.14–1.23× with DDR pinned (Qwen3-0.6B decode on 1–4 A55).
 - **DDR frequency.** With the default governor, work on A55 cores alone keeps the memory at 534 MHz, while any A76 at work raises it to 2400 MHz. A55-only workloads are therefore memory-starved by default: on one A55 this port gains 49% when DDR is fixed.
 - **Mixing.** Adding A55 cores to the four A76 slows both engines down, because memory bandwidth is already saturated. Use the 4 big cores: with all cores allowed, `-t 4` picks the A76 automatically.
@@ -71,7 +71,7 @@ Both guests together deliver less than the A76 guest alone. Within seconds the A
 
 ## Automatic threads and Qwen3-1.7B
 
-Without `-t` the engine starts one thread per big core of the `taskset` mask, or one per allowed CPU when the mask has only A55 cores. A plain run on the whole board therefore lands on the four A76: 34.4 tok/s instead of 28.6 with all 8 cores. Work chunks are 16 rows when any big core takes part. On A55-only sets they are up to 256 rows long, which stream memory better (12.8 instead of 10.3 tok/s on 4×A55 against 16 rows), and every thread gets as many: the 1536-row matrices of LFM2-700M made 6 chunks for 4 threads, so two threads ran a second chunk while the other two waited. With 8 chunks of 192 rows LFM2 on 4×A55 gained 11–12% in prefill and 6% in decode, and Qwen3-0.6B on 3×A55 (1024-row matrices) 11–12% and 7% (`results/a55-chunks.txt`). `--chunk-shift n` sets 2^n rows for experiments.
+Without `-t` the engine starts one thread per big core of the `taskset` mask, or one per allowed CPU when the mask has only A55 cores. A plain run on the whole board therefore lands on the four A76: 34.4 tok/s instead of 28.6 with all 8 cores. Work chunks are 16 rows when any big core takes part. On A55-only sets they are up to 256 rows long, which stream memory better (12.8 instead of 10.3 tok/s on 4×A55 against 16 rows), and every thread gets as many: the 1536-row matrices of LFM2-700M made 6 chunks for 4 threads, so two threads ran a second chunk while the other two waited. With 8 chunks of 192 rows LFM2 on 4×A55 gained 11–12% in prefill and 6% in decode, and Qwen3-0.6B on 3×A55 (1024-row matrices) 11–12% and 7% (`results/a55-chunks.txt`). On A76-only sets the best size depends on the number of threads: two A76 lost 15% in decode with 16-row chunks (Qwen3-0.6B: 33.6 instead of 28.7 tok/s with chunks of 256, LFM2-700M: 27.5 instead of 25.9) and 4–5% in prefill, so they take equal chunks of up to 256 rows; three take 32 rows for decode (+2% for Qwen3) and equal chunks of up to 256 rows for prefill (+1.5–2%); one and four keep 16 rows, where larger chunks did not pay (`results/a76-chunks.txt`). `--chunk-shift n` sets 2^n rows for experiments.
 
 Qwen3-1.7B Q8_0, decode in tokens per second, same method as above:
 
@@ -117,7 +117,7 @@ Decode streams every weight once per token, and how far ahead the GEMV kernel sh
 | 4×A76 | 34.0 | **34.9** | 30.5 | 28.4 | **29.1** | 26.8 |
 | 4×A55 | 12.8 | 14.1 | 16.0 | 11.3 | 11.6 | 15.1 |
 
-The sweeps in that file show the trade-off: on one A76, 8 KB ahead is already too far, and on four A76 every far L2 variant costs 1–3%.
+The sweeps in that file show the trade-off: on one A76, 8 KB ahead is already too far, and on four A76 every far L2 variant costs 1–3%. On two A76 the work chunks of [Automatic threads](#automatic-threads-and-qwen3-17b) add another 17% for Qwen3 (33.6 tok/s) and 6% for LFM2 (27.5).
 
 ## A55 and the address of x
 
