@@ -1,0 +1,90 @@
+# Scales of the repacked weights inside the weight stream, CM3588, default DDR
+# governor, tokens per second, alternating runs started below 65 C. Decode:
+# 64 tokens of "Explain how a CPU cache works in 3 concise sentences.";
+# prefill: the 227 / 232 (L) and 34 / 32-token (S) prompts of Qwen3 / LFM2.
+# The layout does not change any result (logits and text equal to the
+# references on 1, 2, 3, 4 A76, 1, 2, 4 A55, all 8 cores, batches of 16, 5
+# and 7, Qwen3-1.7B; --norepack does not use it).
+#
+# A repacked 4-row group (4 x K + K / 8 bytes, its size and offset kept) was
+# all its quants, then all its fp16 scales: two streams per group, the second
+# 1/17 of the bytes. 4x A55 decode was near 10 GB/s for every matrix shape
+# (a decode profile: 96% of the time in the matrix kernels), with the DDR at
+# 2400 MHz but only 26% loaded.
+
+# 1. Test only: the A55 GEMV reading its scales from a small cached buffer
+# (wrong logits), against the build of the time, 2 runs, decode:
+cpus=0-3 Qwen3  15.62 15.16 | fake 17.71 18.00
+cpus=0-3 LFM2   11.81 13.80 | fake 15.15 15.60
+cpus=0-1 Qwen3   8.55  8.60 | fake 10.14 10.09
+cpus=0-1 LFM2    7.79  7.82 | fake  8.41  8.37
+# 16-20% on 4x A55, of which the scale bytes themselves are 6%.
+
+# 2. First layout: per block pair [256 B quants][16 B scales]. The GEMV reads
+# the scales after the quants (one stream in address order); the prefill
+# kernel at the top of each pair (x11 + 192), ahead of the quants it is
+# reading. Decode much faster, A55 prefill 25% slower, 3 runs:
+decode cpus=0-3 Qwen3: before 15.42 15.33 15.51 | after 19.49 19.99 20.06
+decode cpus=0-3 LFM2: before 13.87 13.67 13.67 | after 17.46 17.31 16.89
+decode cpus=0-1 Qwen3: before 8.48 8.43 8.39 | after 10.26 10.58 10.52
+decode cpus=0-1 LFM2: before 7.78 7.35 7.08 | after 10.32 9.83 10.06
+decode cpus=0 Qwen3: before 3.49 3.48 3.51 | after 6.31 6.56 6.35
+decode cpus=0 LFM2: before 3.05 3.08 3.05 | after 5.48 5.46 5.67
+decode cpus=4-7 Qwen3: before 35.13 35.08 34.69 | after 35.43 35.77 35.68
+decode cpus=4-7 LFM2: before 29.45 28.95 29.27 | after 29.84 30.27 30.06
+decode cpus=4-6 Qwen3: before 34.36 34.61 34.70 | after 35.12 34.69 35.11
+decode cpus=4-6 LFM2: before 29.10 29.03 28.93 | after 29.61 29.62 29.70
+decode cpus=4-5 Qwen3: before 33.81 33.36 34.05 | after 34.33 34.49 34.64
+decode cpus=4-5 LFM2: before 27.59 27.54 27.64 | after 29.68 29.71 29.55
+decode cpus=4 Qwen3: before 26.04 25.57 25.71 | after 26.86 26.41 26.76
+decode cpus=4 LFM2: before 21.54 21.54 21.66 | after 22.98 23.00 23.09
+prefill cpus=0-3 Qwen3 L: before 56.44 56.63 56.71 | after 41.79 41.92 41.92
+prefill cpus=0-3 Qwen3 S: before 55.61 55.03 54.31 | after 41.26 41.56 38.91
+prefill cpus=0-3 LFM2 L: before 42.59 42.40 42.24 | after 31.70 31.78 31.79
+prefill cpus=0-3 LFM2 S: before 41.80 41.99 41.81 | after 31.76 31.61 31.80
+prefill cpus=4-7 Qwen3 L: before 246.12 244.54 246.62 | after 243.90 243.66 235.26
+prefill cpus=4-7 LFM2 L: before 201.62 201.50 201.69 | after 195.33 202.37 196.01
+prefill cpus=4-5 Qwen3 L: before 135.06 135.73 135.31 | after 136.90 136.65 136.77
+prefill cpus=4-5 LFM2 L: before 109.33 109.09 109.04 | after 109.34 109.32 109.43
+prefill cpus=4 Qwen3 L: before 65.09 65.20 65.43 | after 65.11 64.81 65.26
+prefill cpus=4 LFM2 L: before 51.27 51.36 51.05 | after 51.57 51.65 52.02
+# With data in L1 (kbench) the prefill kernel was as fast as before (A55 5.9-
+# 6.8 cycles per row, token and block), so the loss came from memory: the A55
+# prefetcher starts on misses at a fixed stride, and the read ahead made the
+# misses of the first pass over a row group go +4, -3, +1, +1 lines.
+
+# 3. Result: per block pair [16 B scales][256 B quants]; the GEMV loads the
+# scales first, the prefill kernel converts the second block's scales before
+# loading the next pair's into the same register, in address order. Kernel
+# alone (kbench), cycles per row, token and block, before -> after: A55
+# GEMV 10.9-12.5 -> 10.7-12.0, prefill 5.9-6.8 -> 5.9-6.7; A76 unchanged
+# (GEMV 2.3-2.5, prefill 1.8-1.9). Against the previous build, 3 runs:
+decode cpus=0-3 Qwen3: before 14.78 15.01 14.82 | after 19.05 18.99 19.21
+decode cpus=0-3 LFM2: before 13.21 11.76 13.25 | after 16.75 16.95 16.86
+decode cpus=0-1 Qwen3: before 8.32 8.26 8.32 | after 10.32 10.40 10.47
+decode cpus=0-1 LFM2: before 7.58 7.62 7.63 | after 10.08 10.11 10.14
+decode cpus=0 Qwen3: before 3.46 3.49 3.48 | after 6.50 6.32 6.51
+decode cpus=0 LFM2: before 3.03 3.05 3.06 | after 5.65 5.68 5.57
+decode cpus=4-7 Qwen3: before 34.98 34.97 34.97 | after 35.15 35.63 35.52
+decode cpus=4-7 LFM2: before 29.16 29.25 29.16 | after 30.34 29.85 30.02
+decode cpus=4-6 Qwen3: before 34.67 34.50 34.65 | after 35.33 34.82 35.09
+decode cpus=4-6 LFM2: before 28.98 28.97 28.81 | after 29.72 29.90 29.83
+decode cpus=4-5 Qwen3: before 33.51 33.67 33.89 | after 33.97 34.12 33.86
+decode cpus=4-5 LFM2: before 27.63 27.78 27.45 | after 28.89 28.81 28.57
+decode cpus=4 Qwen3: before 26.11 25.80 26.06 | after 27.10 25.77 26.61
+decode cpus=4 LFM2: before 21.48 21.55 21.43 | after 23.39 23.20 23.24
+prefill cpus=0-3 Qwen3 L: before 56.65 56.77 56.74 | after 58.79 58.31 57.71
+prefill cpus=0-3 Qwen3 S: before 55.55 55.76 54.45 | after 58.12 59.91 58.80
+prefill cpus=0-3 LFM2 L: before 42.82 42.79 43.05 | after 44.44 44.61 44.35
+prefill cpus=0-3 LFM2 S: before 41.88 41.89 42.15 | after 43.98 43.63 43.41
+prefill cpus=0-1 Qwen3 L: before 29.58 29.62 29.51 | after 30.46 30.49 30.46
+prefill cpus=0-1 LFM2 L: before 21.88 21.82 21.78 | after 22.73 22.59 22.73
+prefill cpus=4-7 Qwen3 L: before 235.62 246.34 246.25 | after 248.18 235.80 247.70
+prefill cpus=4-7 LFM2 L: before 195.84 195.89 201.37 | after 204.29 205.21 205.15
+prefill cpus=4-5 Qwen3 L: before 135.60 134.81 135.09 | after 138.21 138.23 138.47
+prefill cpus=4-5 LFM2 L: before 109.37 109.40 109.26 | after 110.80 110.97 110.79
+prefill cpus=4 Qwen3 L: before 65.35 65.53 65.24 | after 65.50 65.22 65.12
+prefill cpus=4 LFM2 L: before 51.32 51.13 51.12 | after 52.14 52.23 51.97
+# DDR during decode (governor dmc_ondemand, MHz / load %): 1x A55 Qwen3 now
+# 1320-2400 / 21-45 (534 / 27-34 before), 2x A55 1968 / 22 (1320 / 26),
+# 4x A55 2400 / 33-37 (2400 / 26).
