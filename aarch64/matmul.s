@@ -256,15 +256,16 @@ repack_q8_0_4x4:
 // horizontal reduction per row). Two blocks per iteration, loads interleaved
 // with independent SDOT chains for the in-order Cortex-A55.
 // The variants differ only in software prefetch (pfn PRFM of type pfop,
-// pfdist bytes ahead, per 256 bytes of weights); the results are the same.
+// pfdist bytes ahead, per block pair of 272 bytes); the results are the same.
 // The best prefetch depends on how many A76 cores stream weights at once, so
 // tp_init gives the A76 threads the variant of their number: alone, two L2
 // prefetches 6 KB ahead (pf1; decode +33-37% against one L1 prefetch per line
-// 1 KB ahead); two, 2 KB ahead into L2 (pf2); three, two L1 streaming
+// 1 KB ahead); two, four 3 KB ahead into L2 (pf2; two 2 KB ahead before the
+// weights became one stream, results/inline-scales.txt); three, two L1 streaming
 // prefetches 1.5 KB ahead (pf3); four or more, which saturate memory, four
 // 1 KB ahead (pf). A55 threads take one L2 prefetch 8 KB ahead (a55): more
 // PRFM costs the in-order core more than it gains (results/decode-prefetch.txt).
-// The fp16 scales of a block pair follow its quants in the same stream (see
+// The fp16 scales of a block pair precede its quants in the same stream (see
 // repack_q8_0_4x4); as a separate stream after the group's quants they cost
 // the in-order A55 10-14% in decode (results/inline-scales.txt).
         .macro MM4X4 name, pfn, pfop, pfdist
@@ -350,7 +351,7 @@ repack_q8_0_4x4:
         .equ    PLDL2KEEP, 2
         MM4X4 matmul_q8_0_4x4_a55, 1, PLDL2KEEP, 8192
         MM4X4 matmul_q8_0_4x4_pf1, 2, PLDL2KEEP, 6144
-        MM4X4 matmul_q8_0_4x4_pf2, 2, PLDL2KEEP, 2048
+        MM4X4 matmul_q8_0_4x4_pf2, 4, PLDL2KEEP, 3072
         MM4X4 matmul_q8_0_4x4_pf3, 2, PLDL1STRM, 1536
         MM4X4 matmul_q8_0_4x4_pf, 4, PLDL1STRM, 1024
 
