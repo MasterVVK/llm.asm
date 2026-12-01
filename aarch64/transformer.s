@@ -453,7 +453,8 @@ repack_model:
         .equ F_GATE_UP,   152
         .equ F_DOWN,      160
         .equ F_TAPS,      168             // LFM2 convolution kernel, 0 = attention
-        .equ F_SIZE,      176
+        .equ F_PAIR,      176             // 1 = attention by attn_pair_dec
+        .equ F_SIZE,      192
 transformer_forward:
         stp     x29, x30, [sp, #-F_SIZE]!
         stp     x19, x20, [sp, #16]
@@ -481,6 +482,14 @@ transformer_forward:
         udiv    x0, x0, x1
         ADR_L   x9, tp_gqa
         str     w0, [x9]
+        and     x1, x0, #1              // attn_pair_dec: pairs of query heads
+        cmp     x22, #128               // per kv head, head_dim 128, and the
+        ccmp    x1, #0, #0, eq          // main thread on an A55, which it is
+        ADR_L   x9, tp_main_variant     // only when no A76 takes part
+        ldr     x9, [x9]
+        ccmp    x9, #0, #0, eq
+        cset    x1, eq
+        str     x1, [sp, #F_PAIR]
         // 1. embedding row (tied with the LM head) -> buf_x
         add     x2, x21, x21, lsr #4
         ldr     x0, [x19, #CTX_EMB_PTR]
@@ -668,8 +677,16 @@ transformer_forward:
         add     x7, x7, x4
         subs    x12, x12, #1
         b.ne    3b
-        // parallel GQA attention over heads
-        ldr     x0, [x19, #CTX_N_HEADS]
+        // parallel GQA attention: on A55 cores alone pairs of query heads by
+        // attn_pair_dec where the model allows, else one head per chunk
+        ldr     x0, [sp, #F_PAIR]
+        cbz     x0, 73f
+        ADR_L   x0, attn_pair_dec
+        ldr     x1, [x19, #CTX_N_HEADS]
+        lsr     x1, x1, #1
+        bl      tp_for
+        b       .Lo_proj
+73:     ldr     x0, [x19, #CTX_N_HEADS]
         bl      tp_attn
 .Lo_proj:
         // output projection + residual (K = q_dim = dim for LFM2)
@@ -1465,6 +1482,55 @@ gqa_attn_head:
         ldp     x29, x30, [sp], #96
         ret
 
+// void attn_pair_dec(uint64 pair x0, uint64 variant x1) — decode attention
+// of query heads h = 2 * pair and h + 1 for the token at tp_pos by the code
+// of attn_pair_item below, a group of one token: q from buf_q, scores in
+// buf_att_scr, outputs in buf_att_out as gqa_attn_head writes them (not
+// quantized: the output projection does that). Bit-identical to
+// gqa_attn_head; it reads every K and V row once for both heads and keeps the
+// sums over V in registers over the positions of a chunk of ATT_DEC_CHUNK,
+// instead of a dot_f32 and a saxpy_f32 call per position and head. Used when
+// all threads run on A55 cores: there decode after the 227-token prompt was
+// 9% faster; on the A76 it was 1-3% slower, as the A76 stream the K and V rows
+// from DRAM at the same rate either way and the old code reads V rows in order
+// (results/decode-attention.txt).
+attn_pair_dec:
+        stp     x29, x30, [sp, #-AP_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        mov     x9, #ATT_DEC_CHUNK
+        str     x9, [sp, #AP_C]
+        lsl     x21, x0, #1             // h
+        mov     x9, #1
+        str     x9, [sp, #AP_DEC]
+        str     xzr, [sp, #AP_B0]       // one token, at tp_pos
+        str     x9, [sp, #AP_B1]
+        ADR_L   x9, tp_pos
+        ldr     x8, [x9]
+        str     x8, [sp, #AP_POS0]
+        add     x8, x8, #1
+        str     x8, [sp, #AP_NMAX]
+        str     xzr, [sp, #AP_QSTR]
+        str     xzr, [sp, #AP_OSTR]
+        str     xzr, [sp, #AP_SSTR]
+        ldr     x2, [x19, #CTX_BUF_Q]
+        add     x2, x2, x21, lsl #9
+        str     x2, [sp, #AP_QBASE]
+        ldr     x2, [x19, #CTX_BUF_ATT_OUT]
+        add     x2, x2, x21, lsl #9
+        str     x2, [sp, #AP_OBASE]
+        ldr     x3, [x19, #CTX_MAX_SEQ]
+        lsl     x4, x3, #2
+        str     x4, [sp, #AP_RSTR]
+        ldr     x6, [x19, #CTX_BUF_ATT_SCR]
+        madd    x6, x21, x4, x6         // rows of heads h, h + 1 as gqa_attn_head
+        str     x6, [sp, #AP_SBASE]
+        b       .Lap_kv
+
 // void attn_pair_item(uint64 item x0, uint64 variant x1) — one chunk of the
 // batched prefill attention: query heads h and h + 1 (h = 2 * pair) of a group
 // of consecutive tokens b0 .. b1 - 1 of the pass, 2^ap_shift of them (16 with
@@ -1497,7 +1563,8 @@ gqa_attn_head:
         .equ AP_QBASE,  184             // q, scores and outputs of head h, token 0
         .equ AP_SBASE,  192
         .equ AP_OBASE,  200
-        .equ AP_SZ,     208
+        .equ AP_DEC,    208             // 1: decode (attn_pair_dec), no quantization
+        .equ AP_SZ,     224
 attn_pair_item:
         stp     x29, x30, [sp, #-AP_SZ]!
         stp     x19, x20, [sp, #16]
@@ -1560,6 +1627,8 @@ attn_pair_item:
         ldr     x6, [x19, #CTX_BUF_BSCR]
         madd    x6, x21, x4, x6
         str     x6, [sp, #AP_SBASE]
+        str     xzr, [sp, #AP_DEC]
+.Lap_kv:                                // x21 = h, x3 = max_seq
         ADR_L   x9, tp_gqa
         ldr     w6, [x9]
         udiv    x6, x21, x6             // kv head
@@ -1655,7 +1724,9 @@ attn_pair_item:
         str     x0, [sp, #AP_C0]
         b       7b
 
-10:     ldr     x22, [sp, #AP_B0]       // heads h, h + 1 of every token into its
+10:     ldr     x9, [sp, #AP_DEC]       // decode: the outputs stay as they are
+        cbnz    x9, 12f
+        ldr     x22, [sp, #AP_B0]       // heads h, h + 1 of every token into its
 11:     ldr     x1, [sp, #AP_B1]        // q8b slot at element h * 128
         cmp     x22, x1
         b.hs    12f

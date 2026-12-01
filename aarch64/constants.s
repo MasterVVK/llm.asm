@@ -134,6 +134,9 @@
         .ifndef ATT_CHUNK_LITTLE
         .equ ATT_CHUNK_LITTLE,  16              // the same on an A55
         .endif
+        .ifndef ATT_DEC_CHUNK
+        .equ ATT_DEC_CHUNK,     128             // decode on A55 cores (attn_pair_dec)
+        .endif
         .ifndef CH_SHIFT_LITTLE
         .equ CH_SHIFT_LITTLE,   8               // 256 rows when only A55 cores work
         .endif
