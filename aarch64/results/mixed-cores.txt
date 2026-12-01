@@ -1,0 +1,73 @@
+# Prefill on A76 and A55 cores together (-t 6, -t 8 on the whole board).
+# CM3588, default DDR governor, tokens per second, runs started below 65 C.
+# Qwen3-0.6B / LFM2-700M, 34 / 32-token (S) and 227 / 232-token (L) prompts.
+# Logits and text equal to the references with 8, 6, 5 and 4 threads on
+# mixed sets (0-7 -t 8, 0-7 -t 6, 0-4 -t 5, 0-1,4-5 -t 4), on 1 and 4 A76,
+# 4 A55, passes of 7 tokens, Qwen3-1.7B, LFM2 on both prompts, --norepack.
+
+# 1. The pushed build, all 8 cores (-t 8) against 4x A76 (auto) and 4x A55:
+qwen S: 4xA76 286.37 285.86 286.87 | 8 cores 308.08 308.08 303.37 | 4xA55 91.19 88.81 89.85
+qwen L: 4xA76 296.94 296.83 296.79 | 8 cores 254.05 270.93 280.56 | 4xA55 83.17 83.65 84.98
+lfm2 S: 4xA76 232.77 233.05 231.76 | 8 cores 253.80 261.69 180.74 | 4xA55 65.86 65.75 64.94
+lfm2 L: 4xA76 234.30 234.13 233.20 | 8 cores 254.12 217.73 205.05 | 4xA55 62.68 63.89 64.44
+# The four A55 add about 85 tok/s of their own, but all 8 cores were at best
+# 7% faster than the four A76 and on the long prompt slower.
+
+# 2. Profile by pool job (cntvct_el0 around tp_for and around every item:
+# wall time, and busy time and items per cluster), Qwen3 L, ms:
+#                     4xA76 (24 tok/pass)    8 cores (16 tok/pass)
+#                     wall   us/item         wall   A76 us/item  A55 us/item
+# Q/K/V by head       180.4  79.6            168.5  63.1         193.8
+# attention           87.1   53.0            138.8  58.8         286.6
+# output (1024x2048)  84.1   37.1            99.0   15.0         48.3
+# gate/up (6144x1024) 253.5  18.7            252.1  7.8          22.6
+# down (1024x3072)    122.9  54.4            128.4  21.9         75.6
+# Per row and token of gate/up the A76 took 0.0244 us with 24 tokens per pass
+# and 32-row items, 0.0256 us with 16 tokens (4x A76 --batch 16) and 0.0305 us
+# on 8 cores (16 tokens, 16-row items); the A55 0.0796 us alone and 0.0883 us
+# on 8 cores. Attention items took 4.9 times as long on an A55 as on an A76
+# (matrix items 3.2 times): the chunks an A55 takes last hold up the job.
+
+# 3. 8 cores with passes of 24 tokens (--batch 24) and items of 32 rows
+# (--chunk-shift 5), the same profile:
+qL_t8b24   309.61 tok/s   gate/up A76 10.0 us (16 rows), A55 29.6 us
+qL_t8b24c5 320.53 tok/s   gate/up A76 19.5 us (32 rows), A55 59.1 us
+# Per row and token the A55 now matched their speed alone (0.077 us) and the
+# A76 lost 4% to the A55 next to them. The 1024-row matrices still lost a
+# third of their time at the end: an A55 item of 32 rows takes 139-205 us,
+# an A76 one 41-57 us.
+
+# 4. Variants with A76 and A55 together (now the default there): passes of
+# BATCH_MIX tokens, matrix items of 2^PF_SHIFT_MIX rows, of which an A55
+# claims one and an A76 PF_STEP_MIX at once (tp_for_steps); -t 8, 3 runs:
+#   mix     24 tokens, 8 rows, A76 4 items (32 rows)
+#   mixs2   24 tokens, 8 rows, A76 2 items (16 rows)
+#   mix16   24 tokens, 16 rows, A76 2 items (32 rows)
+#   mixb16  16 tokens, 8 rows, A76 4 items
+#   mixs1   24 tokens, 32 rows, one item each
+qwen S: | base 201.44 322.29 314.80 | mix 329.22 299.91 216.16 | mixs2 327.96 327.89 311.82 | mix16 312.80 261.76 315.21 | mixb16 327.01 304.66 310.77 | mixs1 325.78 313.79 215.84
+qwen L: | base 268.92 268.14 297.95 | mix 310.64 319.81 316.25 | mixs2 326.93 322.35 319.28 | mix16 294.82 305.96 317.74 | mixb16 291.55 283.99 291.69 | mixs1 317.40 305.29 338.09
+lfm2 S: | base 205.08 242.93 233.16 | mix 256.58 200.64 260.25 | mixs2 173.67 262.21 232.99 | mix16 270.02 261.97 262.01 | mixb16 264.71 211.12 152.40 | mixs1 252.28 245.27 244.52
+lfm2 L: | base 243.21 207.63 242.43 | mix 249.60 258.18 240.04 | mixs2 215.51 252.25 261.93 | mix16 252.08 249.71 247.90 | mixb16 257.78 243.20 220.06 | mixs1 232.92 238.19 234.69
+# With all 8 cores busy, the board's own services (a monitoring agent alone
+# takes about 40% of a core) preempt one of the threads now and then, and the
+# other seven wait for its chunk: single runs drop to 150-220 tok/s. With one
+# A55 left free (-t 7) such drops remain, with two (-t 6) they are gone:
+qwen S -t 7: | base 286.52 219.60 281.99 182.26 201.58 | mix 303.13 292.91 306.63 244.94 182.85 | mixs2 308.29 308.47 309.85 305.70 312.59
+qwen S -t 6: | base 291.58 293.14 290.03 292.44 293.08 | mix 305.36 303.77 306.94 291.39 307.19 | mixs2 300.49 299.69 302.79 298.86 299.95
+qwen L -t 7: | base 289.75 276.87 287.98 244.26 294.75 | mix 310.82 334.00 331.68 334.49 322.17 | mixs2 312.08 325.62 321.48 326.40 311.90
+qwen L -t 6: | base 280.04 285.65 284.65 283.12 283.37 | mix 318.63 324.67 316.83 322.74 321.83 | mixs2 317.59 321.55 322.18 320.83 288.65
+# Kept: 24 tokens per pass, A55 items of 8 rows, A76 claims of 4 items
+# (mix). The batched attention keeps groups of 8 tokens on mixed sets (a lone
+# A55 chunk of a whole pass would hold up the A76); one kind of core takes
+# the whole pass (results/long-prompts.txt).
+
+# 5. Final build against the pushed one, in turn (all rows in section 7 of
+# results/long-prompts.txt):
+prefill cpus=0-7 -t 6 Qwen3 S: before 293.51 291.56 256.00 | after 310.89 307.38 310.04
+prefill cpus=0-7 -t 6 Qwen3 L: before 285.60 286.74 285.76 | after 327.09 325.27 327.12
+prefill cpus=0-7 -t 6 LFM2 L: before 235.72 233.97 235.01 | after 252.39 252.02 251.53
+prefill cpus=0-7 -t 8 Qwen3 S: before 330.41 296.79 319.73 | after 331.08 331.64 211.10
+prefill cpus=0-7 -t 8 Qwen3 L: before 278.48 284.81 288.04 | after 288.25 292.73 321.76
+prefill cpus=0-7 -t 8 LFM2 L: before 246.64 246.55 239.19 | after 262.13 256.07 257.85
+# The four A76 alone: Qwen3 S 286-288, Qwen3 L 296-300, LFM2 L 232-234.

@@ -1,0 +1,135 @@
+# Long prompts: batched attention by whole passes and a 4 x 4 score tile.
+# CM3588, default DDR governor, tokens per second, runs started below 60 C.
+# Qwen3-0.6B Q8_0, -c 4096. Prompts: the 227-token prompt, and it 4 and 8
+# times over (blank line between): 872 and 1732 tokens. Logits of the 872-
+# and 1732-token prompts equal to the pushed build on 4x A76, one A76, 4x A55
+# and 8 cores, and to token-by-token prefill (--batch 1) and passes of 5;
+# Qwen3-1.7B on the 872-token prompt equal as well.
+
+# 1. The pushed build against llama.cpp b12810 (llama-bench -p 227,872,1732
+# -n 0 -r 2, flash attention off / on), 4x A76:
+#                      227     872     1732
+# this port            296.6   228.3   161.2
+# llama.cpp, -fa 0     133.7    73.7    53.8
+# llama.cpp, -fa 1     206.6   160.1   117.7
+# llama.cpp's default runs with flash attention (206 at 227 tokens, as in the
+# other tables). Both slow down with the length, as attention grows with its
+# square.
+
+# 2. Profile by pool job, 1732 tokens, wall ms (pp12 build):
+#                      4x A76            1x A76
+# attention             6006.9 (50.5%)   21022.6 (50.0%)
+# gate/up               2221.3            7966.5
+# Q/K/V by head         1579.9            5665.0
+# down                  1083.2            3925.3
+# output                 751.6            2676.9
+# total                11895.7           42015.0
+
+# 3. Inside the attention chunks (cntvct_el0 at the phase boundaries, summed
+# over the threads), cycles per token, position and head pair (2.256 GHz):
+#                      scores  softmax  sum over V
+# 227 tokens, 4x A76     67     13.6      51
+# 1732 tokens, 4x A76    64.5   13.0      55.4
+# 227 tokens, 1x A76     74     14        55
+# The multiply-adds alone take 32 (two FMLA per cycle). A chunk was two heads
+# of a group of 8 tokens (16 with one or two threads), and each chunk read
+# all K and V rows of its kv head: at 1732 tokens about 43 GB over the whole
+# prompt, from DRAM, as the 8 head pairs of a layer go round on 4 cores.
+
+# 4. Tokens per attention chunk: tg4 = 16, tg5 = the whole pass (24) with
+# more than two threads; tgs5 = the whole pass with one or two threads:
+cpus=4-7 227:  base 295.52 296.49 | tg4 296.31 296.73 | tg5 297.59 297.21
+cpus=4-7 872:  base 228.04 228.02 | tg4 231.54 231.05 | tg5 234.63 234.33
+cpus=4-7 1732: base 170.53 171.77 | tg4 177.22 177.33 | tg5 180.04 180.78
+cpus=4 227:    base 72.54 72.96 | tgs5 73.90 73.18
+cpus=4 872:    base 55.07 55.33 | tgs5 57.11 57.30
+# Kept: the whole pass on one kind of core, 8 tokens on A76 and A55 together
+# (tp_att_shift).
+
+# 5. Scores of two tokens at a time (ap_scores4): 2 heads x 2 tokens x 4
+# positions = 16 dot products, the four accumulator vectors of dot_f32 (one
+# per 16-byte column of a 64-byte step) computed one after the other, the
+# partial vectors on the stack, added in dot_f32's order. One load of q or K
+# per two multiply-adds instead of one. Micro-benchmark (sc4bench: two
+# tokens, n positions, K kept in L1/L2), cycles per token, position and
+# head pair; the scores equal bit for bit:
+#   n                  16     48     96     160    224
+#   A76: 2 x 2 tile   49.2   51.1   51.7   63.2   63.4
+#   A76: 4 x 4 tile   41.9   41.8   42.0   47.1   47.2
+#   A55: 2 x 2 tile    229    229    259    261    262
+#   A55: 4 x 4 tile    166    168    185    190    195
+# Each column of each product starts from zero (MOVI, which takes a SIMD
+# slot): 64 of the 641 SIMD operations of a tile. Starting with FMUL instead
+# would change the sign of an exact zero product, so it stays.
+# Prefill, in turn (mix = before, tg5 = whole-pass groups only, sc4 = both):
+cpus=4-7 227:  mix 295.99 296.37 | tg5 297.53 297.34 | sc4 299.77 300.43
+cpus=4-7 872:  mix 228.56 228.35 | tg5 235.30 234.25 | sc4 239.88 240.15
+cpus=4-7 1732: mix 170.89 171.21 | tg5 180.62 177.35 | sc4 184.67 185.53
+cpus=4 227:    mix 72.84 72.40 | tg5 73.75 72.86 | sc4 73.83 73.94
+cpus=4 872:    mix 55.16 54.96 | tg5 55.20 55.06 | sc4 58.25 58.35
+cpus=0-3 227:  mix 83.07 83.55 | tg5 83.30 82.36 | sc4 83.46 82.76
+# The phases after it, 1732 tokens on 4x A76: scores 51.4, softmax 13.4,
+# sum over V 45.2 cycles (thread time 7.66 + 2.00 + 6.75 s against 9.60 +
+# 1.94 + 8.25 s before).
+
+# 6. Prefetch of the next chunk of K or V rows into L2 (prfm pldl2keep over
+# its rows) while a chunk is worked on (apf), against sc4:
+cpus=4-7 1732: sc4 184.54 184.95 | apf 181.31 181.77
+cpus=4-7 872:  sc4 239.11 240.37 | apf 237.52 237.10
+cpus=4-7 227:  sc4 300.96 300.46 | apf 300.96 298.38
+cpus=4 872:    sc4 57.96 58.05 | apf 57.51 57.26
+cpus=0-3 872:  sc4 55.10 55.52 | apf 59.67 59.00
+# Kept on the A55 only.
+
+# 7. Final build against the pushed one, in turn, runs started below 60 C:
+prefill cpus=4-7  Qwen3 S: before 287.35 287.75 288.03 | after 287.60 244.38 285.92
+prefill cpus=4-7  Qwen3 L: before 296.81 295.74 295.98 | after 297.08 299.23 299.70
+prefill cpus=4-7  LFM2 S: before 232.49 232.16 230.86 | after 231.71 233.07 235.02
+prefill cpus=4-7  LFM2 L: before 234.03 232.42 232.02 | after 233.64 233.27 233.06
+prefill cpus=4  Qwen3 S: before 73.56 77.11 77.11 | after 73.81 77.34 75.94
+prefill cpus=4  Qwen3 L: before 72.67 72.56 73.60 | after 74.17 73.19 73.64
+prefill cpus=4  LFM2 S: before 58.20 57.66 59.08 | after 57.70 57.37 59.79
+prefill cpus=4  LFM2 L: before 56.54 56.61 56.36 | after 56.40 56.49 56.43
+prefill cpus=0-3  Qwen3 S: before 85.92 93.79 85.93 | after 93.70 92.45 85.85
+prefill cpus=0-3  Qwen3 L: before 83.44 83.25 82.97 | after 85.51 84.32 85.66
+prefill cpus=0-3  LFM2 S: before 64.37 63.15 67.16 | after 65.10 63.29 66.13
+prefill cpus=0-3  LFM2 L: before 63.56 63.75 63.37 | after 62.68 63.60 63.88
+prefill cpus=4-7  Qwen3 872: before 228.20 228.37 | after 239.33 238.88
+prefill cpus=4-7  Qwen3 1732: before 171.50 171.73 | after 185.18 184.44
+prefill cpus=4  Qwen3 872: before 54.99 54.94 | after 57.72 57.90
+prefill cpus=0-3  Qwen3 872: before 53.62 53.70 | after 59.33 59.93
+prefill cpus=4-7  Qwen3-1.7B 872: before 96.35 96.40 | after 98.42 98.46
+prefill cpus=0-7 -t 6 Qwen3 S: before 293.51 291.56 256.00 | after 310.89 307.38 310.04
+prefill cpus=0-7 -t 6 Qwen3 L: before 285.60 286.74 285.76 | after 327.09 325.27 327.12
+prefill cpus=0-7 -t 6 LFM2 L: before 235.72 233.97 235.01 | after 252.39 252.02 251.53
+prefill cpus=0-7 -t 8 Qwen3 S: before 330.41 296.79 319.73 | after 331.08 331.64 211.10
+prefill cpus=0-7 -t 8 Qwen3 L: before 278.48 284.81 288.04 | after 288.25 292.73 321.76
+prefill cpus=0-7 -t 8 LFM2 L: before 246.64 246.55 239.19 | after 262.13 256.07 257.85
+decode cpus=4-7 Qwen3: before 35.79 35.65 35.36 | after 35.85 35.90 35.59
+decode cpus=4 Qwen3: before 25.28 26.14 27.21 | after 25.62 26.62 26.25
+decode cpus=0-3 Qwen3: before 20.58 20.83 20.51 | after 20.31 20.74 20.56
+decode cpus=0 Qwen3: before 7.91 7.92 7.90 | after 7.93 7.96 7.91
+decode cpus=0-3 LFM2: before 18.12 17.75 18.03 | after 17.93 18.15 17.84
+# Two and three A76 (S = 34, L = 227, 4 = 872 tokens):
+prefill cpus=4-5 S: before 157.45 147.88 158.19 | after 158.68 158.55 158.46
+prefill cpus=4-5 L: before 156.00 155.92 156.03 | after 157.12 156.65 157.00
+prefill cpus=4-5 872: before 120.96 120.84 120.88 | after 123.10 122.86 122.97
+prefill cpus=4-6 S: before 227.84 223.58 225.49 | after 229.05 229.13 228.34
+prefill cpus=4-6 L: before 224.46 224.47 225.04 | after 225.78 227.65 225.91
+prefill cpus=4-6 872: before 168.06 168.16 167.95 | after 173.13 173.26 173.50
+# llama.cpp b12810, defaults (flash attention on), llama-bench -r 2:
+llama 4-7: 227:204.6(2.0) 872:161.9(0.2) 1732:122.0(0.1)
+llama 4:   227:58.4(0.1) 872:46.4(0.0)
+llama 0-3: 227:52.4(0.1) 872:41.3(0.0)
+# The binary of build.sh (objects linked in another order) against the
+# measured build (fin) and the pushed one (base), 3 runs in turn:
+prefill cpus=4-7 Qwen3 L: base 295.57 295.93 295.31 | fin 298.95 298.60 299.09 | ship 299.85 299.82 286.34
+prefill cpus=4-7 Qwen3 872: base 228.41 228.15 227.63 | fin 239.45 239.58 239.20 | ship 239.68 239.26 239.74
+prefill cpus=0-3 Qwen3 L: base 82.77 83.35 81.76 | fin 85.26 86.15 84.88 | ship 84.43 85.66 84.83
+prefill cpus=0-3 Qwen3 872: base 53.37 53.71 53.70 | fin 59.42 59.81 59.14 | ship 59.20 59.51 59.68
+prefill cpus=0-3 LFM2 L: base 64.45 63.13 64.12 | fin 64.09 64.00 64.01 | ship 63.68 63.75 62.70
+prefill -t 6 Qwen3 L: base 282.73 284.73 285.65 | fin 326.52 326.31 323.24 | ship 325.66 329.07 325.06
+decode cpus=4-7 Qwen3: base 35.09 35.88 35.20 | fin 35.76 35.86 35.84 | ship 35.76 35.96 35.51
+decode cpus=0-3 Qwen3: base 20.40 17.74 20.56 | fin 20.69 19.37 20.64 | ship 20.75 20.66 21.14
+decode cpus=0 Qwen3: base 7.85 7.93 7.91 | fin 7.88 7.90 7.89 | ship 7.90 7.89 7.91
+decode cpus=0-3 LFM2: base 17.87 17.89 17.79 | fin 17.79 18.03 17.74 | ship 17.94 17.82 17.90
