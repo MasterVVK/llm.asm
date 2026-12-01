@@ -133,3 +133,37 @@ decode cpus=4-7 Qwen3: base 35.09 35.88 35.20 | fin 35.76 35.86 35.84 | ship 35.
 decode cpus=0-3 Qwen3: base 20.40 17.74 20.56 | fin 20.69 19.37 20.64 | ship 20.75 20.66 21.14
 decode cpus=0 Qwen3: base 7.85 7.93 7.91 | fin 7.88 7.90 7.89 | ship 7.90 7.89 7.91
 decode cpus=0-3 LFM2: base 17.87 17.89 17.79 | fin 17.79 18.03 17.74 | ship 17.94 17.82 17.90
+
+# 8. LFM2-700M (head_dim 64, three query heads per kv head) ran its attention
+# token by token within the pass (gqa_attn_head per head: a dot_f32 and a
+# saxpy_f32 call per position). The pushed build on 4x A76 against llama.cpp
+# (-p 232,880,1750), prompt tokens: 232 / 904 / 1800:
+#   this port   234.6  204.1  171.4
+#   llama.cpp   172.9  169.1  159.2
+# Now attn_tri_item: a chunk is the three query heads of a kv head for a group
+# of tokens (the whole pass, 8 tokens on mixed sets); the scores of a token
+# in a 3 head x 4 position tile (ap3_scores4: columns 0 and 1 of dot_f32 in
+# registers, (a0 + a1) on the stack while 2 and 3 run), its last positions by
+# dot_f32 itself; the sums over V 3 heads x 16 outputs in registers
+# (ap3_values). Logits equal to the references (32 and 232 tokens, all core
+# sets, mixed ones included, passes of 7) and to the pushed build at 904
+# tokens (4x A76, one A76, 4x A55, -t 8, --batch 1, --batch 7) and 1800
+# tokens (--batch 5). Chunks of 64 positions (tri64) instead of 32: the same.
+cpus=4-7 32:   ship 230.56 232.21 | tri 232.18 232.50 | tri64 232.11 231.26
+cpus=4-7 232:  ship 233.33 233.36 | tri 237.98 237.68 | tri64 238.20 237.81
+cpus=4-7 904:  ship 203.29 203.24 | tri 229.34 229.26 | tri64 230.02 229.28
+cpus=4-7 1800: ship 169.62 170.48 | tri 218.13 217.32 | tri64 218.80 218.90
+cpus=4 232:    ship 56.52 56.48 | tri 57.52 57.22 | tri64 57.24 57.16
+cpus=4 904:    ship 50.90 51.20 | tri 55.05 54.90 | tri64 54.93 55.06
+cpus=0-3 232:  ship 63.44 63.48 | tri 65.05 66.17 | tri64 66.06 65.85
+cpus=0-3 904:  ship 54.73 54.95 | tri 62.00 62.64 | tri64 62.64 62.46
+# llama.cpp, LFM2: one A76 232: 51.3, 880: 48.8; 4x A55 232: 45.4, 880: 43.5.
+# Qwen3-0.6B and decode, the pushed build (ship) against this one (tri):
+prefill cpus=4-7 Qwen3 L: ship 299.54 298.26 299.06 | tri 299.67 294.36 299.31
+prefill cpus=0-3 Qwen3 L: ship 84.83 83.29 80.97 85.28 85.43 | tri 85.50 84.39 84.47 85.27 84.29
+prefill cpus=0-3 Qwen3 S: ship 92.27 88.32 85.59 85.85 90.93 | tri 85.34 86.62 85.48 92.98 90.08
+decode cpus=4-7 Qwen3: ship 35.47 36.06 35.42 | tri 35.74 35.70 35.63
+decode cpus=0-3 Qwen3: ship 20.57 20.65 20.74 | tri 18.30 20.87 20.61
+decode cpus=0 Qwen3:   ship 7.90 7.80 7.91 | tri 7.86 7.89 7.89
+decode cpus=0-3 LFM2:  ship 17.83 17.96 17.64 | tri 18.02 17.72 17.86
+decode cpus=4-7 LFM2:  ship 30.40 30.24 30.36 | tri 30.36 30.23 30.41

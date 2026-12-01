@@ -197,6 +197,16 @@ Prefill, Qwen3-0.6B, tokens per second: the 227-token prompt and the same 4 and 
 
 Qwen3-1.7B on four A76 at 872 tokens: 96.4 → 98.4. Short prompts change by 0–3%, decode does not change. With flash attention off, llama.cpp reaches 134 / 74 / 54 tok/s on four A76.
 
+LFM2-700M ran its attention token by token within the pass: the paired-head kernel expects heads of 128 values and an even number of query heads per kv head. On four A76, llama.cpp came within 7% of this port at 1800 tokens. Now LFM2 attention is one pool job per layer as well: a chunk is the three query heads of a kv head for the tokens of a group; the scores of a token are computed in a 3 head × 4 position tile (here columns 0 and 1 of the dot product both fit in registers), and the sums over V keep 3 heads × 16 outputs in registers. The logits do not change. Prefill of LFM2-700M, tokens per second (the 232-token prompt and the same 4 and 8 times over: 904 and 1800 tokens; llama.cpp `-p 232,880,1750`):
+
+| Cores | Tokens | Before | After | llama.cpp |
+|---|---:|---:|---:|---:|
+| 4×A76 | 232 | 233 | **238** | 173 |
+| 4×A76 | 904 | 203 | **229** | 169 |
+| 4×A76 | 1800 | 170 | **218** | 159 |
+| 1×A76 | 904 | 51.0 | **55.0** | 48.8 |
+| 4×A55 | 904 | 54.8 | **62.3** | 43.5 |
+
 ## A76 and A55 together
 
 With `-t 6` or `-t 8` on the whole board, A76 and A55 threads share every job. In a profile by pool job all 8 cores were at best 7% faster in prefill than the four A76 alone, and on the 227-token prompt slower: in passes of 16 tokens with 16-row items the A76 computed gate/up 25% slower per row and token than alone, and an A55 took 3.2 times as long as an A76 for a matrix item and 4.9 times for an attention item, so the chunks an A55 took last held up the job. Now a mixed set runs passes of 24 tokens and matrix items of 8 rows, of which an A55 claims one and an A76 four at once (`tp_for_steps`): the last item of an A55 takes about as long as one claim of an A76. The attention keeps groups of 8 tokens there. Prefill in tokens per second, before → after, 3 runs in turn (`results/mixed-cores.txt`): with `-t 6` (four A76, two A55) Qwen3-0.6B 292 → 310 on the 34-token prompt and 286 → 327 on the 227-token one, LFM2-700M 235 → 252 on the 232-token one, against 286 / 297 / 233 on the four A76 alone; with `-t 8` 285 → 293 (best run 322) and 247 → 258 on the long prompts. With all 8 cores busy, the board's own services (a monitoring agent alone takes about 40% of a core) preempt one of the threads now and then, the others wait for its chunk, and single runs drop to 150–220 tok/s; with two A55 left free the runs were steady. Decode stays faster on the four A76 alone, which a plain run uses.
@@ -205,7 +215,7 @@ With `-t 6` or `-t 8` on the whole board, A76 and A55 threads share every job. I
 
 The port also runs LiquidAI/LFM2-700M from the ALF2 file of the x86-64 build ([LFM2.md](../ivybridge/LFM2.md); `scripts/export_lfm2.py` wrote the same 798,229,440 bytes on the board). The loader checks the fixed layout of the file field by field, like the x86-64 reader, and takes the tensor offsets from the layer descriptors (`lfm2.s`, `transformer.s`). Ten of the 16 layers are gated short convolutions: `in_proj` gives the B, C and x planes, and C times the convolution of B·x over the current and the two previous tokens goes to `out_proj`; the history is two planes per layer. The six attention layers have 24 query heads of 64 values over 8 kv heads, and only they get a KV cache slot.
 
-In the batched prefill, a convolution layer is one pool job per 32 channels: the job computes the rows of its channels in the three planes for all tokens of the pass with the 4 × 4 tile kernel, then runs the single-token convolution step on these channels token by token. Attention of LFM2 runs token by token within the pass, because the paired-head kernel expects heads of 128 values and an even number of query heads per kv head.
+In the batched prefill, a convolution layer is one pool job per 32 channels: the job computes the rows of its channels in the three planes for all tokens of the pass with the 4 × 4 tile kernel, then runs the single-token convolution step on these channels token by token. Attention of LFM2 is one pool job per layer: a chunk is the three query heads of a kv head for a group of tokens, scored in a 3 head × 4 position tile ([Long prompts](#long-prompts)); until then it ran token by token within the pass.
 
 Checks (`results/lfm2.txt`):
 
@@ -218,11 +228,11 @@ Tokens per second on the CM3588, default DDR governor, each run started below 65
 
 | Cores | Prefill, 32 tokens | llama.cpp | Prefill, 232 tokens | llama.cpp | Prefill, token by token | Decode | llama.cpp |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4×A76 | **231.6** | 169.6 | **232.5** | 172.7 | 35 | **30.0** | 26.8 |
-| 1×A76 | **58.2** | 51.7 | **56.5** | 51.3 | 27 | **23.2** | 19.9 |
-| 4×A55 | **64.5** | 42.8 | **63.4** | 44.5 | 21 | **18.0** | 15.1 |
+| 4×A76 | **232.0** | 169.6 | **237.7** | 172.7 | 35 | **30.0** | 26.8 |
+| 1×A76 | **57.7** | 51.7 | **57.1** | 51.3 | 27 | **23.2** | 19.9 |
+| 4×A55 | **66.3** | 42.8 | **65.4** | 44.5 | 21 | **18.0** | 15.1 |
 
-On four A76 the port is faster than llama.cpp on prompts (+37% on 32 tokens, +35% on 232) and in decode (+12%), on one A76 by 10–13% on prompts and 17% in decode. On four A55 it is 42–51% faster on prompts and decodes 19% faster (2–3% less with the build of 24-token passes, see [Batched prefill](#batched-prefill)). Batched prefill is 2.2–6.5 times faster than token by token. Prefill was measured with the kernel, the attention, the thread start and the pass sizes of [Batched prefill](#batched-prefill) (`results/prefill-prefetch.txt`, `results/prefill-slots.txt`, `results/scale-prefetch.txt`, `results/attn-groups.txt`, `results/a55-loads.txt`, `results/thread-start.txt`, `results/batch-size.txt`), decode with the prefetch of [Decode prefetch](#decode-prefetch), the alignment of [A55 and the address of x](#a55-and-the-address-of-x), [Weights in one stream](#weights-in-one-stream) and [A55: 64-bit loads](#a55-64-bit-loads) (`results/decode-prefetch.txt`, `results/a55-alignment.txt`, `results/inline-scales.txt`, `results/a55-loads.txt`), llama.cpp in `results/lfm2.txt`.
+On four A76 the port is faster than llama.cpp on prompts (+37% on 32 tokens, +38% on 232) and in decode (+12%), on one A76 by 11–12% on prompts and 17% in decode. On four A55 it is 47–55% faster on prompts and decodes 19% faster (2–3% less with the build of 24-token passes, see [Batched prefill](#batched-prefill)). Batched prefill is 2.2–6.5 times faster than token by token. Prefill was measured with the kernel, the attention, the thread start and the pass sizes of [Batched prefill](#batched-prefill) and the attention of [Long prompts](#long-prompts) (`results/long-prompts.txt`, `results/prefill-prefetch.txt`, `results/prefill-slots.txt`, `results/scale-prefetch.txt`, `results/attn-groups.txt`, `results/a55-loads.txt`, `results/thread-start.txt`, `results/batch-size.txt`), decode with the prefetch of [Decode prefetch](#decode-prefetch), the alignment of [A55 and the address of x](#a55-and-the-address-of-x), [Weights in one stream](#weights-in-one-stream) and [A55: 64-bit loads](#a55-64-bit-loads) (`results/decode-prefetch.txt`, `results/a55-alignment.txt`, `results/inline-scales.txt`, `results/a55-loads.txt`), llama.cpp in `results/lfm2.txt`.
 
 ## Build and run
 
