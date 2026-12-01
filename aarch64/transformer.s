@@ -929,20 +929,20 @@ qkv_item:
         ldp     x29, x30, [sp], #96
         ret
 
-// void mm_item(uint64 i x0, uint64 variant x1)
-// Rows of chunk i (fb_rows rows) of the matrix fb_w (fb_m rows, K = fb_k) for
-// all tokens into fb_o.
+// void mm_item(uint64 i x0, uint64 variant x1, uint64 n x2)
+// Rows of chunks i .. i + n - 1 (fb_rows rows each) of the matrix fb_w (fb_m
+// rows, K = fb_k) for all tokens into fb_o.
 mm_item:
         stp     x29, x30, [sp, #-16]!
         PICK_KERNEL x9
         ADR_L   x10, fb_rows
         ldr     x10, [x10]
         mul     x3, x0, x10             // r0
-        add     x4, x3, x10
+        madd    x4, x2, x10, x3
         ADR_L   x11, fb_m
         ldr     x11, [x11]
         cmp     x4, x11
-        csel    x4, x4, x11, lo         // r1 = min(r0 + rows, M)
+        csel    x4, x4, x11, lo         // r1 = min(r0 + n rows, M)
         ADR_L   x0, fb_w
         ldr     x0, [x0]
         ADR_L   x1, fb_o
@@ -1270,14 +1270,8 @@ transformer_forward_batch:
         // query heads of a group of tokens (its outputs come back quantized)
         ldr     x0, [sp, #FB_PAIR]
         cbz     x0, 80f
-        ADR_L   x9, tp_n_threads
-        ldr     x9, [x9]
-        mov     x3, #ATT_TG_SHIFT
-        mov     x4, #ATT_TG_SHIFT_MANY
-        cmp     x9, #2
-        csel    x3, x3, x4, ls
-        ADR_L   x9, ap_shift
-        str     x3, [x9]
+        ADR_L   x9, tp_att_shift
+        ldr     x3, [x9]
         mov     x4, #1
         lsl     x4, x4, x3
         sub     x4, x4, #1
@@ -1333,7 +1327,9 @@ transformer_forward_batch:
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
-        bl      tp_for
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
         // residual, post-attention RMSNorm and quantization
         ldr     x0, [sp, #FB_POST_NORM]
         ADR_L   x9, fb_norm
@@ -1352,7 +1348,9 @@ transformer_forward_batch:
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
-        bl      tp_for
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
         ADR_L   x0, silu_item           // SwiGLU, a quarter of a token per chunk
         lsl     x1, x20, #2
         bl      tp_for
@@ -1363,7 +1361,9 @@ transformer_forward_batch:
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
-        bl      tp_for
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
         add     x24, x24, #1
         b       .Lfb_layer
 .Lfb_layers_done:
@@ -1507,6 +1507,7 @@ attn_pair_dec:
         lsl     x21, x0, #1             // h
         mov     x9, #1
         str     x9, [sp, #AP_DEC]
+        str     xzr, [sp, #AP_PFL]
         str     xzr, [sp, #AP_B0]       // one token, at tp_pos
         str     x9, [sp, #AP_B1]
         ADR_L   x9, tp_pos
@@ -1533,16 +1534,19 @@ attn_pair_dec:
 
 // void attn_pair_item(uint64 item x0, uint64 variant x1) — one chunk of the
 // batched prefill attention: query heads h and h + 1 (h = 2 * pair) of a group
-// of consecutive tokens b0 .. b1 - 1 of the pass, 2^ap_shift of them (16 with
-// one or two threads, 8 with more, so that the chunks still go round). Both
+// of consecutive tokens b0 .. b1 - 1 of the pass, 2^tp_att_shift of them (the
+// whole pass, or 8 tokens when A76 and A55 cores work together). Both
 // heads read kv head h / gqa (gqa is even); head_dim is 128. Groups of the
 // last tokens (the most positions) go first. The positions are walked in
 // chunks of ATT_CHUNK rows (ATT_CHUNK_LITTLE on an A55): the scores, and then
 // the outputs, of every token of the group are computed on one chunk of K or
 // V rows while it is in L1, so a K/V row comes from L2 or DRAM once per group
-// instead of once per token (results/attn-groups.txt).
-// Scores use a 2 head x 2 position register tile (each q and K load serves two
-// products); values keep 2 heads x 32 outputs in registers over the positions
+// instead of once per token (results/attn-groups.txt). On an A55 the next
+// chunk of rows is prefetched into L2 meanwhile (on the A76 that lost 1-2%).
+// Scores of two tokens at a time use a 2 head x 2 token x 4 position tile
+// (ap_scores4: one q or K load per two multiply-adds), the remaining
+// positions a 2 head x 2 position tile (ap_scores; results/long-prompts.txt);
+// values keep 2 heads x 32 outputs in registers over the positions
 // of a chunk, starting from zero on the first chunk and from the stored sums
 // on the next ones, so every output is accumulated over the positions in
 // order. Every float operation matches gqa_attn_head (dot_f32, softmax,
@@ -1564,6 +1568,7 @@ attn_pair_dec:
         .equ AP_SBASE,  192
         .equ AP_OBASE,  200
         .equ AP_DEC,    208             // 1: decode (attn_pair_dec), no quantization
+        .equ AP_PFL,    216             // 1: prefetch the next chunk (A55, prefill)
         .equ AP_SZ,     224
 attn_pair_item:
         stp     x29, x30, [sp, #-AP_SZ]!
@@ -1578,6 +1583,8 @@ attn_pair_item:
         cmp     x1, #0                  // variant 0: A55
         csel    x9, x10, x9, eq
         str     x9, [sp, #AP_C]
+        cset    x9, eq
+        str     x9, [sp, #AP_PFL]
         ldr     x2, [x19, #CTX_N_HEADS]
         lsr     x2, x2, #1              // head pairs
         udiv    x3, x0, x2              // rank of the group, last tokens first
@@ -1585,7 +1592,7 @@ attn_pair_item:
         lsl     x21, x4, #1             // h
         ADR_L   x9, tp_ab_b
         ldr     x5, [x9]                // B
-        ADR_L   x9, ap_shift
+        ADR_L   x9, tp_att_shift
         ldr     x9, [x9]                // tokens per group 2^x9
         mov     x10, #1
         lsl     x10, x10, x9
@@ -1653,17 +1660,47 @@ attn_pair_item:
         cmp     x2, x1
         csel    x2, x2, x1, lo
         str     x2, [sp, #AP_C1]
-        ldr     x22, [sp, #AP_B0]
-2:      ldr     x1, [sp, #AP_B1]
-        cmp     x22, x1
+        ldr     x9, [sp, #AP_PFL]       // on an A55: the next chunk of rows
+        cbz     x9, 62f                 // into L2 meanwhile
+        ldr     x9, [sp, #AP_C]
+        add     x9, x2, x9
+        cmp     x9, x1
+        csel    x9, x9, x1, lo
+        add     x10, x26, x2, lsl #9
+        add     x11, x26, x9, lsl #9
+61:     cmp     x10, x11
+        b.hs    62f
+        prfm    pldl2keep, [x10]
+        add     x10, x10, #64
+        b       61b
+62:
+        ldr     x22, [sp, #AP_B0]       // tokens in pairs: tiles of four
+2:      ldr     x1, [sp, #AP_B1]        // positions by ap_scores4, the rest by
+        cmp     x22, x1                 // ap_scores per token
         b.hs    3f
         bl      ap_token                // x1 = end of the chunk for token x22
         ldr     x0, [sp, #AP_C0]
-        cmp     x0, x1
-        b.hs    21f
         ldr     x9, [sp, #AP_QSTR]
         ldr     x10, [sp, #AP_QBASE]
         madd    x23, x22, x9, x10       // q of head h (h + 1 at +512)
+        add     x10, x22, #1
+        ldr     x11, [sp, #AP_B1]
+        cmp     x10, x11
+        b.hs    24f                     // last token of an odd group: alone
+        mov     x3, x9
+        ldr     x4, [sp, #AP_SSTR]
+        bl      ap_scores4              // x0 = first position left
+        mov     x28, x0
+        cmp     x0, x1
+        b.hs    25f
+        bl      ap_scores               // token x22 from there
+25:     add     x22, x22, #1            // token x22 + 1 from there
+        bl      ap_token
+        ldr     x9, [sp, #AP_QSTR]
+        add     x23, x23, x9
+        mov     x0, x28
+24:     cmp     x0, x1
+        b.hs    21f
         bl      ap_scores
 21:     add     x22, x22, #1
         b       2b
@@ -1704,6 +1741,20 @@ attn_pair_item:
         cmp     x2, x1
         csel    x2, x2, x1, lo
         str     x2, [sp, #AP_C1]
+        ldr     x9, [sp, #AP_PFL]       // on an A55: the next chunk of rows
+        cbz     x9, 64f                 // into L2 meanwhile
+        ldr     x9, [sp, #AP_C]
+        add     x9, x2, x9
+        cmp     x9, x1
+        csel    x9, x9, x1, lo
+        add     x10, x27, x2, lsl #9
+        add     x11, x27, x9, lsl #9
+63:     cmp     x10, x11
+        b.hs    64f
+        prfm    pldl2keep, [x10]
+        add     x10, x10, #64
+        b       63b
+64:
         ldr     x22, [sp, #AP_B0]
 8:      ldr     x1, [sp, #AP_B1]
         cmp     x22, x1
@@ -1851,6 +1902,153 @@ ap_scores:
         st1     {v16.s}[2], [x10]
         ret
 
+// ap_scores4: scores of tokens x22 and x22 + 1 for both heads (q rows x23,
+// x23 + 512, x23 + x3, x23 + x3 + 512) in tiles of four positions from x0 on
+// while all four lie below x1, the end of token x22 (token x22 + 1 ends at
+// x1 or later). A tile is 16 dot products of 128 floats; dot_f32 keeps four
+// accumulator vectors per product, one per 16-byte column of each 64-byte
+// step, and adds them as (a0 + a1) + (a2 + a3). Here the four columns are
+// accumulated one after the other over the 8 steps, 16 products at a time
+// (one load of q or K per two multiply-adds instead of one), and the partial
+// vectors wait on the stack: every lane sees the same multiply-adds in the
+// same order, then the same additions. Scores go to rows x24 / x25 (token
+// x22) and x24 + x4 / x25 + x4 (token x22 + 1). Returns x0 = the first
+// position not done. Leaf, clobbers x9-x12, v0-v31.
+        .macro  SC4_STEP s, a           // one 64-byte step of column a
+        ldr     q0, [x23, #(64 * \s + \a)]
+        ldr     q4, [x10, #(64 * \s + \a)]
+        ldr     q1, [x23, #(512 + 64 * \s + \a)]
+        ldr     q5, [x10, #(512 + 64 * \s + \a)]
+        fmla    v16.4s, v0.4s, v4.4s
+        ldr     q2, [x12, #(64 * \s + \a)]
+        fmla    v20.4s, v1.4s, v4.4s
+        ldr     q6, [x10, #(1024 + 64 * \s + \a)]
+        fmla    v17.4s, v0.4s, v5.4s
+        ldr     q3, [x12, #(512 + 64 * \s + \a)]
+        fmla    v21.4s, v1.4s, v5.4s
+        ldr     q7, [x10, #(1536 + 64 * \s + \a)]
+        fmla    v24.4s, v2.4s, v4.4s
+        fmla    v25.4s, v2.4s, v5.4s
+        fmla    v18.4s, v0.4s, v6.4s
+        fmla    v22.4s, v1.4s, v6.4s
+        fmla    v26.4s, v2.4s, v6.4s
+        fmla    v28.4s, v3.4s, v4.4s
+        fmla    v29.4s, v3.4s, v5.4s
+        fmla    v30.4s, v3.4s, v6.4s
+        fmla    v19.4s, v0.4s, v7.4s
+        fmla    v23.4s, v1.4s, v7.4s
+        fmla    v27.4s, v2.4s, v7.4s
+        fmla    v31.4s, v3.4s, v7.4s
+        .endm
+        .macro  SC4_COL a               // column a of the 16 products, from zero
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v19.4s, #0
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        movi    v23.4s, #0
+        movi    v24.4s, #0
+        movi    v25.4s, #0
+        movi    v26.4s, #0
+        movi    v27.4s, #0
+        movi    v28.4s, #0
+        movi    v29.4s, #0
+        movi    v30.4s, #0
+        movi    v31.4s, #0
+        SC4_STEP 0, \a
+        SC4_STEP 1, \a
+        SC4_STEP 2, \a
+        SC4_STEP 3, \a
+        SC4_STEP 4, \a
+        SC4_STEP 5, \a
+        SC4_STEP 6, \a
+        SC4_STEP 7, \a
+        .endm
+        .macro  SC4_PUT o               // v16-v31 to the stack at o
+        stp     q16, q17, [sp, #(\o)]
+        stp     q18, q19, [sp, #(\o + 32)]
+        stp     q20, q21, [sp, #(\o + 64)]
+        stp     q22, q23, [sp, #(\o + 96)]
+        stp     q24, q25, [sp, #(\o + 128)]
+        stp     q26, q27, [sp, #(\o + 160)]
+        stp     q28, q29, [sp, #(\o + 192)]
+        stp     q30, q31, [sp, #(\o + 224)]
+        .endm
+        .macro  SC4_ADD o               // v16-v31 += the 16 vectors at o
+        ldp     q0, q1, [sp, #(\o)]
+        ldp     q2, q3, [sp, #(\o + 32)]
+        ldp     q4, q5, [sp, #(\o + 64)]
+        ldp     q6, q7, [sp, #(\o + 96)]
+        ldp     q8, q9, [sp, #(\o + 128)]
+        ldp     q10, q11, [sp, #(\o + 160)]
+        ldp     q12, q13, [sp, #(\o + 192)]
+        ldp     q14, q15, [sp, #(\o + 224)]
+        fadd    v16.4s, v16.4s, v0.4s
+        fadd    v17.4s, v17.4s, v1.4s
+        fadd    v18.4s, v18.4s, v2.4s
+        fadd    v19.4s, v19.4s, v3.4s
+        fadd    v20.4s, v20.4s, v4.4s
+        fadd    v21.4s, v21.4s, v5.4s
+        fadd    v22.4s, v22.4s, v6.4s
+        fadd    v23.4s, v23.4s, v7.4s
+        fadd    v24.4s, v24.4s, v8.4s
+        fadd    v25.4s, v25.4s, v9.4s
+        fadd    v26.4s, v26.4s, v10.4s
+        fadd    v27.4s, v27.4s, v11.4s
+        fadd    v28.4s, v28.4s, v12.4s
+        fadd    v29.4s, v29.4s, v13.4s
+        fadd    v30.4s, v30.4s, v14.4s
+        fadd    v31.4s, v31.4s, v15.4s
+        .endm
+ap_scores4:
+        sub     sp, sp, #512
+        add     x12, x23, x3            // q of token x22 + 1, head h
+        ADR_L   x9, tp_scale
+        ldr     w11, [x9]
+1:      add     x9, x0, #4
+        cmp     x9, x1
+        b.hi    9f
+        add     x10, x26, x0, lsl #9    // K rows p .. p + 3
+        SC4_COL 0
+        SC4_PUT 0
+        SC4_COL 16
+        SC4_ADD 0                       // a0 + a1
+        SC4_PUT 0
+        SC4_COL 32
+        SC4_PUT 256
+        SC4_COL 48
+        SC4_ADD 256                     // a2 + a3
+        SC4_ADD 0                       // (a0 + a1) + (a2 + a3)
+        faddp   v16.4s, v16.4s, v17.4s  // per q row: positions p .. p + 3
+        faddp   v18.4s, v18.4s, v19.4s
+        faddp   v16.4s, v16.4s, v18.4s
+        faddp   v20.4s, v20.4s, v21.4s
+        faddp   v22.4s, v22.4s, v23.4s
+        faddp   v20.4s, v20.4s, v22.4s
+        faddp   v24.4s, v24.4s, v25.4s
+        faddp   v26.4s, v26.4s, v27.4s
+        faddp   v24.4s, v24.4s, v26.4s
+        faddp   v28.4s, v28.4s, v29.4s
+        faddp   v30.4s, v30.4s, v31.4s
+        faddp   v28.4s, v28.4s, v30.4s
+        dup     v0.4s, w11
+        fmul    v16.4s, v16.4s, v0.4s
+        fmul    v20.4s, v20.4s, v0.4s
+        fmul    v24.4s, v24.4s, v0.4s
+        fmul    v28.4s, v28.4s, v0.4s
+        lsl     x9, x0, #2
+        str     q16, [x24, x9]
+        str     q20, [x25, x9]
+        add     x9, x9, x4
+        str     q24, [x24, x9]
+        str     q28, [x25, x9]
+        add     x0, x0, #4
+        b       1b
+9:      add     sp, sp, #512
+        ret
+
 // ap_values: outputs of heads h / h + 1 at x28 / x28 + 512 over positions
 // x0 .. x1 - 1 of the V rows x27 with the weights in rows x24 / x25; the sums
 // start at zero if x2 != 0, else at the stored outputs. Leaf, clobbers
@@ -1944,5 +2142,4 @@ fb_m:     .skip 8                       // rows of the matrix
 fb_k:     .skip 8                       // K of the matrix
 fb_taps:  .skip 8                       // LFM2 convolution kernel of conv_item
 fb_hist:  .skip 8                       // its history planes
-ap_shift: .skip 8                       // attn_pair_item: tokens per group 2^n
 g_kv_off: .skip 8 * MAX_LAYERS          // KV cache byte offset of each layer

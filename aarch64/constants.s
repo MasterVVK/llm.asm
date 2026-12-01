@@ -113,6 +113,9 @@
         .ifndef BATCH_MERGE
         .equ BATCH_MERGE,       8
         .endif
+        .ifndef BATCH_MIX
+        .equ BATCH_MIX,         24              // A76 and A55 together
+        .endif
         // per-token int8 slot of the batched prefill; +1536 starts the slots
         // 24 cache sets apart, so the activations of a pass spread over the
         // 4-way L1 (+64 put them one set apart, and the 16 rows of a 1536-wide
@@ -123,10 +126,10 @@
         .equ CH_SHIFT,          4               // 16 rows per dynamically claimed chunk
         .endif
         .ifndef ATT_TG_SHIFT                    // batched attention: 2^n tokens per
-        .equ ATT_TG_SHIFT,      4               // chunk with one or two threads,
-        .endif
-        .ifndef ATT_TG_SHIFT_MANY
-        .equ ATT_TG_SHIFT_MANY, 3               // with more threads
+        .equ ATT_TG_SHIFT,      5               // chunk, the whole pass on one kind
+        .endif                                  // of core,
+        .ifndef ATT_TG_SHIFT_MIX
+        .equ ATT_TG_SHIFT_MIX,  3               // with A76 and A55 together
         .endif
         .ifndef ATT_CHUNK
         .equ ATT_CHUNK,         32              // K/V rows walked at once (even)
@@ -151,6 +154,12 @@
         .endif
         .ifndef PF_SHIFT_4
         .equ PF_SHIFT_4,        5               // four A76 threads: prefill items 32 rows
+        .endif
+        .ifndef PF_SHIFT_MIX
+        .equ PF_SHIFT_MIX,      3               // A76 and A55 together: matrix items of
+        .endif                                  // 8 rows, claimed one at a time by an
+        .ifndef PF_STEP_MIX                     // A55 and PF_STEP_MIX at a time by an
+        .equ PF_STEP_MIX,       4               // A76 (tp_for_steps)
         .endif
 
 // --- Runtime context (g_ctx) ---

@@ -18,13 +18,14 @@
         .equ JOB_K,       24
         .equ JOB_M,       32
         .equ JOB_ROWS,    40
+        .equ JOB_STEP,    48                    // item jobs: items per claim of an A76
 
 
         .text
         .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift, tp_batch
         .global tp_main_variant
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
-        .global tp_for, tp_ab_b, tp_rows, tp_rows_pf
+        .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
@@ -54,13 +55,16 @@ tp_init:
         // across the threads (tp_rows), for decode and for the prefill items:
         // - A55 only: equal chunks of up to 256 rows, which stream memory
         //   better in long runs (+23..27% on 4x A55 against 16 rows);
-        // - A76 and A55 together: 16 rows, claimed freely, so the A76 take more;
+        // - A76 and A55 together: 16 rows, claimed freely, so the A76 take
+        //   more; prefill matrix items of 8 rows, of which an A55 claims one
+        //   and an A76 PF_STEP_MIX (tp_for_steps);
         // - A76 only: 16 rows on one thread, and on four for decode (32 rows
         //   for the prefill items, +1%); on two, equal chunks of up to 256
         //   rows for decode and prefill; on three, 32 rows for decode and
         //   equal chunks of up to 256 for prefill. With 16-row chunks, two
         //   A76 decoded 16% slower (results/a76-chunks.txt).
         // --chunk-shift n sets 2^n rows everywhere.
+        mov     x8, #1                  // items per A76 claim in prefill matrices
         ADR_L   x1, tp_chunk_shift
         ldr     x4, [x1]
         cbz     x4, 6f
@@ -78,8 +82,11 @@ tp_init:
         mov     x7, #1
         b       8f
 7:      cmp     x20, x2
-        b.hi    8f                      // some threads on A55
-        cmp     x20, #2
+        b.ls    70f
+        mov     x6, #PF_SHIFT_MIX       // some threads on A55: they take prefill
+        mov     x8, #PF_STEP_MIX        // matrix items of 8 rows, the A76 32 rows
+        b       8f
+70:     cmp     x20, #2
         b.ne    71f
         mov     x4, #CH_SHIFT_2         // two A76
         mov     x5, #1
@@ -103,12 +110,25 @@ tp_init:
         str     x6, [x1]
         ADR_L   x1, tp_pchunk_even
         str     x7, [x1]
-5:      ADR_L   x1, tp_big_count        // tokens per prefill pass (constants.s):
-        ldr     x2, [x1]                // BATCH_A76 on one or four A76, else
-        mov     x3, #DEFAULT_BATCH      // DEFAULT_BATCH
-        cbz     x2, 12f                 // A55 only
+5:      ADR_L   x1, tp_pstep
+        str     x8, [x1]
+        ADR_L   x1, tp_big_count        // tokens per chunk of the batched
+        ldr     x2, [x1]                // attention: the whole pass on one kind
+        mov     x9, #ATT_TG_SHIFT       // of core; fewer when A76 and A55 work
+        cmp     x2, #0                  // together, as a lone A55 chunk of a
+        ccmp    x20, x2, #0, ne         // whole pass would hold up the A76
+        mov     x4, #ATT_TG_SHIFT_MIX
+        csel    x9, x4, x9, hi
+        ADR_L   x1, tp_att_shift
+        str     x9, [x1]
+        ADR_L   x1, tp_big_count        // tokens per prefill pass (constants.s):
+        ldr     x2, [x1]                // BATCH_A76 on one or four A76, BATCH_MIX
+        mov     x3, #DEFAULT_BATCH      // on A76 and A55 together, else
+        cbz     x2, 12f                 // DEFAULT_BATCH
         cmp     x20, x2
-        b.hi    12f                     // some threads on A55
+        mov     x4, #BATCH_MIX
+        csel    x3, x4, x3, hi          // some threads on A55
+        b.hi    12f
         cmp     x20, #2
         b.eq    12f
         cmp     x20, #3
@@ -317,12 +337,17 @@ worker_main:
 tp_run_chunks:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
+        stp     x21, x22, [sp, #32]
         mov     x21, x0                 // kernel variant
         ADR_L   x19, tp_job
         ADR_L   x20, tp_next
-1:      mov     w1, #1
-        ldadd   w1, w2, [x20]           // chunk index
+        mov     w22, #1                 // chunks per claim: one, or JOB_STEP
+        ldr     w7, [x19, #JOB_KIND]    // items of an item job on an A76
+        cmp     w7, #4
+        b.ne    1f
+        cbz     x21, 1f
+        ldr     w22, [x19, #JOB_STEP]
+1:      ldadd   w22, w2, [x20]          // chunk index
         ldr     w3, [x19, #JOB_NCHUNKS]
         cmp     w2, w3
         b.hs    9f
@@ -352,12 +377,15 @@ tp_run_chunks:
 2:      mov     x0, x2                  // attention head
         bl      gqa_attn_head
         b       1b
-7:      mov     x0, x2                  // item job: fn(i, kernel variant)
+7:      mov     x0, x2                  // item job: fn(i, kernel variant, n)
+        sub     w3, w3, w2              // for items i .. i + n - 1,
+        cmp     w3, w22                 // n = min(claim, items left)
+        csel    w2, w3, w22, lo
         mov     x1, x21
         ldr     x9, [x19, #JOB_W]
         blr     x9
         b       1b
-9:      ldr     x21, [sp, #32]
+9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -518,12 +546,17 @@ tp_attn:
         ldp     x29, x30, [sp], #32
         ret
 
-// void tp_for(void (*fn)(uint64 i, uint64 variant) x0, uint64 n x1) — fn(i,
-// variant) for every i < n, claimed dynamically by the pool; variant is the
-// kernel variant of the calling thread (1 = prefetching A76 kernel). fn keeps
-// x19-x28 like any AAPCS64 callee. Every job of the batched prefill is such
-// an item job (transformer.s).
+// void tp_for(void (*fn)(uint64 i, uint64 variant, uint64 n) x0, uint64 n x1)
+// fn(i, variant, 1) for every i < n, claimed dynamically by the pool; variant
+// is the kernel variant of the calling thread (0 = A55, else the A76 kernel).
+// fn keeps x19-x28 like any AAPCS64 callee. Every job of the batched prefill
+// is such an item job (transformer.s).
+// tp_for_steps(fn x0, n x1, step x2): an A76 claims step items at once and
+// gets one call fn(i, variant, items) for them; an A55 claims one. Its last
+// item before the end of a job then takes about as long as an A76 claim.
 tp_for:
+        mov     x2, #1
+tp_for_steps:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         str     x21, [sp, #32]
@@ -539,6 +572,7 @@ tp_for:
         mov     x0, x21
         ADR_L   x1, tp_main_variant
         ldr     x1, [x1]
+        mov     x2, #1
         blr     x19
         add     x21, x21, #1
         b       1b
@@ -547,6 +581,7 @@ tp_for:
         str     w1, [x0, #JOB_KIND]
         str     w20, [x0, #JOB_NCHUNKS]
         str     x19, [x0, #JOB_W]
+        str     w2, [x0, #JOB_STEP]
         bl      tp_dispatch
 3:      ldr     x21, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -595,3 +630,5 @@ tp_little_tmp: .skip 64
         .balign 8
 tp_ready:   .skip 8                     // workers pinned and waiting (tp_init)
 tp_batch:   .skip 8                     // tokens per prefill pass for this core set
+tp_pstep:   .skip 8                     // items per A76 claim of a prefill matrix job
+tp_att_shift: .skip 8                   // 2^n tokens per chunk of the batched attention
