@@ -1,0 +1,81 @@
+# Decode attention and memory bandwidth. CM3588, default DDR governor, tokens
+# per second, runs started below 65 C, builds in turn. Qwen3-0.6B; "short":
+# 64 tokens after "Explain how a CPU cache works in 3 concise sentences."
+# (25 prompt tokens), "long": 128 tokens after the 227-token prompt. Logits
+# and text equal to the references on 1, 2, 3, 4 A76, 1, 4 A55, all 8
+# cores, token-by-token prefill (--batch 1, which runs the decode code) on
+# 1x A55, 4x A55 and 4x A76, --norepack, Qwen3-1.7B and LFM2.
+
+# 1. Decode slows down with the context: the pushed build, 2 runs each.
+decode cpus=4-7 short: 35.72 35.76 | long: 32.52 32.75   (-9%)
+decode cpus=4 short:   26.84 26.47 | long: 23.15 23.07   (-13%)
+# The K and V cache holds f32 rows: at about 290 positions every token reads
+# 66 MB of them next to the 633 MB of weights.
+
+# 2. Profile by job, short prompt (51 tokens decoded), ms over all of them:
+#                     4x A76   1x A76   4x A55
+gate/up  (6144 x 1024)  386.4    539.1    655.0
+LM head (151936 x 1024) 339.5    461.9    581.1
+Q/K/V    (4096 x 1024)  258.8    360.8    456.6
+down     (1024 x 3072)  201.1    291.2    306.1
+output   (1024 x 2048)  131.0    183.1    231.2
+attention                41.2     91.4    119.9
+other steps              31.4     33.0    138.7
+total                  1389.4   1960.5   2488.6
+# The matrix jobs read the weights at 24.5 GB/s on four A76, 17.7 GB/s on
+# one and 14.5 GB/s on four A55 (dispatch and the quantization of x
+# included).
+
+# 3. Read bandwidth of plain streaming loads (rbw: each thread pinned, reads
+# its own quarter of 1 GiB, 4 passes; prefetch n = 4 L2 prefetches per 256
+# bytes, n bytes ahead), GB/s:
+#            no prefetch  1 KB   2 KB   4 KB
+cpus 4          19.30    17.10  17.55  18.11
+cpus 4,5        25.29    24.28  24.49  24.50
+cpus 4,5,6      23.68    23.91  23.50  22.46
+cpus 4-7        21.55    20.99  21.01  20.24
+cpus 0           1.38     2.32   2.53   2.32
+cpus 0-3         8.42    12.50  12.81  11.80
+# Decode on four A76 streams the weights faster than four separate streams
+# here: its threads take neighbouring chunks of one matrix.
+
+# 4. Attention of two query heads of one kv head by the code of the batched
+# prefill (attn_pair_dec: every K and V row read once for both heads, the
+# sums over V in registers over a chunk of positions) against gqa_attn_head
+# (a dot_f32 and a saxpy_f32 call per position and head), chunks of 32
+# positions (16 on the A55), 3 runs each:
+decode cpus=4-7 short: before 35.72 35.77 35.81 | after 35.90 35.89 35.50
+decode cpus=4-7 long:  before 31.15 32.67 32.79 | after 32.26 32.27 32.17
+decode cpus=4 short:   before 26.15 26.42 26.35 | after 26.48 26.65 26.96
+decode cpus=4 long:    before 23.12 23.03 23.10 | after 22.22 22.34 22.34
+decode cpus=0-3 short: before 20.67 20.52 20.61 | after 20.91 20.81 21.07
+decode cpus=0-3 long:  before 17.16 17.05 16.95 | after 18.10 18.16 18.23
+decode cpus=4-7 1.7B short: before 13.04 13.06 | after 13.06 13.00
+decode cpus=4-7 1.7B long:  before 12.50 12.45 | after 12.36 12.38
+# Positions per chunk (dec: 32 / 16 on the A55; decc: the same on both), long:
+decode long cpus=4 | bat 23.16 23.08 23.11 | dec 22.40 22.38 22.30 | decc64 21.83 21.80 21.87 | decc128 21.87 21.77 21.68 | decc4096 21.94 21.88 21.96
+decode long cpus=4-7 | bat 32.08 32.65 32.74 | dec 32.32 32.40 32.30 | decc64 32.22 32.25 32.02 | decc128 32.17 32.26 31.98 | decc4096 32.15 32.16 32.08
+decode long cpus=0-3 | bat 17.12 17.32 17.22 | dec 18.03 18.07 18.27 | decc64 18.38 18.51 18.34 | decc128 18.78 18.68 18.82 | decc4096 18.79 18.85 18.69
+# On the A76 the new code was 1-6% slower: a chunk is walked by four blocks of
+# 32 outputs, so the first block reads V rows 512 bytes apart. With the whole
+# rows of a chunk prefetched into L1 first (decpf) it draws level, no more:
+decode long cpus=4   | bat 23.10 23.05 23.09 | dec 22.30 22.33 22.38 | decpf 23.10 23.07 22.99
+decode long cpus=4-7 | bat 32.75 32.77 32.70 | dec 32.28 32.22 32.30 | decpf 32.64 32.59 32.62
+# The A76 read the K and V rows from DRAM at the same rate either way. Taken:
+# attn_pair_dec with chunks of 128 positions when all threads run on A55
+# cores (the main thread is then an A55), gqa_attn_head elsewhere.
+
+# 5. The result against the pushed build, 3 runs each in turn:
+decode cpus=0-3 short: before 20.37 20.68 20.80 | after 20.59 20.50 21.08
+decode cpus=0-3 long:  before 17.05 17.08 17.24 | after 18.53 18.66 18.54
+decode cpus=0-1 short: before 12.51 12.50 12.44 | after 12.70 12.71 12.64
+decode cpus=0-1 long:  before 9.43 9.33 9.50 | after 11.16 11.19 11.22
+decode cpus=0 short:   before 7.76 7.76 7.78 | after 7.87 7.89 7.81
+decode cpus=0 long:    before 5.52 5.93 6.05 | after 6.73 6.50 6.70
+decode cpus=4-7 short: before 35.97 35.63 35.80 | after 35.25 35.66 35.83
+decode cpus=4-7 long:  before 32.35 32.54 32.38 | after 32.31 32.71 32.75
+decode cpus=0-3 LFM2 short: before 17.99 17.92 17.92 | after 18.12 17.84 18.01
+decode cpus=0-3 1.7B short: before 8.51 8.40 | after 8.61 8.57
+# Medians: after the long prompt +13% / +19% / +9% on 1 / 2 / 4 A55, after the
+# short one +1-2%; the A76 run the old code (within noise). LFM2 (head_dim
+# 64, three query heads per kv head) keeps gqa_attn_head.
