@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream requires AVX2 + FMA (Haswell or newer) and on these machines stops with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 49,456 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 58,456 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,112 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 61,080 bytes).
 
 ## What changed
 
@@ -43,7 +43,7 @@ The prompt is processed in passes of up to 16 tokens (`--batch n`, default 16; `
 
 Kernel alone, data in L1 (`ivybridge/kbench.asm`): 6.0–6.4 cycles per row, token and 32-value block, down from 8.4–8.9.
 
-Attention of a pass is one pool job per layer instead of one per token: a chunk is two query heads of one token, which read the same kv head, so every K and V load serves both heads. The scores keep the four accumulators and the reduction order of the single-token dot product; each 32-value output block of both heads stays in registers over all positions instead of a load and a store of the output per position. The chunks of one head pair follow each other, so its K and V rows stay in the core's L2 from token to token. The logits stay bit-identical.
+Attention of a pass is one pool job per layer instead of one per token: a chunk is the two query heads of one kv head for a group of up to 8 tokens of the pass, so every K and V load serves both heads and every token of the group ([Long contexts](#long-contexts)). The scores keep the four accumulators and the reduction order of the single-token dot product, and the sums over V the order of the positions; each 32-value output block of both heads stays in registers over a chunk of positions instead of a load and a store of the output per position. The logits stay bit-identical.
 
 Between the matrix passes, residual adds, RMSNorm and activation quantization run as pool jobs with one token per chunk, and the attention job quantizes its own outputs. QK-norm, RoPE, the KV copy and SwiGLU run inside the matrix passes, on rows the core has just computed: a Q/K/V chunk is half a head, and the chunk that completes the second half of a head runs these steps for that head; a gate/up chunk is 32 gate rows with the same 32 up rows, followed by SwiGLU and the Q8_0 block of those 32 values, which goes to a second activation buffer while the other chunks still read the first. Every step runs the single-token code, so the logits stay bit-identical. Adding the residual inside the projection chunks was slower and is not used (`results/prefill-fused.txt`).
 
@@ -91,7 +91,7 @@ Prefill of the 227-token prompt in batched passes, tokens per second (median of 
 
 ## LFM2-700M
 
-The port also runs one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md): ten short-convolution layers and six attention layers, with the prompt in the same batched passes and logits bit-identical to token-by-token prefill. Linux CLI on the same host, tokens per second, llama.cpp b12810 with the official Q8_0 GGUF (`results/lfm2-prefill.txt`):
+The port also runs one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md): ten short-convolution layers and six attention layers, with the prompt in the same batched passes and logits bit-identical to token-by-token prefill. Attention takes the three query heads of a kv head per item, in prefill and in decode (`attn_tri_item`, [Long contexts](#long-contexts)); the table below was measured before, when the batched prefill ran attention token by token. Linux CLI on the same host, tokens per second, llama.cpp b12810 with the official Q8_0 GGUF (`results/lfm2-prefill.txt`):
 
 | Threads | Prefill, 232 tokens: this port | llama.cpp | Decode: this port | llama.cpp |
 |---:|---:|---:|---:|---:|
@@ -99,6 +99,35 @@ The port also runs one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md): ten sh
 | 4 | 77.9 | 58.9 | 34.2 | 25.8 |
 | 8 | 154.1 | 113.1 | 45.9 | 37.4 |
 | 16 | 272.0 | 195.6 | 49.1 | 39.2 |
+
+## Long contexts
+
+The K and V cache holds f32 rows: at 1732 positions a token of Qwen3-0.6B reads 397 MB of them next to the 633 MB of weights. Decode ran one query head per pool item (`gqa_attn_range`), with a dot-product call per K row and an axpy call per V row, so the two query heads of a kv head read its rows twice. A chunk of the prefill attention job was the two query heads of one token: it read all K and V rows of the kv head, and each of its four blocks of 32 outputs walked all the V rows again, so on long prompts every chunk fetched the rows from L3 or memory, the V rows four times. On four threads decode after 1732 tokens of context ran at half its speed after 25.
+
+Now an item of the attention job is the query heads of one kv head for a group of up to 8 tokens of the pass (`ATT_GRP`), and decode is a group of one token. The rows are walked in chunks of 32 positions: the scores of every token of the group over a chunk while its K rows are in L1, then, after the softmax, the sums over V of every token over a chunk, the output blocks of the heads in turn, kept in the outputs between chunks. The K and V rows thus come from memory once per group instead of once per token and query head (Qwen3-4B, with four query heads per kv head, reads them once per pair of heads). The first token of a group also asks for the same cache lines of the V rows a chunk ahead (software prefetch): +2–6% in decode; when every token of the group did it, prefill lost 2%. LFM2-700M gets the same code for its three query heads of 64 values per kv head (`attn_tri_item`); its batched prefill ran attention token by token before. The scores and sums use the operations of the single-head code in the same order, so the logits stay bit-identical: token by token and in passes of 1–16 tokens, on 1–16 threads, for Qwen3-0.6B, 1.7B and 4B and LFM2-700M; the bootable OS gives the same IDs (`results/long-context.txt`). Groups of 4 and 8 tokens measured best; with 16, the 8 items of a layer leave half of 16 threads idle.
+
+Qwen3-0.6B, tokens per second: 64 tokens generated after prompts of 25, 227, 872 and 1732 tokens, `-c 2048`, before and after in alternating runs (median of 3); llama.cpp b12810 right after, with its defaults (flash attention on, f16 K and V; `llama-bench -n 64 -d 0,250,900,1760` and `-p 227,872,1732`):
+
+| Threads | Context | Decode: before | after | llama.cpp | Prefill: before | after | llama.cpp |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 227 | 9.9 | 10.2 | – | 28.4 | 27.6 | – |
+| 1 | 872 | 6.5 | **8.2** | – | 24.4 | **26.0** | – |
+| 4 | 25 | 33.0 | 33.9 | 25.4 | – | – | – |
+| 4 | 227 | 28.0 | **31.4** | 19.2 | 100.4 | **103.5** | 76.5 |
+| 4 | 872 | 21.0 | **24.7** | 14.2 | 88.6 | **92.6** | 68.3 |
+| 4 | 1732 | 14.3 | **20.9** | 10.7 | 71.9 | **81.9** | 60.4 |
+| 8 | 25 | 49.5 | 50.0 | 39.0 | – | – | – |
+| 8 | 227 | 44.1 | **47.1** | 28.5 | 193.4 | 197.2 | 145.2 |
+| 8 | 872 | 32.1 | **38.2** | 21.6 | 158.7 | **178.1** | 124.8 |
+| 8 | 1732 | 23.5 | **32.1** | 16.0 | 128.8 | **156.7** | 115.9 |
+| 16 | 25 | 52.9 | 53.1 | 38.1 | – | – | – |
+| 16 | 227 | 48.3 | 49.4 | 30.9 | 316.3 | **338.4** | 237.2 |
+| 16 | 872 | 36.5 | **39.9** | 26.2 | 253.4 | **301.0** | 205.9 |
+| 16 | 1732 | 27.9 | **32.3** | 21.1 | 199.4 | **264.7** | 197.7 |
+
+Short contexts do not change. The 4-thread row after 25 tokens is the median of six alternating runs per build (three gave 34.5 → 31.8, within the spread of single runs); in these six-run checks decode after the 25- and 34-token prompts went from 33.0 to 33.9 and from 32.5 to 33.9 tok/s on four threads and stayed at 10.9 on one; prefill of the 34-token prompt on 16 threads gave 241–278 tok/s before and 238–275 after, and LFM2-700M decode after 22 tokens on four threads 31.5 → 33.2.
+
+LFM2-700M has attention in six of its 16 layers and small rows (44 MB per token at 1800 positions). After 1800 tokens its prefill went from 72.4 to 76.8 tok/s on four threads, from 141 to 150 on eight and from 247 to 270 on 16 (llama.cpp 54.7 / 104.7 / 178.9), and decode from 27.4 to 30.3, from 39.6 to 42.1 and from 43.9 to 45.4 (llama.cpp 18.8 / 32.7 / 38.1).
 
 ## Tokenizer
 
