@@ -140,6 +140,15 @@
         .ifndef ATT_DEC_CHUNK
         .equ ATT_DEC_CHUNK,     128             // decode on A55 cores (attn_pair_dec)
         .endif
+        .ifndef ATT_DEC_CHUNK_BIG
+        .equ ATT_DEC_CHUNK_BIG, 16              // the same on an A76
+        .endif
+        .ifndef ATT_DEC_VPF
+        .equ ATT_DEC_VPF,       16              // V rows prefetched this many rows ahead (at most 63)
+        .endif
+        .ifndef ATT_DEC_KPF
+        .equ ATT_DEC_KPF,       3072            // K rows this many bytes ahead on an A76
+        .endif
         .ifndef CH_SHIFT_LITTLE
         .equ CH_SHIFT_LITTLE,   8               // 256 rows when only A55 cores work
         .endif
