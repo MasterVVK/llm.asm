@@ -146,3 +146,53 @@ cpus=0-3 34:     before 88.76/20.74 87.60/20.65 | after 87.61/20.68 89.14/20.76
 cpus=4-7 34:     before 284.67/35.84 284.06/35.92 | after 285.53/35.83 282.48/35.87
 cpus=0-3 LFM2 32: before 62.75/17.69 62.60/17.68 | after 66.20/17.72 62.64/17.61
 cpus=4-7 LFM2 32: before 229.98/29.79 228.96/29.75 | after 229.90/29.59 228.46/29.69
+
+# 9. LFM2-700M: three query heads of 64 values per kv head, six attention
+# layers. Its decode attention ran gqa_attn_head, so each K and V row was read
+# three times. attn_tri_dec runs the code of the batched attention of LFM2
+# (attn_tri_item) for the one token, with the chunks and the prefetch of
+# attn_pair_dec: ap3_scores4_pf prefetches the four K rows of a tile
+# ATT_DEC_KPF bytes ahead on an A76, ap3_values_pf the line of each walk 16 V
+# rows ahead on every core. Logits and text equal to the pushed build: token-
+# by-token prefill (--batch 1, the decode code) on 1, 2, 3 and 4 A76, 1 and 4
+# A55, -t 6, -t 8, --norepack, 904 tokens; 64 generated tokens after 32 and
+# 1800 tokens. Before (the pushed build) against after (l0), runs started
+# below 65-70 C, prefill / decode; v8: the V rows 8 instead of 16 ahead:
+cpus=4 1800:    before 52.26/18.86 52.14/18.95 | after 52.28/20.66 52.44/20.90 | v8 52.22/20.87 52.22/20.94
+cpus=4 904:     before 54.92/21.10 54.85/21.08 | after 54.71/21.83 54.68/21.74 | v8 54.86/22.03 54.75/22.01
+cpus=4 22:      before 52.63/23.04 53.49/22.77 | after 52.83/22.44 52.07/23.32 | v8 52.12/22.66 54.03/23.15
+cpus=4-5 1800:  before 110.72/25.31 110.77/25.75 | after 110.67/27.22 110.79/27.19 | v8 110.82/27.52 110.81/27.12
+cpus=4-7 1800:  before 217.19/27.55 217.38/27.43 | after 217.30/28.36 217.26/28.23 | v8 217.22/28.22 216.91/28.30
+cpus=4-7 904:   before 227.79/28.24 227.50/28.45 | after 227.98/28.84 228.00/28.64 | v8 228.28/28.73 227.87/28.58
+cpus=4-7 22:    before 187.20/29.59 208.63/29.88 | after 209.55/29.98 208.56/29.92 | v8 210.10/29.60 210.39/29.86
+cpus=0-3 1800:  before 58.05/15.13 57.50/15.25 | after 58.13/16.58 58.20/16.39 | v8 57.94/16.29 57.68/16.31
+cpus=0-3 22:    before 58.63/17.66 58.00/17.75 | after 57.85/17.74 58.20/17.82 | v8 58.14/17.71 58.14/17.76
+cpus=0 232:     before 17.14/6.48 17.12/6.44 | after 17.16/6.59 17.10/6.59 | v8 17.17/6.58 17.18/6.57
+# Chunks of 32 on the A76 and K rows 1.5 KB ahead gave the same as after
+# (1800 tokens, one A76: 20.79 20.60 and 20.41 20.83; four: 28.18 28.26 and
+# 28.31 28.08; four A55: 16.36 16.28 and 16.00 16.30).
+# Three A76, A76 with A55 (-t 6, -t 8) and two A55 (same builds):
+cpus=4-6 904:      before 171.56/27.85 171.67/27.90 | after 171.50/28.31 171.43/28.57 | v8 171.25/28.57 171.51/28.46
+cpus=4-6 22:       before 162.53/29.68 161.17/29.52 | after 161.41/29.43 162.57/29.63 | v8 160.36/29.50 162.38/29.51
+cpus=0-7 -t 6 904: before 240.39/25.32 241.00/25.42 | after 239.63/25.19 239.50/24.73 | v8 232.48/25.14 240.62/25.20
+cpus=0-7 -t 6 22:  before 227.69/26.76 228.68/26.74 | after 226.05/26.52 226.91/26.40 | v8 226.43/26.63 226.56/26.18
+cpus=0-7 -t 8 22:  before 239.37/22.74 230.36/23.36 | after 249.38/21.81 241.70/23.21 | v8 232.39/23.32 238.99/23.45
+cpus=0-1 904:      before 31.63/10.36 31.61/10.40 | after 31.36/10.98 31.57/10.95 | v8 31.48/10.95 31.56/10.93
+# With A76 and A55 together the eight chunks of three heads (one per kv
+# head) were 1-2% slower than the 24 single heads: the chunks an A55 takes
+# finish last. There LFM2 keeps gqa_attn_head (tp_mixed, set by tp_init);
+# Qwen3 keeps its pairs (+8% with -t 6 after 872 tokens, section 6).
+# The final build (fin) against the pushed one, in turn, runs started below
+# 70 C. Logits and text equal in 29 runs (the token-by-token and 64-token
+# runs of section 9 and of section 8, Qwen3 and LFM2):
+cpus=4 1800:        before 51.98/18.31 52.10/19.02 | fin 52.17/20.78 52.20/20.91
+cpus=4-7 1800:      before 215.93/26.88 216.07/26.50 | fin 216.18/27.43 216.40/27.46
+cpus=0-3 1800:      before 57.03/14.79 57.66/14.85 | fin 57.20/15.87 57.60/15.77
+cpus=0-7 -t 6 904:  before 240.58/25.41 242.10/25.19 | fin 240.28/25.18 240.91/25.10
+cpus=0-7 -t 6 22:   before 227.37/26.70 227.34/26.68 | fin 227.28/26.65 227.23/26.37
+cpus=0-3 LFM2 22:   before 57.45/17.72 58.76/17.69 58.49/17.63 58.38/17.65 57.95/17.94 | fin 58.58/17.76 58.35/17.66 58.45/17.76 57.91/17.84 58.55/17.93
+cpus=0-3 Qwen3 25:  before 83.42/20.48 85.08/20.36 83.13/20.64 83.34/20.40 83.32/20.52 | fin 83.67/20.55 86.82/20.29 84.85/20.76 78.89/20.60 84.46/20.55
+cpus=0-1 Qwen3 25:  before 41.10/12.71 41.35/12.74 40.95/12.59 41.12/12.58 41.52/12.57 | fin 41.13/12.63 40.98/12.87 41.45/12.71 41.26/12.71 41.15/12.62
+cpus=0 Qwen3 25:    before 21.85/7.92 21.88/7.92 | fin 21.90/7.93 21.80/7.93
+cpus=4-7 Qwen3 25:  before 276.45/35.34 272.28/35.67 | fin 272.42/35.33 274.66/35.39
+cpus=0-7 -t 6 Qwen3 872: before 208.53/22.85 208.98/22.89 | fin 208.98/22.99 208.62/22.98
