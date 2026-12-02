@@ -138,7 +138,7 @@
         .equ ATT_CHUNK_LITTLE,  16              // the same on an A55
         .endif
         .ifndef ATT_DEC_CHUNK
-        .equ ATT_DEC_CHUNK,     128             // decode on A55 cores (attn_pair_dec)
+        .equ ATT_DEC_CHUNK,     128             // decode on A55 cores (attn_pair_dec, attn_tri_dec)
         .endif
         .ifndef ATT_DEC_CHUNK_BIG
         .equ ATT_DEC_CHUNK_BIG, 16              // the same on an A76

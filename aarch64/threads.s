@@ -25,6 +25,7 @@
         .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift, tp_batch
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
         .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
+        .global tp_mixed
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
@@ -118,6 +119,9 @@ tp_init:
         ccmp    x20, x2, #0, ne         // whole pass would hold up the A76
         mov     x4, #ATT_TG_SHIFT_MIX
         csel    x9, x4, x9, hi
+        cset    x4, hi                  // 1: A76 and A55 together
+        ADR_L   x1, tp_mixed
+        str     x4, [x1]
         ADR_L   x1, tp_att_shift
         str     x9, [x1]
         ADR_L   x1, tp_big_count        // tokens per prefill pass (constants.s):
@@ -624,6 +628,7 @@ tp_chunk_even: .skip 8                  // 1: equal chunks of up to 2^shift rows
 tp_pchunk_shift: .skip 8                // the same for the prefill items
 tp_pchunk_even: .skip 8
 tp_n_little: .skip 8
+tp_mixed:   .skip 8                     // 1: the threads run on A76 and A55 together
 tp_cpu_list: .skip 64
 tp_little_tmp: .skip 64
         .balign 8

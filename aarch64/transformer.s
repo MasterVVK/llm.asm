@@ -453,7 +453,7 @@ repack_model:
         .equ F_GATE_UP,   152
         .equ F_DOWN,      160
         .equ F_TAPS,      168             // LFM2 convolution kernel, 0 = attention
-        .equ F_PAIR,      176             // 1 = attention by attn_pair_dec
+        .equ F_PAIR,      176             // attention: 1 attn_pair_dec, 2 attn_tri_dec
         .equ F_SIZE,      192
 transformer_forward:
         stp     x29, x30, [sp, #-F_SIZE]!
@@ -486,6 +486,13 @@ transformer_forward:
         cmp     x22, #128               // per kv head, head_dim 128
         ccmp    x1, #0, #0, eq
         cset    x1, eq
+        cmp     x22, #64                // attn_tri_dec: LFM2, three query
+        ccmp    x0, #3, #0, eq          // heads of 64 values per kv head, on
+        ADR_L   x9, tp_mixed            // one kind of core (its 8 chunks were
+        ldr     x9, [x9]                // slower than 24 single heads on A76
+        ccmp    x9, #0, #0, eq          // and A55 together)
+        mov     x2, #2
+        csel    x1, x2, x1, eq
         str     x1, [sp, #F_PAIR]
         // 1. embedding row (tied with the LM head) -> buf_x
         add     x2, x21, x21, lsr #4
@@ -674,13 +681,19 @@ transformer_forward:
         add     x7, x7, x4
         subs    x12, x12, #1
         b.ne    3b
-        // parallel GQA attention: pairs of query heads by attn_pair_dec
-        // where the model allows, else one head per chunk
+        // parallel GQA attention: pairs of query heads by attn_pair_dec, the
+        // three of a kv head of LFM2 by attn_tri_dec, else one head per chunk
         ldr     x0, [sp, #F_PAIR]
         cbz     x0, 73f
+        cmp     x0, #2
+        b.eq    74f
         ADR_L   x0, attn_pair_dec
         ldr     x1, [x19, #CTX_N_HEADS]
         lsr     x1, x1, #1
+        bl      tp_for
+        b       .Lo_proj
+74:     ADR_L   x0, attn_tri_dec
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
         bl      tp_for
         b       .Lo_proj
 73:     ldr     x0, [x19, #CTX_N_HEADS]
@@ -1590,10 +1603,10 @@ attn_pair_dec:
         .equ AP_QBASE,  184             // q, scores and outputs of head h, token 0
         .equ AP_SBASE,  192
         .equ AP_OBASE,  200
-        .equ AP_DEC,    208             // 1: decode (attn_pair_dec), no quantization
+        .equ AP_DEC,    208             // 1: decode (attn_pair_dec, attn_tri_dec), no quantization
         .equ AP_PFL,    216             // 1: prefetch the next chunk (A55, prefill)
-        .equ AP_SCFN,   224             // ap_scores or ap_scores_pf
-        .equ AP_VLFN,   232             // ap_values or ap_values_pf
+        .equ AP_SCFN,   224             // ap_scores(_pf), LFM2 ap3_scores4(_pf)
+        .equ AP_VLFN,   232             // ap_values(_pf), LFM2 ap3_values(_pf)
         .equ AP_SZ,     240
 attn_pair_item:
         stp     x29, x30, [sp, #-AP_SZ]!
@@ -2190,6 +2203,63 @@ ap_values:
 ap_values_pf:                           // decode: with prefetch
         AP_VALUES 1
 
+// void attn_tri_dec(uint64 kv head x0, uint64 variant x1) — decode attention
+// of LFM2 query heads h = 3 g .. 3 g + 2 of kv head g for the token at tp_pos
+// by the code of attn_tri_item below, a group of one token: q from buf_q,
+// scores in buf_att_scr, outputs in buf_att_out as gqa_attn_head writes them
+// (not quantized: the output projection does that). Bit-identical to
+// gqa_attn_head; it reads every K and V row once for the three heads instead
+// of a dot_f32 and a saxpy_f32 call per position and head. Chunks and
+// prefetch as in attn_pair_dec: ATT_DEC_CHUNK positions on an A55,
+// ATT_DEC_CHUNK_BIG with the K rows prefetched on an A76, the V rows
+// prefetched on every core (results/decode-depth.txt).
+attn_tri_dec:
+        stp     x29, x30, [sp, #-AP_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        mov     x9, #ATT_DEC_CHUNK
+        mov     x10, #ATT_DEC_CHUNK_BIG
+        cmp     x1, #0                  // variant 0: A55
+        csel    x9, x9, x10, eq
+        str     x9, [sp, #AP_C]
+        str     xzr, [sp, #AP_PFL]
+        ADR_L   x9, ap3_scores4         // the K rows are prefetched on an A76,
+        ADR_L   x10, ap3_scores4_pf     // the V rows on every core
+        csel    x9, x9, x10, eq
+        str     x9, [sp, #AP_SCFN]
+        ADR_L   x9, ap3_values_pf
+        str     x9, [sp, #AP_VLFN]
+        add     x21, x0, x0, lsl #1     // h = 3 g
+        mov     x9, #1
+        str     x9, [sp, #AP_DEC]
+        str     xzr, [sp, #AP_B0]       // one token, at tp_pos
+        str     x9, [sp, #AP_B1]
+        ADR_L   x9, tp_pos
+        ldr     x8, [x9]
+        str     x8, [sp, #AP_POS0]
+        add     x8, x8, #1
+        str     x8, [sp, #AP_NMAX]
+        str     xzr, [sp, #AP_QSTR]
+        str     xzr, [sp, #AP_OSTR]
+        str     xzr, [sp, #AP_SSTR]
+        ldr     x2, [x19, #CTX_BUF_Q]
+        add     x2, x2, x21, lsl #8
+        str     x2, [sp, #AP_QBASE]
+        ldr     x2, [x19, #CTX_BUF_ATT_OUT]
+        add     x2, x2, x21, lsl #8
+        str     x2, [sp, #AP_OBASE]
+        ldr     x3, [x19, #CTX_MAX_SEQ]
+        lsl     x4, x3, #2
+        str     x4, [sp, #AP_RSTR]
+        ldr     x6, [x19, #CTX_BUF_ATT_SCR]
+        madd    x6, x21, x4, x6         // rows of heads h .. h + 2 as gqa_attn_head
+        str     x6, [sp, #AP_SBASE]
+        b       .Ltri_kv
+
 // void attn_tri_item(uint64 item x0, uint64 variant x1) — one chunk of the
 // batched prefill attention of LFM2 (head_dim 64, three query heads per kv
 // head): query heads h = 3 g .. 3 g + 2 of kv head g for a group of tokens of
@@ -2217,6 +2287,11 @@ attn_tri_item:
         str     x9, [sp, #AP_C]
         cset    x9, eq
         str     x9, [sp, #AP_PFL]
+        ADR_L   x9, ap3_scores4
+        str     x9, [sp, #AP_SCFN]
+        ADR_L   x9, ap3_values
+        str     x9, [sp, #AP_VLFN]
+        str     xzr, [sp, #AP_DEC]
         ldr     x2, [x19, #CTX_N_KV_HEADS]
         udiv    x3, x0, x2              // rank of the group, last tokens first
         msub    x4, x3, x2, x0          // kv head g
@@ -2265,6 +2340,7 @@ attn_tri_item:
         ldr     x6, [x19, #CTX_BUF_BSCR]
         madd    x6, x21, x4, x6
         str     x6, [sp, #AP_SBASE]
+.Ltri_kv:                               // x21 = h, x3 = max_seq
         ldr     x6, [x19, #CTX_HEAD_DIM]
         mul     x6, x6, x3              // x3 = max_seq
         lsl     x6, x6, #2              // bytes of one kv head
@@ -2316,7 +2392,8 @@ attn_tri_item:
         ldr     x10, [sp, #AP_QBASE]
         madd    x23, x22, x9, x10       // q of head h (h + 1, h + 2 at +256, +512)
         ldr     x4, [sp, #AP_RSTR]
-        bl      ap3_scores4             // x0 = first position left
+        ldr     x9, [sp, #AP_SCFN]
+        blr     x9                      // ap3_scores4: x0 = first position left
         mov     x20, x0                 // the rest: dot_f32 per head and position
         mov     x28, x1
 23:     cmp     x20, x28
@@ -2400,14 +2477,17 @@ attn_tri_item:
         ldr     x4, [sp, #AP_RSTR]
         cmp     x0, #0
         cset    x2, eq                  // first chunk: sums start at zero
-        bl      ap3_values
+        ldr     x9, [sp, #AP_VLFN]
+        blr     x9                      // ap3_values
 81:     add     x22, x22, #1
         b       8b
 9:      ldr     x0, [sp, #AP_C1]
         str     x0, [sp, #AP_C0]
         b       7b
 
-10:     ldr     x22, [sp, #AP_B0]       // heads h .. h + 2 of every token into
+10:     ldr     x9, [sp, #AP_DEC]       // decode: the outputs stay as they are
+        cbnz    x9, 12f
+        ldr     x22, [sp, #AP_B0]       // heads h .. h + 2 of every token into
 11:     ldr     x1, [sp, #AP_B1]        // its q8b slot at element h * 64
         cmp     x22, x1
         b.hs    12f
@@ -2489,7 +2569,7 @@ attn_tri_item:
 // run, then (a0 + a1) + (a2 + a3) as dot_f32 adds them. Scores go to rows x24,
 // x25 and x25 + x4. K rows x26, 256 bytes each. Returns x0 = the first
 // position not done. Leaf, clobbers x9-x12, v0-v31.
-ap3_scores4:
+        .macro  AP3_SCORES4 pf
         sub     sp, sp, #192
         add     x12, x25, x4            // score row of head h + 2
         ADR_L   x9, tp_scale
@@ -2498,6 +2578,24 @@ ap3_scores4:
         cmp     x9, x1
         b.hi    9f
         add     x10, x26, x0, lsl #8    // K rows p .. p + 3
+        .if \pf                         // the four rows ATT_DEC_KPF bytes ahead
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 0)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 64)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 128)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 192)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 256)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 320)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 384)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 448)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 512)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 576)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 640)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 704)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 768)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 832)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 896)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 960)]
+        .endif
         SC3_COL 0, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31
         SC3_COL 16, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19
         SC3_ADD                         // a0 + a1
@@ -2538,13 +2636,18 @@ ap3_scores4:
         b       1b
 9:      add     sp, sp, #192
         ret
+        .endm
+ap3_scores4:
+        AP3_SCORES4 0
+ap3_scores4_pf:                         // decode on the A76: with prefetch
+        AP3_SCORES4 1
 
 // ap3_values: outputs of heads h .. h + 2 at x28, x28 + 256, x28 + 512 over
 // positions x0 .. x1 - 1 of the V rows x27 (256 bytes each) with the weights
 // in rows x24, x25 and x25 + x4; the sums start at zero if x2 != 0, else at
 // the stored outputs. Four blocks of 16 outputs per head. Leaf, clobbers
 // x9-x15, x20, v0-v3, v8-v10, v20-v31.
-ap3_values:
+        .macro  AP3_VALUES pf
         add     x12, x25, x4            // weights of head h + 2
         mov     x20, #0
 5:      add     x9, x28, x20
@@ -2577,6 +2680,9 @@ ap3_values:
 6:      ldr     s8, [x11], #4
         ldr     s9, [x14], #4
         ldr     s10, [x15], #4
+        .if \pf                         // this block of the row ATT_DEC_VPF rows ahead
+        prfm    pldl2keep, [x10, #(ATT_DEC_VPF * 256)]
+        .endif
         ldp     q0, q1, [x10]
         ldp     q2, q3, [x10, #32]
         add     x10, x10, #256
@@ -2604,6 +2710,11 @@ ap3_values:
         cmp     x20, #256
         b.lo    5b
         ret
+        .endm
+ap3_values:
+        AP3_VALUES 0
+ap3_values_pf:                          // decode: with prefetch
+        AP3_VALUES 1
 
         .bss
         .balign 64
