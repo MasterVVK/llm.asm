@@ -40,7 +40,7 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 
 ## Findings
 
-- **Big cores.** llama.cpp is 12–16% faster on 1–2 A76; this port is 7–12% faster on 4 A76, where memory bandwidth is the limit and lower synchronization overhead pays off. 34 tok/s on 4 A76 is the best result on the board. With the prefetch chosen by the number of A76 threads ([Decode prefetch](#decode-prefetch)) the port is now also faster on one A76 (25.7 vs 23.0 tok/s) and 35 tok/s on four; with 256-row work chunks also on two (33.6 vs 31.5 tok/s, [Automatic threads](#automatic-threads-and-qwen3-17b)).
+- **Big cores.** llama.cpp is 12–16% faster on 1–2 A76; this port is 7–12% faster on 4 A76, where memory bandwidth is the limit and lower synchronization overhead pays off. 34 tok/s on 4 A76 is the best result on the board. With the prefetch chosen by the number of A76 threads ([Decode prefetch](#decode-prefetch)) the port is now also faster on one A76 (25.7 vs 23.0 tok/s) and 35 tok/s on four; with 256-row work chunks also on two (33.6 vs 31.5 tok/s, [Automatic threads](#automatic-threads-and-qwen3-17b)). After a 1732-token prompt it decodes at 20.4 tok/s on four A76 and 14.9 on one, llama.cpp at 7.0 and 2.7 ([Long contexts](#long-contexts)).
 - **Little cores.** llama.cpp was 1.3–1.6× faster on A55 with DDR fixed. With equal work chunks, 64 KB-aligned activation buffers ([A55 and the address of x](#a55-and-the-address-of-x)) the weights in one stream ([Weights in one stream](#weights-in-one-stream)) and 64-bit loads ([A55: 64-bit loads](#a55-64-bit-loads)) this port is now faster with the default governor: Qwen3-0.6B decode 7.8 / 12.4 / 20.2 vs 4.8 / 9.7 / 16.0 tok/s on 1 / 2 / 4 A55, prefill 82 vs 52 on four.
 - **DDR frequency.** With the default governor, work on A55 cores alone keeps the memory at 534 MHz, while any A76 at work raises it to 2400 MHz. A55-only workloads were therefore memory-starved by default: on one A55 the first version gained 49% when DDR was fixed. The governor raises the clock once the DDR load passes 40%, which one A55 now reaches (1320–2400 MHz).
 - **Mixing.** Adding A55 cores to the four A76 slows decode down in both engines, because memory bandwidth is already saturated. Prefill gains since mixed sets run 24-token passes and give the A55 smaller items ([A76 and A55 together](#a76-and-a55-together)): with `-t 6` (two A55 left free) 327 instead of 297 tok/s on a 227-token prompt. With all 8 cores busy, single runs drop to 150–220 tok/s whenever another process takes one of the cores that every job waits for (`results/mixed-cores.txt`, `results/thread-start.txt`). A plain run uses the four A76; with all cores allowed, `-t 4` picks them too.
@@ -123,7 +123,7 @@ Decode streams every weight once per token, and how far ahead the GEMV kernel sh
 
 The sweeps in that file show the trade-off: on one A76, 8 KB ahead is already too far, and on four A76 every far L2 variant costs 1–3%. On two A76 the work chunks of [Automatic threads](#automatic-threads-and-qwen3-17b) add another 17% for Qwen3 (33.6 tok/s) and 6% for LFM2 (27.5).
 
-Decode slows down with the context: after the 227-token prompt by 9% on four A76 and 13% on one, as the f32 K and V rows (66 MB per token at about 290 positions) come from DRAM next to the weights. The matrix jobs read the weights at 24.5 GB/s on four A76, more than four plain streaming readers manage on the board (21.6 GB/s), so the A76 are at the memory limit. On A55 cores alone, decode attention now runs the paired-head code of [Batched prefill](#batched-prefill) for the one token: it reads every K and V row once for both query heads of a kv head and keeps the sums over V in registers over 128 positions, instead of a dot product and an axpy call per position and head, and the result is bit-identical. Decode of Qwen3-0.6B after the long prompt gained 13%, 19% and 9% on 1, 2 and 4 A55 (5.9 → 6.7, 9.4 → 11.2 and 17.1 → 18.5 tok/s), 1–2% after a short prompt. On the A76 the same code was 1–6% slower and drew level only with the V rows prefetched whole, so they keep the old code (`results/decode-attention.txt`).
+Decode slows down with the context: after the 227-token prompt by 9% on four A76 and 13% on one, as the f32 K and V rows (66 MB per token at about 290 positions) come from DRAM next to the weights. The matrix jobs read the weights at 24.5 GB/s on four A76, more than four plain streaming readers manage on the board (21.6 GB/s), so the A76 are at the memory limit. On A55 cores alone, decode attention now runs the paired-head code of [Batched prefill](#batched-prefill) for the one token: it reads every K and V row once for both query heads of a kv head and keeps the sums over V in registers over 128 positions, instead of a dot product and an axpy call per position and head, and the result is bit-identical. Decode of Qwen3-0.6B after the long prompt gained 13%, 19% and 9% on 1, 2 and 4 A55 (5.9 → 6.7, 9.4 → 11.2 and 17.1 → 18.5 tok/s), 1–2% after a short prompt. On the A76 the same code was 1–6% slower there and drew level only with the V rows prefetched whole (`results/decode-attention.txt`); since [Long contexts](#long-contexts) they run it too, with software prefetch.
 
 ## A55 and the address of x
 
@@ -206,6 +206,31 @@ LFM2-700M ran its attention token by token within the pass: the paired-head kern
 | 4×A76 | 1800 | 170 | **218** | 159 |
 | 1×A76 | 904 | 51.0 | **55.0** | 48.8 |
 | 4×A55 | 904 | 54.8 | **62.3** | 43.5 |
+
+## Long contexts
+
+Decode slows down as the context grows. The K and V cache holds f32 rows: at 1732 positions every token of Qwen3-0.6B reads about 400 MB of them next to the 633 MB of weights. On the A76, decode attention ran one query head per pool item, with a dot product call per K row and an axpy call per V row, so the two query heads of a kv head read its rows twice. The attention took as long as reading the rows once at 8 GB/s on one A76 and at 16 GB/s on four, where plain streaming readers reach 19 and 22 GB/s. The paired-head code of the A55 ([Decode prefetch](#decode-prefetch)) reads every row once, but on the A76 that made no difference on four cores and cost 13% on one: it walks a chunk of V rows four times, 32 outputs at a time, and the first walk reads two cache lines of each row, 512 bytes apart. Now the A76 run that code with software prefetch into L2: the two K rows of a step 3 KB ahead, and in each of the four walks over a chunk of 16 V rows the same lines of the row one chunk ahead, so the next chunk arrives while the current one is computed. By the same measure the rows now come at 13.5 GB/s on one A76 and at 19 GB/s on four. The A55 take the prefetch of the V rows too, 16 rows ahead within their chunks of 128; that of the K rows did nothing for them. The logits and the text do not change.
+
+Decode of Qwen3-0.6B, tokens per second: 64 tokens after prompts of 25–34, 227, 872 and 1732 tokens, `-c 4096`, before and after in turn (`results/decode-depth.txt`); llama.cpp b12810 with its defaults (flash attention on, f16 K and V), `llama-bench -n 64 -d 0,250,900,1760`:
+
+| Cores | Context | Before | After | llama.cpp |
+|---|---:|---:|---:|---:|
+| 4×A76 | 34 | 36.2 | 36.0 | 31.6 |
+| 4×A76 | 227 | 33.0 | **33.3** | 22.8 |
+| 4×A76 | 872 | 25.6 | **26.2** | 16.3 |
+| 4×A76 | 1732 | 18.8 | **20.4** | 7.0 |
+| 2×A76 | 872 | 23.3 | **26.0** | – |
+| 2×A76 | 1732 | 17.6 | **20.8** | – |
+| 1×A76 | 25 | 26.4 | 26.2 | 23.0 |
+| 1×A76 | 227 | 23.4 | **24.7** | – |
+| 1×A76 | 872 | 16.1 | **19.2** | 6.2 |
+| 1×A76 | 1732 | 11.4 | **14.9** | 2.7 |
+
+The 4×A76 rows are from runs started below 65 °C. On a warmer evening the four A76 reached the 85 °C limit about five seconds into such a run, and both builds were slower after 1732 tokens (16.9 → 19.5 tok/s).
+
+With four A76 and two A55 (`-t 6`), decode after the 872-token prompt went from 20.4 to 22.0 tok/s. Four A55 alone already ran the paired code; with the V rows prefetched they went from 13.9 to 14.7 tok/s after 872 tokens and from 10.5 to 11.3 after 1732 (llama.cpp 4.9 and 1.8), one A55 after 227 tokens from 6.6 to 7.0. LFM2-700M has six attention layers with heads of 64 values and keeps the code that takes one head at a time: its decode on four A76 loses 8% at 1800 tokens (30.0 → 27.6 tok/s; llama.cpp 26.8 → 19.2).
+
+Two things were tried and not taken. With 2 MiB pages for the arena, which holds the cache, decode gained 7% on one A76 and nothing on four, and prefill lost 4–8%: the first touch of a 2 MiB page clears all of it, and the whole cache would be resident from the first token. With L1 prefetches a shorter way ahead, one A76 reached 13.5–14.0 tok/s after 1732 tokens instead of 14.9.
 
 ## A76 and A55 together
 

@@ -1,0 +1,148 @@
+# Decode after long prompts: the K and V rows of the context.
+# CM3588, default DDR governor, tokens per second, runs started below 65 C.
+# Qwen3-0.6B Q8_0, -c 4096, 64 tokens generated after a prompt of 25 tokens
+# ("Explain how a CPU cache works in 3 concise sentences."), the 227-token
+# prompt, and it 4 and 8 times over (872 and 1732 tokens); LFM2-700M after 22,
+# 904 and 1800 tokens. Builds in turn.
+
+# 1. The pushed build against llama.cpp b12810 (llama-bench -p 0 -n 64
+# -d 0,250,900,1760, its defaults: flash attention on, f16 K and V):
+#                         context:  25     227    872    1732
+# this port, 4x A76                 35.5   33.2   25.8   18.8
+# llama.cpp, 4x A76                 31.6   22.8   16.3    7.0
+# this port, 1x A76                 26.8   22.9   16.3   11.3
+# llama.cpp, 1x A76                 23.0    -      6.2    2.7
+# this port, 4x A55                 20.6   18.7   14.3   10.8
+# llama.cpp, 4x A55                 15.5    -      4.9    1.8
+# LFM2-700M (22 / 904 / 1800 tokens; llama.cpp -d 0,900,1800):
+# this port, 4x A76                 30.0   29.0   27.6
+# llama.cpp, 4x A76                 26.8   22.9   19.2
+# this port, 4x A55                 18.0   16.9   15.7
+# The K and V cache holds f32 rows: at 1732 positions a token of Qwen3-0.6B
+# reads 397 MB of them next to the 633 MB of weights (LFM2-700M: 44 MB, it
+# has six attention layers). The weights alone take 28.2 ms per token on four
+# A76 and 37.4 ms on one; the K and V rows added 25 ms and 51 ms, a read rate
+# of 16 and 8 GB/s, against 21.6 and 19.3 GB/s of plain streaming readers
+# (results/decode-attention.txt).
+
+# 2. The A76 ran gqa_attn_head: one query head per pool item, a dot_f32 call
+# per K row and a saxpy_f32 call per V row, so the two query heads of a kv
+# head read its rows twice. attn_pair_dec (the A55 code: both heads on one
+# pass over the rows, the sums over V in registers over a chunk of positions,
+# four blocks of 32 outputs per chunk) on the A76, chunks of 32 positions
+# (dA), with the next chunk prefetched into L2 / L1 at the start of a chunk
+# (dB / dD), chunks of 64 with it (dC), chunks of 128 (dE), 1732 tokens:
+decode cpus=4-7: old 18.26 18.57 | dA 18.31 18.37 | dB 18.44 18.36 | dC 18.23 18.19 | dD 18.47 18.26 | dE 18.61 18.57
+decode cpus=4:   old 11.41 11.44 | dA 9.93 9.82
+# One pass over the rows was no faster on four A76 and slower on one: a chunk
+# is walked four times, and the first walk reads two lines of each V row,
+# 512 bytes apart.
+
+# 3. The arena (K and V cache, buffers) is mapped without MADV_HUGEPAGE, on
+# 4 KiB pages; the weights are on 2 MiB pages. With MADV_HUGEPAGE for the
+# arena (h: old attention, hd: dA), prefill / decode:
+cpus=4-7 1732: old 182.81/18.94 184.81/19.07 | h 177.98/18.97 173.83/18.28 | dA 184.32/18.42 183.55/18.27 | hd 178.06/19.39 178.31/19.16
+cpus=4 1732:   old 44.93/11.41 44.85/11.44 | h 41.48/12.22 41.38/12.19 | dA 44.84/9.93 44.99/9.82 | hd 41.42/11.88 41.41/11.83
+cpus=4-7 872:  old 238.43/25.70 239.27/25.81 | h 229.58/25.87 229.26/25.40 | dA 239.09/24.58 238.92/21.38 | hd 229.25/24.99 229.16/25.10
+cpus=4-7 227:  old 298.65/33.25 299.07/32.97 | h 283.45/33.38 282.50/33.36 | dA 298.72/32.47 298.74/32.76 | hd 282.50/32.79 283.06/33.18
+# Decode on one A76 gained 7%, on four nothing, and prefill lost 4-8%: the
+# first touch of a 2 MiB page clears all of it (the whole cache at once: a kv
+# head's rows are 2 MB at -c 4096), and the cache would be resident from the
+# first token on. Not taken.
+
+# 4. attn_pair_dec with software prefetch (ap_scores_pf, ap_values_pf): the
+# two K rows of a step KPF bytes ahead (16 lines), and in the walks over V
+# the same two lines of the row one chunk ahead, so that each walk fetches
+# its lines of the next chunk while the current one is computed. L1
+# prefetches, 1732 tokens, prefill / decode (sA: KPF 2048, chunks of 32;
+# sB: 1024; sC: 4096; sD: 2048, chunks of 16; sH: sA with the arena on 2 MiB
+# pages):
+cpus=4:   old 44.99/11.29 44.61/11.48 | sA 44.42/12.12 44.95/12.14 | sB 44.72/13.17 44.97/13.09 | sC 44.44/12.17 44.60/12.19 | sD 44.76/13.05 44.88/12.97 | sH 41.29/12.42 41.34/12.69
+cpus=4-7: old 184.22/18.98 184.06/18.67 | sA 182.40/19.69 182.73/19.86 | sB 183.92/19.57 183.24/19.60 | sC 183.71/19.68 184.40/19.66 | sD 183.64/20.04 183.76/20.17 | sH 177.30/20.31 177.79/20.15
+# L2 prefetches (K / V), one run each: t1 L2 6144 / L2, chunks of 32; t2 the
+# same, chunks of 16; t3 L2 6144 / L1, 16; t4 L1 1024 / L1, 16; t5 L1 1024 /
+# L1, 8; t6 L2 3072 / L2, 16; t7 L1 512 / L1, 16; t8 as t2 with V two chunks
+# ahead:
+cpus=4:   old 44.54/11.36 | sD 44.83/12.90 | t1 44.72/13.54 | t2 44.84/14.57 | t3 44.84/14.35 | t4 44.97/13.52 | t5 44.82/13.89 | t6 44.81/14.83 | t7 44.81/13.99 | t8 44.72/13.81
+cpus=4-7: old 178.70/18.81 | sD 184.08/20.03 | t1 183.19/20.01 | t2 182.55/20.37 | t3 183.83/20.20 | t4 183.60/20.02 | t5 183.70/20.29 | t6 184.22/20.35 | t7 183.67/20.45 | t8 178.70/20.09
+# Around t6 (K and V into L2): u1 KPF 2048; u2 4096; u3 chunks of 8; u4 V
+# 8 rows ahead; u5 V 24 rows ahead; u6 chunks of 24; u7 chunks of 12:
+cpus=4:   old 45.00/11.41 | t6 44.85/15.05 | u1 44.75/14.76 | u2 44.86/14.85 | u3 44.83/14.78 | u4 44.67/14.44 | u5 44.54/14.59 | u6 44.46/14.58 | u7 44.71/14.64
+# Taken: t6. A lone A76 needs the L2 prefetches some KB ahead to keep enough
+# reads in flight, as with the weights (results/decode-prefetch.txt); four
+# A76 saturate the memory with any of them.
+
+# 5. t6 on short contexts, prefill / decode:
+cpus=4-7 34:   old 287.63/36.15 284.82/36.15 | t6 286.72/36.18 286.98/35.87
+cpus=4 34:     old 74.34/26.42 73.52/26.89 | t6 75.95/27.25 76.61/27.06
+cpus=4-7 227:  old 298.87/32.97 299.02/33.10 | t6 298.01/33.31 298.54/33.31
+cpus=4 227:    old 73.39/23.62 73.60/23.61 | t6 72.75/24.76 73.38/25.00
+cpus=4-7 872:  old 238.79/24.89 238.53/25.72 | t6 238.53/26.44 239.33/25.96
+cpus=4 872:    old 58.00/16.26 57.94/16.25 | t6 57.59/19.04 57.68/19.22
+cpus=4-5 872:  old 122.77/23.38 122.83/23.47 | t6 122.40/26.17 122.67/26.32
+# Not slower anywhere: attn_pair_dec now runs on every core, with chunks of
+# 128 positions on an A55 and with the prefetching routines and chunks of 16
+# on an A76.
+
+# 6. The pushed build (before) against this one (after), in turn, 2 runs
+# each, prefill / decode. This series ran on a warmer board (65.6 C idle,
+# runs started below 72 C): with four A76 at work the SoC reached its 85 C
+# limit after about 5 seconds and lowered their clock, so the 4x A76 rows
+# after 872 and 1732 tokens are lower for both builds than in sections 1-5
+# (runs started below 65 C: 25.6 -> 26.2 and 18.8 -> 20.4). One and two
+# A76 and the A55 stayed below the limit.
+cpus=4-7 25:        before 270.98/35.25 270.49/35.60 | after 267.54/35.55 274.36/35.56
+cpus=4-7 227:       before 297.07/32.87 296.85/32.90 | after 296.95/33.02 296.61/33.23
+cpus=4-7 872:       before 236.99/24.86 237.56/24.59 | after 236.91/26.14 236.74/26.11
+cpus=4-7 1732:      before 182.08/16.91 181.23/16.81 | after 181.63/19.29 180.43/19.61
+cpus=4 25:          before 77.84/26.76 70.76/26.07 | after 70.53/26.36 70.20/26.13
+cpus=4 227:         before 73.59/23.15 72.69/22.82 | after 73.21/24.62 72.93/24.62
+cpus=4 872:         before 57.48/16.19 57.81/15.93 | after 57.60/18.99 57.59/19.18
+cpus=4 1732:        before 44.66/11.46 44.78/11.45 | after 44.56/14.92 44.28/14.95
+cpus=4-5 872:       before 122.37/23.32 122.27/23.27 | after 122.13/26.30 122.17/25.88
+cpus=4-5 1732:      before 94.32/17.53 94.60/17.59 | after 94.02/20.91 94.37/20.77
+cpus=0-3 25:        before 87.15/20.15 83.05/20.50 | after 86.70/20.28 86.23/20.41
+cpus=0-3 872:       before 58.19/13.96 58.92/13.85 | after 58.42/13.86 58.41/14.01
+cpus=0-7 -t 6 872:  before 209.35/20.24 210.47/20.54 | after 207.35/21.92 209.44/22.17
+cpus=0-7 -t 6 25:   before 301.36/31.72 296.98/31.63 | after 301.35/31.17 301.73/31.75
+cpus=4-7 LFM2 22:    before 210.45/29.79 209.65/29.67 | after 208.66/29.79 208.92/29.74
+cpus=4-7 LFM2 1800: before 211.85/25.07 211.46/25.11 | after 211.30/24.56 210.85/25.22
+cpus=0-3 LFM2 22:    before 57.66/17.70 58.10/17.66 | after 57.85/17.44 58.40/17.65
+
+# 7. The same prefetch on the A55, which already ran attn_pair_dec with
+# chunks of 128 positions (a0: none; a1: K and V; a2: K and V, chunks of 16;
+# a3: K only; a4: V only; a5: K and V, chunks of 32), prefill / decode, runs
+# started below 72 C:
+cpus=0-3 872:  a0 59.38/13.82 58.33/13.74 | a1 58.67/14.84 58.98/14.60 | a2 59.65/14.38 59.06/14.34 | a3 58.41/13.76 59.31/14.08 | a4 59.20/14.73 59.22/14.67 | a5 58.49/14.74 58.66/14.32
+cpus=0-3 1732: a0 41.80/10.51 42.61/10.50 | a1 42.11/11.34 41.90/11.46 | a2 42.19/10.97 42.65/11.04 | a3 41.78/10.58 41.95/10.50 | a4 41.84/11.35 41.73/11.32 | a5 41.74/11.18 42.26/11.16
+cpus=0 227:    a0 22.03/6.82 22.06/6.56 | a4 22.07/7.06 21.89/7.05
+cpus=0-1 872:  a0 30.48/7.81 30.51/7.85 | a4 30.50/8.09 30.24/8.11
+cpus=0-3 227:  a0 83.79/18.43 84.57/18.44 | a4 83.06/18.90 84.03/18.50
+cpus=0 25:     a0 21.77/7.86 21.74/7.86 | a4 21.88/7.96 21.73/7.90
+cpus=0-7 -t 6 872: a0 207.11/22.02 207.75/22.12 | a4 209.59/21.77 207.79/22.67
+cpus=0-3 25:   a0 82.85/20.40 83.49/20.34 88.10/20.18 85.45/19.58 | a4 83.40/20.47 87.44/20.70 84.39/20.52 86.51/20.70
+cpus=0-3 34:   a0 90.37/20.51 88.72/20.56 92.79/20.80 84.98/20.77 | a4 91.68/21.00 85.02/20.60 84.79/20.49 92.35/20.63
+cpus=0-1 25:   a0 41.08/12.55 41.31/12.48 41.31/12.72 40.96/12.53 | a4 41.27/12.60 41.06/12.68 40.97/12.64 41.28/12.46
+# The K rows gained nothing on the A55, the V rows 4-8% on long contexts and
+# nothing on short ones. Taken: a4, the V rows ATT_DEC_VPF rows ahead on
+# every core.
+
+# 8. The binary of build.sh with all of it (61,440 bytes) against the pushed
+# build, in turn, prefill / decode, runs started below 72 C. Logits and text
+# equal to the pushed build in 37 runs: token-by-token prefill (--batch 1,
+# which runs the decode code) on 4, 2, 3 and one A76, 4 and one A55, -t 6 and
+# -t 8 on the whole board, --norepack, Qwen3-1.7B, LFM2; 64 generated tokens
+# after 34 and 1732 tokens; the batched prefill of 34 to 1800 tokens on every
+# core set.
+cpus=4 1732:     before 44.20/11.44 44.36/11.40 | after 44.70/14.99 44.55/14.87
+cpus=4 872:      before 57.51/16.24 57.63/16.06 57.69/16.12 57.95/16.10 | after 57.54/19.35 57.68/19.26 57.64/19.23 57.64/18.99
+cpus=4 227:      before 72.95/23.42 73.05/23.32 73.23/23.43 72.46/23.37 | after 72.88/24.69 72.85/24.61 73.32/24.80 73.55/24.81
+cpus=4-5 872:    before 122.40/23.28 122.56/23.34 | after 122.09/26.04 122.35/26.02
+cpus=0-3 1732:   before 41.85/10.51 41.69/10.40 | after 42.33/11.26 41.99/11.32
+cpus=0-3 872:    before 58.62/13.92 58.95/13.93 | after 58.94/14.71 59.03/14.65
+cpus=0 227:      before 21.97/6.56 21.96/6.62 | after 22.05/7.04 22.06/7.03
+cpus=0-1 872:    before 30.53/7.96 30.37/7.87 | after 30.52/8.16 30.51/8.10
+cpus=0-3 34:     before 88.76/20.74 87.60/20.65 | after 87.61/20.68 89.14/20.76
+cpus=4-7 34:     before 284.67/35.84 284.06/35.92 | after 285.53/35.83 282.48/35.87
+cpus=0-3 LFM2 32: before 62.75/17.69 62.60/17.68 | after 66.20/17.72 62.64/17.61
+cpus=4-7 LFM2 32: before 229.98/29.79 228.96/29.75 | after 229.90/29.59 228.46/29.69

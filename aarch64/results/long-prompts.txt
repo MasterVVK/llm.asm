@@ -167,3 +167,21 @@ decode cpus=0-3 Qwen3: ship 20.57 20.65 20.74 | tri 18.30 20.87 20.61
 decode cpus=0 Qwen3:   ship 7.90 7.80 7.91 | tri 7.86 7.89 7.89
 decode cpus=0-3 LFM2:  ship 17.83 17.96 17.64 | tri 18.02 17.72 17.86
 decode cpus=4-7 LFM2:  ship 30.40 30.24 30.36 | tri 30.36 30.23 30.41
+
+# 9. Tried on top of it and not taken (runs started below 72 C, builds in
+# turn; logits and text equal to the pushed build on every core set).
+# pad: score rows a multiple of 16 KB plus 128 bytes long, token rows of the
+# scores and of the outputs shifted likewise, and the q vectors of a chunk's
+# heads copied next to each other, so that the rows of the tokens of a group
+# no longer share L1 sets (the score rows of the 24 tokens lie 256 KB apart,
+# their q rows 16 KB). sm4: softmax with four expf vectors in flight instead
+# of two (constants by element from packed registers, the sum in the same
+# order).
+cpus=4-7 Qwen3 1732: base 184.31 182.78 | pad 184.42 183.23 | sm4 185.95 185.67 | both 184.59 183.86
+cpus=4-7 Qwen3 872:  base 237.05 236.76 | pad 236.57 236.59 | sm4 238.39 238.60
+cpus=4 Qwen3 872:    base 57.67 57.66 | pad 57.86 57.60 | sm4 58.05 57.87
+cpus=0-3 Qwen3 872:  base 58.52 58.54 | pad 59.99 60.58 | sm4 58.48 59.66
+cpus=4-7 LFM2 1800:  base 211.17 212.03 | pad 211.58 213.03 | sm4 210.67 210.20
+cpus=0-3 LFM2 904:   base 61.64 62.21 | pad 61.11 61.45 | sm4 61.77 61.96
+# The layout changed nothing on the A76 and 3% on four A55 for Qwen3 only;
+# the softmax gained up to 1%.
