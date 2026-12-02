@@ -804,7 +804,8 @@ tp_gqa_attn:
 ; void tp_for(void (*fn)(uint64), uint64 n)
 ; Runs fn(i) for every i < n on all cores, items claimed with LOCK XADD, as
 ; tp_for of the Linux pool does; fn keeps the SysV callee-saved registers.
-; Every job of the batched prefill is such an item job (transformer.asm).
+; Every job of the batched prefill and the attention of decode are such item
+; jobs (transformer.asm).
 ; tp_K = -1 marks the job for the workers.
 ; ----------------------------------------------------------------------------
 tp_for:

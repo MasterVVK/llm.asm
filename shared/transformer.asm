@@ -808,7 +808,50 @@ transformer_forward:
     dec     r12
     jnz     .kv_head_lp
 
-    ; --- 3f. Parallel GQA Attention over heads h = 0 .. n_heads - 1 ---
+    ; --- 3f. Attention. Qwen3 (head_dim 128, an even number of query heads
+    ; per kv head): pool items of two query heads (attn_pair_item); LFM2
+    ; (head_dim 64, three query heads per kv head): of the three
+    ; (attn_tri_item). An item reads the K and V rows of its kv head once;
+    ; otherwise one query head per item (gqa_attn_range) ---
+    mov     eax, [rsp + 116]            ; gqa_ratio
+    mov     [rel ab_gqa], rax
+    mov     rax, [rsp + 120]
+    mov     [rel ab_kvbase], rax
+    mov     rax, [rsp + 0]
+    mov     [rel ab_pos0], rax
+    mov     eax, [rsp + 112]
+    mov     [rel ab_scale], eax
+    mov     eax, 1                      ; one group of one token
+    mov     [rel ab_b], rax
+    mov     [rel ab_grp], rax
+    mov     [rel ab_ngrp], rax
+    mov     qword [rel ab_quant], 0     ; f32 outputs in buf_att_out
+    mov     rax, [rbx + CTX_BUF_Q]
+    mov     [rel ab_qbase], rax
+    mov     rax, [rbx + CTX_BUF_ATT_SCR]
+    mov     [rel ab_sbase], rax
+    mov     rax, [rbx + CTX_BUF_ATT_OUT]
+    mov     [rel ab_obase], rax
+    mov     rax, [rel ab_gqa]
+    lea     rdi, [rel attn_tri_item]
+    mov     rsi, [rbx + CTX_N_KV_HEADS]
+    cmp     rax, 3
+    jne     .att_even
+    cmp     qword [rbx + CTX_HEAD_DIM], 64
+    je      .att_items
+    jmp     .att_heads
+.att_even:
+    test    eax, 1
+    jnz     .att_heads
+    cmp     qword [rbx + CTX_HEAD_DIM], 128
+    jne     .att_heads
+    lea     rdi, [rel attn_pair_item]
+    mov     rsi, [rbx + CTX_N_HEADS]
+    shr     rsi, 1                      ; head pairs
+.att_items:
+    call    tp_for
+    jmp     .att_done
+.att_heads:
     mov     rdi, [rsp + 120]            ; layer_kv_base
     mov     rsi, [rsp + 0]              ; pos
     mov     edx, [rsp + 116]            ; gqa_ratio (upper 32 bits)
@@ -1171,22 +1214,40 @@ gqa_attn_range:
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
 ; void attn_pair_item(uint64 item)
-; One chunk of the batched prefill attention: query heads h and h + 1 of token
-; b, with h = 2 * (item / ab_b) and b = ab_b - 1 - item % ab_b. Consecutive
-; chunks share a kv head, so its K/V rows stay in the core's L2 from token to
-; token, and the longest rows of each pair go first. Both heads read kv head
-; h / gqa (gqa is even) and head_dim is 128.
-; Scores: one K load serves both heads. Values: 2 heads x 32 outputs stay in
-; registers over all positions instead of a load and a store of the output
-; per position. Every float operation matches gqa_attn_range (dot_f32_avx2,
-; softmax_avx2, saxpy_f32_avx2) lane for lane, so scores, weights and outputs
-; are bit-identical. The 256 outputs are then quantized into the slot of token
-; b in set q8b_x (8 whole Q8_0 blocks) for the output projection.
+; Attention of query heads h and h + 1, which read one kv head (gqa is even,
+; head_dim is 128), for tokens b0 .. b1 - 1: a group of ab_grp tokens of the
+; ab_b of the pass. item = pair * ab_ngrp + rank, group ab_ngrp - 1 - rank, so
+; the items of a pair are consecutive and the longest rows go first. Token b
+; attends to positions 0 .. ab_pos0 + b. The rows are walked in chunks of
+; ATT_CHUNK positions: the scores of every token of the group over a chunk
+; while its K rows are in L1, and after the softmax of every token and head,
+; the sums over V of every token over a chunk, the 4 blocks of 32 outputs of
+; both heads in turn, kept in the outputs between chunks. The K and V rows
+; come from memory once per group and head pair, not once per token and
+; query head (Qwen3-4B has two pairs per kv head); the
+; first token of the group also prefetches the lines of its walk ATT_VPF
+; positions ahead, so the next chunk arrives while the group walks this one.
+; Scores: one K load serves both heads. Every float operation matches
+; gqa_attn_range (dot_f32_avx2, softmax_avx2, saxpy_f32_avx2) lane for lane
+; and in the same order, so the scores, weights and outputs are bit-identical.
+; Token b: q at ab_qbase + b * ab_qstride and outputs at ab_obase + b * q_dim
+; * 4 (head h at h * 128 floats in both), scores at ab_sbase + b * n_heads *
+; max_seq * 4 (head h at h * max_seq floats). Prefill: with ab_quant the 256
+; outputs of a token are quantized
+; into its slot of set q8b_x for the output projection. Decode: one group of
+; one token, q in buf_q, f32 outputs in buf_att_out.
 ; ----------------------------------------------------------------------------
-%define AP_VBASE 0
-%define AP_OUT   8
-%define AP_B     16
-%define AP_H     24
+%define AP_KBASE 0
+%define AP_VBASE 8
+%define AP_B0    16
+%define AP_B1    24
+%define AP_H     32
+%define AP_T0    40                     ; chunk of positions T0 .. T1 - 1
+%define AP_T1    48
+%define AP_B     56                     ; current token
+%define AP_NL    64                     ; positions of the last token
+%define AP_OUT   72                     ; outputs of the current token, head h
+%define AP_FRAME 88                     ; 6 pushes + 88 + ret = 144
 
 ; score chunk c (8 floats at byte 32c) into accumulators a (head h), b (h + 1)
 %macro AP_SC 3
@@ -1206,6 +1267,45 @@ gqa_attn_range:
     vaddps  ymm%3, ymm%3, ymm12
 %endmacro
 
+; the 32 outputs of block rax of both heads over position r11 (weights in the
+; score rows r14, r10), then the next position (flags of r11 against r12)
+%macro AP_VROW 0
+    vbroadcastss ymm8, [r14 + r11*4]
+    vbroadcastss ymm9, [r10 + r11*4]
+    AP_VC   0, 0, 4
+    AP_VC   1, 1, 5
+    AP_VC   2, 2, 6
+    AP_VC   3, 3, 7
+    add     rax, 512
+    inc     r11
+    cmp     r11, r12
+%endmacro
+
+; token r8 over the chunk: r12 = end of its positions in it, r14 = its scores
+; of head h, r10 = of head h + 1
+%macro AP_TOKEN 0
+    mov     r12, [rel ab_pos0]
+    lea     r12, [r12 + r8 + 1]
+    cmp     r12, [rsp + AP_T1]
+    cmova   r12, [rsp + AP_T1]
+    mov     rax, [rbx + CTX_N_HEADS]
+    imul    rax, r8
+    add     rax, [rsp + AP_H]
+    imul    rax, rbp
+    add     rax, [rel ab_sbase]
+    mov     r14, rax
+    lea     r10, [rax + rbp]
+%endmacro
+
+; next chunk of positions from rcx: T0 = rcx, T1 = min(rcx + ATT_CHUNK, NL)
+%macro AP_CHUNK 0
+    mov     [rsp + AP_T0], rcx
+    add     rcx, ATT_CHUNK
+    cmp     rcx, [rsp + AP_NL]
+    cmova   rcx, [rsp + AP_NL]
+    mov     [rsp + AP_T1], rcx
+%endmacro
+
 attn_pair_item:
     push    rbx
     push    rbp
@@ -1213,57 +1313,56 @@ attn_pair_item:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 40                     ; 6 pushes + 40 + ret = 96 (16B aligned)
+    sub     rsp, AP_FRAME
     lea     rbx, [rel g_ctx]
     mov     rax, rdi
     xor     edx, edx
-    div     qword [rel ab_b]            ; rax = head pair, rdx = rank of the token
-    mov     r8, [rel ab_b]
+    div     qword [rel ab_ngrp]         ; rax = head pair, rdx = rank of the group
+    mov     r8, [rel ab_ngrp]
     dec     r8
-    sub     r8, rdx                     ; r8 = token b
-    lea     r9, [rax + rax]             ; r9 = h
-    mov     [rsp + AP_B], r8
-    mov     [rsp + AP_H], r9
-    mov     r12, [rel ab_pos0]
-    lea     r12, [r12 + r8 + 1]         ; r12 = n = pos0 + b + 1 positions
-    mov     rax, [rbx + CTX_KV_DIM]
+    sub     r8, rdx
+    imul    r8, [rel ab_grp]            ; r8 = b0
+    mov     [rsp + AP_B0], r8
+    add     r8, [rel ab_grp]
+    cmp     r8, [rel ab_b]
+    cmova   r8, [rel ab_b]              ; r8 = b1
+    mov     [rsp + AP_B1], r8
+    add     r8, [rel ab_pos0]
+    mov     [rsp + AP_NL], r8
     add     rax, rax
-    add     rax, [rbx + CTX_Q_DIM]      ; q_dim + 2 * kv_dim floats per token
-    imul    rax, r8
-    shl     rax, 2
-    add     rax, [rbx + CTX_BUF_BQKV]
-    mov     rcx, r9
-    shl     rcx, 9                      ; h * 512 bytes
-    lea     r13, [rax + rcx]            ; r13 = q of head h (h + 1 at +512)
-    mov     rax, [rbx + CTX_Q_DIM]
-    imul    rax, r8
-    shl     rax, 2
-    add     rax, [rbx + CTX_BUF_BATT]
-    add     rax, rcx
-    mov     [rsp + AP_OUT], rax         ; output of head h (h + 1 at +512)
+    mov     [rsp + AP_H], rax           ; h
     mov     rbp, [rbx + CTX_MAX_SEQ]
     shl     rbp, 2                      ; rbp = score row bytes
-    mov     rax, [rbx + CTX_N_HEADS]
-    imul    rax, r8
-    add     rax, r9
-    imul    rax, rbp
-    add     rax, [rbx + CTX_BUF_BSCR]
-    mov     r14, rax                    ; r14 = scores of head h (h + 1 at +rbp)
-    mov     rax, r9
     xor     edx, edx
     div     qword [rel ab_gqa]          ; kv head
     imul    rax, rbp
     shl     rax, 7                      ; kv_h * max_seq * 512
     add     rax, [rel ab_kvbase]
-    mov     r15, [rbx + CTX_BUF_K_CACHE]
-    add     r15, rax                    ; r15 = K rows of the kv head
+    mov     rcx, [rbx + CTX_BUF_K_CACHE]
+    add     rcx, rax
+    mov     [rsp + AP_KBASE], rcx       ; K rows of the kv head
     add     rax, [rbx + CTX_BUF_V_CACHE]
-    mov     [rsp + AP_VBASE], rax
+    mov     [rsp + AP_VBASE], rax       ; V rows
 
     ; Scores of both heads, one position at a time
-    vbroadcastss ymm11, [rel ab_scale]
-    lea     r10, [r14 + rbp]
     xor     ecx, ecx
+.sc_chunk:
+    AP_CHUNK
+    mov     r8, [rsp + AP_B0]
+.sc_tok:
+    mov     [rsp + AP_B], r8
+    AP_TOKEN
+    mov     rcx, [rsp + AP_T0]
+    cmp     rcx, r12
+    jae     .sc_next
+    mov     r13, [rel ab_qstride]
+    imul    r13, r8
+    add     r13, [rel ab_qbase]
+    mov     rax, [rsp + AP_H]
+    shl     rax, 9
+    add     r13, rax                    ; r13 = q of head h (h + 1 at +512)
+    mov     r15, [rsp + AP_KBASE]
+    vbroadcastss ymm11, [rel ab_scale]
 .sc_lp:
     mov     rax, rcx
     shl     rax, 9
@@ -1310,18 +1409,64 @@ attn_pair_item:
     inc     rcx
     cmp     rcx, r12
     jb      .sc_lp
+.sc_next:
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .sc_tok
+    mov     rcx, [rsp + AP_T1]
+    cmp     rcx, [rsp + AP_NL]
+    jb      .sc_chunk
 
+    ; Softmax of both heads of every token
+    mov     r8, [rsp + AP_B0]
+.sm_tok:
+    mov     [rsp + AP_B], r8
+    mov     rax, [rbx + CTX_N_HEADS]
+    imul    rax, r8
+    add     rax, [rsp + AP_H]
+    imul    rax, rbp
+    add     rax, [rel ab_sbase]
+    mov     r14, rax
+    mov     r12, [rel ab_pos0]
+    lea     r12, [r12 + r8 + 1]         ; positions of token b
     mov     rdi, r14
     mov     rsi, r12
     call    softmax_avx2
     lea     rdi, [r14 + rbp]
     mov     rsi, r12
     call    softmax_avx2
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .sm_tok
 
-    ; Outputs: 4 blocks of 32 floats per head, accumulated over all positions
-    lea     r10, [r14 + rbp]
-    xor     r8d, r8d                    ; block byte offset
-.vb_lp:
+    ; Outputs: per chunk and token, 4 blocks of 32 floats per head, from zero
+    ; in the first chunk
+    xor     ecx, ecx
+.v_chunk:
+    AP_CHUNK
+    mov     r8, [rsp + AP_B0]
+.v_tok:
+    mov     [rsp + AP_B], r8
+    AP_TOKEN
+    mov     rcx, [rsp + AP_T0]
+    cmp     rcx, r12
+    jae     .v_next
+    mov     rax, [rbx + CTX_Q_DIM]
+    imul    rax, r8
+    shl     rax, 2
+    mov     rdx, [rsp + AP_H]
+    shl     rdx, 9
+    add     rax, rdx
+    add     rax, [rel ab_obase]
+    mov     [rsp + AP_OUT], rax         ; outputs of head h (h + 1 at +512)
+    xor     r9d, r9d                    ; block byte offset
+.v_blk:
+    mov     rdx, [rsp + AP_OUT]
+    add     rdx, r9
+    test    rcx, rcx
+    jnz     .v_load
     vxorps  ymm0, ymm0, ymm0
     vxorps  ymm1, ymm1, ymm1
     vxorps  ymm2, ymm2, ymm2
@@ -1330,22 +1475,34 @@ attn_pair_item:
     vxorps  ymm5, ymm5, ymm5
     vxorps  ymm6, ymm6, ymm6
     vxorps  ymm7, ymm7, ymm7
-    mov     rax, [rsp + AP_VBASE]
-    add     rax, r8
-    xor     ecx, ecx
-.vt_lp:
-    vbroadcastss ymm8, [r14 + rcx*4]
-    vbroadcastss ymm9, [r10 + rcx*4]
-    AP_VC   0, 0, 4
-    AP_VC   1, 1, 5
-    AP_VC   2, 2, 6
-    AP_VC   3, 3, 7
-    add     rax, 512
-    inc     rcx
-    cmp     rcx, r12
-    jb      .vt_lp
-    mov     rdx, [rsp + AP_OUT]
-    add     rdx, r8
+    jmp     .v_go
+.v_load:
+    vmovups ymm0, [rdx]
+    vmovups ymm1, [rdx + 32]
+    vmovups ymm2, [rdx + 64]
+    vmovups ymm3, [rdx + 96]
+    vmovups ymm4, [rdx + 512]
+    vmovups ymm5, [rdx + 544]
+    vmovups ymm6, [rdx + 576]
+    vmovups ymm7, [rdx + 608]
+.v_go:
+    mov     rax, rcx
+    shl     rax, 9
+    add     rax, [rsp + AP_VBASE]
+    add     rax, r9                     ; block of the V row of position T0
+    mov     r11, rcx
+    cmp     r8, [rsp + AP_B0]           ; the first token of the group also
+    jne     .v_lp                       ; asks for the same lines of the row
+.v_pf:                                  ; ATT_VPF positions ahead
+    prefetcht0 [rax + ATT_VPF*512]
+    prefetcht0 [rax + ATT_VPF*512 + 64]
+    AP_VROW
+    jb      .v_pf
+    jmp     .v_st
+.v_lp:
+    AP_VROW
+    jb      .v_lp
+.v_st:
     vmovups [rdx], ymm0
     vmovups [rdx + 32], ymm1
     vmovups [rdx + 64], ymm2
@@ -1354,19 +1511,366 @@ attn_pair_item:
     vmovups [rdx + 544], ymm5
     vmovups [rdx + 576], ymm6
     vmovups [rdx + 608], ymm7
-    add     r8, 128
-    cmp     r8, 512
-    jb      .vb_lp
+    add     r9, 128
+    cmp     r9, 512
+    jb      .v_blk
+.v_next:
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .v_tok
+    mov     rcx, [rsp + AP_T1]
+    cmp     rcx, [rsp + AP_NL]
+    jb      .v_chunk
 
-    mov     rdi, [rsp + AP_OUT]         ; heads h, h + 1 into the q8b slot of
+    cmp     qword [rel ab_quant], 0
+    je      .ret
+    mov     r8, [rsp + AP_B0]
+.q_tok:
+    mov     [rsp + AP_B], r8
+    mov     rax, [rbx + CTX_Q_DIM]
+    imul    rax, r8
+    shl     rax, 2
+    mov     rcx, [rsp + AP_H]
+    shl     rcx, 9
+    add     rax, rcx
+    add     rax, [rel ab_obase]
+    mov     rdi, rax                    ; heads h, h + 1 into the q8b slot of
     mov     esi, 256                    ; token b at element h * 128
-    mov     rdx, [rsp + AP_B]
+    mov     rdx, r8
     mov     rcx, [rsp + AP_H]
     shl     rcx, 7
     lea     r8, [rel q8b_x]
     call    quantize_x_slot
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .q_tok
+.ret:
     vzeroupper
-    add     rsp, 40
+    add     rsp, AP_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void attn_tri_item(uint64 item)
+; attn_pair_item for LFM2: query heads h = 3g .. 3g + 2 of kv head g (three
+; query heads per kv head, head_dim 64), item = g * ab_ngrp + rank, the same
+; groups of tokens, chunks of positions and buffers. Scores: one K load
+; serves the three heads, 4 accumulators each as in dot_f32_avx2. Values: the
+; two blocks of 32 outputs of the three heads in turn, the weights loaded
+; with each 8 values. With ab_quant the 192 outputs of a token are quantized
+; into its slot at element 64h.
+; ----------------------------------------------------------------------------
+; score chunk c (8 floats at byte 32c) into accumulator a of each head
+%macro AT_SC 2
+%assign %%b %2 + 4
+%assign %%c %2 + 8
+    vmovups ymm12, [rax + 32*%1]
+    vmulps  ymm13, ymm12, [r13 + 32*%1]
+    vmulps  ymm14, ymm12, [r13 + 256 + 32*%1]
+    vmulps  ymm15, ymm12, [r13 + 512 + 32*%1]
+    vaddps  ymm%2, ymm%2, ymm13
+    vaddps  ymm%[%%b], ymm%[%%b], ymm14
+    vaddps  ymm%[%%c], ymm%[%%c], ymm15
+%endmacro
+
+; value chunk j (8 floats at byte 32j of the block) times the three weights
+%macro AT_VC 1
+%assign %%b %1 + 4
+%assign %%c %1 + 8
+    vmovups ymm12, [rax + 32*%1]
+    vbroadcastss ymm13, [r14 + r11*4]
+    vbroadcastss ymm14, [r10 + r11*4]
+    vbroadcastss ymm15, [r15 + r11*4]
+    vmulps  ymm13, ymm13, ymm12
+    vmulps  ymm14, ymm14, ymm12
+    vmulps  ymm15, ymm15, ymm12
+    vaddps  ymm%1, ymm%1, ymm13
+    vaddps  ymm%[%%b], ymm%[%%b], ymm14
+    vaddps  ymm%[%%c], ymm%[%%c], ymm15
+%endmacro
+
+; the two blocks rax of the three heads over position r11, then the next
+; position (flags of r11 against r12)
+%macro AT_VROW 0
+    AT_VC   0
+    AT_VC   1
+    AT_VC   2
+    AT_VC   3
+    add     rax, 256
+    inc     r11
+    cmp     r11, r12
+%endmacro
+
+attn_tri_item:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, AP_FRAME
+    lea     rbx, [rel g_ctx]
+    mov     rax, rdi
+    xor     edx, edx
+    div     qword [rel ab_ngrp]         ; rax = kv head g, rdx = rank of the group
+    mov     r8, [rel ab_ngrp]
+    dec     r8
+    sub     r8, rdx
+    imul    r8, [rel ab_grp]            ; r8 = b0
+    mov     [rsp + AP_B0], r8
+    add     r8, [rel ab_grp]
+    cmp     r8, [rel ab_b]
+    cmova   r8, [rel ab_b]              ; r8 = b1
+    mov     [rsp + AP_B1], r8
+    add     r8, [rel ab_pos0]
+    mov     [rsp + AP_NL], r8
+    lea     rcx, [rax + rax*2]
+    mov     [rsp + AP_H], rcx           ; h = 3g
+    mov     rbp, [rbx + CTX_MAX_SEQ]
+    shl     rbp, 2                      ; rbp = score row bytes
+    imul    rax, rbp
+    shl     rax, 6                      ; g * max_seq * 256
+    add     rax, [rel ab_kvbase]
+    mov     rcx, [rbx + CTX_BUF_K_CACHE]
+    add     rcx, rax
+    mov     [rsp + AP_KBASE], rcx       ; K rows of the kv head
+    add     rax, [rbx + CTX_BUF_V_CACHE]
+    mov     [rsp + AP_VBASE], rax       ; V rows
+
+    ; Scores of the three heads, one position at a time
+    xor     ecx, ecx
+.sc_chunk:
+    AP_CHUNK
+    mov     r8, [rsp + AP_B0]
+.sc_tok:
+    mov     [rsp + AP_B], r8
+    AP_TOKEN
+    lea     r15, [r10 + rbp]            ; scores of head h + 2
+    mov     rcx, [rsp + AP_T0]
+    cmp     rcx, r12
+    jae     .sc_next
+    mov     r13, [rel ab_qstride]
+    imul    r13, r8
+    add     r13, [rel ab_qbase]
+    mov     rax, [rsp + AP_H]
+    shl     rax, 8
+    add     r13, rax                    ; r13 = q of head h (h + 1 at +256, h + 2 at +512)
+    mov     r9, [rsp + AP_KBASE]
+.sc_lp:
+    mov     rax, rcx
+    shl     rax, 8
+    add     rax, r9                     ; K row of position t
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
+    vxorps  ymm8, ymm8, ymm8
+    vxorps  ymm9, ymm9, ymm9
+    vxorps  ymm10, ymm10, ymm10
+    vxorps  ymm11, ymm11, ymm11
+    AT_SC   0, 0
+    AT_SC   1, 1
+    AT_SC   2, 2
+    AT_SC   3, 3
+    AT_SC   4, 0
+    AT_SC   5, 1
+    AT_SC   6, 2
+    AT_SC   7, 3
+    vaddps  ymm0, ymm0, ymm1            ; reduction order of dot_f32_avx2
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vaddps  ymm4, ymm4, ymm5
+    vaddps  ymm6, ymm6, ymm7
+    vaddps  ymm4, ymm4, ymm6
+    vaddps  ymm8, ymm8, ymm9
+    vaddps  ymm10, ymm10, ymm11
+    vaddps  ymm8, ymm8, ymm10
+    vperm2f128 ymm1, ymm0, ymm4, 0x20   ; [low half h | low half h + 1]
+    vperm2f128 ymm2, ymm0, ymm4, 0x31   ; [high half h | high half h + 1]
+    vaddps  ymm1, ymm1, ymm2
+    vextractf128 xmm3, ymm8, 1
+    vaddps  xmm3, xmm8, xmm3            ; head h + 2
+    vhaddps ymm1, ymm1, ymm1
+    vhaddps ymm1, ymm1, ymm1
+    vhaddps xmm3, xmm3, xmm3
+    vhaddps xmm3, xmm3, xmm3
+    vbroadcastss ymm5, [rel ab_scale]
+    vmulps  ymm1, ymm1, ymm5            ; * att_scale
+    vmulss  xmm3, xmm3, xmm5
+    vmovss  [r14 + rcx*4], xmm1
+    vextractf128 xmm2, ymm1, 1
+    vmovss  [r10 + rcx*4], xmm2
+    vmovss  [r15 + rcx*4], xmm3
+    inc     rcx
+    cmp     rcx, r12
+    jb      .sc_lp
+.sc_next:
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .sc_tok
+    mov     rcx, [rsp + AP_T1]
+    cmp     rcx, [rsp + AP_NL]
+    jb      .sc_chunk
+
+    ; Softmax of the three heads of every token
+    mov     r8, [rsp + AP_B0]
+.sm_tok:
+    mov     [rsp + AP_B], r8
+    mov     rax, [rbx + CTX_N_HEADS]
+    imul    rax, r8
+    add     rax, [rsp + AP_H]
+    imul    rax, rbp
+    add     rax, [rel ab_sbase]
+    mov     r14, rax
+    mov     r12, [rel ab_pos0]
+    lea     r12, [r12 + r8 + 1]         ; positions of token b
+    mov     rdi, r14
+    mov     rsi, r12
+    call    softmax_avx2
+    lea     rdi, [r14 + rbp]
+    mov     rsi, r12
+    call    softmax_avx2
+    lea     rdi, [r14 + rbp*2]
+    mov     rsi, r12
+    call    softmax_avx2
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .sm_tok
+
+    ; Outputs: per chunk and token, 2 blocks of 32 floats per head, from zero
+    ; in the first chunk
+    xor     ecx, ecx
+.v_chunk:
+    AP_CHUNK
+    mov     r8, [rsp + AP_B0]
+.v_tok:
+    mov     [rsp + AP_B], r8
+    AP_TOKEN
+    lea     r15, [r10 + rbp]            ; weights of head h + 2
+    mov     rcx, [rsp + AP_T0]
+    cmp     rcx, r12
+    jae     .v_next
+    mov     rax, [rbx + CTX_Q_DIM]
+    imul    rax, r8
+    shl     rax, 2
+    mov     rdx, [rsp + AP_H]
+    shl     rdx, 8
+    add     rax, rdx
+    add     rax, [rel ab_obase]
+    mov     [rsp + AP_OUT], rax         ; outputs of head h (h + 1 at +256, h + 2 at +512)
+    xor     r9d, r9d                    ; block byte offset
+.v_blk:
+    mov     rdx, [rsp + AP_OUT]
+    add     rdx, r9
+    test    rcx, rcx
+    jnz     .v_load
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
+    vxorps  ymm8, ymm8, ymm8
+    vxorps  ymm9, ymm9, ymm9
+    vxorps  ymm10, ymm10, ymm10
+    vxorps  ymm11, ymm11, ymm11
+    jmp     .v_go
+.v_load:
+    vmovups ymm0, [rdx]
+    vmovups ymm1, [rdx + 32]
+    vmovups ymm2, [rdx + 64]
+    vmovups ymm3, [rdx + 96]
+    vmovups ymm4, [rdx + 256]
+    vmovups ymm5, [rdx + 288]
+    vmovups ymm6, [rdx + 320]
+    vmovups ymm7, [rdx + 352]
+    vmovups ymm8, [rdx + 512]
+    vmovups ymm9, [rdx + 544]
+    vmovups ymm10, [rdx + 576]
+    vmovups ymm11, [rdx + 608]
+.v_go:
+    mov     rax, rcx
+    shl     rax, 8
+    add     rax, [rsp + AP_VBASE]
+    add     rax, r9                     ; block of the V row of position T0
+    mov     r11, rcx
+    cmp     r8, [rsp + AP_B0]           ; the first token of the group also
+    jne     .v_lp                       ; asks for the same lines of the row
+.v_pf:                                  ; ATT_VPF positions ahead
+    prefetcht0 [rax + ATT_VPF*256]
+    prefetcht0 [rax + ATT_VPF*256 + 64]
+    AT_VROW
+    jb      .v_pf
+    jmp     .v_st
+.v_lp:
+    AT_VROW
+    jb      .v_lp
+.v_st:
+    vmovups [rdx], ymm0
+    vmovups [rdx + 32], ymm1
+    vmovups [rdx + 64], ymm2
+    vmovups [rdx + 96], ymm3
+    vmovups [rdx + 256], ymm4
+    vmovups [rdx + 288], ymm5
+    vmovups [rdx + 320], ymm6
+    vmovups [rdx + 352], ymm7
+    vmovups [rdx + 512], ymm8
+    vmovups [rdx + 544], ymm9
+    vmovups [rdx + 576], ymm10
+    vmovups [rdx + 608], ymm11
+    add     r9, 128
+    cmp     r9, 256
+    jb      .v_blk
+.v_next:
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .v_tok
+    mov     rcx, [rsp + AP_T1]
+    cmp     rcx, [rsp + AP_NL]
+    jb      .v_chunk
+
+    cmp     qword [rel ab_quant], 0
+    je      .ret
+    mov     r8, [rsp + AP_B0]
+.q_tok:
+    mov     [rsp + AP_B], r8
+    mov     rax, [rbx + CTX_Q_DIM]
+    imul    rax, r8
+    shl     rax, 2
+    mov     rcx, [rsp + AP_H]
+    shl     rcx, 8
+    add     rax, rcx
+    add     rax, [rel ab_obase]
+    mov     rdi, rax                    ; heads h .. h + 2 into the q8b slot of
+    mov     esi, 192                    ; token b at element h * 64
+    mov     rdx, r8
+    mov     rcx, [rsp + AP_H]
+    shl     rcx, 6
+    lea     r8, [rel q8b_x]
+    call    quantize_x_slot
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .q_tok
+.ret:
+    vzeroupper
+    add     rsp, AP_FRAME
     pop     r15
     pop     r14
     pop     r13
@@ -1695,7 +2199,8 @@ conv_item:
 ; Each layer streams its weights once for the whole batch in pool jobs (Q/K/V
 ; and gate/up items also run the steps of their rows: qkv_item, gu_item),
 ; with residual adds, RMSNorm and quantization of whole tokens in between
-; (norm_item) and the attention of all tokens as one job (attn_pair_item);
+; (norm_item) and the attention of all tokens as one job (attn_pair_item,
+; attn_tri_item; other head shapes token by token);
 ; token t attends to positions 0 .. pos0 + t after all K/V of the batch are in
 ; the cache. The KV cache and the final logits are bit-identical to B calls of
 ; transformer_forward.
@@ -1717,7 +2222,8 @@ conv_item:
 %define FB_QKVM      112                 ; q_dim + 2 * kv_dim
 %define FB_SAVE_Q    120
 %define FB_SAVE_ATT  128
-%define FB_PAIR      136                 ; 1 = batched attention kernel applies
+%define FB_PAIR      136                 ; batched attention: 1 attn_pair_item,
+                                         ; 2 attn_tri_item, 0 per token
 %define FB_TAPS      144                 ; LFM2 convolution kernel, 0 = attention
 
 transformer_forward_batch:
@@ -1745,11 +2251,18 @@ transformer_forward_batch:
     div     qword [rbx + CTX_N_KV_HEADS]
     mov     [rsp + FB_SCALE + 4], eax
     xor     ecx, ecx                    ; attn_pair_item needs head_dim 128 and
-    test    eax, 1                      ; pairs of query heads per kv head
-    jnz     .fb_pair_set
+    test    eax, 1                      ; pairs of query heads per kv head,
+    jnz     .fb_tri                     ; attn_tri_item head_dim 64 and three
     cmp     qword [rbx + CTX_HEAD_DIM], 128
     jne     .fb_pair_set
     mov     ecx, 1
+    jmp     .fb_pair_set
+.fb_tri:
+    cmp     eax, 3
+    jne     .fb_pair_set
+    cmp     qword [rbx + CTX_HEAD_DIM], 64
+    jne     .fb_pair_set
+    mov     ecx, 2
 .fb_pair_set:
     mov     [rsp + FB_PAIR], rcx
     mov     rax, [rbx + CTX_Q_DIM]
@@ -1947,18 +2460,40 @@ transformer_forward_batch:
     add     rsi, rsi                    ; two halves per head
     call    tp_for
 
-    ; Attention of the whole batch in one pool job: a chunk is a pair of
-    ; query heads of one token (its outputs come back quantized)
+    ; Attention of the whole batch in one pool job: a chunk is the query
+    ; heads of one kv head (a pair of them for Qwen3, all three for LFM2) for
+    ; a group of ATT_GRP tokens; the outputs come back quantized
     cmp     qword [rsp + FB_PAIR], 0
     je      .fb_att_tok
     mov     eax, [rsp + FB_SCALE]
     mov     [rel ab_scale], eax
     mov     eax, [rsp + FB_SCALE + 4]
     mov     [rel ab_gqa], rax
+    mov     qword [rel ab_grp], ATT_GRP
+    lea     rax, [r12 + ATT_GRP - 1]
+    xor     edx, edx
+    mov     ecx, ATT_GRP
+    div     rcx
+    mov     [rel ab_ngrp], rax          ; groups of the pass
+    mov     qword [rel ab_quant], 1
+    mov     rax, [rbx + CTX_BUF_BQKV]
+    mov     [rel ab_qbase], rax
+    mov     rax, [rsp + FB_QKVM]
+    shl     rax, 2
+    mov     [rel ab_qstride], rax
+    mov     rax, [rbx + CTX_BUF_BSCR]
+    mov     [rel ab_sbase], rax
+    mov     rax, [rbx + CTX_BUF_BATT]
+    mov     [rel ab_obase], rax
     lea     rdi, [rel attn_pair_item]
     mov     rsi, [rbx + CTX_N_HEADS]
     shr     rsi, 1                      ; head pairs
-    imul    rsi, r12
+    cmp     qword [rsp + FB_PAIR], 2
+    jne     .fb_att_items
+    lea     rdi, [rel attn_tri_item]
+    mov     rsi, [rbx + CTX_N_KV_HEADS] ; kv heads, three query heads each
+.fb_att_items:
+    imul    rsi, [rel ab_ngrp]
     call    tp_for
     jmp     .fb_oproj
 
@@ -2125,7 +2660,7 @@ alignb 8
 g_kv_off: resq MAX_LAYERS               ; KV cache byte offset of each layer
 %if FAST_Q8
 alignb 8
-ab_b:      resq 1                       ; tokens of the batched prefill pass
+ab_b:      resq 1                       ; tokens of the batched prefill pass (1 in decode)
 ab_pos0:   resq 1                       ; position of the first token
 ab_kvbase: resq 1                       ; KV cache byte offset of the layer
 ab_gqa:    resq 1                       ; query heads per kv head
@@ -2140,6 +2675,14 @@ ab_k:      resq 1                       ; K of mm_item
 ab_taps:   resq 1                       ; LFM2 convolution kernel of conv_item
 ab_hist:   resq 1                       ; and the history of its layer
 ab_scale:  resd 1                       ; 1 / sqrt(head_dim)
+alignb 8
+ab_grp:    resq 1                       ; attn_pair/tri_item: tokens per group,
+ab_ngrp:   resq 1                       ; groups,
+ab_qbase:  resq 1                       ; q of token 0 and the stride of q,
+ab_qstride: resq 1
+ab_sbase:  resq 1                       ; scores and outputs of token 0,
+ab_obase:  resq 1
+ab_quant:  resq 1                       ; 1 = outputs quantized into q8b_x
 alignb 64
 qkv_done:  resd 128                     ; halves done per head of qkv_item
 %endif

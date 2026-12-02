@@ -496,8 +496,8 @@ tp_gqa_attn:
 ; ----------------------------------------------------------------------------
 ; void tp_for(void (*fn)(uint64), uint64 n)
 ; Runs fn(i) for every i < n, chunks claimed dynamically by the pool; fn must
-; keep the SysV callee-saved registers. Every job of the batched prefill is
-; such an item job (transformer.asm).
+; keep the SysV callee-saved registers. Every job of the batched prefill and
+; the attention of decode are such item jobs (transformer.asm).
 ; ----------------------------------------------------------------------------
 tp_for:
     push    rbx

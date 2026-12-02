@@ -168,6 +168,20 @@
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
 
+; Attention by kv head (attn_pair_item, attn_tri_item): positions per chunk,
+; whose K and V rows stay in L1 while the tokens of a group walk them, and
+; prompt tokens per group (8 or 4 measured best at 4-24 threads, 1 and 16
+; slower on long prompts)
+%ifndef ATT_CHUNK
+%define ATT_CHUNK           32
+%endif
+%ifndef ATT_GRP
+%define ATT_GRP             8
+%endif
+%ifndef ATT_VPF
+%define ATT_VPF             32          ; positions ahead the first token of a group prefetches V
+%endif
+
 ; Batched prefill buffers (MAX_BATCH tokens per pass, all inside the arena)
 %define MAX_BATCH           16
 %define DEFAULT_BATCH       16          ; best measured on Ivy Bridge with the 1x2 tile kernel
