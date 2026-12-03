@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream requires AVX2 + FMA (Haswell or newer) and on these machines stops with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,112 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 61,080 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,528 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 61,528 bytes).
 
 ## What changed
 

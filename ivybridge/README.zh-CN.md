@@ -4,7 +4,7 @@
 
 本项目将 [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm)（上游提交 `48feccb`）移植到不支持 AVX2 和 FMA 的 x86-64 处理器上。它只需要 AVX 和 F16C，因此可以在 Intel Ivy Bridge（2012 年）及更新的处理器上运行，包括至今仍常见于家庭实验室和 Proxmox 集群的至强 E5 v2 服务器。上游版本要求 AVX2 + FMA（Haswell 或更新），在这些机器上会以 `Illegal instruction`（Linux）或 `[FATAL] CPU lacks AVX2+FMA`（裸机操作系统）退出。
 
-上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，52,112 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，61,080 字节）。
+上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，52,528 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，61,528 字节）。
 
 ## 改动内容
 

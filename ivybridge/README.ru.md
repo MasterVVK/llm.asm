@@ -4,7 +4,7 @@
 
 Порт [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (коммит upstream `48feccb`) на процессоры x86-64 без AVX2 и FMA. Нужны только AVX и F16C, поэтому он работает на Intel Ivy Bridge (2012) и новее. Сюда входят и серверы на Xeon E5 v2, которые до сих пор часто стоят в домашних лабораториях и кластерах Proxmox. Оригиналу нужны AVX2 + FMA (Haswell и новее), и на таких машинах он завершается с `Illegal instruction` (Linux) или `[FATAL] CPU lacks AVX2+FMA` (загрузочная ОС).
 
-Перенесены обе программы: движок для Linux (`build/asm-llm`, 52 112 байт) и загрузочная ОС без Linux (`build/asm-llm-os.elf`, 61 080 байт).
+Перенесены обе программы: движок для Linux (`build/asm-llm`, 52 528 байт) и загрузочная ОС без Linux (`build/asm-llm-os.elf`, 61 528 байт).
 
 ## Что изменено
 
