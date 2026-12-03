@@ -2,12 +2,12 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 64 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 95 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
 
 ## What differs from the x86-64 code
 
 - `sdot` (ARMv8.2 dot product) multiplies signed bytes directly, so the x86 sign trick is not needed.
-- At load time the weights are repacked with 4 rows interleaved per 4-byte group, the idea behind llama.cpp's `q8_0_4x4`. One `sdot` by element then computes 4 rows, and x is loaded once per 4 rows. Each pair of blocks carries its fp16 scales in front of its quants, so the kernels read the weights as one stream ([Weights in one stream](#weights-in-one-stream)). The repacked copy keeps the file offsets. `--norepack` switches to the plain row kernel.
+- At load time the weights are repacked with 4 rows interleaved per 4-byte group, the idea behind llama.cpp's `q8_0_4x4`. One `sdot` by element then computes 4 rows, and x is loaded once per 4 rows. Each pair of blocks carries its fp16 scales in front of its quants, so the kernels read the weights as one stream ([Weights in one stream](#weights-in-one-stream)). The repacked copy keeps the file offsets. `--norepack` switches to the plain row kernel (Q8_0 only; Q4 files are always repacked).
 - The GEMV and prefill kernels come in copies that differ only in software prefetch. Every thread is pinned to one CPU of the `taskset` mask and reads `MIDR_EL1`: A55 threads take the copy for the in-order core, A76 threads the copy for their number ([Decode prefetch](#decode-prefetch)). The main thread, which does all sequential work, is always placed on a big core.
 - Work is distributed dynamically: threads claim chunks of rows with an LSE compare-and-swap (`casal`), so fast cores take more (16 rows; equal chunks of up to 256 rows on A55-only sets and on two A76, see [Automatic threads](#automatic-threads-and-qwen3-17b)). The result does not depend on which thread computes which row. A job ends when its chunks are done, not when every thread has reported ([Two programs on the same cores](#two-programs-on-the-same-cores)).
 - Threads wait with `ldaxr` + `wfe`, and after a bound they sleep on a futex.
@@ -255,6 +255,34 @@ Qwen3-0.6B on the 34-token prompt unless noted, tokens per second, prefill / dec
 | two copies at once on 4×A76, each | 13–42 / 1.6–2.2 | **134–157 / 17.8–18.1** |
 | all 8, `-t 16` (two threads per core) | 3.1 / 0.28 | **197–212 / 22.5–23.2** |
 
+## Q4_0 and Q4_K weights
+
+The port also runs the 4-bit `.asmbin` v4 files, Q4_0 and Q4_K, with the export, the formats and the checks of the x86-64 build ([Q4_0 and Q4_K weights](../ivybridge/README.md#q4_0-and-q4_k-weights)); on the board the exporter wrote the same bytes with its own NumPy. At load time the Q4 matrices are repacked like the Q8_0 ones, four rows interleaved per 4-byte group, and each 4-row group keeps its size and offset (`aarch64/matmulq4.s`):
+
+- Q4_0: per pair of blocks the 16 bytes of fp16 scales, then 8 vectors of 16 bytes, each a 4-byte group of 4 rows for both blocks of the pair (block A in the low nibbles, B in the high ones). The repack XORs the bytes with 0x88, which turns each code c into the 4-bit two's complement of c − 8. Then `shl #4` gives 16·(c − 8) of block A and `and #0xf0` (GEMV) or `sshr #4` (prefill) that of block B as signed bytes, one operation per 16 bytes; llama.cpp's `q4_0_4x4` kernels use the same trick. `scvtf #4` converts the 16-fold `sdot` sums exactly, so a Q4_0 file gives the bits of its Q8_0 copy here too. The A55 copy of the prefill kernel loads in 64-bit halves like the Q8_0 one: 4.0 cycles per row, token and block instead of 7.7 with 128-bit loads (Q8_0: 3.8; `aarch64/kbench_q4.s`).
+- Q4_K: per super-block the 16-byte headers of the 4 rows, then the codes as for Q4_0 but unsigned (`and #15` / `ushr #4`). Seven `tbl` over the 64 header bytes and `ushl` with per-byte shifts unpack the 6-bit scales and minima of the 32 sub-blocks. The prefill kernel does this once per 4-row group for all its passes of four tokens (prefill +12% on four A76).
+- Checks: on 4×A76, 1×A76, 2×A76, 4×A55 and all 8 cores with 6 or 8 threads, in passes of 16 or 24 tokens and token by token, on a 20-token and a 227-token prompt, Q8_0 is unchanged, Q4_0 gives the bits of its Q8_0 copy, and Q4_K gives the same bits on every core set and pass size. Against PyTorch in fp32 on the same dequantized weights, the cosine similarity of the prefill logits is 0.99938 for Q4_0 and 0.99946 for Q4_K (0.99939 for Q8_0); against the x86-64 build 0.9992 and 0.9996 (Q8_0: 0.9996).
+
+Qwen3-0.6B on the CM3588, tokens per second, prefill of the 227-token prompt / decode of 64 tokens, default DDR governor, each run started below 65 °C, medians of 3 runs with the models in turn; llama.cpp b12810, `llama-bench -r 3`. Its Q4 files have the same tensor types as the `.asmbin` ones: every projection Q4, a Q8_0 embedding (`llama-quantize --pure --token-embedding-type q8_0 --output-tensor-type q8_0` from the BF16 GGUF; `results/q4-arm.txt`):
+
+| Cores | This port Q8_0 | Q4_0 | Q4_K | llama.cpp Q8_0 | Q4_0 | Q4_K |
+|---|---:|---:|---:|---:|---:|---:|
+| 4×A76 | 298 / 35.9 | 243 / **51.8** | 208 / 47.6 | 205 / 32.2 | 236 / 46.4 | 139 / 44.8 |
+| 1×A76 | 73.8 / 25.8 | 64.6 / **29.9** | 52.8 / 21.5 | 58.6 / 23.0 | 68.3 / 27.2 | 37.2 / 22.2 |
+| 4×A55 | 84.4 / 21.2 | 83.7 / **25.0** | 40.7 / 18.9 | 52.4 / 15.8 | 63.8 / 18.8 | 35.9 / 17.2 |
+
+Decode with Q4_0 is 44% faster than with Q8_0 on four A76, where memory is the limit, 16% on one A76 and 18% on four A55, and 12%, 10% and 33% faster than llama.cpp's Q4_0. Prefill with Q4_0 loses 19% against Q8_0 on four A76 and 12% on one (the unpacking), and is level on four A55; against llama.cpp it is 3% faster, 5% slower and 31% faster. Q4_K decodes 6% faster than llama.cpp's Q4_K on four A76 and 10% on four A55, 3% slower on one A76, and prefills 13–50% faster; with one core arithmetic is the limit, and there Q4_K decodes slower than Q8_0. llama.cpp's default mixes, whose tied embedding and output take Q4_0 or Q6_K, decode as fast as these on four A76 and 20–26% slower on one A76 and on the A55 (Q4_0 21.7 and 14.9 tok/s, Q4_K_M 16.8 and 12.8).
+
+Qwen3-1.7B, the same measurement (llama.cpp: its default Q4_0 and Q4_K_M, requantized from the official Q8_0 GGUF, for speed only):
+
+| Cores | This port Q8_0 | Q4_0 | Q4_K | llama.cpp Q8_0 | Q4_0 | Q4_K_M |
+|---|---:|---:|---:|---:|---:|---:|
+| 4×A76 | 106 / 13.0 | 84.8 / **20.8** | 69.2 / 20.3 | 73.8 / 11.6 | 92.1 / 19.0 | 49.1 / 17.1 |
+| 1×A76 | 25.4 / 9.8 | 22.1 / **11.1** | 18.0 / 7.5 | 21.5 / 8.5 | 24.7 / 8.7 | 10.5 / 6.4 |
+| 4×A55 | 27.9 / 8.5 | 28.5 / **9.9** | 13.1 / 6.7 | 18.9 / 6.4 | 24.0 / 6.3 | 12.4 / 5.2 |
+
+On four A76 Q4_0 decodes Qwen3-1.7B 61% faster than Q8_0.
+
 ## LFM2-700M
 
 The port also runs LiquidAI/LFM2-700M from the ALF2 file of the x86-64 build ([LFM2.md](../ivybridge/LFM2.md); `scripts/export_lfm2.py` wrote the same 798,229,440 bytes on the board). The loader checks the fixed layout of the file field by field, like the x86-64 reader, and takes the tensor offsets from the layer descriptors (`lfm2.s`, `transformer.s`). Ten of the 16 layers are gated short convolutions: `in_proj` gives the B, C and x planes, and C times the convolution of B·x over the current and the two previous tokens goes to `out_proj`; the history is two planes per layer. The six attention layers have 24 query heads of 64 values over 8 kv heads, and only they get a KV cache slot.
@@ -288,9 +316,12 @@ taskset -c 4-7 build/asm-llm-arm64 -m models/lfm2-q8.bin -p "..." -n 64
 aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.gguf> 3 out.csv
 (cd aarch64 && as -o ../build/kbench.o kbench.s && ld -static -o ../build/kbench ../build/kbench.o ../build/aarch64/matmul.o)
 taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # kernel cycles on an A76; use cpu0 and 0 for an A55
+(cd aarch64 && as -o ../build/kbench_q4.o kbench_q4.s && ld -static -o ../build/kbench_q4 ../build/kbench_q4.o ../build/aarch64/matmul.o ../build/aarch64/matmulq4.o)
+taskset -c 4 python3 aarch64/kbench.py build/kbench_q4 1   # the same for the Q4_0 kernels
+python3 scripts/export_weights.py --model-dir <Qwen3 checkpoint> --out models/qwen3-0.6b-q4_k.asmbin --quant q4_k --imatrix <upstream scripts/imatrix/qwen3-0.6b.npz>
 ```
 
-The model file is the same `.asmbin` v2 as for x86-64 (`scripts/export_weights.py --scale-dtype fp16`). LFM2-700M uses the ALF2 file of `scripts/export_lfm2.py`, also shared with x86-64. `--tokens <csv>` passes exact token IDs; `--tokenize` prints the prompt IDs and exits.
+The model file is the same `.asmbin` v2 or v4 as for x86-64 (`scripts/export_weights.py`, `--quant q4_0` / `q4_k` for v4). LFM2-700M uses the ALF2 file of `scripts/export_lfm2.py`, also shared with x86-64. `--tokens <csv>` passes exact token IDs; `--tokenize` prints the prompt IDs and exits.
 
 ## License
 

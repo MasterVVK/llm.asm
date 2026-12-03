@@ -1,0 +1,153 @@
+# Q4_0 and Q4_K weights (.asmbin v4) on AArch64 (aarch64/matmulq4.s).
+# Files: scripts/export_weights.py --quant q4_0 / --quant q4_k --imatrix
+# (upstream's scripts/imatrix/qwen3-0.6b.npz, qwen3-1.7b.npz), exported on the
+# board with NumPy 2.4.1; md5 equal to the exports on the x86-64 host (NumPy
+# 1.26.4) and, for Qwen3-0.6B, to the files of upstream's exporter (cb3d23c):
+#   qwen3-0.6b-q4_0.asmbin 423,268,544 B  89a5e00fff044f94e5583d23d4ab9cac
+#   qwen3-0.6b-q4_k.asmbin 423,268,544 B  ce46e068d2d3594b1302571590ce56da
+#   qwen3-1.7b-q4_0.asmbin 1,133,805,760 B 73e62a05b0610cfc46ea11f3016f4878
+#   qwen3-1.7b-q4_k.asmbin 1,133,805,760 B da917c5ae13c805d529f375264fac9f1
+# q4_0-as-q8_0.asmbin: scripts/q4_to_q8.py of the Q4_0 file (int8 c - 8, the
+# same fp16 scales), 643,469,504 B.
+# CM3588 (RK3588), default DDR governor. S = "Explain what a hash table is."
+# (20 tokens), L = long_prompt.txt (227 tokens), 48 tokens generated; hashes are
+# md5 of the dumped prefill logits and of the PROMPT/GEN token lines.
+
+# 1. Bit-identity (q4/chk_arm.sh): Q8_0 of the previous build (64,464 B)
+# against this one, Q4_0 against its Q8_0 copy, 16 of 16 the same:
+S cpus=4-7  | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+S cpus=4-7 --batch 1 | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+S cpus=4  | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+S cpus=0-3  | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+S cpus=0-3 --batch 1 | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+S cpus=0-7 -t 8 | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+S cpus=0-7 -t 6 | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+S cpus=4-5  | q8 old/new same (rc=0 9565ffce cd6bb555) | q4_0/copy same (rc=0 fadd382d a5f6dbcf / rc=0 fadd382d a5f6dbcf)
+L cpus=4-7  | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+L cpus=4-7 --batch 1 | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+L cpus=4  | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+L cpus=0-3  | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+L cpus=0-3 --batch 1 | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+L cpus=0-7 -t 8 | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+L cpus=0-7 -t 6 | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+L cpus=4-5  | q8 old/new same (rc=0 04e94def 99673363) | q4_0/copy same (rc=0 d0665ca7 f1186511 / rc=0 d0665ca7 f1186511)
+
+# Q4_K (q4/chk_arm_k.sh): one result per prompt on every core set and pass
+# size (the GEMV and the batch kernel compute the same products in the same
+# order); Q8_0 and Q4_0 unchanged by the Q4_K build:
+S cpus=4-7  | q4k (rc=0 e37dfb5e abf60a83) | q8 q4/q4k same | q4_0 q4/q4k same
+S cpus=4-7 --batch 1 | q4k (rc=0 e37dfb5e abf60a83) | q8 q4/q4k same | q4_0 q4/q4k same
+S cpus=4  | q4k (rc=0 e37dfb5e abf60a83) | q8 q4/q4k same | q4_0 q4/q4k same
+S cpus=0-3  | q4k (rc=0 e37dfb5e abf60a83) | q8 q4/q4k same | q4_0 q4/q4k same
+S cpus=0-3 --batch 1 | q4k (rc=0 e37dfb5e abf60a83) | q8 q4/q4k same | q4_0 q4/q4k same
+S cpus=0-7 -t 8 | q4k (rc=0 e37dfb5e abf60a83) | q8 q4/q4k same | q4_0 q4/q4k same
+S cpus=4-5  | q4k (rc=0 e37dfb5e abf60a83) | q8 q4/q4k same | q4_0 q4/q4k same
+L cpus=4-7  | q4k (rc=0 548fdff8 8d523725) | q8 q4/q4k same | q4_0 q4/q4k same
+L cpus=4-7 --batch 1 | q4k (rc=0 548fdff8 8d523725) | q8 q4/q4k same | q4_0 q4/q4k same
+L cpus=4  | q4k (rc=0 548fdff8 8d523725) | q8 q4/q4k same | q4_0 q4/q4k same
+L cpus=0-3  | q4k (rc=0 548fdff8 8d523725) | q8 q4/q4k same | q4_0 q4/q4k same
+L cpus=0-3 --batch 1 | q4k (rc=0 548fdff8 8d523725) | q8 q4/q4k same | q4_0 q4/q4k same
+L cpus=0-7 -t 8 | q4k (rc=0 548fdff8 8d523725) | q8 q4/q4k same | q4_0 q4/q4k same
+L cpus=4-5  | q4k (rc=0 548fdff8 8d523725) | q8 q4/q4k same | q4_0 q4/q4k same
+
+# Final kernels (SSHR #4 / SCVTF #4, A55 copy of the batch kernel with 64-bit
+# loads, Q4_K table per 4-row group) against the build above (q4/chk_arm_v2.sh):
+S cpus=4-7  | q8_0:same q4_k:same q4_0=copy:same(rc=0 fadd382d a5f6dbcf)
+S cpus=4-7 --batch 1 | q8_0:same q4_k:same q4_0=copy:same(rc=0 fadd382d a5f6dbcf)
+S cpus=4  | q8_0:same q4_k:same q4_0=copy:same(rc=0 fadd382d a5f6dbcf)
+S cpus=0-3  | q8_0:same q4_k:same q4_0=copy:same(rc=0 fadd382d a5f6dbcf)
+S cpus=0-3 --batch 1 | q8_0:same q4_k:same q4_0=copy:same(rc=0 fadd382d a5f6dbcf)
+S cpus=0-7 -t 8 | q8_0:same q4_k:same q4_0=copy:same(rc=0 fadd382d a5f6dbcf)
+S cpus=4-5  | q8_0:same q4_k:same q4_0=copy:same(rc=0 fadd382d a5f6dbcf)
+L cpus=4-7  | q8_0:same q4_k:same q4_0=copy:same(rc=0 d0665ca7 f1186511)
+L cpus=4-7 --batch 1 | q8_0:same q4_k:same q4_0=copy:same(rc=0 d0665ca7 f1186511)
+L cpus=4  | q8_0:same q4_k:same q4_0=copy:same(rc=0 d0665ca7 f1186511)
+L cpus=0-3  | q8_0:same q4_k:same q4_0=copy:same(rc=0 d0665ca7 f1186511)
+L cpus=0-3 --batch 1 | q8_0:same q4_k:same q4_0=copy:same(rc=0 d0665ca7 f1186511)
+L cpus=0-7 -t 8 | q8_0:same q4_k:same q4_0=copy:same(rc=0 d0665ca7 f1186511)
+L cpus=4-5  | q8_0:same q4_k:same q4_0=copy:same(rc=0 d0665ca7 f1186511)
+
+# 2. Against the x86-64 build and against PyTorch fp32 on the same weights
+# (the dequantized weights of the file in Qwen/Qwen3-0.6B, logits after the
+# chat-templated S prompt; scripts/quant_quality.py load_asmbin):
+#   cosine, AArch64 vs x86-64:   Q8_0 0.99956  Q4_0 0.99921  Q4_K 0.99960
+#   cosine vs fp32 reference:    Q8_0 0.99939  Q4_0 0.99938  Q4_K 0.99946
+#     (x86-64:                   Q8_0 0.99972  Q4_0 0.99957  Q4_K 0.99967)
+#   top token: the same everywhere. Q4_K tokens part from the x86-64 ones at
+#   the 17th generated token ("retrieval" / "lookup"), a near-tie.
+
+# 3. Kernel cycles per row, token and block of 32 (kbench_q4.s / kbench.s,
+# data in L1; batch = 4 x 4 tile, gemv = GEMV), A76 cpu4 and A55 cpu0:
+# K=1024 M=16 B=16          batch A76  gemv A76  batch A55  gemv A55
+# Q8_0                        1.73      2.32       3.78      7.91
+# Q4_0 first version          2.28      3.32       7.74     10.06
+#   (SHL / AND #0xF0, SSHR #4 on the sums; 128-bit loads on the A55)
+# Q4_0 final                  2.09      3.14       4.03      9.70
+#   (batch: SHL / SSHR, SCVTF #4; A55 batch: BLKD with 64-bit loads;
+#    GEMV: SHL / AND #0xF0, SCVTF #4)
+# AND #0xF0 in the A76 batch kernel too: 2.12 (no gain; not kept).
+
+# 4. Speed: Qwen3-0.6B, prefill of the 227-token prompt and decode of 64 tokens
+# after "Explain how a CPU cache works in 3 concise sentences.", tokens/s, each
+# run started below 65 C, 3 runs per model in turn (q4/bench_arm.sh);
+# llama.cpp b12810 llama-bench -p 227 -n 64 -r 3 (mean (sd)); its Q4_0 / Q4_K_M
+# and the pure Q4_0 / Q4_K with Q8_0 embedding (--pure --token-embedding-type
+# q8_0 --output-tensor-type q8_0) quantized from unsloth's Qwen3-0.6B-BF16.gguf
+# (sha256 f9c9f1d3...) with llama-quantize. First kernels:
+cpus=4-7 asm q8_0 pp 227:298.56 227:299.13 227:298.42 | tg 51:34.61 51:35.88 51:36.06
+cpus=4-7 asm q4_0 pp 227:229.04 227:230.10 227:225.94 | tg 59:52.18 59:51.42 59:50.61
+cpus=4-7 asm q4_k pp 227:181.46 227:187.93 227:186.37 | tg 54:48.54 54:47.55 54:48.34
+cpus=4-7 llama Qwen3-0.6B-Q8_0 pp227:205.29(1.32) tg64:32.23(0.85)
+cpus=4-7 llama qwen3-0.6b-Q4_0 pp227:238.19(2.89) tg64:47.50(0.26)
+cpus=4-7 llama qwen3-0.6b-Q4_K_M pp227:138.34(0.39) tg64:44.22(0.85)
+cpus=4-7 llama qwen3-0.6b-Q4_0-pure-emb8 pp227:236.20(2.20) tg64:46.41(1.40)
+cpus=4-7 llama qwen3-0.6b-Q4_K-pure-emb8 pp227:139.09(0.70) tg64:44.81(0.63)
+cpus=4 asm q8_0 pp 227:73.91 227:74.11 227:73.68 | tg 51:26.70 51:26.56 51:26.14
+cpus=4 asm q4_0 pp 227:60.18 227:60.08 227:59.97 | tg 59:28.04 59:28.12 59:28.73
+cpus=4 asm q4_k pp 227:49.98 227:49.99 227:49.85 | tg 54:21.30 54:21.64 54:21.27
+cpus=4 llama Qwen3-0.6B-Q8_0 pp227:58.55(0.16) tg64:23.01(0.07)
+cpus=4 llama qwen3-0.6b-Q4_0 pp227:68.32(0.03) tg64:21.73(0.01)
+cpus=4 llama qwen3-0.6b-Q4_K_M pp227:36.64(0.02) tg64:16.84(0.02)
+cpus=4 llama qwen3-0.6b-Q4_0-pure-emb8 pp227:68.34(0.08) tg64:27.18(0.04)
+cpus=4 llama qwen3-0.6b-Q4_K-pure-emb8 pp227:37.22(0.03) tg64:22.23(0.03)
+cpus=0-3 asm q8_0 pp 227:84.06 227:83.48 227:84.61 | tg 51:20.33 51:20.32 51:20.26
+cpus=0-3 asm q4_0 pp 227:52.49 227:52.53 227:52.34 | tg 59:24.36 59:24.33 59:24.31
+cpus=0-3 asm q4_k pp 227:39.89 227:39.78 227:39.82 | tg 54:18.87 54:18.90 54:18.38
+cpus=0-3 llama Qwen3-0.6B-Q8_0 pp227:52.41(0.09) tg64:15.79(0.03)
+cpus=0-3 llama qwen3-0.6b-Q4_0 pp227:63.73(0.15) tg64:14.94(0.00)
+cpus=0-3 llama qwen3-0.6b-Q4_K_M pp227:35.44(0.09) tg64:12.79(0.01)
+cpus=0-3 llama qwen3-0.6b-Q4_0-pure-emb8 pp227:63.80(0.39) tg64:18.76(0.65)
+cpus=0-3 llama qwen3-0.6b-Q4_K-pure-emb8 pp227:35.88(0.03) tg64:17.18(0.11)
+
+# Final kernels (this port only):
+cpus=4-7 asm q8_0 pp 227:298.21 227:298.10 227:297.69 | tg 51:35.56 51:35.94 51:35.98
+cpus=4-7 asm q4_0 pp 227:245.30 227:242.96 227:241.58 | tg 59:51.77 59:51.84 59:51.86
+cpus=4-7 asm q4_k pp 227:204.47 227:207.91 227:210.13 | tg 54:46.97 54:47.82 54:47.65
+cpus=4 asm q8_0 pp 227:73.83 227:74.04 227:73.71 | tg 51:25.75 51:24.69 51:25.96
+cpus=4 asm q4_0 pp 227:64.56 227:64.41 227:64.65 | tg 59:29.89 59:29.61 59:30.07
+cpus=4 asm q4_k pp 227:52.56 227:52.93 227:52.75 | tg 54:21.46 54:21.51 54:21.50
+cpus=0-3 asm q8_0 pp 227:83.49 227:84.41 227:84.46 | tg 51:20.88 51:21.19 51:21.17
+cpus=0-3 asm q4_0 pp 227:83.44 227:83.65 227:83.72 | tg 59:24.98 59:24.99 59:24.94
+cpus=0-3 asm q4_k pp 227:40.71 227:40.60 227:40.77 | tg 54:18.89 54:18.93 54:18.86
+
+# Qwen3-1.7B, final kernels (q4/bench_arm_big.sh; llama.cpp: Q4_0 and Q4_K_M
+# requantized from the official Qwen3-1.7B-Q8_0.gguf with --allow-requantize, for
+# speed only):
+1.7b cpus=4-7 asm q8_0 pp 227:105.01 227:105.96 227:106.19 | tg 64:12.96 64:12.90 64:12.99
+1.7b cpus=4-7 asm q4_0 pp 227:84.06 227:84.78 227:84.87 | tg 58:20.84 58:20.84 58:21.03
+1.7b cpus=4-7 asm q4_k pp 227:69.44 227:68.71 227:69.22 | tg 46:20.04 46:20.30 46:20.34
+1.7b cpus=4-7 llama Qwen3-1.7B-Q8_0 pp227:73.77(0.10) tg64:11.58(0.22)
+1.7b cpus=4-7 llama qwen3-1.7B-Q4_0-rq pp227:92.10(0.24) tg64:19.01(0.10)
+1.7b cpus=4-7 llama qwen3-1.7B-Q4_K_M-rq pp227:49.08(0.14) tg64:17.13(0.05)
+1.7b cpus=4 asm q8_0 pp 227:25.38 227:25.52 227:25.43 | tg 64:9.84 64:9.83 64:9.81
+1.7b cpus=4 asm q4_0 pp 227:22.12 227:22.12 227:22.11 | tg 58:11.13 58:11.07 58:11.12
+1.7b cpus=4 asm q4_k pp 227:17.99 227:17.99 227:17.94 | tg 46:7.53 46:7.45 46:7.57
+1.7b cpus=4 llama Qwen3-1.7B-Q8_0 pp227:21.54(0.26) tg64:8.52(0.01)
+1.7b cpus=4 llama qwen3-1.7B-Q4_0-rq pp227:24.73(0.05) tg64:8.69(0.00)
+1.7b cpus=4 llama qwen3-1.7B-Q4_K_M-rq pp227:10.54(0.01) tg64:6.38(0.00)
+1.7b cpus=0-3 asm q8_0 pp 227:27.32 227:28.35 227:27.87 | tg 64:8.56 64:8.48 64:8.51
+1.7b cpus=0-3 asm q4_0 pp 227:28.54 227:28.54 227:28.52 | tg 58:9.88 58:9.87 58:9.87
+1.7b cpus=0-3 asm q4_k pp 227:13.10 227:12.93 227:13.09 | tg 46:6.69 46:6.70 46:6.70
+1.7b cpus=0-3 llama Qwen3-1.7B-Q8_0 pp227:18.85(0.04) tg64:6.43(0.02)
+1.7b cpus=0-3 llama qwen3-1.7B-Q4_0-rq pp227:24.03(0.03) tg64:6.31(0.07)
+1.7b cpus=0-3 llama qwen3-1.7B-Q4_K_M-rq pp227:12.42(0.01) tg64:5.24(0.00)

@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,976 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 62,680 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 58,496 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,184 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -192,6 +192,44 @@ Qwen3-0.6B on the 32-vCPU guest, prefill / decode in tokens per second, medians 
 
 The default is still 32 threads; on this guest decode is fastest at 16 threads and prefill at 16–24.
 
+## Q4_0 and Q4_K weights
+
+On 28–30 November upstream added 4-bit weights: `.asmbin` v4 stores the seven projections of every layer as Q4_0 (blocks of 32 weights, `w = (c − 8)·d` with an fp16 `d`) or as Q4_K (super-blocks of 256 weights with a 6-bit scale and minimum per 32, `w = d·sc·q − dmin·m`), and the embedding optionally as Q4_0. Upstream's kernels for them need AVX2, and its AVX1 build refuses these files. This port runs them with AVX + F16C, and on AArch64 ([Q4_0 and Q4_K weights](../aarch64/README.md#q4_0-and-q4_k-weights)).
+
+- Export: `scripts/export_weights.py --quant q4_0` or `--quant q4_k` (with `--embed-quant q4_0`, `--q8-keep`, `--q4-search`, `--imatrix`) runs upstream's quantization code unchanged. For Qwen3-0.6B it writes the same bytes as upstream's exporter, for Q4_0 and for Q4_K with upstream's importance matrix, so files from either exporter load in either program. Qwen3-0.6B takes 404 MiB instead of 614 MiB, 1.7B 1.06 GiB instead of 1.71, 4B 2.30 GiB instead of 3.99.
+- Kernels (`shared/matmul_q4.inc`): the 4-bit codes are unsigned, so `vpmaddubsw` multiplies them with the int8 activations directly, 16 weights per instruction after one `vpand` (or `vpsrlw` and `vpand`). For Q4_0 the activation quantizer also stores, per block of 32, eight times the sums of x over the weights of each int32 lane. Subtracting them gives exactly the lanes that the Q8_0 kernel computes for the int8 weights c − 8, and the float steps that follow are the Q8_0 kernel's. A Q4_0 file therefore gives the bits of its Q8_0 copy, which `scripts/q4_to_q8.py` writes; this tests the kernels end to end. Q4_K multiplies the int32 sums by `d·sc·(x scale)` and subtracts `dmin·m·(x scale)·Σx` per 32 weights. The batched prefill decodes the super-block headers of a row once for all its tokens instead of once per pair of tokens (Q4_K prefill +8–13%).
+- Checks: with 1, 4, 16 and 32 threads, passes of 16 tokens and token by token, on a 20-token and a 227-token prompt, the Q8_0 logits and tokens are unchanged, Q4_0 gives the bits of its Q8_0 copy (also for Qwen3-1.7B, and with a Q4_0 embedding), and Q4_K gives the same bits at every thread count and pass size. Against PyTorch in fp32 on the same dequantized weights, the cosine similarity of the prefill logits is 0.99957 for Q4_0 and 0.99967 for Q4_K (0.99972 for Q8_0), with the same top token. The bootable OS runs the same files: under KVM with 8 vCPUs Q4_0 again equals its copy, in `/bench` and in a two-turn chat. Files with an untied LM head (offset 112 ≠ 0, Qwen3-8B, in any version) or with K above 16384 are now refused instead of being misread.
+
+Quality against the BF16 checkpoint, on 55,370 tokens of text in English, Russian, Chinese and Python (documentation and scripts of this repository at fixed commits) in windows of 512 tokens. The weights of each file are dequantized into the PyTorch model, and its logits at every position are compared with those of the BF16 weights (`scripts/quant_quality.py`):
+
+| Weights | Perplexity | KL divergence, mean / 99th pct. | Same top token |
+|---|---:|---:|---:|
+| BF16 | 16.02 | – | – |
+| Q8_0 | 15.99 | 0.001 / 0.008 | 98.2% |
+| Q4_K (importance matrix) | 16.96 | 0.097 / 0.78 | 85.3% |
+| Q4_0 | 17.71 | 0.163 / 1.36 | 80.4% |
+
+A model this small loses noticeably at 4 bits; Q4_K keeps much more than Q4_0.
+
+Speed on the 32-vCPU guest, tokens per second, prefill of the 227-token prompt / decode of 64 tokens, medians of 5 runs of this port with the models in turn and `llama-bench -r 5` (b12810; for Qwen3-0.6B its Q4_0 and Q4_K_M quantized by its `llama-quantize` from the BF16 GGUF). Other users' jobs ran on the host during this series (load 7–25), so all numbers are lower than in the sections above; a first series at load 1–14 gave the same ratios (`results/q4-x86.txt`). Qwen3-0.6B:
+
+| Threads | This port Q8_0 | Q4_0 | Q4_K | llama.cpp Q8_0 | Q4_0 | Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 103 / 31.8 | 103 / **36.7** | 102 / 34.4 | 72.5 / 25.2 | 66.4 / 32.1 | 106 / 33.8 |
+| 8 | 194 / 45.2 | 192 / **60.1** | 197 / 56.3 | 124 / 37.8 | 121 / 45.4 | 194 / 49.5 |
+| 16 | 306 / 48.3 | 315 / **71.3** | 318 / 69.1 | 189 / 41.1 | 188 / 44.4 | 344 / 54.8 |
+
+Qwen3-1.7B and 4B (llama.cpp: its default Q4_0 and Q4_K_M, requantized from the official Q8_0 GGUF, for speed only):
+
+| Model, threads | This port Q8_0 | Q4_0 | Q4_K | llama.cpp Q8_0 | Q4_0 | Q4_K_M |
+|---|---:|---:|---:|---:|---:|---:|
+| 1.7B, 8 | 67.5 / 16.7 | 67.8 / **23.5** | 68.7 / 23.0 | 43.8 / 13.0 | 40.4 / 18.0 | 68.7 / 17.9 |
+| 1.7B, 16 | 115 / 16.4 | 110 / 26.3 | 120 / **26.6** | 60.3 / 14.9 | 52.9 / 22.2 | 120 / 20.3 |
+| 4B, 8 | 27.2 / 8.0 | 26.7 / **12.7** | 27.4 / 11.4 | 18.7 / 6.7 | 15.9 / 10.0 | 28.3 / 10.3 |
+| 4B, 16 | 48.0 / 8.5 | 48.3 / **13.7** | 48.5 / 13.5 | 25.7 / 7.3 | 24.4 / 10.7 | 50.5 / 10.9 |
+
+Decode reads half the bytes: with Q4_0 it is 15–48% faster than with Q8_0 for Qwen3-0.6B, the more threads the more (memory bandwidth is the limit), and 41–62% for 1.7B and 4B at 8–16 threads; against llama.cpp it is 14–61% faster than its Q4_0 and 2–31% (Q4_K) faster than its Q4_K_M. Prefill is compute-bound and stays at the Q8_0 speed with either Q4 type, 1.6–2.1 times llama.cpp's Q4_0; llama.cpp's Q4_K_M, whose dot product sums whole super-blocks in integers with one activation scale per 256 values (this port keeps one per 32), is level with it or up to 8% faster. llama.cpp's mixes with a Q8_0 embedding like the `.asmbin` files measured within 6% of its default ones.
+
 ## Tokenizer
 
 The tokenizer now does what the Hugging Face tokenizer of the model does around BPE (`shared/tokenizer.asm`; the AArch64 build runs the same algorithm). Added tokens such as `<|im_end|>`, `<think>` or the `python` token of LFM2 are taken out of the text first. The rest is cut by the pre-tokenizer pattern of `tokenizer.json` into pieces: words with their leading space, digits (one at a time for Qwen3, up to three for LFM2), punctuation and runs of whitespace. Each piece is BPE-encoded on its own. Upstream applied BPE to the whole text, so merges crossed these boundaries: in `x  y` the two spaces became one token instead of leaving the second space to the word, the digits of a long number merged across groups, and `python3` did not get the added token. The pattern is evaluated in one forward pass without a regex engine. Its Unicode classes (letter, number, whitespace) come from a 3.4 KB table, `shared/unicode_table.inc`, written by `scripts/gen_unicode_table.py`; it matches the classes of the tokenizers library on every code point.
@@ -209,7 +247,7 @@ In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 
 ## Limitations
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
-- Dense Qwen3 models (0.6B, 1.7B and 4B tested) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
+- Dense Qwen3 models with tied embeddings (0.6B, 1.7B and 4B tested; Q8_0, Q4_0 or Q4_K weights; Qwen3-8B, whose LM head is separate, is refused) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
 - Under Linux the default is 32 threads. More threads than free cores no longer stall the pool (see [More threads than free cores](#more-threads-than-free-cores)), but on the 32-vCPU test guest 32 threads still decode about a quarter slower than 16.
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported; [upstream's AVX1 build](#upstreams-avx1-build) runs there.
 
@@ -224,7 +262,10 @@ python3 ivybridge/test_matmul_k.py build/test_matmul_k
 nasm -f elf64 -DFAST_Q8=1 -Ishared/ ivybridge/kbench.asm -o build/kbench.o
 ld --gc-sections -z noexecstack build/kbench.o build/matmul.o -o build/kbench
 python3 ivybridge/kbench.py build/kbench   # kernel cycles per row, token and block
-# model export: see 01-qwen3-inference/README.md
+# model export: see 01-qwen3-inference/README.md; 4-bit: --quant q4_0 or --quant q4_k [--imatrix upstream's scripts/imatrix/qwen3-0.6b.npz]
+python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q4_0.asmbin --quant q4_0
+python3 scripts/q4_to_q8.py models/qwen3-0.6b-q4_0.asmbin models/q4_0-as-q8_0.asmbin   # must give the same logits
+python3 scripts/quant_quality.py --hf-dir models/qwen3-0.6b-bf16 --text some.txt models/*.asmbin   # needs torch, transformers
 python3 tests/tokenizer_check.py expect /path/to/Qwen3-0.6B/tokenizer.json build/tok-qwen3.json   # needs tokenizers
 python3 tests/tokenizer_check.py run build/asm-llm models/qwen3-0.6b-q8_0.asmbin build/tok-qwen3.json -t 1 -c 16
 ivybridge/bench.sh build/asm-llm models/qwen3-0.6b-q8_0.asmbin /path/to/llama-bench /path/to/Qwen3-0.6B-Q8_0.gguf "1 4 8 16" 3 out.csv
