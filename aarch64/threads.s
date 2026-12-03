@@ -2,12 +2,28 @@
 // threads.s — zero-libc clone() thread pool for the AArch64 port
 //
 // - Dynamic work distribution: every thread (main included) claims the next
-//   chunk with an atomic LDADD, so fast A76 cores take more rows than slow
-//   A55 cores instead of everyone waiting for the slowest static slice.
+//   chunks with an atomic compare-and-swap on tp_claim, so fast A76 cores take
+//   more rows than slow A55 cores instead of everyone waiting for the slowest
+//   static slice. tp_claim holds the next item (bits 0-31), the item count of
+//   the job (32-55) and the items an A76 takes per claim (56-63), so a claim
+//   reads them in one atomic access.
+// - A job ends when its items are done: each thread adds the items it ran to
+//   a total in its own cache line (store-release), and the main thread waits
+//   until the totals add up to the items of all jobs so far. A worker that has
+//   not run since the job was published holds nothing up. A claim that lands
+//   after the next job is published belongs to that job, whose parameters were
+//   stored before tp_claim and stay until its items are done.
 // - Results stay deterministic: a row (or attention head) is always computed
 //   by exactly one thread with the same code, whatever thread takes it.
-// - Waiting uses LDAXR + WFE: the core sleeps until another core writes the
-//   watched word (or the kernel event stream ticks) instead of spinning hot.
+// - Workers wait for a job with LDAXR + WFE on tp_gen: the core sleeps until
+//   another core writes the word (or the kernel event stream ticks, every
+//   100 us). The main thread waits for the totals in WFE, woken by the SEV a
+//   worker sends once its total is visible (DSB ISH first). After a bound
+//   (long while there are fewer threads than CPUs in the mask, counted while
+//   the thread runs; short otherwise) a thread sleeps on a futex instead, so
+//   that a thread of another process can use the core: workers on tp_gen, the
+//   main thread on tp_main_sleep. Each side makes its write, a barrier, then
+//   reads the other side's word (Dekker).
 // ============================================================================
         .include "constants.s"
 
@@ -19,6 +35,39 @@
         .equ JOB_M,       32
         .equ JOB_ROWS,    40
         .equ JOB_STEP,    48                    // item jobs: items per claim of an A76
+
+        // Wait bounds in microseconds: a worker waiting for a job, the main
+        // thread waiting for other threads' items. FAST: fewer threads than
+        // CPUs in the mask, time while the thread runs (a step between two
+        // checks longer than DESCHED_US means it did not run); BUSY: as many
+        // threads as CPUs or more, wall-clock time.
+        .ifndef WORKER_SPIN_FAST_US
+        .equ WORKER_SPIN_FAST_US, 1000
+        .endif
+        .ifndef MAIN_SPIN_FAST_US
+        .equ MAIN_SPIN_FAST_US,   2000
+        .endif
+        .ifndef WORKER_SPIN_BUSY_US
+        .equ WORKER_SPIN_BUSY_US, 100
+        .endif
+        .ifndef MAIN_SPIN_BUSY_US
+        .equ MAIN_SPIN_BUSY_US,   300
+        .endif
+        .ifndef DESCHED_US
+        .equ DESCHED_US,          1000          // WFE returns every 100 us (event stream)
+        .endif
+
+        // x0 = items finished by all threads so far (clobbers x9-x11)
+        .macro SUM_DONE
+        ADR_L   x9, tp_done_arr
+        ADR_L   x10, tp_n_threads
+        ldr     x10, [x10]
+        mov     x0, #0
+91:     ldr     x11, [x9], #64
+        add     x0, x0, x11
+        subs    x10, x10, #1
+        b.ne    91b
+        .endm
 
 
         .text
@@ -181,7 +230,37 @@ tp_init:
         b       1b
 2:      ADR_L   x1, tp_n_threads        // run with the workers we got
         str     x19, [x1]
-3:      ADR_L   x1, tp_n_threads        // wait until every worker is pinned
+3:      mrs     x2, cntfrq_el0          // wait bounds in counter ticks, by the
+        mov     x3, #16960              // threads we got (workers read them at
+        movk    x3, #15, lsl #16        // every check; until then they wait in
+        udiv    x2, x2, x3              // WFE); 1,000,000: ticks per us
+        cmp     x2, #1
+        csinc   x2, x2, xzr, hs         // at least 1
+        ADR_L   x1, tp_n_threads
+        ldr     x6, [x1]
+        ADR_L   x1, tp_cpu_count
+        ldr     x3, [x1]
+        cmp     x6, x3
+        b.hs    13f
+        mov     x3, #WORKER_SPIN_FAST_US
+        mul     x3, x3, x2
+        mov     x4, #MAIN_SPIN_FAST_US
+        mul     x4, x4, x2
+        mov     x5, #DESCHED_US
+        mul     x5, x5, x2
+        b       14f
+13:     mov     x3, #WORKER_SPIN_BUSY_US
+        mul     x3, x3, x2
+        mov     x4, #MAIN_SPIN_BUSY_US
+        mul     x4, x4, x2
+        mov     x5, #-1                 // every step counts
+14:     ADR_L   x1, tp_desched
+        str     x5, [x1]
+        ADR_L   x1, tp_spin_main
+        str     x4, [x1]
+        ADR_L   x1, tp_spin_worker
+        str     x3, [x1]
+        ADR_L   x1, tp_n_threads        // wait until every worker is pinned
         ldr     x2, [x1]
         sub     w2, w2, #1
         ADR_L   x1, tp_ready
@@ -307,7 +386,8 @@ tp_pin_and_probe:
         ldadd   x4, x5, [x3]
 2:      ret
 
-// Worker: wait for a new generation, run chunks, report done, repeat.
+// Worker: wait for a new generation, run chunks, repeat. The wait is LDAXR +
+// WFE up to the bound, then a futex sleep on tp_gen.
 worker_main:
         mov     x0, x19
         bl      tp_pin_and_probe
@@ -318,42 +398,85 @@ worker_main:
         sev
         mov     w20, #0                 // last seen generation
         ADR_L   x21, tp_gen
-        ADR_L   x22, tp_done
-1:      ldaxr   w0, [x21]
+        ADR_L   x22, tp_done_arr
+        add     x22, x22, x19, lsl #6   // this worker's total
+        ADR_L   x26, tp_waiters
+1:      mrs     x24, cntvct_el0         // counter at the last check
+        mov     x25, #0                 // ticks waited
+2:      ldaxr   w0, [x21]
         cmp     w0, w20
-        b.ne    2f
+        b.ne    5f
         .ifdef NOWFE
         yield
         .else
         wfe
         .endif
-        b       1b
-2:      mov     w20, w0
-        mov     x0, x23
-        bl      tp_run_chunks
+        mrs     x1, cntvct_el0
+        sub     x2, x1, x24
+        mov     x24, x1
+        ADR_L   x3, tp_desched
+        ldr     x3, [x3]
+        cmp     x2, x3
+        b.hs    2b                      // did not run meanwhile: not waiting time
+        add     x25, x25, x2
+        ADR_L   x3, tp_spin_worker
+        ldr     x3, [x3]
+        cmp     x25, x3
+        b.lo    2b
         mov     w1, #1
-        ldaddal w1, w2, [x22]           // done += 1 (release our results)
-        sev
+        ldaddal w1, w2, [x26]           // waiters += 1
+        dmb     ish                     // before the read of tp_gen
+        ldr     w0, [x21]
+        cmp     w0, w20
+        b.ne    4f
+        mov     x0, x21
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        mov     w2, w20
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+4:      mov     w1, #-1
+        ldaddal w1, w2, [x26]
+        b       1b
+5:      mov     w20, w0
+        mov     x0, x23
+        mov     x1, x22
+        bl      tp_run_chunks
         b       1b
 
-// Claim and run chunks of the current job until none are left.
+// tp_run_chunks(kernel variant x0, this thread's total x1): claim chunks of
+// the current job until none are left, then add the number run to the total
+// (store-release) and wake the main thread if it sleeps. All claims of one
+// call belong to one job: it cannot end before this call adds its items.
 tp_run_chunks:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
         mov     x21, x0                 // kernel variant
+        mov     x23, x1                 // this thread's total
+        mov     x24, #0                 // items run
         ADR_L   x19, tp_job
-        ADR_L   x20, tp_next
-        mov     w22, #1                 // chunks per claim: one, or JOB_STEP
-        ldr     w7, [x19, #JOB_KIND]    // items of an item job on an A76
-        cmp     w7, #4
-        b.ne    1f
-        cbz     x21, 1f
-        ldr     w22, [x19, #JOB_STEP]
-1:      ldadd   w22, w2, [x20]          // chunk index
-        ldr     w3, [x19, #JOB_NCHUNKS]
-        cmp     w2, w3
+        ADR_L   x20, tp_claim
+        ldr     x2, [x20]
+1:      ubfx    x3, x2, #32, #24        // item count
+        mov     w4, w2                  // next item
+        cmp     x4, x3
         b.hs    9f
+        lsr     x5, x2, #56             // items per A76 claim
+        cmp     x21, #0
+        csinc   x5, x5, xzr, ne         // an A55 takes one
+        sub     x6, x3, x4
+        cmp     x5, x6
+        csel    x5, x5, x6, lo          // n = min(claim, items left)
+        add     x7, x2, x5
+        mov     x8, x2
+        casal   x8, x7, [x20]           // acquire: the job's parameters
+        cmp     x8, x2
+        mov     x2, x8
+        b.ne    1b                      // another thread claimed first
+        add     x24, x24, x5
+        mov     x22, x5                 // items of this claim
         ldr     w7, [x19, #JOB_KIND]
         cmp     w7, #1
         b.eq    2f
@@ -361,7 +484,7 @@ tp_run_chunks:
         b.eq    7f
         // matmul rows [c * rows, min((c + 1) * rows, M))
         ldr     x5, [x19, #JOB_ROWS]
-        mul     x3, x2, x5              // r0
+        mul     x3, x4, x5              // r0
         add     x4, x3, x5
         ldr     x6, [x19, #JOB_M]
         cmp     x4, x6
@@ -372,58 +495,128 @@ tp_run_chunks:
         cmp     w7, #2
         b.eq    3f
         bl      matmul_q8_0_range
-        b       1b
+        b       8f
 3:      ADR_L   x9, gemv_kernels        // the kernel variant of this core
         ldr     x9, [x9, x21, lsl #3]
         blr     x9
-        b       1b
-2:      mov     x0, x2                  // attention head
+        b       8f
+2:      mov     x0, x4                  // attention head
         bl      gqa_attn_head
-        b       1b
-7:      mov     x0, x2                  // item job: fn(i, kernel variant, n)
-        sub     w3, w3, w2              // for items i .. i + n - 1,
-        cmp     w3, w22                 // n = min(claim, items left)
-        csel    w2, w3, w22, lo
-        mov     x1, x21
+        b       8f
+7:      mov     x0, x4                  // item job: fn(i, kernel variant, n)
+        mov     x1, x21                 // for items i .. i + n - 1
+        mov     x2, x22
         ldr     x9, [x19, #JOB_W]
         blr     x9
+8:      ldr     x2, [x20]
         b       1b
-9:      ldp     x21, x22, [sp, #32]
+9:      cbz     x24, 10f
+        ldr     x0, [x23]
+        add     x0, x0, x24
+        stlr    x0, [x23]               // after this thread's results
+        dsb     ish                     // visible before the SEV and before
+        sev                             // the read of tp_main_sleep; the SEV
+                                        // wakes a main thread in WFE
+        ADR_L   x1, tp_main_sleep
+        ldr     w2, [x1]
+        cbz     w2, 10f
+        str     wzr, [x1]
+        mov     x0, x1
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #1
+        mov     x8, #SYS_futex
+        svc     #0
+10:     ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
-// Publish the job in tp_job, run chunks on this thread, wait for workers.
+// Publish the job in tp_job, run chunks on this thread, wait until the totals
+// of all threads reach the items of all jobs so far.
 tp_dispatch:
-        stp     x29, x30, [sp, #-32]!
-        str     x19, [sp, #16]
-        ADR_L   x0, tp_next
-        str     wzr, [x0]
-        ADR_L   x0, tp_done
-        str     wzr, [x0]
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x0, tp_job
+        ldr     w1, [x0, #JOB_NCHUNKS]
+        mov     x3, #1                  // items per A76 claim
+        ldr     w2, [x0, #JOB_KIND]
+        cmp     w2, #4
+        b.ne    1f
+        ldr     w3, [x0, #JOB_STEP]
+        cmp     w3, #1
+        csinc   w3, w3, wzr, hs         // 1 .. 255: a claim size of 0 would
+        mov     w4, #255                // claim nothing for ever
+        cmp     w3, w4
+        csel    w3, w3, w4, ls
+1:      ADR_L   x4, tp_expected
+        ldr     x19, [x4]
+        add     x19, x19, x1            // the totals once this job is done
+        str     x19, [x4]
+        lsl     x5, x3, #56
+        orr     x5, x5, x1, lsl #32     // next item 0; chunk count below 2^24
+        ADR_L   x0, tp_claim
+        stlr    x5, [x0]                // after the job's parameters
         ADR_L   x0, tp_gen
         ldr     w1, [x0]
         add     w1, w1, #1
-        stlr    w1, [x0]                // release job + counters, wakes waiters
+        stlr    w1, [x0]                // wakes workers in WFE on tp_gen
         sev
-        ADR_L   x0, tp_main_variant
+        dmb     ish                     // before the read of tp_waiters
+        ADR_L   x0, tp_waiters
+        ldr     w1, [x0]
+        cbz     w1, 2f
+        ADR_L   x0, tp_gen
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #0x7fffffff
+        mov     x8, #SYS_futex
+        svc     #0
+2:      ADR_L   x0, tp_main_variant
         ldr     x0, [x0]
+        ADR_L   x1, tp_done_arr         // the main thread's total
         bl      tp_run_chunks
-        ADR_L   x1, tp_n_threads
-        ldr     x19, [x1]
-        sub     w19, w19, #1            // workers to wait for
-        ADR_L   x1, tp_done
-1:      ldaxr   w0, [x1]
-        cmp     w0, w19
-        b.eq    2f
+        mrs     x20, cntvct_el0         // counter at the last check
+        mov     x21, #0                 // ticks waited
+3:      SUM_DONE
+        cmp     x0, x19
+        b.hs    8f
         .ifdef NOWFE
         yield
         .else
-        wfe
+        wfe                             // a worker's SEV after its total
         .endif
-        b       1b
-2:      ldr     x19, [sp, #16]
-        ldp     x29, x30, [sp], #32
+        mrs     x1, cntvct_el0
+        sub     x2, x1, x20
+        mov     x20, x1
+        ADR_L   x3, tp_desched
+        ldr     x3, [x3]
+        cmp     x2, x3
+        b.hs    3b                      // did not run meanwhile
+        add     x21, x21, x2
+        ADR_L   x3, tp_spin_main
+        ldr     x3, [x3]
+        cmp     x21, x3
+        b.lo    3b
+        ADR_L   x22, tp_main_sleep
+4:      mov     w1, #1
+        swpal   w1, w2, [x22]           // may sleep
+        dmb     ish                     // before the read of the totals
+        SUM_DONE
+        cmp     x0, x19
+        b.hs    7f
+        mov     x0, x22
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        mov     x2, #1
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+        b       4b
+7:      str     wzr, [x22]
+8:      dmb     ishld                   // other threads' results after their totals
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void tp_matmul(const void *W x0, const float *x x1, float *out x2, uint64 M x3, uint64 K x4)
@@ -604,12 +797,20 @@ batch_kernels:                          // the same for the batched prefill GEMM
         .bss
         .balign 64
 tp_n_threads: .skip 8
+tp_spin_worker: .skip 8                 // wait bounds in counter ticks
+tp_spin_main: .skip 8
+tp_desched: .skip 8
         .balign 64
-tp_gen:     .skip 4
+tp_expected: .skip 8                    // chunks of all jobs published so far (main thread)
         .balign 64
-tp_done:    .skip 4
+tp_gen:     .skip 4                     // job generation, futex word of sleeping workers
         .balign 64
-tp_next:    .skip 4
+tp_claim:   .skip 8                     // A76 claim size | item count | next item
+        .balign 64
+tp_waiters: .skip 4                     // workers asleep or about to sleep
+tp_main_sleep: .skip 4                  // 1 while the main thread may sleep (futex word)
+        .balign 64
+tp_done_arr: .skip MAX_THREADS * 64     // items finished by each thread, a line each
         .balign 64
 tp_job:     .skip 64
 tp_kv_base: .skip 8

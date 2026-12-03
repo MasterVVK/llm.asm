@@ -20,6 +20,9 @@
         .equ SYS_madvise,       233
         .equ SYS_sched_setaffinity, 122
         .equ SYS_sched_getaffinity, 123
+        .equ SYS_futex,         98
+        .equ FUTEX_WAIT_PRIVATE, 128
+        .equ FUTEX_WAKE_PRIVATE, 129
         .equ MIDR_PART_A55,     0xD05
 
         .equ AT_FDCWD,          -100
