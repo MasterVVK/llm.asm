@@ -2,9 +2,9 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream requires AVX2 + FMA (Haswell or newer) and on these machines stops with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS).
+A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,528 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 62,680 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,976 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 62,680 bytes).
 
 ## What changed
 
@@ -142,6 +142,56 @@ The Qwen3 context is `-c` tokens, 2048 by default, up to `max_seq_len` in the he
 
 After 8000 tokens a decoded token reads 1.8 GB of K and V rows and the 0.63 GB of weights: about 33 GB/s on 8 threads, the rate at which decode after a short prompt reads the weights on 16, so 16 threads add nothing here. llama.cpp reads half of those bytes (f16 K and V) and still decodes 1.6–3.2 times slower; prefill is 11–27% faster here.
 
+## Upstream's AVX1 build
+
+Since commit `55c63c0` (29 November 2026) upstream builds for CPUs without AVX2, FMA and F16C (`make inference AVX1=1`). Its build of `cb3d23c` (3 December) runs the same Qwen3-0.6B export and, on the 34-token benchmark prompt, generates the same 64 greedy tokens as this port at 1 and 8 threads. The two engines ran on the same host one after the other, medians of 3 runs, this port before the thread pool change below (at 8–24 threads it measures the same); llama.cpp b12810 `llama-bench` right after (`results/upstream-avx1.txt`). Prefill, tokens per second:
+
+| Threads | Prompt | This port | Upstream AVX1 | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 1 | 34 | **28.1** | 19.4 | 21.2 |
+| 1 | 227 | **29.0** | 20.1 | 21.1 |
+| 4 | 34 | **99.3** | 61.3 | 74.0 |
+| 4 | 227 | **106.4** | 63.4 | 77.8 |
+| 4 | 1732 | **82.9** | 46.9 | 60.5 |
+| 8 | 34 | **187.5** | 97.3 | 143.9 |
+| 8 | 227 | **198.2** | 98.8 | 148.6 |
+| 8 | 1732 | **159.6** | 74.1 | 113.7 |
+| 16 | 34 | **255.4** | 107.9 | 243.2 |
+| 16 | 227 | **333.3** | 110.1 | 219.8 |
+| 16 | 1732 | **272.0** | 84.2 | 192.3 |
+
+Decode, tokens per second, after the 34-token prompt and after 1732 tokens (llama.cpp: `tg64` at depth 0 and 1732):
+
+| Threads | Context | This port | Upstream AVX1 | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 1 | 34 | **11.2** | 10.7 | 7.7 |
+| 4 | 34 | **34.0** | 28.9 | 25.5 |
+| 8 | 34 | **50.8** | 36.6 | 38.3 |
+| 16 | 34 | **53.3** | 35.9 | 40.0 |
+| 4 | 1732 | **21.7** | 17.2 | 10.8 |
+| 8 | 1732 | **31.7** | 24.4 | 19.4 |
+| 16 | 1732 | **33.0** | 23.0 | 21.0 |
+
+Upstream's build needs no F16C, so it also runs on Sandy Bridge (Xeon E5 v1), which this port does not. Without `-t` it picks 31 threads on this guest (the CPUs it may use, minus one) and gave 92 / 28.4 tok/s (prefill / decode) on the 34-token prompt; this port's default of 32 threads gave 114 / 12.1 in the same series, and 248 / 40.8 after the change below.
+
+## More threads than free cores
+
+The thread pool inherited from upstream ended a job when every worker had reported back, so a worker that the kernel had not scheduled since the job was published held up all the others; idle workers also spun for 200,000 `pause` instructions before they slept. With more threads than free cores every job waited for time slices (upstream issues #9 and #10): on the 32-vCPU guest with other jobs running, 32 threads decoded at 6–14 tok/s instead of 53 at 16.
+
+Now a job ends when its items are done. Each thread adds the items it ran to a total in its own cache line, and the main thread waits until the totals add up. A worker that wakes up late finds no items left and holds nothing up; if the next job is already published, it takes items of that one. Waiting threads spin for a bound and then sleep on a futex. With fewer threads than CPUs in the affinity mask the bounds are long (1 ms for a worker, 2 ms for the main thread) and count only while the thread runs, so a run hardly ever sleeps; with as many threads as CPUs or more they are short (100 and 300 µs of wall-clock time), so that waiting threads give their cores to the threads that still hold items. Each item is still computed by one thread with the same code: logits and tokens are bit-identical at 1–64 threads (Qwen3-0.6B and LFM2-700M), also with all bounds at 1 µs, which makes the threads sleep and wake on almost every job.
+
+Qwen3-0.6B on the 32-vCPU guest, prefill / decode in tokens per second, medians of alternating runs (`results/thread-pool.txt`):
+
+| Threads | 227-token prompt: before | after | 34-token prompt: before | after |
+|---:|---:|---:|---:|---:|
+| 16 | 331 / 50.4 | 334 / 48.8 | 254 / 53.4 | 256 / 53.2 |
+| 24 | 379 / 46.2 | 390 / 47.5 | 293 / 48.9 | 288 / 50.4 |
+| 32 | 98 / 6.3 | **302 / 38.3** | 41 / 11.8 | **248 / 40.8** |
+| 48 | 40 / 3.8 | **278 / 34.1** | 30 / 3.8 | **198 / 36.2** |
+| 2 × 24, two instances at once | 50–59 / 5.5–6.2 | **140–154 / 19.9–21.3** | – | – |
+
+The default is still 32 threads; on this guest decode is fastest at 16 threads and prefill at 16–24.
+
 ## Tokenizer
 
 The tokenizer now does what the Hugging Face tokenizer of the model does around BPE (`shared/tokenizer.asm`; the AArch64 build runs the same algorithm). Added tokens such as `<|im_end|>`, `<think>` or the `python` token of LFM2 are taken out of the text first. The rest is cut by the pre-tokenizer pattern of `tokenizer.json` into pieces: words with their leading space, digits (one at a time for Qwen3, up to three for LFM2), punctuation and runs of whitespace. Each piece is BPE-encoded on its own. Upstream applied BPE to the whole text, so merges crossed these boundaries: in `x  y` the two spaces became one token instead of leaving the second space to the word, the digits of a long number merged across groups, and `python3` did not get the added token. The pattern is evaluated in one forward pass without a regex engine. Its Unicode classes (letter, number, whitespace) come from a 3.4 KB table, `shared/unicode_table.inc`, written by `scripts/gen_unicode_table.py`; it matches the classes of the tokenizers library on every code point.
@@ -160,8 +210,8 @@ In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
 - Dense Qwen3 models (0.6B, 1.7B and 4B tested) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
-- Under Linux, do not set `-t` above the number of free cores. The default is 32 threads, and on a busy machine throughput drops by more than an order of magnitude (upstream issues #9 and #10).
-- F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported.
+- Under Linux the default is 32 threads. More threads than free cores no longer stall the pool (see [More threads than free cores](#more-threads-than-free-cores)), but on the 32-vCPU test guest 32 threads still decode about a quarter slower than 16.
+- F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported; [upstream's AVX1 build](#upstreams-avx1-build) runs there.
 
 ## Reproduce
 

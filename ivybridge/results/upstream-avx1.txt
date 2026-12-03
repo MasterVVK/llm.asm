@@ -1,0 +1,116 @@
+# This port and upstream's AVX1 build on the same host.
+# Upstream commit cb3d23c (main, 3 Dec 2026), built with `make inference AVX1=1`
+# (asm-llm 33,832 bytes); this port at 3752c58. 2x Xeon E5-2696 v2, 32-vCPU KVM
+# guest; other jobs used the host (load average 2-6). Both engines ran in the same
+# container, one after the other in each pair, with the same Qwen3-0.6B Q8_0
+# .asmbin v2. Prompts: the 34-token benchmark prompt ("Explain the difference
+# between L1, L2, and L3 CPU caches and why cache locality matters."), the
+# 227-token prompt of results/prefill-fused.txt and that prompt 8 times over
+# (1732 tokens); 64 tokens generated; -c 2048. Without -t (t=def) this port runs
+# 32 threads and upstream picks 31 (CPUs available minus one).
+# Greedy tokens: both engines give the same 64 generated tokens on the 34-token
+# prompt at 1 and 8 threads (prompt and generated IDs, MD5 26e34d90...).
+# llama.cpp b12810 llama-bench right after (pp = prefill, tg64@dN = decode after
+# N tokens), 3 repetitions each.
+
+# Raw runs: engine, threads, prompt, prefill tok/s, decode tok/s.
+this-port t=1 S pf=26.43 dc=9.19 threads=1
+upstream-avx1 t=1 S pf=19.42 dc=10.87 threads=1
+this-port t=1 S pf=31.05 dc=11.22 threads=1
+upstream-avx1 t=1 S pf=19.30 dc=10.70 threads=1
+this-port t=1 S pf=28.09 dc=11.35 threads=1
+upstream-avx1 t=1 S pf=19.86 dc=10.72 threads=1
+this-port t=1 227 pf=28.99 dc=10.17 threads=1
+upstream-avx1 t=1 227 pf=20.29 dc=8.16 threads=1
+this-port t=1 227 pf=29.18 dc=10.50 threads=1
+upstream-avx1 t=1 227 pf=20.11 dc=9.75 threads=1
+this-port t=1 227 pf=28.45 dc=8.65 threads=1
+upstream-avx1 t=1 227 pf=20.03 dc=9.72 threads=1
+this-port t=4 S pf=101.42 dc=34.00 threads=4
+upstream-avx1 t=4 S pf=61.32 dc=29.66 threads=4
+this-port t=4 S pf=99.30 dc=32.55 threads=4
+upstream-avx1 t=4 S pf=61.55 dc=28.87 threads=4
+this-port t=4 S pf=98.93 dc=35.31 threads=4
+upstream-avx1 t=4 S pf=56.74 dc=28.51 threads=4
+this-port t=4 227 pf=103.98 dc=32.21 threads=4
+upstream-avx1 t=4 227 pf=63.36 dc=26.88 threads=4
+this-port t=4 227 pf=106.88 dc=31.22 threads=4
+upstream-avx1 t=4 227 pf=64.96 dc=26.24 threads=4
+this-port t=4 227 pf=106.38 dc=32.03 threads=4
+upstream-avx1 t=4 227 pf=63.01 dc=27.53 threads=4
+this-port t=8 S pf=187.50 dc=50.93 threads=8
+upstream-avx1 t=8 S pf=97.28 dc=36.25 threads=8
+this-port t=8 S pf=187.51 dc=50.71 threads=8
+upstream-avx1 t=8 S pf=94.02 dc=37.43 threads=8
+this-port t=8 S pf=182.42 dc=50.76 threads=8
+upstream-avx1 t=8 S pf=100.55 dc=36.57 threads=8
+this-port t=8 227 pf=203.04 dc=47.55 threads=8
+upstream-avx1 t=8 227 pf=91.32 dc=34.46 threads=8
+this-port t=8 227 pf=198.18 dc=47.45 threads=8
+upstream-avx1 t=8 227 pf=101.72 dc=34.71 threads=8
+this-port t=8 227 pf=196.53 dc=47.29 threads=8
+upstream-avx1 t=8 227 pf=98.81 dc=33.79 threads=8
+this-port t=16 S pf=255.43 dc=52.60 threads=16
+upstream-avx1 t=16 S pf=109.73 dc=35.89 threads=16
+this-port t=16 S pf=255.06 dc=53.31 threads=16
+upstream-avx1 t=16 S pf=106.08 dc=36.06 threads=16
+this-port t=16 S pf=265.77 dc=53.36 threads=16
+upstream-avx1 t=16 S pf=107.86 dc=35.31 threads=16
+this-port t=16 227 pf=333.29 dc=50.06 threads=16
+upstream-avx1 t=16 227 pf=110.58 dc=34.17 threads=16
+this-port t=16 227 pf=339.09 dc=49.54 threads=16
+upstream-avx1 t=16 227 pf=110.10 dc=33.73 threads=16
+this-port t=16 227 pf=320.54 dc=49.62 threads=16
+upstream-avx1 t=16 227 pf=105.09 dc=34.86 threads=16
+this-port t=def S pf=115.86 dc=11.07 threads=32
+upstream-avx1 t=def S pf=98.29 dc=28.35 threads=31
+this-port t=def S pf=114.07 dc=12.12 threads=32
+upstream-avx1 t=def S pf=74.08 dc=28.47 threads=31
+this-port t=def S pf=102.68 dc=12.26 threads=32
+upstream-avx1 t=def S pf=92.37 dc=28.42 threads=31
+this-port t=4 1732 pf=82.94 dc=21.65 threads=4
+upstream-avx1 t=4 1732 pf=47.28 dc=16.70 threads=4
+this-port t=4 1732 pf=81.96 dc=20.48 threads=4
+upstream-avx1 t=4 1732 pf=46.69 dc=17.70 threads=4
+this-port t=4 1732 pf=82.90 dc=22.36 threads=4
+upstream-avx1 t=4 1732 pf=46.86 dc=17.15 threads=4
+this-port t=8 1732 pf=158.91 dc=31.72 threads=8
+upstream-avx1 t=8 1732 pf=74.22 dc=24.61 threads=8
+this-port t=8 1732 pf=159.69 dc=31.29 threads=8
+upstream-avx1 t=8 1732 pf=73.69 dc=24.39 threads=8
+this-port t=8 1732 pf=159.61 dc=32.48 threads=8
+upstream-avx1 t=8 1732 pf=74.14 dc=23.28 threads=8
+this-port t=16 1732 pf=272.40 dc=32.98 threads=16
+upstream-avx1 t=16 1732 pf=84.22 dc=23.94 threads=16
+this-port t=16 1732 pf=271.97 dc=32.25 threads=16
+upstream-avx1 t=16 1732 pf=84.02 dc=22.92 threads=16
+this-port t=16 1732 pf=269.19 dc=33.45 threads=16
+upstream-avx1 t=16 1732 pf=84.40 dc=22.99 threads=16
+
+llama.cpp t=1 pp34=21.16 pp227=21.09 tg64@d0=7.69
+llama.cpp t=4 pp34=74.02 pp227=77.78 tg64@d0=25.47
+llama.cpp t=8 pp34=143.88 pp227=148.62 tg64@d0=38.25
+llama.cpp t=16 pp34=243.16 pp227=219.79 tg64@d0=40.00
+llama.cpp t=4 pp1732=60.46
+llama.cpp t=4 tg64@d1732=10.83
+llama.cpp t=8 pp1732=113.68
+llama.cpp t=8 tg64@d1732=19.38
+llama.cpp t=16 pp1732=192.29
+llama.cpp t=16 tg64@d1732=20.99
+
+# Medians, tokens per second (prefill / decode):
+#  threads  prompt   this port        upstream AVX1    llama.cpp
+#  1        34       28.1 / 11.2      19.4 / 10.7      21.2 / 7.7
+#  1        227      29.0             20.1             21.1
+#  4        34       99.3 / 34.0      61.3 / 28.9      74.0 / 25.5
+#  4        227      106.4            63.4             77.8
+#  4        1732     82.9 / 21.7      46.9 / 17.2      60.5 / 10.8
+#  8        34       187.5 / 50.8     97.3 / 36.6      143.9 / 38.3
+#  8        227      198.2            98.8             148.6
+#  8        1732     159.6 / 31.7     74.1 / 24.4      113.7 / 19.4
+#  16       34       255.4 / 53.3     107.9 / 35.9     243.2 / 40.0
+#  16       227      333.3            110.1            219.8
+#  16       1732     272.0 / 33.0     84.2 / 23.0      192.3 / 21.0
+#  default  34       114.1 / 12.1     92.4 / 28.4
+# Decode of the 227-token rows is left out above because llama-bench measures
+# decode at depth 0 there (tg64@d0); the raw runs keep it.
