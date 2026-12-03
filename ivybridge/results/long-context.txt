@@ -211,3 +211,45 @@ t=4 L 22: | base 72.27/31.36 69.04/31.61 71.60/31.12 72.16/32.30 72.17/31.82 72.
 # OS (ivybridge/qemu_check.py, 8 vCPUs, batch=16 and batch=1): the same prompt and
 # generated IDs as the old build for both models, and the /bench hashes of
 # results/os-batched-prefill.txt.
+
+# 15. Contexts over 2048 tokens (build of 2b51101). -c is capped by
+# max_seq_len in the header of the model file: 4096 from
+# scripts/export_weights.py by default; an export with --max-seq-len 40960
+# differs from it in that field only (one byte). A prompt holds up to 8192
+# tokens (MAX_PROMPT_TOKENS). Text: this repository's English documentation
+# (README.md, 01-qwen3-inference/README.md, 02-baremetal-os/README.md,
+# ivybridge/README.md, ivybridge/LFM2.md, aarch64/README.md,
+# 03-minigpt-train/README.md, in this order; 44,874 tokens), tokenized by
+# transformers and passed with --tokens. Logits after the first N tokens,
+# 16 threads, against Qwen3-0.6B in FP32 (transformers 4.51.3, torch 2.4.0,
+# sdpa attention, the same token IDs); -c 4096 with the default export up
+# to 4000 tokens, -c 8300 with the --max-seq-len 40960 export above:
+#     N   cosine    top token  top 5  KL(FP32 || port)
+#   512   0.999667  same       5/5    0.00010
+#  2048   0.999872  same       5/5    0.00003
+#  4000   0.999768  same       5/5    0.00248
+#  6000   0.999712  same       5/5    0.00000
+#  8192   0.999256  same       5/5    0.00005
+# The AArch64 build (CM3588, 4 A76, the export with max_seq_len 40960):
+#  4000   0.999783  same       5/5    0.00334
+#  8192   0.999306  same       5/5    0.00006
+# (x86-64 and AArch64 logits differ by up to 0.35: the order of the float
+# operations differs between the two ports.)
+
+# 16. Speed after 4000 and 8000 tokens of that text: 64 tokens generated,
+# -c 8272, two runs (prefill tok/s / decode tok/s); then llama.cpp b12810,
+# same defaults as 7 (llama-bench -p 0 -n 64 -d 4000,8000 -r 2 and
+# -p 4000,8000 -n 0 -r 1). Load average 6-17.
+t=4  4000: 60.48/13.29 60.95/13.32
+t=4  8000: 42.11/8.35  42.04/8.62
+t=8  4000: 116.02/20.96 117.23/21.79
+t=8  8000: 78.52/13.39 80.63/13.77
+t=16 4000: 185.91/20.53 199.84/21.65
+t=16 8000: 124.60/12.17 132.91/12.91
+# llama.cpp       decode d4000  d8000   prefill 4000   8000
+#   4 threads           4.71   2.75            49.06  34.82
+#   8 threads          10.39   4.29            91.72  69.03
+#  16 threads          12.85   7.57           154.10 115.62
+# After 8000 tokens a decoded token reads 1.8 GB of K and V rows (229 KB per
+# position) and 0.63 GB of weights: ~33 GB/s on 8 threads, as much as decode
+# after a short prompt reads on 16 threads.

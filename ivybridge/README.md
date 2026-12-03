@@ -129,6 +129,19 @@ Short contexts do not change. The 4-thread row after 25 tokens is the median of 
 
 LFM2-700M has attention in six of its 16 layers and small rows (44 MB per token at 1800 positions). After 1800 tokens its prefill went from 72.4 to 76.8 tok/s on four threads, from 141 to 150 on eight and from 247 to 270 on 16 (llama.cpp 54.7 / 104.7 / 178.9), and decode from 27.4 to 30.3, from 39.6 to 42.1 and from 43.9 to 45.4 (llama.cpp 18.8 / 32.7 / 38.1).
 
+The Qwen3 context is `-c` tokens, 2048 by default, up to `max_seq_len` in the header of the model file: `scripts/export_weights.py` writes 4096 by default, and with `--max-seq-len 40960`, the context of Qwen3, the export differs in that field only. A prompt holds up to 8192 tokens. After the first 512, 2048, 4000, 6000 and 8192 tokens of this repository's English documentation, the logits stay as close to those of Qwen3-0.6B in FP32 (transformers, the same token IDs) as after a short prompt: cosine 0.9993–0.9999, the same top token and the same top five; the AArch64 build gives 0.9998 and 0.9993 after 4000 and 8192 tokens (`results/long-context.txt`). Speed after 4000 and 8000 tokens of that text, tokens per second (mean of 2 runs, 64 tokens generated, `-c 8272`; llama.cpp `llama-bench -n 64 -d 4000,8000` and `-p 4000,8000`):
+
+| Threads | Context | Decode | llama.cpp | Prefill | llama.cpp |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 4000 | **13.3** | 4.7 | **60.7** | 49.1 |
+| 4 | 8000 | **8.5** | 2.8 | **42.1** | 34.8 |
+| 8 | 4000 | **21.4** | 10.4 | **116.6** | 91.7 |
+| 8 | 8000 | **13.6** | 4.3 | **79.6** | 69.0 |
+| 16 | 4000 | **21.1** | 12.9 | **192.9** | 154.1 |
+| 16 | 8000 | **12.5** | 7.6 | **128.8** | 115.6 |
+
+After 8000 tokens a decoded token reads 1.8 GB of K and V rows and the 0.63 GB of weights: about 33 GB/s on 8 threads, the rate at which decode after a short prompt reads the weights on 16, so 16 threads add nothing here. llama.cpp reads half of those bytes (f16 K and V) and still decodes 1.6–3.2 times slower; prefill is 11–27% faster here.
+
 ## Tokenizer
 
 The tokenizer now does what the Hugging Face tokenizer of the model does around BPE (`shared/tokenizer.asm`; the AArch64 build runs the same algorithm). Added tokens such as `<|im_end|>`, `<think>` or the `python` token of LFM2 are taken out of the text first. The rest is cut by the pre-tokenizer pattern of `tokenizer.json` into pieces: words with their leading space, digits (one at a time for Qwen3, up to three for LFM2), punctuation and runs of whitespace. Each piece is BPE-encoded on its own. Upstream applied BPE to the whole text, so merges crossed these boundaries: in `x  y` the two spaces became one token instead of leaving the second space to the word, the digits of a long number merged across groups, and `python3` did not get the added token. The pattern is evaluated in one forward pass without a regex engine. Its Unicode classes (letter, number, whitespace) come from a 3.4 KB table, `shared/unicode_table.inc`, written by `scripts/gen_unicode_table.py`; it matches the classes of the tokenizers library on every code point.
@@ -140,7 +153,7 @@ For Qwen3, whose `tokenizer.json` normalizes with NFC, the text between added to
 ## Limitations
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
-- Dense Qwen3 models (0.6B, 1.7B and 4B tested) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, the Qwen3 context is limited to 2048 tokens, and there is no GPU support or network API.
+- Dense Qwen3 models (0.6B, 1.7B and 4B tested) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
 - **The bare-metal OS keeps all of its vCPUs at 100% even when idle**: worker cores wait in a `pause` loop and there is no `hlt`. On a shared hypervisor, run it only while you use it.
 - Under Linux, do not set `-t` above the number of free cores. The default is 32 threads, and on a busy machine throughput drops by more than an order of magnitude (upstream issues #9 and #10).
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported.
