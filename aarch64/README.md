@@ -2,15 +2,15 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 51 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 64 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
 
 ## What differs from the x86-64 code
 
 - `sdot` (ARMv8.2 dot product) multiplies signed bytes directly, so the x86 sign trick is not needed.
 - At load time the weights are repacked with 4 rows interleaved per 4-byte group, the idea behind llama.cpp's `q8_0_4x4`. One `sdot` by element then computes 4 rows, and x is loaded once per 4 rows. Each pair of blocks carries its fp16 scales in front of its quants, so the kernels read the weights as one stream ([Weights in one stream](#weights-in-one-stream)). The repacked copy keeps the file offsets. `--norepack` switches to the plain row kernel.
 - The GEMV and prefill kernels come in copies that differ only in software prefetch. Every thread is pinned to one CPU of the `taskset` mask and reads `MIDR_EL1`: A55 threads take the copy for the in-order core, A76 threads the copy for their number ([Decode prefetch](#decode-prefetch)). The main thread, which does all sequential work, is always placed on a big core.
-- Work is distributed dynamically: threads claim chunks of rows with an LSE `ldadd`, so fast cores take more (16 rows; equal chunks of up to 256 rows on A55-only sets and on two A76, see [Automatic threads](#automatic-threads-and-qwen3-17b)). The result does not depend on which thread computes which row.
-- Threads wait with `ldaxr` + `wfe`.
+- Work is distributed dynamically: threads claim chunks of rows with an LSE compare-and-swap (`casal`), so fast cores take more (16 rows; equal chunks of up to 256 rows on A55-only sets and on two A76, see [Automatic threads](#automatic-threads-and-qwen3-17b)). The result does not depend on which thread computes which row. A job ends when its chunks are done, not when every thread has reported ([Two programs on the same cores](#two-programs-on-the-same-cores)).
+- Threads wait with `ldaxr` + `wfe`, and after a bound they sleep on a futex.
 - The repacked weights are placed on 2 MiB transparent huge pages (`madvise`) by default; `--nohugepages` turns this off.
 - Not ported: interactive chat, sampling (greedy only), the bare-metal OS and `FAST_Q8=0`.
 
@@ -235,6 +235,25 @@ Two things were tried and not taken. With 2 MiB pages for the arena, which holds
 ## A76 and A55 together
 
 With `-t 6` or `-t 8` on the whole board, A76 and A55 threads share every job. In a profile by pool job all 8 cores were at best 7% faster in prefill than the four A76 alone, and on the 227-token prompt slower: in passes of 16 tokens with 16-row items the A76 computed gate/up 25% slower per row and token than alone, and an A55 took 3.2 times as long as an A76 for a matrix item and 4.9 times for an attention item, so the chunks an A55 took last held up the job. Now a mixed set runs passes of 24 tokens and matrix items of 8 rows, of which an A55 claims one and an A76 four at once (`tp_for_steps`): the last item of an A55 takes about as long as one claim of an A76. The attention keeps groups of 8 tokens there. Prefill in tokens per second, before → after, 3 runs in turn (`results/mixed-cores.txt`): with `-t 6` (four A76, two A55) Qwen3-0.6B 292 → 310 on the 34-token prompt and 286 → 327 on the 227-token one, LFM2-700M 235 → 252 on the 232-token one, against 286 / 297 / 233 on the four A76 alone; with `-t 8` 285 → 293 (best run 322) and 247 → 258 on the long prompts. With all 8 cores busy, the board's own services (a monitoring agent alone takes about 40% of a core) preempt one of the threads now and then, the others wait for its chunk, and single runs drop to 150–220 tok/s; with two A55 left free the runs were steady. Decode stays faster on the four A76 alone, which a plain run uses.
+
+## Two programs on the same cores
+
+The pool ended a job when every worker had reported back, and a waiting thread stayed in its `wfe` loop, so as far as the scheduler could tell its CPU was busy. With another program on the same cores, a worker of this one that got no CPU held up every job: two copies of the port started at once on the board, both on the four A76 by default, each prefilled the 34-token prompt at 9–42 tok/s and decoded at 1.6–2.2 tok/s, against 286 and 36 for one copy.
+
+Now a job ends when its chunks are done, as in the x86-64 build ([More threads than free cores](../ivybridge/README.md#more-threads-than-free-cores)). A claim reads the next chunk, the chunk count and the number of chunks an A76 takes at once from one 64-bit word and takes them with `casal`; each thread adds the chunks it ran to its own total with a store-release, and the main thread waits until the totals add up. A thread waits in `wfe` for at most 1 ms (a worker) or 2 ms (the main thread) of the time it runs, or 100 and 300 µs of wall-clock time when there are as many threads as CPUs in the mask, and then sleeps on a futex. Two copies at once now prefill at 134–157 tok/s and decode at 17.8–18.1 tok/s each, half of what one copy gets; shorter bounds gave the same. Sixteen threads on the eight cores, two per core, now decode at 22–23 tok/s instead of 0.26–0.28. One copy runs as fast as before, and logits and text are bit-identical on all 54 configurations of the earlier checks (Qwen3-0.6B, 1.7B and LFM2-700M; 1–8 threads; A76, A55 and both; passes of 1–24 tokens; prompts of 32–1800 tokens).
+
+Qwen3-0.6B on the 34-token prompt unless noted, tokens per second, prefill / decode, medians of 3 runs in turn (1×A76 and 4×A55: 5 runs; `results/thread-pool.txt`):
+
+| Cores | Before | After |
+|---|---:|---:|
+| 4×A76 | 286 / 36.1 | 285 / 36.4 |
+| 4×A76, 227-token prompt | 298 / 33.4 | 298 / 33.5 |
+| 1×A76 | 77.6 / 27.0 | 78.7 / 27.1 |
+| 4×A55 | 89.0 / 21.4 | 88.2 / 21.9 |
+| all 8, `-t 8` | 311 / 30.3 | 307 / 30.3 |
+| 4×A76, LFM2-700M, 32 tokens | 231 / 30.2 | 230 / 30.1 |
+| two copies at once on 4×A76, each | 13–42 / 1.6–2.2 | **134–157 / 17.8–18.1** |
+| all 8, `-t 16` (two threads per core) | 3.1 / 0.28 | **197–212 / 22.5–23.2** |
 
 ## LFM2-700M
 

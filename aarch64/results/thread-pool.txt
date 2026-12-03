@@ -1,0 +1,165 @@
+# Thread pool with another program on the same cores (aarch64/threads.s).
+# Before: a job ended when every worker had added one to tp_done, and a waiting
+# thread stayed in its LDAXR + WFE loop, which the scheduler sees as a running
+# thread. Now tp_claim holds the next chunk (bits 0-31), the chunk count
+# (32-55) and the chunks an A76 takes per claim (56-63, 1-255); a claim reads
+# it and takes chunks with CASAL. Each thread adds the chunks it ran to a total
+# in its own cache line (STLR, then DSB ISH and SEV); the main thread waits in
+# WFE until the totals reach the chunks of all jobs so far (then DMB ISHLD).
+# A thread waits for at most 1 ms (worker) or 2 ms (main thread) of the time
+# it runs (a step of more than 1 ms between two checks means it did not run),
+# or 100 / 300 us of wall-clock time with as many threads as CPUs in the mask
+# or more, then sleeps on a futex (workers on tp_gen, the main thread on
+# tp_main_sleep).
+# CM3588 (RK3588), default DDR governor, kernel event stream on (WFE returns
+# every 100 us); each run started below 65 C. head = the previous build
+# (63,792 bytes), pool = this one (64,464 bytes). Qwen3-0.6B Q8_0 unless noted;
+# S = the 34-token prompt (32 tokens for LFM2-700M), long_prompt.txt = 227
+# tokens; 64 tokens generated.
+
+# 1. Bit-identity (var-tune/chk_vs.sh: logits after the prompt and generated
+# text, pool against head): 54 of 54 configurations the same.
+qwen34 4-7: 98b4171a/c8100b8e pool=same
+qwen227 4-7: 04e94def/27f79f9a pool=same
+qwen227 0-7 -t 8: 04e94def/27f79f9a pool=same
+qwen227 0-7 -t 6: 04e94def/27f79f9a pool=same
+qwen227 b7 4-7: 04e94def/27f79f9a pool=same
+qwen227 0-3: 04e94def/27f79f9a pool=same
+qwen872 4-7: 120c8d67/5b013991 pool=same
+qwen872 4: 120c8d67/5b013991 pool=same
+qwen872 0-3: 120c8d67/5b013991 pool=same
+qwen872 -c 2048: 120c8d67/5b013991 pool=same
+qwen1732 4-7: 375097b2/ffd2025a pool=same
+qwen1732 b5: 375097b2/ffd2025a pool=same
+lfm32 4-7: 9b4d222e/c2c9c88b pool=same
+lfm232 0-7 -t 8: fa978e6a/4adadb54 pool=same
+lfm904 4-7: 37b127d6/f3ff7fb8 pool=same
+lfm904 4: 37b127d6/f3ff7fb8 pool=same
+lfm904 0-3: 37b127d6/f3ff7fb8 pool=same
+lfm1800 b7: 8a0beb50/6adcdfbd pool=same
+1.7B 872 4-7: a66e1f51/4f648208 pool=same
+qwen227 b1 4-7: 04e94def/27f79f9a pool=same
+qwen227 b1 4: 04e94def/27f79f9a pool=same
+qwen227 b1 4-5: 04e94def/27f79f9a pool=same
+qwen872 b1 4-7: 120c8d67/ffd2025a pool=same
+qwen1732 n64 4-7: 375097b2/f43406b3 pool=same
+1.7B 227 b1 4-7: d6bf5491/61785bfc pool=same
+qwen227 b1 0-7 -t 6: 04e94def/27f79f9a pool=same
+qwen227 b1 0-7 -t 8: 04e94def/27f79f9a pool=same
+qwen227 b1 0-3: 04e94def/27f79f9a pool=same
+qwen227 b1 0: 04e94def/88079bea pool=same
+qwen227 b1 4-6: 04e94def/27f79f9a pool=same
+qwen34 n64 4-7: 98b4171a/29d8c90b pool=same
+qwen34 n64 4: 98b4171a/29d8c90b pool=same
+qwen34 n64 0-7 -t 8: 98b4171a/29d8c90b pool=same
+qwen227 norepack b1: ff637c8c/d1228b53 pool=same
+lfm232 b1 4-7: fa978e6a/4adadb54 pool=same
+lfm32 n64 0-3: 9b4d222e/b029b166 pool=same
+1.7B 227 b1 4: d6bf5491/8c10c965 pool=same
+lfm232 b1 4-7: fa978e6a/4adadb54 pool=same
+lfm232 b1 4: fa978e6a/4adadb54 pool=same
+lfm232 b1 4-5: fa978e6a/4adadb54 pool=same
+lfm232 b1 4-6: fa978e6a/4adadb54 pool=same
+lfm232 b1 0-3: fa978e6a/4adadb54 pool=same
+lfm232 b1 0: fa978e6a/74accfa7 pool=same
+lfm232 b1 0-7 -t 8: fa978e6a/4adadb54 pool=same
+lfm232 b1 0-7 -t 6: fa978e6a/4adadb54 pool=same
+lfm232 b1 norepack: fea84e00/a408a2dc pool=same
+lfm904 b1 4-7: 37b127d6/6adcdfbd pool=same
+lfm32 n64 4-7: 9b4d222e/b029b166 pool=same
+lfm32 n64 0-3: 9b4d222e/b029b166 pool=same
+lfm1800 n64 4-7: 8a0beb50/3105f8b3 pool=same
+lfm1800 n64 4: 8a0beb50/3105f8b3 pool=same
+lfm904 4-7: 37b127d6/f3ff7fb8 pool=same
+qwen227 b1 4-7: 04e94def/27f79f9a pool=same
+qwen34 n64 4-7: 98b4171a/29d8c90b pool=same
+
+# A build with all four bounds at 1 us (threads sleep and wake on almost every
+# job), chk_vs.sh pad: 19 of 19 the same; 28 runs on 4-7, 4, 0-3, 4-5 and 0-7
+# with -t 6, 8 and 16 (34-token prompt, 16 tokens) all ended normally with the
+# same logits and text:
+      4 0-3  rc=0 98b4171a/494c2a60
+      4 0-7 -t 16 rc=0 98b4171a/494c2a60
+      4 0-7 -t 6 rc=0 98b4171a/494c2a60
+      4 0-7 -t 8 rc=0 98b4171a/494c2a60
+      4 4-5  rc=0 98b4171a/494c2a60
+      4 4-7  rc=0 98b4171a/494c2a60
+      4 4  rc=0 98b4171a/494c2a60
+STRESS_DONE
+
+# 2. One program, builds in turn (prefill/decode tok/s):
+ 14:41:57 up 18:16,  0 user,  load average: 4.97, 5.11, 4.87
+pf/dec cpus=4-7  Q S: | head 285.81/36.00 284.96/36.40 286.16/36.12 | pool 285.93/36.10 285.28/36.36 284.82/36.35
+pf/dec cpus=4-7  Q long_prompt.txt: | head 298.69/33.18 298.25/33.41 298.41/33.39 | pool 298.30/33.51 298.28/32.86 298.38/33.48
+pf/dec cpus=4  Q S: | head 76.13/26.93 81.01/27.01 78.12/27.21 | pool 75.97/26.88 72.98/27.00 77.89/27.07
+pf/dec cpus=0-3  Q S: | head 91.84/21.70 85.48/21.58 89.76/21.08 | pool 90.30/21.52 85.14/21.90 85.72/22.25
+pf/dec cpus=0-7 -t 8 Q S: | head 242.62/30.26 323.60/30.32 310.91/30.36 | pool 331.08/30.07 307.00/30.92 294.22/30.28
+pf/dec cpus=4-7  L S: | head 229.59/30.40 230.77/30.17 230.99/30.12 | pool 230.36/30.04 229.80/30.23 232.10/30.07
+ 14:49:16 up 18:23,  0 user,  load average: 2.96, 2.98, 3.84
+AB_DONE
+ 14:52:59 up 18:27,  0 user,  load average: 3.03, 4.14, 4.22
+pf/dec cpus=4  Q S: | head 78.20/27.24 76.64/26.86 77.60/27.31 79.77/27.03 75.32/26.98 | pool 80.06/26.55 75.42/27.21 79.63/27.05 78.71/27.15 75.70/26.96
+pf/dec cpus=0-3  Q S: | head 89.01/21.30 91.33/21.23 85.26/21.39 85.40/22.02 92.08/22.52 | pool 88.17/21.61 88.40/21.89 85.53/21.88 85.90/21.83 89.93/22.09
+pf/dec cpus=0-3  Q long_prompt.txt: | head 84.38/19.90 85.57/19.76 83.56/19.84 84.89/19.91 83.91/19.67 | pool 85.22/19.93 84.98/19.84 84.99/19.77 85.47/18.58 85.30/19.80
+ 14:56:51 up 18:31,  0 user,  load average: 3.56, 3.66, 3.98
+AB_DONE
+# Medians, before -> after: 4xA76 285.8/36.1 -> 285.3/36.4; 4xA76 227 tokens
+# 298.4/33.4 -> 298.3/33.5; 1xA76 (5 runs) 77.6/27.0 -> 78.7/27.1; 4xA55
+# (5 runs) 89.0/21.4 -> 88.2/21.9; 4xA55 227 tokens (5 runs) 84.4/19.8 ->
+# 85.2/19.8; all 8 (-t 8) 310.9/30.3 -> 307.0/30.3; LFM2-700M on 4xA76
+# 230.8/30.2 -> 230.4/30.1.
+
+# 3. Two programs at once (pair_arm.sh): two copies started together without
+# taskset, so each runs its 4 threads on the four A76; prefill/decode of each:
+ 14:49:16 up 18:23,  0 user,  load average: 2.96, 2.98, 3.84
+head pair: 42.18/1.59 39.40/1.59 temp=64692
+pool pair: 134.15/18.06 156.74/17.96 temp=71153
+head pair: 13.16/1.87 13.42/1.86 temp=63769
+pool pair: 142.23/18.00 143.24/18.14 temp=70230
+head pair: 14.13/2.20 17.46/2.16 temp=62846
+pool pair: 135.84/17.98 144.12/17.77 temp=70230
+ 14:51:33 up 18:26,  0 user,  load average: 7.88, 4.95, 4.46
+PAIR_DONE
+# One copy alone: 286 / 36 tok/s. Before: 13-42 / 1.6-2.2 each; after:
+# 134-157 / 17.8-18.1 each, half of one copy.
+
+# 4. Sixteen threads on the eight cores (-t 16, two threads pinned per core),
+# 16 tokens generated:
+pool -t 16 n16: [asm-llm] prefill: 34 tok in 160.66 ms (211.63 tok/s) [asm-llm] decode : 16 tok in 667.61 ms (22.47 tok/s, threads=16, a55=8) 
+head -t 16 n16: [asm-llm] prefill: 34 tok in 10916.28 ms (3.11 tok/s) [asm-llm] decode : 16 tok in 52746.72 ms (0.28 tok/s, threads=16, a55=8) 
+pool -t 16 n16: [asm-llm] prefill: 34 tok in 172.64 ms (196.94 tok/s) [asm-llm] decode : 16 tok in 645.74 ms (23.23 tok/s, threads=16, a55=8) 
+head -t 16 n16: [asm-llm] prefill: 34 tok in 11119.64 ms (3.06 tok/s) [asm-llm] decode : 16 tok in 53613.31 ms (0.28 tok/s, threads=16, a55=8) 
+
+# 5. A first version of this build (pool_v1: the same protocol without the
+# DSB ISH before SEV, without the 1..255 limit of the claim size, with the
+# bounds chosen before the workers start) gave the same results; poolb =
+# bounds of 100 / 300 us counted while running, poolw = 100 / 300 us of
+# wall-clock time, both as fast as pool_v1 with two programs.
+ 13:38:23 up 17:12,  0 user,  load average: 2.80, 4.14, 3.89
+pf/dec cpus=4-7  Q S: | head 285.90/35.85 239.68/35.98 286.09/36.38 | pool_v1 282.22/35.99 283.30/36.16 281.25/36.24
+pf/dec cpus=4-7  Q long_prompt.txt: | head 298.59/33.34 277.21/32.98 298.60/33.10 | pool_v1 297.25/33.41 296.30/33.27 297.47/33.15
+pf/dec cpus=4  Q S: | head 78.88/27.03 78.70/26.85 76.91/27.23 | pool_v1 77.99/26.97 77.35/27.11 76.32/27.03
+pf/dec cpus=0-3  Q S: | head 89.34/21.90 85.67/22.50 87.76/22.42 | pool_v1 92.26/22.28 92.65/22.12 90.21/20.20
+pf/dec cpus=0-7 -t 8 Q S: | head 268.54/29.81 328.91/30.06 320.91/29.58 | pool_v1 328.30/30.65 323.67/29.92 322.97/29.81
+pf/dec cpus=4-7  L S: | head 229.87/30.43 230.99/30.48 231.27/30.55 | pool_v1 230.88/30.57 230.97/30.37 231.17/30.39
+ 13:47:12 up 17:21,  0 user,  load average: 2.87, 2.68, 3.13
+AB_DONE
+ 13:47:12 up 17:21,  0 user,  load average: 2.87, 2.68, 3.13
+head pair: 14.42/1.90 12.25/1.93 temp=64692
+pool_v1 pair: 142.57/17.89 146.60/17.91 temp=70230
+poolb pair: 157.53/17.92 134.47/18.29 temp=70230
+poolw pair: 136.35/18.08 147.17/18.05 temp=70230
+head pair: 9.50/1.78 19.37/1.69 temp=62846
+pool_v1 pair: 141.63/18.07 152.03/17.92 temp=69307
+poolb pair: 148.88/18.00 146.82/18.01 temp=70230
+poolw pair: 140.62/18.18 151.53/18.10 temp=70230
+head pair: 41.31/2.07 42.38/2.07 temp=64692
+pool_v1 pair: 147.24/17.86 134.59/18.10 temp=69307
+poolb pair: 139.47/18.12 150.69/18.14 temp=71153
+poolw pair: 144.69/18.04 143.74/18.11 temp=71153
+ 13:50:21 up 17:24,  0 user,  load average: 7.30, 5.23, 4.07
+PAIR_DONE
+pool_v1 -t 16 n16: 34 tok in 146.85 ms (231.53 tok/s), decode 16 tok in 672.94 ms (22.29 tok/s)
+head -t 16 n16: 34 tok in 10782.95 ms (3.15 tok/s), decode 16 tok in 57623.35 ms (0.26 tok/s)
+pool_v1 -t 16 n16: 34 tok in 151.55 ms (224.36 tok/s), decode 16 tok in 646.86 ms (23.19 tok/s)
+head -t 16 n16: 34 tok in 11803.00 ms (2.88 tok/s), decode 16 tok in 55536.68 ms (0.27 tok/s)
