@@ -16,15 +16,23 @@
         .global matmul_q8_0_4x4_pf2, matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
         .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1
         .global matmul_q8_0_4x4b_pf2, matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
-        .global g_mm_b, g_mm_m4
+        .global g_mm_b, g_mm_m4, q8b_xq, q8b_xs, q8_xf, g_q4k_on
 
 // void quantize_x_q8_0(const float *x x0, uint64 K x1)
 // q8_xs[b] = max|x| / 127, q8_xq = round-half-even(x * 127 / max|x|) in [-127, 127]
 quantize_x_q8_0:
         ADR_L   x2, q8_xq
         ADR_L   x3, q8_xs
-// quantize_core: x0 = x, x1 = K, x2 = xq, x3 = xs. Clobbers x0-x4, SIMD.
+        ADR_L   x5, q8_xf
+// quantize_core: x0 = x, x1 = K, x2 = xq, x3 = xs, x5 = xf (written while
+// g_q4k_on: scale * sum of the block's int8 x, for the minima of Q4_K).
+// Clobbers x0-x5, SIMD.
 quantize_core:
+        ADR_L   x4, g_q4k_on
+        ldr     w4, [x4]
+        cbnz    w4, 3f
+        mov     x5, #0
+3:
         ADR_L   x4, q8_consts
         ldp     s29, s30, [x4]          // 1/127, 127.0
         movi    v28.16b, #0x81          // -127 as int8
@@ -49,8 +57,8 @@ quantize_core:
         fmax    v20.4s, v20.4s, v22.4s
         fmax    v16.4s, v16.4s, v20.4s
         fmaxv   s16, v16.4s             // max |x|
-        fmul    s17, s16, s29
-        str     s17, [x3], #4           // scale
+        fmul    s27, s16, s29
+        str     s27, [x3], #4           // scale
         fdiv    s18, s30, s16           // 127 / max (inf if max == 0)
         fcmp    s16, #0.0
         fcsel   s18, s18, s31, gt       // 0 if max == 0
@@ -85,7 +93,14 @@ quantize_core:
         smax    v20.16b, v20.16b, v28.16b
         smax    v21.16b, v21.16b, v28.16b
         stp     q20, q21, [x2], #32
-        sub     x1, x1, #1
+        cbz     x5, 4f
+        saddlp  v22.8h, v20.16b         // scale * sum(x) for Q4_K
+        sadalp  v22.8h, v21.16b
+        saddlv  s22, v22.8h
+        scvtf   s22, s22
+        fmul    s22, s22, s27
+        str     s22, [x5], #4
+4:      sub     x1, x1, #1
         b       1b
 2:      ret
 
@@ -892,6 +907,8 @@ quantize_x_batch:
         mov     x4, #XS_STRIDE
         ADR_L   x3, q8b_xs
         madd    x3, x23, x4, x3
+        ldr     x5, =Q8B_XF_OFF
+        add     x5, x3, x5              // its x sums (q8b_xf)
         bl      quantize_core
         add     x19, x19, x22
         add     x23, x23, #1
@@ -916,6 +933,8 @@ quantize_x_slot:
         madd    x6, x2, x4, x6
         add     x3, x6, x3, lsr #3      // scale of block k0 / 32
         mov     x2, x5
+        ldr     x5, =Q8B_XF_OFF
+        add     x5, x3, x5              // its x sum (q8b_xf)
         b       quantize_core
 
 // void dequant_row_q8_0(const void *row x0, float *out x1, uint64 K x2)
@@ -1005,10 +1024,14 @@ q8_consts:
 q8_xq:  .skip   Q8_MAX_K
         .balign 64
 q8_xs:  .skip   (Q8_MAX_K / 32) * 4
+        .balign 64
+q8_xf:  .skip   (Q8_MAX_K / 32) * 4     // Q4_K: scale * sum(x) per block
         .balign 65536                   // the same for the slots of the batched
 q8b_xq: .skip   MAX_BATCH * XQ_STRIDE   // prefill: 4x A55 prefill lost 1-7% at
         .balign 64                      // other offsets of q8b_xq in its 64 KB
 q8b_xs: .skip   MAX_BATCH * XS_STRIDE   // region
+q8b_xf: .skip   MAX_BATCH * XS_STRIDE   // Q4_K x sums, at q8b_xs + Q8B_XF_OFF
+g_q4k_on: .skip 4                       // the model has Q4_K weights
         .balign 8
 g_mm_b: .skip   8
 g_mm_m4: .skip  8

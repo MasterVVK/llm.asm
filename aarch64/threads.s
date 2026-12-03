@@ -74,7 +74,7 @@
         .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift, tp_batch
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
         .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
-        .global tp_mixed
+        .global tp_mixed, g_ktab
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
@@ -496,7 +496,10 @@ tp_run_chunks:
         b.eq    3f
         bl      matmul_q8_0_range
         b       8f
-3:      ADR_L   x9, gemv_kernels        // the kernel variant of this core
+3:      ADR_L   x9, gemv_kernels        // the kernel variant of this core,
+        ADR_L   x10, g_ktab             // in the table of the job's weight type
+        ldr     x10, [x10]
+        add     x9, x9, x10
         ldr     x9, [x9, x21, lsl #3]
         blr     x9
         b       8f
@@ -647,6 +650,9 @@ tp_matmul:
         ADR_L   x6, tp_main_variant
         ldr     x6, [x6]
         ADR_L   x7, gemv_kernels
+        ADR_L   x8, g_ktab
+        ldr     x8, [x8]
+        add     x7, x7, x8
         ldr     x7, [x7, x6, lsl #3]
         blr     x7
         b       2f
@@ -786,13 +792,21 @@ tp_for_steps:
 
         .section .rodata
         .balign 8
-gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3, 4+ A76 threads
+gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3, 4+ A76 threads;
         .quad   matmul_q8_0_4x4_a55, matmul_q8_0_4x4_pf1, matmul_q8_0_4x4_pf2
         .quad   matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
+        .quad   matmul_q4_0_4x4_a55, matmul_q4_0_4x4_pf1, matmul_q4_0_4x4_pf2
+        .quad   matmul_q4_0_4x4_pf3, matmul_q4_0_4x4_pf     // g_ktab = 40: Q4_0
+        .quad   matmul_q4k_4x4_a55, matmul_q4k_4x4_pf1, matmul_q4k_4x4_pf2
+        .quad   matmul_q4k_4x4_pf3, matmul_q4k_4x4_pf       // g_ktab = 80: Q4_K
         .global batch_kernels
 batch_kernels:                          // the same for the batched prefill GEMM
         .quad   matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1, matmul_q8_0_4x4b_pf2
         .quad   matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
+        .quad   matmul_q4_0_4x4b_a55, matmul_q4_0_4x4b_pf1, matmul_q4_0_4x4b_pf2
+        .quad   matmul_q4_0_4x4b_pf3, matmul_q4_0_4x4b_pf
+        .quad   matmul_q4k_4x4b_a55, matmul_q4k_4x4b_pf1, matmul_q4k_4x4b_pf2
+        .quad   matmul_q4k_4x4b_pf3, matmul_q4k_4x4b_pf
 
         .bss
         .balign 64
@@ -820,6 +834,10 @@ tp_gqa:     .skip 4
 tp_ab_b:    .skip 8                     // tokens of the batched prefill pass
         .balign 8
 g_mm_delta: .skip 8                     // repacked_base - mmap_base (0 = row kernel)
+g_ktab:   .skip 8                       // weight type of the next job: byte offset of its
+                                        // kernels in gemv_kernels / batch_kernels (0 Q8_0,
+                                        // 40 Q4_0, 80 Q4_K); the main thread sets it
+                                        // before it publishes the job
 tp_main_variant: .skip 8
 tp_big_variant: .skip 8                 // kernel variant of the A76 threads
 tp_cpu_count: .skip 8

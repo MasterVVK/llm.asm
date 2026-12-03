@@ -2,9 +2,10 @@
 // transformer.s — model loader + Qwen3 / LFM2-700M forward pass (AArch64 port)
 // Same structure as shared/transformer.asm: fused QKV and gate+up matmuls,
 // per-head QK-norm, split-half RoPE, head-major KV cache, parallel GQA.
-// Supported: .asmbin v2 (fp16 block scales) and the fixed ALF2 layout of
-// LiquidAI/LFM2-700M, whose short-convolution layers take the place of
-// attention in 10 of 16 layers (lfm2.s); only attention layers get KV slots.
+// Supported: .asmbin v2 (fp16 block scales), v4 (v2 with Q4_0 / Q4_K
+// projections and a Q4_0 embedding, matmulq4.s) and the fixed ALF2 layout of LiquidAI/LFM2-700M,
+// whose short-convolution layers take the place of attention in 10 of 16
+// layers (lfm2.s); only attention layers get KV slots.
 // ============================================================================
         .include "constants.s"
 
@@ -14,6 +15,26 @@
         .macro ALIGN64 reg
         add     \reg, \reg, #63
         and     \reg, \reg, #~63
+        .endm
+
+// g_ktab = 40 * g_wt[idx]: the kernels of the weight type of projection idx
+// (0 q .. 6 down) for the next matmul job (SET_KTAB_EMB: the LM head's); the
+// main thread sets it before it publishes the job. Clobbers x9, x10.
+        .macro  SET_KTAB idx
+        ADR_L   x9, g_wt
+        ldr     w10, [x9, #(4 * \idx)]
+        mov     x9, #40
+        mul     x10, x10, x9
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
+        .endm
+        .macro  SET_KTAB_EMB
+        ADR_L   x9, g_emb_wt
+        ldr     w10, [x9]
+        mov     x9, #40
+        mul     x10, x10, x9
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
         .endm
 
 // int64 model_init(const char *path x0, uint64 max_seq x1, int hugepages x2, int repack x3)
@@ -38,7 +59,34 @@ model_init:
         mov     x21, x0                 // file size
         ldr     x0, [sp, #72]           // repacking? then THP goes to the repacked copy
         cbnz    x0, 4f
-        cbnz    x25, .Lhuge
+        cbz     x25, 4f
+        // --norepack with huge pages: a v4 file with Q4 tensors is repacked all
+        // the same (the Q4 kernels need it), so map it instead of copying it
+        sub     sp, sp, #128
+        mov     x0, x20
+        mov     x1, sp
+        mov     x2, #128
+        mov     x3, #0
+        mov     x8, #SYS_pread64
+        svc     #0
+        cmp     x0, #128
+        b.ne    41f
+        ldr     w0, [sp, #HDR_MAGIC]
+        ldr     w1, =ASMBIN_MAGIC
+        cmp     w0, w1
+        b.ne    41f
+        ldr     w0, [sp, #HDR_VERSION]
+        cmp     w0, #ASMBIN_VERSION_V4
+        b.ne    41f
+        ldr     w0, [sp, #HDR_FLAGS]
+        tst     w0, #(HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED)
+        b.eq    41f
+        add     sp, sp, #128
+        mov     x0, #1
+        str     x0, [sp, #72]
+        b       4f
+41:     add     sp, sp, #128
+        b       .Lhuge
 4:
         mov     x0, x21
         mov     x1, x20
@@ -91,7 +139,8 @@ model_init:
         cmp     w0, w1
         b.ne    .Lerr_hdr
         ldr     w0, [x23, #HDR_VERSION]
-        cmp     w0, #2
+        cmp     w0, #2                  // v2, or v4 with Q4_0 tensors
+        ccmp    w0, #ASMBIN_VERSION_V4, #4, ne
         b.ne    .Lerr_hdr
 6:      str     x23, [x19, #CTX_MMAP_BASE]
         str     x21, [x19, #CTX_MMAP_SIZE]
@@ -120,6 +169,9 @@ model_init:
         ldr     x0, [x19, #CTX_N_KV_HEADS]
         mul     x0, x0, x1
         str     x0, [x19, #CTX_KV_DIM]
+        mov     x0, x23
+        bl      layer_layout            // projection offsets and weight types
+        cbnz    w0, .Lerr_hdr
         // tokenizer / weight pointers
         ldr     x0, [x23, #HDR_OFF_TOKENIZER]
         add     x0, x0, x23
@@ -272,6 +324,9 @@ model_init:
         ldr     s0, [x19, #CTX_ROPE_THETA]
         bl      init_rope_freqs
         ldr     x0, [sp, #72]
+        ADR_L   x1, g_q4_on             // the Q4 kernels need the repack
+        ldr     w1, [x1]
+        orr     x0, x0, x1
         cbz     x0, 3f
         mov     x0, x25
         bl      repack_model
@@ -303,8 +358,141 @@ model_init:
         ldp     x29, x30, [sp], #80
         ret
 
-// int64 repack_model(int hugepages x0) — copy every Q8_0 matrix into a 4-row
-// interleaved buffer at the same offsets as in the file; sets g_mm_delta.
+// uint32 layer_layout(const void *hdr x0): offsets of the seven projections in
+// a layer (g_proj_off) and their weight types (g_wt): Q8_0, or in a v4 file
+// Q4_0 / Q4_K where HDR_Q4_MASK has the bit; rows of K + K/16 (Q8_0) or
+// K/2 + K/16 (Q4) bytes, each matrix 64-byte aligned except k, v and up, which
+// follow q, k and gate directly (fused matmuls); the layer size must match
+// the header's stride. Also the embedding's type and row stride, g_q4_on and
+// g_q4k_on. Refused: an untied LM head (offset 112 != 0, in any version) and
+// K > Q8_MAX_K. w0 = 0 if valid (shared/transformer.asm has the same function).
+layer_layout:
+        ADR_L   x8, g_ctx
+        mov     w9, #0                  // Q4 projections (mask)
+        mov     w10, #0                 // their type (1 = Q4_0, 2 = Q4_K)
+        mov     w11, #0                 // embedding type
+        ldr     x1, [x8, #CTX_IS_LFM2]
+        cbnz    x1, 6f                  // ALF2: Q8_0 descriptors
+        ldr     x1, [x0, #HDR_OFF_LM_HEAD]
+        cbnz    x1, 9f                  // untied LM head (Qwen3-8B, any version): not supported
+        ldr     w1, [x0, #HDR_VERSION]
+        cmp     w1, #ASMBIN_VERSION_V4
+        b.ne    2f
+        ldr     w2, [x0, #HDR_FLAGS]
+        tbz     w2, #2, 9f              // FP16 scales
+        ubfx    w11, w2, #4, #1         // Q4_0 embedding
+        tbz     w2, #3, 2f
+        ldr     w9, [x0, #HDR_Q4_MASK]
+        and     w9, w9, #0x7f
+        mov     w1, #0x7f
+        cmp     w9, #0
+        csel    w9, w1, w9, eq
+        mov     w10, #1
+        tbz     w2, #5, 2f
+        mov     w10, #2                 // Q4_K
+2:      and     w1, w9, #7              // the fused Q/K/V and gate/up matmuls
+        cbz     w1, 21f                 // need one type per group
+        cmp     w1, #7
+        b.ne    9f
+21:     and     w1, w9, #0x30
+        cbz     w1, 22f
+        cmp     w1, #0x30
+        b.ne    9f
+22:     ldr     x12, [x8, #CTX_DIM]
+        ldr     x1, [x8, #CTX_HEAD_DIM]
+        add     x12, x12, x1
+        lsl     x12, x12, #3            // the four norm vectors come first
+        mov     x13, #0                 // projection i
+        ADR_L   x14, proj_dims
+3:      add     x1, x14, x13, lsl #1
+        ldrb    w2, [x1]
+        ldrb    w3, [x1, #1]
+        ldr     x2, [x8, x2]            // M
+        ldr     x3, [x8, x3]            // K
+        cmp     x3, #Q8_MAX_K           // activation buffers, Q4_K header table
+        b.hi    9f
+        lsr     w4, w9, w13
+        and     w4, w4, #1
+        mul     w4, w4, w10             // type
+        cbz     w4, 4f
+        mov     x5, #63                 // Q4_0: K % 64 == 0, Q4_K: K % 256 == 0;
+        mov     x6, #255                // rows K/2 + K/16
+        cmp     w4, #2
+        csel    x5, x6, x5, eq
+        tst     x3, x5
+        b.ne    9f
+        lsr     x5, x3, #1
+        add     x3, x5, x3, lsr #4
+        b       5f
+4:      add     x3, x3, x3, lsr #4      // Q8_0: rows K + K/16
+5:      ADR_L   x5, g_wt
+        str     w4, [x5, x13, lsl #2]
+        add     x5, x12, #63
+        and     x5, x5, #~63
+        cmp     x13, #1                 // k, v, up: no padding before them
+        ccmp    x13, #2, #4, ne
+        ccmp    x13, #5, #4, ne
+        b.ne    51f
+        cmp     x5, x12
+        b.ne    9f
+51:     ADR_L   x6, g_proj_off
+        str     x5, [x6, x13, lsl #3]
+        madd    x12, x2, x3, x5
+        add     x13, x13, #1
+        cmp     x13, #7
+        b.lo    3b
+        add     x12, x12, #63
+        and     x12, x12, #~63
+        ldr     x1, [x0, #HDR_LAYER_STRIDE]
+        cmp     x12, x1
+        b.ne    9f
+6:      ADR_L   x5, g_emb_wt
+        str     w11, [x5]
+        ldr     x3, [x8, #CTX_DIM]
+        cbz     w11, 7f
+        tst     x3, #63
+        b.ne    9f
+        lsr     x5, x3, #1
+        add     x3, x5, x3, lsr #4
+        b       8f
+7:      add     x3, x3, x3, lsr #4
+8:      ADR_L   x5, g_emb_rs
+        str     x3, [x5]
+        orr     w1, w9, w11
+        cmp     w1, #0
+        cset    w1, ne
+        ADR_L   x5, g_q4_on
+        str     w1, [x5]
+        cmp     w9, #0
+        ccmp    w10, #2, #0, ne
+        cset    w1, eq
+        ADR_L   x5, g_q4k_on            // quantization writes the x sums
+        str     w1, [x5]
+        mov     w0, #0
+        ret
+9:      mov     w0, #1
+        ret
+
+// repack_proj(src x0, dst x1, M x2, K x3, projection x4): the repack of the
+// weight type of projection x4 (g_wt)
+repack_proj:
+        ADR_L   x9, g_wt
+        ldr     w9, [x9, x4, lsl #2]
+        cbz     w9, repack_q8_0_4x4
+        cmp     w9, #2
+        b.eq    repack_q4k_4x4
+        b       repack_q4_0_4x4
+
+// emb_row(row x0, out x1, K x2): dequant_row_q8_0 / _q4_0 by g_emb_wt
+emb_row:
+        ADR_L   x9, g_emb_wt
+        ldr     w9, [x9]
+        cbnz    w9, dequant_row_q4_0
+        b       dequant_row_q8_0
+
+// int64 repack_model(int hugepages x0) — copy every matrix (Q8_0, Q4_0 or
+// Q4_K, by g_wt / g_emb_wt) into a 4-row interleaved buffer at the same offsets
+// as in the file; sets g_mm_delta.
 repack_model:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -341,46 +529,42 @@ repack_model:
         b.hs    3f
         ldr     x0, [x19, #CTX_LAYER_STRIDE]
         ldr     x1, [x19, #CTX_LAYERS_PTR]
-        madd    x25, x23, x0, x1
-        add     x0, x21, x22
-        lsl     x0, x0, #3              // (dim + head_dim) * 2 floats * 4 bytes
-        add     x25, x25, x0
-        ALIGN64 x25                     // qkv
+        madd    x25, x23, x0, x1        // layer l; projections at g_proj_off
+        ADR_L   x9, g_proj_off
+        ldr     x0, [x9]                // q, k, v (one type, rows contiguous)
+        add     x0, x0, x25
+        add     x1, x0, x20
         ldr     x2, [x19, #CTX_Q_DIM]
         ldr     x3, [x19, #CTX_KV_DIM]
         add     x2, x2, x3, lsl #1
-        str     x2, [sp, #88]
-        mov     x0, x25
-        add     x1, x25, x20
         mov     x3, x21
-        bl      repack_q8_0_4x4
-        ldr     x2, [sp, #88]
-        madd    x25, x2, x26, x25
-        ALIGN64 x25                     // o
-        mov     x0, x25
-        add     x1, x25, x20
+        mov     x4, #0
+        bl      repack_proj
+        ADR_L   x9, g_proj_off          // o
+        ldr     x0, [x9, #24]
+        add     x0, x0, x25
+        add     x1, x0, x20
         mov     x2, x21
         ldr     x3, [x19, #CTX_Q_DIM]
-        bl      repack_q8_0_4x4
-        ldr     x2, [x19, #CTX_Q_DIM]
-        add     x2, x2, x2, lsr #4
-        madd    x25, x21, x2, x25
-        ALIGN64 x25                     // gate + up
+        mov     x4, #3
+        bl      repack_proj
+        ADR_L   x9, g_proj_off          // gate + up
+        ldr     x0, [x9, #32]
+        add     x0, x0, x25
+        add     x1, x0, x20
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
         lsl     x2, x2, #1
-        mov     x0, x25
-        add     x1, x25, x20
         mov     x3, x21
-        bl      repack_q8_0_4x4
-        ldr     x2, [x19, #CTX_HIDDEN_DIM]
-        lsl     x2, x2, #1
-        madd    x25, x2, x26, x25
-        ALIGN64 x25                     // down
-        mov     x0, x25
-        add     x1, x25, x20
+        mov     x4, #4
+        bl      repack_proj
+        ADR_L   x9, g_proj_off          // down
+        ldr     x0, [x9, #48]
+        add     x0, x0, x25
+        add     x1, x0, x20
         mov     x2, x21
         ldr     x3, [x19, #CTX_HIDDEN_DIM]
-        bl      repack_q8_0_4x4
+        mov     x4, #6
+        bl      repack_proj
         add     x23, x23, #1
         b       2b
 20:     // LFM2: the matrices at the file offsets of the validated descriptors
@@ -428,7 +612,13 @@ repack_model:
         add     x1, x0, x20
         ldr     x2, [x19, #CTX_VOCAB_SIZE]
         mov     x3, x21
-        bl      repack_q8_0_4x4
+        ADR_L   x9, g_emb_wt
+        ldr     w9, [x9]
+        cbz     w9, 31f
+        bl      repack_q4_0_4x4
+        b       32f
+31:     bl      repack_q8_0_4x4
+32:
         ADR_L   x0, g_mm_delta
         str     x20, [x0]
         mov     x0, #0
@@ -495,12 +685,13 @@ transformer_forward:
         csel    x1, x2, x1, eq
         str     x1, [sp, #F_PAIR]
         // 1. embedding row (tied with the LM head) -> buf_x
-        add     x2, x21, x21, lsr #4
+        ADR_L   x2, g_emb_rs
+        ldr     x2, [x2]
         ldr     x0, [x19, #CTX_EMB_PTR]
         madd    x0, x23, x2, x0
         ldr     x1, [x19, #CTX_BUF_X]
         mov     x2, x21
-        bl      dequant_row_q8_0
+        bl      emb_row
         // 2. RoPE cos/sin for this position (shared by all layers)
         ldr     x0, [x19, #CTX_BUF_COS]
         ldr     x1, [x19, #CTX_BUF_SIN]
@@ -527,25 +718,20 @@ transformer_forward:
         str     x0, [sp, #F_K_NORM]
         add     x0, x0, x22, lsl #2
         str     x0, [sp, #F_POST_NORM]
-        add     x0, x0, x21, lsl #2
-        ALIGN64 x0
-        str     x0, [sp, #F_QKV]        // q, k, v rows are contiguous
-        add     x1, x21, x21, lsr #4    // dim row stride
-        ldr     x2, [x19, #CTX_Q_DIM]
-        ldr     x3, [x19, #CTX_KV_DIM]
-        add     x4, x2, x3, lsl #1
-        madd    x0, x4, x1, x0
-        ALIGN64 x0
-        str     x0, [sp, #F_O]
-        add     x5, x2, x2, lsr #4      // q_dim row stride
-        madd    x0, x21, x5, x0
-        ALIGN64 x0
-        str     x0, [sp, #F_GATE_UP]    // gate, up rows are contiguous
-        ldr     x6, [x19, #CTX_HIDDEN_DIM]
-        lsl     x6, x6, #1
-        madd    x0, x6, x1, x0
-        ALIGN64 x0
-        str     x0, [sp, #F_DOWN]
+        ldr     x0, [sp, #F_IN_NORM]    // projections: offsets from layer_layout
+        ADR_L   x9, g_proj_off
+        ldr     x1, [x9]
+        add     x1, x1, x0
+        str     x1, [sp, #F_QKV]        // q, k, v rows are contiguous
+        ldr     x1, [x9, #24]
+        add     x1, x1, x0
+        str     x1, [sp, #F_O]
+        ldr     x1, [x9, #32]
+        add     x1, x1, x0
+        str     x1, [sp, #F_GATE_UP]    // gate, up rows are contiguous
+        ldr     x1, [x9, #48]
+        add     x1, x1, x0
+        str     x1, [sp, #F_DOWN]
         b       .Lin_norm
 .Ldesc: // LFM2: absolute file offsets of the validated ALF2 descriptor;
         // nonzero taps select the short convolution instead of attention
@@ -585,6 +771,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_BUF_GATE]
         add     x3, x21, x21, lsl #1
         mov     x4, x21
+        SET_KTAB 0
         bl      tp_matmul
         lsl     x0, x21, #3
         ldr     x1, [x19, #CTX_BUF_CONV]
@@ -610,6 +797,7 @@ transformer_forward:
         ldr     x4, [x19, #CTX_KV_DIM]
         add     x3, x3, x4, lsl #1
         mov     x4, x21
+        SET_KTAB 0
         bl      tp_matmul
         // QK-norm per head
         ldr     x25, [x19, #CTX_BUF_Q]
@@ -705,6 +893,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_BUF_XB]
         mov     x3, x21
         ldr     x4, [x19, #CTX_Q_DIM]
+        SET_KTAB 3
         bl      tp_matmul
         ldr     x0, [x19, #CTX_BUF_X]
         ldr     x1, [x19, #CTX_BUF_XB]
@@ -723,6 +912,7 @@ transformer_forward:
         ldr     x3, [x19, #CTX_HIDDEN_DIM]
         lsl     x3, x3, #1
         mov     x4, x21
+        SET_KTAB 4
         bl      tp_matmul
         ldr     x0, [x19, #CTX_BUF_GATE]
         ldr     x1, [x19, #CTX_BUF_UP]
@@ -733,6 +923,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_BUF_XB]
         mov     x3, x21
         ldr     x4, [x19, #CTX_HIDDEN_DIM]
+        SET_KTAB 6
         bl      tp_matmul
         ldr     x0, [x19, #CTX_BUF_X]
         ldr     x1, [x19, #CTX_BUF_XB]
@@ -754,6 +945,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_BUF_LOGITS]
         ldr     x3, [x19, #CTX_VOCAB_SIZE]
         mov     x4, x21
+        SET_KTAB_EMB
         bl      tp_matmul
 9:      ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -774,15 +966,25 @@ transformer_forward:
 // Fusing gate/up with SwiGLU and the projections with the residual add, as
 // the x86-64 build does, measured slower here (results/prefill-fused.txt).
 
-        .macro  PICK_KERNEL reg         // batch kernel for variant x1; clobbers x10
-        ADR_L   x10, batch_kernels
-        ldr     \reg, [x10, x1, lsl #3]
+        .macro  PICK_KERNEL reg         // batch kernel for variant x1 and the job's
+        ADR_L   x10, g_ktab             // weight type (g_ktab); clobbers x10
+        ldr     x10, [x10]
+        add     x10, x10, x1, lsl #3
+        ADR_L   \reg, batch_kernels
+        ldr     \reg, [\reg, x10]
         .endm
 
-// fb_mm(W x0, out x1, M x2, K x3) -> x0 = mm_item chunks: matrix of the next
-// matmul job and its rows per chunk (tp_rows_pf)
+// fb_mm(W x0, out x1, M x2, K x3, projection x4) -> x0 = mm_item chunks:
+// matrix of the next matmul job, its weight type (g_ktab, by the index 0 q ..
+// 6 down) and its rows per chunk (tp_rows_pf)
 fb_mm:
         stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, g_wt
+        ldr     w10, [x9, x4, lsl #2]
+        mov     x9, #40
+        mul     x10, x10, x9
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
         ADR_L   x9, g_mm_delta
         ldr     x9, [x9]
         add     x0, x0, x9              // repacked copy of the matrix
@@ -1139,7 +1341,8 @@ transformer_forward_batch:
         b.hs    2f
         ldr     x0, [sp, #FB_TOKS]
         ldr     w0, [x0, x23, lsl #2]
-        add     x2, x21, x21, lsr #4
+        ADR_L   x2, g_emb_rs
+        ldr     x2, [x2]
         ldr     x1, [x19, #CTX_EMB_PTR]
         madd    x0, x0, x2, x1
         mul     x1, x23, x21
@@ -1147,7 +1350,7 @@ transformer_forward_batch:
         ldr     x2, [x19, #CTX_BUF_BX]
         add     x1, x1, x2
         mov     x2, x21
-        bl      dequant_row_q8_0
+        bl      emb_row
         lsl     x5, x22, #1
         mul     x5, x5, x23             // t * (head_dim / 2) * 4
         ldr     x0, [x19, #CTX_BUF_BCOS]
@@ -1183,24 +1386,20 @@ transformer_forward_batch:
         str     x0, [sp, #FB_K_NORM]
         add     x0, x0, x22, lsl #2
         str     x0, [sp, #FB_POST_NORM]
-        add     x0, x0, x21, lsl #2
-        ALIGN64 x0
-        str     x0, [sp, #FB_QKV]
-        add     x1, x21, x21, lsr #4
-        ldr     x4, [sp, #FB_QKVM]
-        madd    x0, x4, x1, x0
-        ALIGN64 x0
-        str     x0, [sp, #FB_O]
-        ldr     x2, [x19, #CTX_Q_DIM]
-        add     x5, x2, x2, lsr #4
-        madd    x0, x21, x5, x0
-        ALIGN64 x0
-        str     x0, [sp, #FB_GU]
-        ldr     x6, [x19, #CTX_HIDDEN_DIM]
-        lsl     x6, x6, #1
-        madd    x0, x6, x1, x0
-        ALIGN64 x0
-        str     x0, [sp, #FB_DOWN]
+        ldr     x0, [sp, #FB_IN_NORM]   // projections: offsets from layer_layout
+        ADR_L   x9, g_proj_off
+        ldr     x1, [x9]
+        add     x1, x1, x0
+        str     x1, [sp, #FB_QKV]
+        ldr     x1, [x9, #24]
+        add     x1, x1, x0
+        str     x1, [sp, #FB_O]
+        ldr     x1, [x9, #32]
+        add     x1, x1, x0
+        str     x1, [sp, #FB_GU]
+        ldr     x1, [x9, #48]
+        add     x1, x1, x0
+        str     x1, [sp, #FB_DOWN]
         b       64f
 63:     ldr     x9, [x19, #CTX_MMAP_BASE]   // LFM2 descriptor, as in transformer_forward
         RESOLVE FB_IN_NORM, 1
@@ -1239,6 +1438,7 @@ transformer_forward_batch:
         ldr     x1, [x19, #CTX_BUF_BGU]
         add     x2, x21, x21, lsl #1    // B, C, x rows
         mov     x3, x21
+        mov     x4, #0
         bl      fb_mm
         ldr     x0, [sp, #FB_TAPS]
         ADR_L   x9, fb_taps
@@ -1268,6 +1468,7 @@ transformer_forward_batch:
         ldr     x1, [x19, #CTX_BUF_BQKV]
         ldr     x2, [sp, #FB_QKVM]
         mov     x3, x21
+        mov     x4, #0
         bl      fb_mm
         ldr     x0, [sp, #FB_Q_NORM]
         ADR_L   x9, fb_qnorm
@@ -1348,6 +1549,7 @@ transformer_forward_batch:
         ldr     x1, [x19, #CTX_BUF_BXB]
         mov     x2, x21
         ldr     x3, [x19, #CTX_Q_DIM]
+        mov     x4, #3
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -1369,6 +1571,7 @@ transformer_forward_batch:
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
         lsl     x2, x2, #1
         mov     x3, x21
+        mov     x4, #4
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -1382,6 +1585,7 @@ transformer_forward_batch:
         ldr     x1, [x19, #CTX_BUF_BXB] // next layer's norm_item adds the residual
         mov     x2, x21
         ldr     x3, [x19, #CTX_HIDDEN_DIM]
+        mov     x4, #6
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -1421,6 +1625,7 @@ transformer_forward_batch:
         ldr     x2, [x19, #CTX_BUF_LOGITS]
         ldr     x3, [x19, #CTX_VOCAB_SIZE]
         mov     x4, x21
+        SET_KTAB_EMB
         bl      tp_matmul
 19:     ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -2711,6 +2916,12 @@ ap3_scores4_pf:                         // decode on the A76: with prefetch
         b.lo    5b
         ret
         .endm
+        .section .rodata
+proj_dims:                              // CTX offsets of M and K of q .. down
+        .byte   CTX_Q_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM
+        .byte   CTX_DIM, CTX_Q_DIM, CTX_HIDDEN_DIM, CTX_DIM, CTX_HIDDEN_DIM, CTX_DIM
+        .byte   CTX_DIM, CTX_HIDDEN_DIM
+        .text
 ap3_values:
         AP3_VALUES 0
 ap3_values_pf:                          // decode: with prefetch
@@ -2732,3 +2943,8 @@ fb_k:     .skip 8                       // K of the matrix
 fb_taps:  .skip 8                       // LFM2 convolution kernel of conv_item
 fb_hist:  .skip 8                       // its history planes
 g_kv_off: .skip 8 * MAX_LAYERS          // KV cache byte offset of each layer
+g_proj_off: .skip 8 * 7                 // q, k, v, o, gate, up, down: offset in a layer
+g_emb_rs: .skip 8                       // row stride of the embedding
+g_wt:     .skip 4 * 7                   // their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
+g_emb_wt: .skip 4                       // the embedding's
+g_q4_on:  .skip 4                       // the model has Q4 weights

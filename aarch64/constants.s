@@ -9,6 +9,7 @@
         .equ SYS_openat,        56
         .equ SYS_close,         57
         .equ SYS_read,          63
+        .equ SYS_pread64,       67
         .equ SYS_write,         64
         .equ SYS_fstat,         80
         .equ SYS_exit,          93
@@ -44,6 +45,13 @@
         .equ ASMBIN_MAGIC,      0x4C4D5341      // "ASML"
         .equ ALF2_MAGIC,        0x32464C41      // "ALF2", LFM2 descriptor format
         .equ HDR_FLAG_FP16_SCALES, 4
+        .equ ASMBIN_VERSION_V4, 4               // v2 + Q4_0 / Q4_K tensors (upstream format)
+        .equ HDR_FLAG_Q4_LAYERS, 8              // v4: the projections in HDR_Q4_MASK are Q4
+        .equ HDR_FLAG_Q4_EMBED, 16              // v4: the tied embedding / LM head is Q4_0
+        .equ HDR_FLAG_Q4K,      32              // v4: the Q4 projections are Q4_K
+        .equ HDR_OFF_LM_HEAD,   112             // v4: u64 offset of an untied LM head (0 = tied)
+        .equ HDR_Q4_MASK,       120             // v4: u32, bit i = projection i (q, k, v, o,
+                                                // gate, up, down) is Q4; 0 = all seven
         .equ HDR_MAGIC,         0
         .equ HDR_VERSION,       4
         .equ HDR_DIM,           8
@@ -125,6 +133,7 @@
         // pass crowded into 39 sets: reloaded from L2 for every row group)
         .equ XQ_STRIDE,         (Q8_MAX_K + 1536)
         .equ XS_STRIDE,         ((Q8_MAX_K / 32) * 4 + 64)
+        .equ Q8B_XF_OFF,        (MAX_BATCH * XS_STRIDE)   // q8b_xf - q8b_xs (Q4_K x sums)
         .ifndef CH_SHIFT
         .equ CH_SHIFT,          4               // 16 rows per dynamically claimed chunk
         .endif

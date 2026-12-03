@@ -4,7 +4,7 @@ set -e
 cd "$(dirname "$0")"
 OUT=../build/aarch64
 mkdir -p "$OUT"
-for f in sys math matmul threads tokenizer lfm2 transformer main; do
+for f in sys math matmul matmulq4 threads tokenizer lfm2 transformer main; do
     as -o "$OUT/$f.o" "$f.s"
 done
 ld -static --gc-sections -s -z noexecstack -o ../build/asm-llm-arm64 "$OUT"/*.o
