@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream requires AVX2 + FMA (Haswell or newer) and on these machines stops with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,528 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 61,528 bytes).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 52,528 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 62,680 bytes).
 
 ## What changed
 
@@ -150,11 +150,16 @@ The test corpus has 5,835 texts: paragraphs of this repository's documentation a
 
 For Qwen3, whose `tokenizer.json` normalizes with NFC, the text between added tokens is normalized first, as UAX #15 defines it: canonical decomposition (Hangul algorithmically), canonical order of the combining marks, canonical composition, in one pass that keeps one starter and its marks. The data is that of the tokenizers library, which is older than the Unicode 13 of Python: 59 marks from Unicode 10–13 are starters for it, and one decomposition (U+11938) is missing. `scripts/gen_unicode_table.py` takes it from the library itself (combining classes from how it orders marks, decompositions where they expand to its NFD, compositions where its NFC composes them): 19.7 KB in the binary, next to the 3.4 KB of classes. Text below U+00C0 skips the pass, since nothing there decomposes or combines; LFM2 has no normalizer.
 
+## The bootable OS at rest
+
+Upstream's OS kept every core busy while it waited: the worker cores looked for the next job in a `pause` loop, and the boot core polled COM1 and the PS/2 keyboard, so a guest with 8 vCPUs held 8 host cores at the prompt. Now a worker core that has had no job for 20 ms (`IDLE_SPIN_US`) counts itself in `tp_sleepers` and sleeps in `hlt`. The boot core reads that count after it publishes a job and, when it is not zero, sends one IPI to all other cores (`tp_wake_aps`). It waits for input the same way: it polls for 20 ms after the last key, then sleeps in `hlt` until COM1 or the keyboard raises its IRQ, which the I/O APIC now routes to it, or until a one-shot LAPIC timer fires after 50 ms. The 8259 PIC and the inputs of every I/O APIC but these two are masked, and any other vector that still comes only ends a `hlt` early; without an I/O APIC in the MADT the timer fires every millisecond instead, if it runs while the core is halted (ARAT), and otherwise the boot core polls as before. Within a request the jobs follow each other by microseconds and no core sleeps, so the IDs stay the same (`results/os-idle.txt`).
+
+In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 100% of a host core per vCPU at the prompt, 800% with 8 vCPUs and 1600% with 16; now it takes 0.5–0.7% with 1, 8 or 16 vCPUs (19% with 8 when the timer alone wakes the boot core every millisecond). Commands typed over COM1 or the PS/2 keyboard are answered as fast as before, and decode keeps its speed. A request that comes after the cores fell asleep waits for them to wake: in this nested guest 8 ms with 8 vCPUs and 11 ms with 16, so prefill of the 25-token `/bench` prompt after a second at the prompt went from 194 to 183 tok/s and from 341 to 297; a build that keeps spinning for 2 s matched the old speed.
+
 ## Limitations
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
 - Dense Qwen3 models (0.6B, 1.7B and 4B tested) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
-- **The bare-metal OS keeps all of its vCPUs at 100% even when idle**: worker cores wait in a `pause` loop and there is no `hlt`. On a shared hypervisor, run it only while you use it.
 - Under Linux, do not set `-t` above the number of free cores. The default is 32 threads, and on a busy machine throughput drops by more than an order of magnitude (upstream issues #9 and #10).
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported.
 

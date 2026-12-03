@@ -1,0 +1,98 @@
+# The bare-metal OS at rest: idle cores sleep in hlt (02-baremetal-os, smp.asm).
+# QEMU 8.2.2 (Ubuntu 24.04 container) with KVM on the KVM guest of the main
+# results: a guest inside a guest, so every exit of the inner guest goes through
+# both hypervisors. -cpu host, 3 GiB, Qwen3-0.6B Q8_0. "before" (os-cur) = the
+# OS of 2b51101, "now" (os-irq) = this change. Load average of the outer guest
+# 4-17.
+
+# 1. Same IDs. ivybridge/qemu_check.py (/bench twice, /clear, a two-turn chat),
+# 8 vCPUs: Qwen3-0.6B and LFM2-700M with batch=16 and batch=1, Qwen3-0.6B also on
+# 1 vCPU and with threads=4 on 8 vCPUs; IDs and hashes as in os-batched-prefill.txt:
+== os-irq batch=16 qwen3-0.6b-q8_0.asmbin
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932
+GEN_TOKENS 50 8fab669f200cc784
+PROMPT_TOKENS 25 5eeb5aedd111f932
+GEN_TOKENS 50 8fab669f200cc784
+PROMPT_TOKENS 23 8cb72d13fd6720a6
+GEN_TOKENS 22 b5cc211ed1077336
+PROMPT_TOKENS 35 b2004360686bac86
+GEN_TOKENS 9 48427baf853b32a1
+== os-irq batch=16 lfm2-700m-alf2/lfm2-q8.bin
+all steps answered: True
+PROMPT_TOKENS 22 309ecc2556a39d83
+GEN_TOKENS 64 9df552fb37058754
+PROMPT_TOKENS 22 309ecc2556a39d83
+GEN_TOKENS 64 9df552fb37058754
+PROMPT_TOKENS 20 f0431dc1c6d49b1a
+GEN_TOKENS 44 398fc7c9a6e14cfb
+PROMPT_TOKENS 26 06ece68365b3c224
+GEN_TOKENS 13 a2b8923a39c79f92
+# The other five runs gave the same lines.
+
+# 2. CPU time of the QEMU process while the OS waits at the prompt, % of one host
+# core (/proc/PID/stat, 10 s after boot and 6 s after /bench), and the time from
+# typing "/help" to the next prompt after 1 s at the prompt (the help text takes
+# ~30 ms at 115200 baud; PS/2 through the HMP sendkey command, ~100 ms of key
+# hold included). ivybridge/qemu_idle.py:
+#   build                         vCPUs  at the prompt   /help COM1   /help PS/2
+#   before                          16   1599.6 1600.5   28-34 ms     142-148 ms
+#   before                           8    799.8  800.4   (not measured)
+#   now, timer every 1 ms only       8     19.5   19.3   20-35 ms     145-146 ms
+#   now (IRQs + 50 ms timer)         1      0.6    0.5   21-37 ms     144-148 ms
+#   now (IRQs + 50 ms timer)         8      0.7    0.5   30-39 ms     145-148 ms
+#   now (IRQs + 50 ms timer)        16      0.6    0.5   30-35 ms     144-148 ms
+#   now, threads=4                   8      0.7    0.7   30-37 ms     144-147 ms
+
+# 3. /bench after 1 s at the prompt, 4 per boot, builds in turn, 3 boots each
+# (ivybridge/qemu_bench.py; prefill of the 25-token prompt, decode of 50 tokens,
+# tok/s):
+r=1 vcpus=8 os-cur: ok prefill 186.10 195.86 194.44 196.99 | decode 48.25 47.25 47.59 47.33
+r=1 vcpus=8 os-irq: ok prefill 175.67 179.57 181.44 192.65 | decode 46.40 46.56 46.73 46.48
+r=1 vcpus=16 os-cur: ok prefill 273.68 353.55 349.68 356.17 | decode 50.57 50.48 50.23 50.69
+r=1 vcpus=16 os-irq: ok prefill 274.23 356.87 221.75 303.57 | decode 50.79 50.23 49.21 50.19
+r=2 vcpus=8 os-cur: ok prefill 183.97 184.25 193.05 185.62 | decode 46.91 46.12 45.35 46.94
+r=2 vcpus=8 os-irq: ok prefill 161.79 196.23 188.99 190.35 | decode 47.22 47.12 47.66 46.82
+r=2 vcpus=16 os-cur: ok prefill 285.52 341.28 350.72 336.55 | decode 49.94 50.15 49.88 48.47
+r=2 vcpus=16 os-irq: ok prefill 266.39 241.25 297.31 297.31 | decode 46.54 46.84 48.08 50.11
+r=3 vcpus=8 os-cur: ok prefill 188.51 198.39 199.22 195.34 | decode 47.36 46.73 46.24 47.27
+r=3 vcpus=8 os-irq: ok prefill 173.92 198.30 180.70 183.50 | decode 42.95 47.55 47.65 47.36
+r=3 vcpus=16 os-cur: ok prefill 287.97 341.39 350.77 273.33 | decode 50.44 49.29 48.88 50.41
+r=3 vcpus=16 os-irq: ok prefill 272.88 296.26 299.32 306.70 | decode 50.76 49.74 50.07 48.06
+# Medians: 8 vCPUs prefill 193.7 before, 182.5 now; 16 vCPUs 341.3 and 296.8;
+# decode 47.1 / 47.0 and 50.2 / 49.9. After a second at the prompt the cores
+# sleep, and the first jobs of the next request wait for them: here 8 ms with
+# 8 vCPUs and 11 ms with 16 (an IPI to a sleeping vCPU of the inner guest goes
+# through both hypervisors). The same build with a 2 s spin, whose cores are
+# still awake after 1 s (IDLE_SPIN_US = 2000000; series run in turn with before):
+r=1 vcpus=16 os-cur: ok prefill 309.26 303.25 339.06 350.64 | decode 50.77 49.71 49.94 47.94
+r=1 vcpus=16 os-spin2s: ok prefill 240.66 338.81 331.99 313.29 | decode 47.85 47.86 48.73 50.12
+r=1 vcpus=8 os-cur: ok prefill 177.19 188.89 186.78 190.12 | decode 48.25 47.14 47.01 46.84
+r=1 vcpus=8 os-spin2s: ok prefill 186.13 195.37 185.09 194.44 | decode 47.98 47.18 46.58 47.11
+r=2 vcpus=16 os-cur: ok prefill 299.53 309.62 325.78 356.41 | decode 48.81 47.04 49.02 45.89
+r=2 vcpus=16 os-spin2s: ok prefill 265.34 332.33 301.98 332.65 | decode 51.39 50.17 50.10 50.50
+r=2 vcpus=8 os-cur: ok prefill 189.14 199.20 191.72 194.83 | decode 48.00 47.21 46.21 47.10
+r=2 vcpus=8 os-spin2s: ok prefill 171.15 194.58 197.11 174.54 | decode 47.53 47.19 45.88 46.99
+r=3 vcpus=16 os-cur: ok prefill 295.45 313.45 345.19 325.88 | decode 50.84 49.51 50.69 51.39
+r=3 vcpus=16 os-spin2s: ok prefill 283.79 333.96 347.58 339.56 | decode 46.73 48.84 49.35 49.71
+r=3 vcpus=8 os-cur: ok prefill 183.90 196.49 196.89 193.65 | decode 46.18 45.35 45.13 45.36
+r=3 vcpus=8 os-spin2s: ok prefill 183.09 200.33 194.23 192.15 | decode 48.63 46.69 45.39 45.05
+# Medians: 8 vCPUs 190.9 before, 193.2 with the 2 s spin; 16 vCPUs 319.6 and
+# 332.2: the difference above is the wake-up. A version that also woke the cores
+# as soon as a line of input was complete gave the same as "now" (the command
+# reaches its first job well before the cores are up here) and was dropped.
+
+# 4. Final build (62,680 bytes), after a review of the code: the timer is
+# calibrated against the TSC time that really passed and used alone only with
+# ARAT (none of it without an enabled Local APIC); every I/O APIC is masked as
+# the MADT lists it, before the APs start (without one in the MADT, the one at
+# 0xFEC00000 if its version register looks like one); vectors 32..254
+# acknowledge and return. qemu_check.py on 8 vCPUs
+# (Qwen3-0.6B and LFM2-700M, batch=16 and 1), on 1 vCPU and with threads=4:
+# every PROMPT_TOKENS / GEN_TOKENS line as in 1. qemu_idle.py:
+#   vCPUs  at the prompt   /help COM1   /help PS/2
+#     8      0.6    0.5    30-43 ms     144-150 ms
+#    16      0.6    0.7    21-38 ms     144-147 ms
+# The same build with the I/O APIC entries of the MADT skipped (the probe at
+# 0xFEC00000 masks it, and the timer alone wakes the BSP every 1 ms): 8 vCPUs
+# 19.5% / 19.3%, /help 20-37 ms and 144-146 ms, the same IDs.
