@@ -67,6 +67,23 @@
 %define APIC_REG_ESR        0x280
 %define APIC_REG_ICR_LO     0x300
 %define APIC_REG_ICR_HI     0x310
+%define APIC_REG_TPR        0x080
+%define APIC_REG_EOI        0x0B0
+%define APIC_REG_LVT_TIMER  0x320
+%define APIC_REG_LVT_LINT0  0x350
+%define APIC_REG_TIMER_INIT 0x380
+%define APIC_REG_TIMER_CUR  0x390
+%define APIC_REG_TIMER_DIV  0x3E0
+
+; --- Idle in hlt (smp.asm) ---
+; Vector of the IPI that wakes sleeping APs, and of the COM1 and PS/2 IRQs and
+; the one-shot LAPIC timer that wake the BSP while it waits for input; 0xFF is
+; the spurious vector.
+%define WAKE_VECTOR         0xF0
+%define IDLE_SPIN_US        20000           ; spin this long without work or input, then hlt
+%define IDLE_TICK_US        1000            ; BSP wakes this often to poll COM1 and PS/2,
+%define IDLE_SAFE_TICKS     50              ; this many times less when their IRQs wake it
+%define IOAPIC_DEFAULT_BASE 0xFEC00000      ; where PCs put the first I/O APIC
 
 ; --- SMP AP Trampoline physical addresses (low memory < 1 MiB) ---
 %define TRAMP_BASE          0x00008000

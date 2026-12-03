@@ -32,6 +32,7 @@ extern vga_set_color
 extern console_write
 extern console_write_cstr
 extern console_readline
+extern idle_init
 extern timer_init
 extern timer_ns
 extern qemu_shutdown
@@ -173,6 +174,7 @@ kernel_main:
     mov     rdi, [rel opt_req_threads]
     call    smp_init
     mov     [rel g_active_cores], rax
+    call    idle_init                   ; BSP may sleep in hlt while it waits for input
 
     ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena
     mov     rdi, r13                    ; mod_start

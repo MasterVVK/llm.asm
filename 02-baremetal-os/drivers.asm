@@ -35,6 +35,7 @@ global g_tsc_hz
 global g_tsc_mhz
 
 extern g_boot_tsc
+extern idle_tick_hlt
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
@@ -473,6 +474,18 @@ ps2_try_getc:
     mov     eax, -1
     ret
 
+; con_input_seen: console_readline polls without sleeping until IDLE_SPIN_US
+; from now. Clobbers rax, rcx, rdx.
+con_input_seen:
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     rcx, [rel g_tsc_mhz]
+    imul    rcx, rcx, IDLE_SPIN_US
+    add     rax, rcx
+    mov     [rel con_idle_tsc], rax
+    ret
+
 ; ============================================================================
 ; Interactive Line Reader (polls COM1 Serial AND PS/2 Keyboard simultaneously)
 ; int64 console_readline(char *buf in rdi, uint64 max_len in rsi)
@@ -485,6 +498,7 @@ console_readline:
     mov     r12, rdi                    ; buf
     lea     r13, [rsi - 1]              ; max chars (leave room for NUL)
     xor     ebx, ebx                    ; len = 0
+    call    con_input_seen
 
 .poll:
     call    serial_try_getc
@@ -493,10 +507,23 @@ console_readline:
     call    ps2_try_getc
     cmp     eax, -1
     jne     .got_char
+    ; Nothing to read: poll with pause for IDLE_SPIN_US after the last input,
+    ; then between ticks of the LAPIC timer in hlt (idle_tick_hlt)
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    cmp     rax, [rel con_idle_tsc]
+    jae     .sleep
     pause
+    jmp     .poll
+.sleep:
+    call    idle_tick_hlt
     jmp     .poll
 
 .got_char:
+    push    rax
+    call    con_input_seen
+    pop     rax
     ; Ignore trailing '\n' right after '\r'
     cmp     eax, 10
     jne     .not_lf_after_cr
@@ -756,6 +783,7 @@ section .bss
 alignb 8
 g_tsc_hz:       resq 1
 g_tsc_mhz:      resq 1
+con_idle_tsc:   resq 1                  ; console_readline sleeps after this TSC
 vga_row:        resd 1
 vga_col:        resd 1
 utf8_cp:        resd 1

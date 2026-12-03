@@ -23,6 +23,7 @@ extern idt64_ptr
 extern enable_avx_fpu
 extern pit_delay_us
 extern timer_ns
+extern g_tsc_mhz
 extern matmul_q8_0_range
 %if FAST_Q8
 extern quantize_x_q8_0
@@ -32,6 +33,8 @@ extern gqa_attn_range
 section .text
 
 global smp_init
+global idle_init
+global idle_tick_hlt
 global tp_shutdown
 global tp_matmul_q8_0
 %if FAST_Q8
@@ -67,6 +70,10 @@ smp_init:
     mov     dword [rel smp_next_tid], 1
     mov     dword [rel g_smp_online_cpus], 1
     mov     dword [rel g_smp_total_cpus], 1
+    mov     dword [rel tp_sleepers], 0
+    mov     rax, [rel g_tsc_mhz]
+    imul    rax, rax, IDLE_SPIN_US
+    mov     [rel tp_spin_tsc], rax      ; TSC ticks an AP spins without work
 
     ; Zero completion array & ap_started bitmap
     lea     rdi, [rel tp_done_arr]
@@ -111,10 +118,12 @@ smp_init:
     ; Discover CPUs from ACPI MADT
     call    acpi_discover_madt          ; eax = 1 if MADT found, 0 if not
     mov     r14d, eax                   ; r14d = madt_found
+    call    ioapic_probe_default
     jmp     .check_wake
 
 .discover_only:
     call    acpi_discover_madt
+    call    ioapic_probe_default
     jmp     .done
 
 .check_wake:
@@ -312,6 +321,12 @@ acpi_discover_madt:
     push    r13
     mov     dword [rel n_ap_ids], 0
     mov     dword [rel g_smp_total_cpus], 1
+    mov     qword [rel g_ioapic_base], 0
+    mov     dword [rel n_ioapics], 0
+    mov     dword [rel irq1_gsi], 1         ; ISA IRQs map to the same GSI
+    mov     dword [rel irq4_gsi], 4         ; unless the MADT overrides them
+    mov     dword [rel irq1_flags], 0
+    mov     dword [rel irq4_flags], 0
 
     ; 1. Scan EBDA (BDA 0x40E << 4, 1 KiB)
     movzx   rdi, word [abs 0x40E]
@@ -419,6 +434,43 @@ acpi_discover_madt:
     je      .madt_lapic
     cmp     ecx, 9                      ; Type 9: Processor Local x2APIC
     je      .madt_x2apic
+    cmp     ecx, 1                      ; Type 1: I/O APIC
+    je      .madt_ioapic
+    cmp     ecx, 2                      ; Type 2: Interrupt Source Override
+    je      .madt_iso
+    jmp     .madt_next
+
+    ; Every I/O APIC is masked here, before the APs start; the one of GSI 0..
+    ; (the ISA IRQs) and the overrides of IRQ 1 and 4 (PS/2 keyboard, COM1)
+    ; are kept for idle_init
+.madt_ioapic:
+    cmp     edx, 12
+    jb      .madt_next
+    mov     edi, [r12 + 4]              ; I/O APIC address
+    call    ioapic_mask_all             ; before any core enables interrupts
+    inc     dword [rel n_ioapics]
+    cmp     dword [r12 + 8], 0          ; GSI base
+    jne     .madt_next
+    mov     [rel g_ioapic_base], rdi
+    jmp     .madt_next
+
+.madt_iso:
+    cmp     edx, 10
+    jb      .madt_next
+    cmp     byte [r12 + 2], 0           ; bus 0 = ISA
+    jne     .madt_next
+    mov     eax, [r12 + 4]              ; GSI
+    movzx   ecx, word [r12 + 8]         ; MPS INTI flags
+    cmp     byte [r12 + 3], 1           ; source IRQ
+    jne     .madt_iso4
+    mov     [rel irq1_gsi], eax
+    mov     [rel irq1_flags], ecx
+    jmp     .madt_next
+.madt_iso4:
+    cmp     byte [r12 + 3], 4
+    jne     .madt_next
+    mov     [rel irq4_gsi], eax
+    mov     [rel irq4_flags], ecx
     jmp     .madt_next
 
 .madt_lapic:
@@ -536,8 +588,12 @@ ap_entry64:
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
 
-    ; Record own APIC ID in ap_started[] and announce online
+    ; Software-enable own Local APIC (it accepts the wake IPI only then) and
+    ; record own APIC ID in ap_started[] and announce online
     mov     rax, [rel g_smp_apic_base]
+    mov     ecx, [rax + APIC_REG_SVR]
+    or      ecx, 0x1FF
+    mov     [rax + APIC_REG_SVR], ecx
     mov     eax, [rax + APIC_REG_ID]
     shr     eax, 24
     lea     rcx, [rel ap_started]
@@ -547,10 +603,40 @@ ap_entry64:
     ; Enter lock-free spin-barrier matmul worker loop (identical math to Phase 1!)
     xor     r13d, r13d                  ; my_gen = 0
 .worker_wait:
+    ; Spin on tp_gen for IDLE_SPIN_US, then sleep in hlt until a job comes
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    add     rax, [rel tp_spin_tsc]
+    mov     r14, rax                    ; end of the spin (TSC)
+.spin:
+    mov     ecx, 64                     ; look at the TSC every 64 pauses
+.spin64:
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
     jne     .got_job
     pause
+    dec     ecx
+    jnz     .spin64
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    cmp     rax, r14
+    jb      .spin
+    ; Count self as sleeping, then look at tp_gen once more: the locked
+    ; increment orders the two, and the BSP reads tp_sleepers after its locked
+    ; increment of tp_gen, so either this AP sees the new job or the BSP sees
+    ; the sleeper and sends the IPI. An IPI that comes before the hlt stays
+    ; pending (IF = 0) and ends the hlt right after STI.
+    lock inc dword [rel tp_sleepers]
+    mov     eax, [rel tp_gen]
+    cmp     eax, r13d
+    jne     .awake
+    sti
+    hlt
+    cli
+.awake:
+    lock dec dword [rel tp_sleepers]
     jmp     .worker_wait
 
 .got_job:
@@ -658,7 +744,239 @@ tp_shutdown:
     jle     .ret
     mov     dword [rel tp_stop], 1
     lock inc dword [rel tp_gen]
+    cmp     dword [rel tp_sleepers], 0
+    je      .ret
+    call    tp_wake_aps
 .ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; tp_wake_aps: fixed IPI with WAKE_VECTOR to all CPUs but self. Sleeping APs
+; leave their hlt; spinning ones keep it pending for their next hlt, which then
+; ends at once. Clobbers rax.
+; ----------------------------------------------------------------------------
+tp_wake_aps:
+    mov     rax, [rel g_smp_apic_base]
+.busy:
+    test    dword [rax + APIC_REG_ICR_LO], 0x1000   ; previous IPI still pending
+    jz      .send
+    pause
+    jmp     .busy
+.send:
+    mov     dword [rax + APIC_REG_ICR_HI], 0
+    mov     dword [rax + APIC_REG_ICR_LO], 0x000C4000 | WAKE_VECTOR ; all excl. self, fixed
+    ret
+
+; ----------------------------------------------------------------------------
+; void idle_init(void) — BSP, after smp_init: lets the BSP sleep in hlt while
+; it waits for input (idle_tick_hlt). The legacy PIC and the LINT0 line it
+; drives are masked, and so is every I/O APIC entry but those of COM1 and the
+; PS/2 keyboard (ioapic_route_console), so only WAKE_VECTOR can come. The
+; LAPIC timer is counted against the TSC and kept as a one-shot timer on
+; WAKE_VECTOR: IDLE_TICK_US when the BSP has to poll, IDLE_SAFE_TICKS times
+; that when the input IRQs wake it. Without a counting timer idle_tick_hlt
+; stays a pause.
+; ----------------------------------------------------------------------------
+idle_init:
+    push    rbx
+    push    r12
+    push    r13
+    mov     al, 0xFF
+    out     0xA1, al                    ; mask the slave and the master 8259
+    out     0x21, al
+    mov     ecx, 0x1B                   ; IA32_APIC_BASE
+    rdmsr
+    test    eax, 1 << 11                ; Local APIC enabled?
+    jz      .done                       ; no: idle_tick_hlt stays a pause
+    mov     eax, 6
+    cpuid
+    mov     r13d, eax                   ; bit 2 ARAT: the timer runs while halted
+    call    ioapic_route_console
+    mov     ebx, eax                    ; 1 = COM1 or PS/2 wake the BSP
+    mov     rsi, [rel g_smp_apic_base]
+    or      dword [rsi + APIC_REG_LVT_LINT0], 0x10000
+    mov     dword [rsi + APIC_REG_TPR], 0 ; accept every vector
+    mov     dword [rsi + APIC_REG_TIMER_DIV], 0x0B ; divide by 1
+    mov     dword [rsi + APIC_REG_LVT_TIMER], 0x10000 | WAKE_VECTOR ; masked
+    mov     r12, [rel g_tsc_mhz]
+    imul    r12, r12, IDLE_TICK_US      ; TSC ticks in IDLE_TICK_US
+    mov     dword [rsi + APIC_REG_TIMER_INIT], 0xFFFFFFFF
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     rcx, rax                    ; TSC at the start of the count
+    lea     r8, [rax + r12]
+.count:
+    pause
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    cmp     rax, r8
+    jb      .count
+    mov     r9d, [rsi + APIC_REG_TIMER_CUR]
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, rcx
+    mov     r8, rax                     ; TSC ticks of the count (>= r12)
+    mov     dword [rsi + APIC_REG_TIMER_INIT], 0
+    mov     dword [rsi + APIC_REG_LVT_TIMER], WAKE_VECTOR ; one-shot
+    test    r9d, r9d                    ; ran down to 0, or reads as 0
+    jz      .done
+    not     r9d                         ; LAPIC ticks counted
+    test    r9d, r9d
+    jz      .done                       ; the timer did not count
+    mov     eax, r9d
+    mul     r12
+    div     r8                          ; to IDLE_TICK_US, also if the count
+                                        ; was stretched (SMI, preempted vCPU)
+    test    ebx, ebx
+    jnz     .safe
+    test    r13d, 1 << 2                ; the timer alone wakes the BSP only
+    jz      .done                       ; if it runs while halted (ARAT)
+    jmp     .store
+.safe:
+    imul    rax, rax, IDLE_SAFE_TICKS   ; input interrupts: only a safety tick
+    mov     ecx, 0xFFFFFFFF
+    cmp     rax, rcx
+    cmova   rax, rcx
+.store:
+    mov     [rel g_idle_ticks], eax     ; 0 keeps the pause
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; ioapic_route_console -> eax = 1 if IRQ 4 (COM1) or IRQ 1 (PS/2 keyboard)
+; now raises WAKE_VECTOR on the BSP. Every I/O APIC is masked already, before
+; the APs start (acpi_discover_madt, ioapic_probe_default), so no interrupt of
+; the firmware can reach a core in hlt (one left latched only ends a hlt
+; early, boot.asm); this unmasks the two entries. Routes only an
+; edge-triggered IRQ: a level-triggered one would be raised again after the
+; EOI until the device is read, before the core gets back to its CLI.
+; COM1 gets the receive interrupt at one byte in the FIFO and OUT2.
+; ----------------------------------------------------------------------------
+ioapic_route_console:
+    push    rbx
+    xor     ebx, ebx                    ; routed
+    mov     rdi, [rel g_ioapic_base]
+    test    rdi, rdi
+    jz      .done
+    mov     dword [rdi], 1              ; IOAPICVER
+    mov     r8d, [rdi + 0x10]
+    shr     r8d, 16
+    and     r8d, 0xFF                   ; index of the last redirection entry
+    mov     eax, [rel irq4_gsi]
+    mov     edx, [rel irq4_flags]
+    call    .route
+    jc      .kbd
+    mov     dx, COM1_FCR
+    mov     al, 0x01                    ; FIFO on, receive interrupt at 1 byte
+    out     dx, al
+    mov     dx, COM1_MCR
+    mov     al, 0x0B                    ; DTR + RTS + OUT2 (gates the IRQ line)
+    out     dx, al
+    mov     dx, COM1_IER
+    mov     al, 0x01                    ; received data available
+    out     dx, al
+    mov     ebx, 1
+.kbd:
+    mov     eax, [rel irq1_gsi]
+    mov     edx, [rel irq1_flags]
+    call    .route
+    jc      .done
+    mov     ebx, 1
+.done:
+    mov     eax, ebx
+    pop     rbx
+    ret
+; .route: GSI eax with MPS INTI flags edx to WAKE_VECTOR on the BSP; CF = 1
+; when the GSI is past the last entry or level-triggered
+.route:
+    cmp     eax, r8d
+    ja      .no
+    mov     ecx, edx
+    and     ecx, 0x0C
+    cmp     ecx, 0x0C                   ; trigger mode 11 = level
+    je      .no
+    lea     ecx, [rax*2 + 0x11]         ; high dword: destination APIC ID
+    mov     [rdi], ecx
+    movzx   ecx, byte [rel bsp_apic_id]
+    shl     ecx, 24
+    mov     [rdi + 0x10], ecx
+    lea     ecx, [rax*2 + 0x10]
+    mov     [rdi], ecx
+    mov     ecx, WAKE_VECTOR            ; fixed, physical, edge, unmasked
+    and     edx, 3
+    cmp     edx, 3                      ; polarity 11 = active low
+    jne     .high
+    or      ecx, 1 << 13
+.high:
+    mov     [rdi + 0x10], ecx
+    clc
+    ret
+.no:
+    stc
+    ret
+
+; ioapic_probe_default: no I/O APIC in the MADT (or no MADT): mask the one at
+; the usual address if its version register looks like one. Clobbers eax,
+; ecx, rdi.
+ioapic_probe_default:
+    cmp     dword [rel n_ioapics], 0
+    jne     .ret
+    mov     edi, IOAPIC_DEFAULT_BASE
+    mov     dword [rdi], 1              ; IOAPICVER
+    mov     eax, [rdi + 0x10]
+    movzx   ecx, al                     ; version 0x1X or 0x2X
+    sub     ecx, 0x10
+    cmp     ecx, 0x1F
+    ja      .ret
+    shr     eax, 16
+    and     eax, 0xFF                   ; index of the last entry
+    jz      .ret
+    cmp     eax, 0xEF
+    ja      .ret
+    jmp     ioapic_mask_all
+.ret:
+    ret
+
+; ioapic_mask_all: mask every redirection entry of the I/O APIC at rdi;
+; eax = index of its last entry. Clobbers ecx.
+ioapic_mask_all:
+    mov     dword [rdi], 1              ; IOAPICVER
+    mov     ecx, [rdi + 0x10]
+    shr     ecx, 16
+    and     ecx, 0xFF
+    push    rcx
+.lp:
+    lea     eax, [rcx*2 + 0x10]
+    mov     [rdi], eax
+    mov     dword [rdi + 0x10], 0x10000 ; masked
+    dec     ecx
+    jns     .lp
+    pop     rax
+    ret
+
+; ----------------------------------------------------------------------------
+; void idle_tick_hlt(void) — BSP with nothing to do: sleep in hlt until an
+; input IRQ or the LAPIC timer (a pause without the timer).
+; Clobbers rax, rcx.
+; ----------------------------------------------------------------------------
+idle_tick_hlt:
+    mov     ecx, [rel g_idle_ticks]
+    test    ecx, ecx
+    jz      .pause
+    mov     rax, [rel g_smp_apic_base]
+    mov     [rax + APIC_REG_TIMER_INIT], ecx
+    sti
+    hlt
+    cli
+    ret
+.pause:
+    pause
     ret
 
 ; ----------------------------------------------------------------------------
@@ -701,6 +1019,10 @@ tp_matmul_q8_0:
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d                        ; r12d = new_gen
+    cmp     dword [rel tp_sleepers], 0
+    je      .awake
+    call    tp_wake_aps
+.awake:
 
 .run_bsp_slice:
     ; Run BSP's own slice (tid = 0)
@@ -793,6 +1115,10 @@ tp_gqa_attn:
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d
+    cmp     dword [rel tp_sleepers], 0
+    je      .awake
+    call    tp_wake_aps
+.awake:
     jmp     tp_matmul_q8_0.run_bsp_slice
 
 .attn_single:
@@ -823,6 +1149,10 @@ tp_for:
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d
+    cmp     dword [rel tp_sleepers], 0
+    je      .awake
+    call    tp_wake_aps
+.awake:
     call    tp_run_items
     jmp     tp_matmul_q8_0.wait_workers
 .for_single:
@@ -968,6 +1298,16 @@ tp_done_arr:       resb OS_MAX_CPUS * 64
 alignb 64
 tp_next:           resd 1               ; next item of a tp_for job (own cache line)
 alignb 64
+tp_sleepers:       resd 1               ; APs in hlt (own cache line)
+alignb 64
+tp_spin_tsc:       resq 1               ; TSC ticks an AP spins before hlt
+g_idle_ticks:      resd 1               ; LAPIC timer ticks of one idle hlt (0 = no timer)
+g_ioapic_base:     resq 1               ; I/O APIC of the ISA IRQs (0 = none in the MADT)
+n_ioapics:         resd 1               ; I/O APICs in the MADT, all masked
+irq1_gsi:          resd 1
+irq4_gsi:          resd 1
+irq1_flags:        resd 1
+irq4_flags:        resd 1
 
 alignb 64
 g_smp_apic_base:   resq 1

@@ -20,6 +20,7 @@ extern kernel_main
 extern serial_putc
 extern console_write_cstr
 extern write_hex64_raw
+extern g_smp_apic_base
 
 global _start
 global enable_avx_fpu
@@ -234,16 +235,43 @@ enable_avx_fpu:
     ret
 
 ; ----------------------------------------------------------------------------
-; Minimal 64-bit Exception IDT (vectors 0..31) for clean fault diagnostics
+; Minimal 64-bit Exception IDT (vectors 0..31) for clean fault diagnostics.
+; Vectors 32..254 (WAKE_VECTOR of idling in hlt, smp.asm, and any interrupt
+; left latched by the firmware) acknowledge and return; 0xFF is the LAPIC
+; spurious vector.
 ; ----------------------------------------------------------------------------
 idt_setup_and_load:
+    cld
+    lea     rdi, [rel idt64]
+    xor     eax, eax
+    mov     ecx, 256 * 16 / 8
+    rep     stosq
     lea     rdi, [rel idt64]
     lea     rsi, [rel isr_stub_table]
     xor     ecx, ecx
 .fill:
     cmp     ecx, 32
-    jae     .load
+    jae     .idle
     mov     rax, [rsi + rcx*8]          ; handler address
+    call    idt_gate
+    inc     ecx
+    jmp     .fill
+.idle:
+    cmp     ecx, 0xFF
+    jae     .spurious
+    lea     rax, [rel isr_wake]
+    call    idt_gate
+    inc     ecx
+    jmp     .idle
+.spurious:
+    lea     rax, [rel isr_spurious]
+    call    idt_gate
+.load:
+    lidt    [rel idt64_ptr]
+    ret
+
+; idt_gate: interrupt gate for handler rax at rdi; rdi += 16, clobbers rax
+idt_gate:
     mov     [rdi + 0], ax               ; offset 15..0
     mov     word [rdi + 2], 0x08        ; 64-bit code selector
     mov     byte [rdi + 4], 0           ; IST = 0
@@ -254,11 +282,22 @@ idt_setup_and_load:
     mov     [rdi + 8], eax              ; offset 63..32
     mov     dword [rdi + 12], 0         ; reserved
     add     rdi, 16
-    inc     ecx
-    jmp     .fill
-.load:
-    lidt    [rel idt64_ptr]
     ret
+
+; An interrupt ended a hlt: WAKE_VECTOR from the IPI of tp_wake_aps, an input
+; IRQ or the one-shot LAPIC timer of idle_tick_hlt (or a stray vector).
+; Interrupts are enabled only for that hlt, so the handler just acknowledges
+; it and returns to the instruction after the hlt.
+isr_wake:
+    push    rax
+    mov     rax, [rel g_smp_apic_base]
+    mov     dword [rax + APIC_REG_EOI], 0
+    pop     rax
+    iretq
+
+; A spurious LAPIC interrupt takes no EOI
+isr_spurious:
+    iretq
 
 idt_load:
     lidt    [rel idt64_ptr]
@@ -358,7 +397,7 @@ gdt64_ptr:
 
 align 8
 idt64_ptr:
-    dw 32 * 16 - 1
+    dw 256 * 16 - 1
     dq idt64
 
 align 8
@@ -387,7 +426,7 @@ pdpt_table:     resb 4096
 pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
 
 alignb 16
-idt64:          resb 32 * 16
+idt64:          resb 256 * 16
 
 alignb 16
 bsp_stack:      resb BSP_STACK_SIZE
