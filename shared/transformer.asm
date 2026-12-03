@@ -39,6 +39,9 @@ extern vec_add_avx2
 
 extern matmul_set_fp16
 extern dequant_row_q8_0
+extern dequant_row_q4_0
+extern g_wtype
+extern g_q4_on
 extern dot_f32_avx2
 extern saxpy_f32_avx2
 
@@ -55,6 +58,13 @@ extern g_mm_m4
 extern q8b_x
 extern q8b_x2
 %endif
+
+; g_wtype = weight type of projection %1 (0 q .. 6 down) for the next matmul
+; job; the main thread sets it before it publishes the job. Clobbers eax.
+%macro SET_WTYPE 1
+    mov     eax, [rel g_wt + 4*%1]
+    mov     [rel g_wtype], eax
+%endmacro
 
 section .text
 
@@ -149,6 +159,8 @@ model_init:
     cmp     eax, ASMBIN_VERSION
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V2
+    je      .ver_ok
+    cmp     eax, ASMBIN_VERSION_V4
     jne     .err_bad_hdr
 .ver_ok:
     xor     ecx, ecx
@@ -215,6 +227,9 @@ model_init:
     mov     [rbx + CTX_RMS_EPS], eax
     mov     eax, [r15 + HDR_ROPE_THETA]
     mov     [rbx + CTX_ROPE_THETA], eax
+    call    layer_layout                ; projection offsets and weight types
+    test    eax, eax
+    jnz     .err_bad_hdr
 
     ; Resolve pointers into mmap'd .asmbin
     mov     rax, [r15 + HDR_OFF_TOKENIZER]
@@ -483,6 +498,156 @@ model_init:
     ret
 
 ; ----------------------------------------------------------------------------
+; uint32 layer_layout(void): rbx = g_ctx with the dimensions, r15 = header.
+; Offsets of the seven projections in a layer (g_proj_off) and their weight
+; types (g_wt): Q8_0, or in a v4 file Q4_0 / Q4_K where HDR_Q4_MASK has the
+; bit. Rows are K + (K >> scale_shift) bytes (Q8_0) or K/2 + K/16 (Q4); each
+; matrix starts 64-byte aligned, except that k, v and up follow q, k and gate
+; directly (fused matmuls). The layer size must match the header's stride.
+; Also the embedding's type and row stride, and g_q4_on. Refused: an untied
+; LM head (offset 112 != 0, in any version) and K > Q8_MAX_K. eax = 0 if valid.
+; ----------------------------------------------------------------------------
+layer_layout:
+    push    r12
+    push    r13
+    push    r14
+    xor     r8d, r8d                    ; Q4 projections (mask)
+    xor     r9d, r9d                    ; their type: 1 Q4_0, 2 Q4_K
+    xor     r10d, r10d                  ; embedding type
+    cmp     dword [rbx + CTX_IS_LFM2], 0
+    jne     .emb                        ; ALF2: descriptors, Q8_0 only
+    cmp     qword [r15 + HDR_OFF_LM_HEAD], 0
+    jne     .bad                        ; untied LM head (Qwen3-8B, any version): not supported
+    cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V4
+    jne     .groups
+    mov     ecx, [r15 + HDR_FLAGS]
+    test    ecx, HDR_FLAG_FP16_SCALES
+    jz      .bad
+    test    ecx, HDR_FLAG_Q4_EMBED
+    setnz   r10b
+    test    ecx, HDR_FLAG_Q4_LAYERS
+    jz      .groups
+    mov     r8d, [r15 + HDR_Q4_MASK]
+    and     r8d, 0x7F
+    jnz     .mask_set
+    mov     r8d, 0x7F
+.mask_set:
+    mov     r9d, 1
+    test    ecx, HDR_FLAG_Q4K
+    jz      .groups
+    mov     r9d, 2
+.groups:
+    mov     eax, r8d                    ; the fused Q/K/V and gate/up matmuls
+    and     eax, 0x07                   ; need one type per group
+    jz      .qkv_ok
+    cmp     eax, 0x07
+    jne     .bad
+.qkv_ok:
+    mov     eax, r8d
+    and     eax, 0x30
+    jz      .gu_ok
+    cmp     eax, 0x30
+    jne     .bad
+.gu_ok:
+    mov     r12, [rbx + CTX_DIM]        ; the four norm vectors come first
+    add     r12, [rbx + CTX_HEAD_DIM]
+    shl     r12, 3                      ; 4 * (2 * dim + 2 * head_dim)
+    xor     r13d, r13d                  ; projection i
+    lea     r14, [rel proj_dims]
+.proj:
+    movzx   eax, byte [r14 + r13*2]
+    mov     rdx, [rbx + rax]            ; M
+    movzx   eax, byte [r14 + r13*2 + 1]
+    mov     rsi, [rbx + rax]            ; K
+    cmp     rsi, Q8_MAX_K               ; activation buffers, Q4_K header table
+    ja      .bad
+    xor     edi, edi                    ; type
+    bt      r8d, r13d
+    jnc     .q8
+    mov     edi, r9d
+    mov     eax, 63                     ; Q4_0: K % 64 == 0, Q4_K: K % 256 == 0
+    cmp     edi, 2
+    jne     .gran
+    mov     eax, 255
+.gran:
+    test    rsi, rax
+    jnz     .bad
+    mov     rax, rsi
+    shr     rax, 1
+    shr     rsi, 4
+    add     rsi, rax                    ; row stride K/2 + K/16
+    jmp     .stride
+.q8:
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     rax, rsi
+    shr     rax, cl
+    add     rsi, rax                    ; row stride K + (K >> shift)
+.stride:
+    lea     rax, [rel g_wt]
+    mov     [rax + r13*4], edi
+    lea     rax, [r12 + 63]
+    and     rax, -64
+    cmp     r13d, 1                     ; k, v, up: no padding before them
+    je      .contiguous
+    cmp     r13d, 2
+    je      .contiguous
+    cmp     r13d, 5
+    jne     .placed
+.contiguous:
+    cmp     rax, r12
+    jne     .bad
+.placed:
+    lea     rcx, [rel g_proj_off]
+    mov     [rcx + r13*8], rax
+    imul    rdx, rsi
+    lea     r12, [rax + rdx]
+    inc     r13d
+    cmp     r13d, 7
+    jb      .proj
+    add     r12, 63
+    and     r12, -64
+    cmp     r12, [r15 + HDR_LAYER_STRIDE]
+    jne     .bad
+.emb:
+    mov     [rel g_emb_wt], r10d
+    mov     rsi, [rbx + CTX_DIM]
+    test    r10d, r10d
+    jz      .emb_q8
+    test    rsi, 63
+    jnz     .bad
+    mov     rax, rsi
+    shr     rax, 1
+    shr     rsi, 4
+    add     rsi, rax
+    jmp     .emb_set
+.emb_q8:
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     rax, rsi
+    shr     rax, cl
+    add     rsi, rax
+.emb_set:
+    mov     [rel g_emb_rs], rsi
+    or      r8d, r10d
+    setnz   al
+    movzx   eax, al
+    mov     [rel g_q4_on], eax          ; quantization writes the x sums
+    xor     eax, eax
+    jmp     .ret
+.bad:
+    mov     eax, 1
+.ret:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; emb_row: dequant_row_q8_0 / dequant_row_q4_0 for the embedding's type
+emb_row:
+    cmp     dword [rel g_emb_wt], 0
+    jne     dequant_row_q4_0
+    jmp     dequant_row_q8_0
+
+; ----------------------------------------------------------------------------
 ; void model_free(void)
 ; Unmaps arena and .asmbin file cleanly.
 ; ----------------------------------------------------------------------------
@@ -555,15 +720,11 @@ transformer_forward:
 
     ; 1. Embedding lookup: dequantize row token_id of embed_tokens into buf_x
     mov     rax, [rbx + CTX_DIM]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     rdx, rax
-    shr     rdx, cl
-    add     rdx, rax                    ; emb_row_stride = dim + (dim >> scale_shift)
-    imul    rdi, rdx
+    imul    rdi, [rel g_emb_rs]
     add     rdi, [rbx + CTX_EMB_PTR]
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, rax                    ; dim
-    call    dequant_row_q8_0
+    call    emb_row
 
     ; 2. Compute RoPE cos/sin tables ONCE for this position (reused by all 28 layers!)
     mov     rdi, [rbx + CTX_BUF_COS]
@@ -604,51 +765,16 @@ transformer_forward:
     shl     rcx, 2
     add     rax, rcx
 
-    ; Helper: row_stride(K) = K + (K >> scale_shift) [3 for v1 fp32, 4 for v2 fp16]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r12, [rbx + CTX_DIM]
-    mov     r13, r12
-    shr     r13, cl
-    add     r12, r13                    ; r12 = dim_stride (1152 v1 / 1088 v2)
-
-    ALIGN64 rax
-    mov     [rsp + 56], rax             ; q_proj [q_dim, dim]
-    mov     rcx, [rbx + CTX_Q_DIM]
-    imul    rcx, r12
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 64], rax             ; k_proj [kv_dim, dim]
-    mov     rcx, [rbx + CTX_KV_DIM]
-    imul    rcx, r12
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 72], rax             ; v_proj [kv_dim, dim]
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 80], rax             ; o_proj [dim, q_dim]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r13, [rbx + CTX_Q_DIM]
-    mov     rdx, r13
-    shr     rdx, cl
-    add     r13, rdx                    ; q_dim_stride (2304 v1 / 2176 v2)
-    imul    r13, [rbx + CTX_DIM]
-    add     rax, r13
-
-    ALIGN64 rax
-    mov     [rsp + 88], rax             ; gate_proj [hidden_dim, dim]
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]
-    imul    rcx, r12
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 96], rax             ; up_proj [hidden_dim, dim]
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 104], rax            ; down_proj [dim, hidden_dim]
+    ; q, k, v, o, gate, up, down: offsets from layer_layout (Q8_0 / Q4 rows)
+    mov     rax, [rsp + 24]
+    lea     rcx, [rel g_proj_off]
+%assign i 0
+%rep 7
+    mov     rdx, [rcx + 8*i]
+    add     rdx, rax
+    mov     [rsp + 56 + 8*i], rdx
+%assign i i+1
+%endrep
 
     jmp     .input_norm
 .descriptor:
@@ -692,6 +818,7 @@ transformer_forward:
     mov     rdx, [rbx + CTX_BUF_GATE]
     mov     r8,  [rbx + CTX_DIM]
     lea     rcx, [r8 + r8*2]
+    SET_WTYPE 0
     call    tp_matmul_q8_0
     mov     r12, [rsp + 16]
     imul    r12, 2*1536*4
@@ -719,6 +846,7 @@ transformer_forward:
     add     rcx, [rbx + CTX_KV_DIM]
     add     rcx, [rbx + CTX_KV_DIM]     ; M = q_dim + 2*kv_dim (4096)
     mov     r8,  [rbx + CTX_DIM]        ; K = dim (1024)
+    SET_WTYPE 0
     call    tp_matmul_q8_0
 
     ; --- 3c. Qwen3 QK-Norm (RMSNorm per head over head_dim, in-place) ---
@@ -994,6 +1122,7 @@ transformer_forward:
     mov     rdx, [rbx + CTX_BUF_XB]
     mov     rcx, [rbx + CTX_DIM]
     mov     r8,  [rbx + CTX_Q_DIM]
+    SET_WTYPE 3
     call    tp_matmul_q8_0
 
     mov     rdi, [rbx + CTX_BUF_X]
@@ -1016,6 +1145,7 @@ transformer_forward:
     mov     rcx, [rbx + CTX_HIDDEN_DIM]
     add     rcx, rcx                    ; M = 2 * hidden_dim (6144)
     mov     r8,  [rbx + CTX_DIM]        ; K = dim (1024)
+    SET_WTYPE 4
     call    tp_matmul_q8_0
 
     ; SwiGLU: buf_gate = silu(buf_gate) * buf_up
@@ -1030,6 +1160,7 @@ transformer_forward:
     mov     rdx, [rbx + CTX_BUF_XB]
     mov     rcx, [rbx + CTX_DIM]
     mov     r8,  [rbx + CTX_HIDDEN_DIM]
+    SET_WTYPE 6
     call    tp_matmul_q8_0
 
     mov     rdi, [rbx + CTX_BUF_X]
@@ -1057,6 +1188,8 @@ transformer_forward:
     mov     rdx, [rbx + CTX_BUF_LOGITS]
     mov     rcx, [rbx + CTX_VOCAB_SIZE]
     mov     r8,  [rbx + CTX_DIM]
+    mov     eax, [rel g_emb_wt]         ; the embedding's weight type
+    mov     [rel g_wtype], eax
     call    tp_matmul_q8_0
 
 .done:
@@ -2278,18 +2411,14 @@ transformer_forward_batch:
     mov     rax, [rsp + FB_TOKS]
     mov     edi, [rax + r13*4]
     mov     rax, [rbx + CTX_DIM]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     rdx, rax
-    shr     rdx, cl
-    add     rdx, rax                    ; embedding row stride
-    imul    rdi, rdx
+    imul    rdi, [rel g_emb_rs]         ; embedding row stride
     add     rdi, [rbx + CTX_EMB_PTR]
     mov     rsi, rax
     shl     rsi, 2
     imul    rsi, r13
     add     rsi, [rbx + CTX_BUF_BX]
     mov     rdx, rax
-    call    dequant_row_q8_0
+    call    emb_row
     mov     rax, [rbx + CTX_HEAD_DIM]
     shl     rax, 1                      ; (head_dim / 2) * 4 bytes
     imul    rax, r13
@@ -2332,36 +2461,19 @@ transformer_forward_batch:
     mov     [rsp + FB_K_NORM], rax
     add     rax, rcx
     mov     [rsp + FB_POST_NORM], rax
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r14, [rbx + CTX_DIM]
-    mov     r15, r14
-    shr     r15, cl
-    add     r14, r15                    ; dim row stride
-    ALIGN64 rax
-    mov     [rsp + FB_QKV], rax         ; q, k, v rows are contiguous
-    mov     rcx, [rsp + FB_QKVM]
-    imul    rcx, r14
-    add     rax, rcx
-    ALIGN64 rax
-    mov     [rsp + FB_O], rax
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r15, [rbx + CTX_Q_DIM]
-    mov     rdx, r15
-    shr     rdx, cl
-    add     r15, rdx                    ; q_dim row stride
-    imul    r15, [rbx + CTX_DIM]
-    add     rax, r15
-    ALIGN64 rax
-    mov     [rsp + FB_GU], rax          ; gate, up rows are contiguous
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]
-    add     rcx, rcx
-    imul    rcx, r14
-    add     rax, rcx
-    ALIGN64 rax
-    mov     [rsp + FB_DOWN], rax
+    mov     rax, [rsp + FB_IN_NORM]     ; projections: offsets from layer_layout
+    mov     rcx, [rel g_proj_off]
+    add     rcx, rax
+    mov     [rsp + FB_QKV], rcx         ; q, k, v rows are contiguous
+    mov     rcx, [rel g_proj_off + 3*8]
+    add     rcx, rax
+    mov     [rsp + FB_O], rcx
+    mov     rcx, [rel g_proj_off + 4*8]
+    add     rcx, rax
+    mov     [rsp + FB_GU], rcx          ; gate, up rows are contiguous
+    mov     rcx, [rel g_proj_off + 6*8]
+    add     rcx, rax
+    mov     [rsp + FB_DOWN], rcx
     jmp     .fb_kvbase
 .fb_desc:
     ; LFM2: offsets of the validated ALF2 descriptor, as in transformer_forward
@@ -2402,6 +2514,7 @@ transformer_forward_batch:
     ; the convolution steps of those channels; history starts at zero at pos 0
     mov     rax, [rsp + FB_QKV]
     mov     [rel ab_w], rax
+    SET_WTYPE 0
     lea     rax, [rel q8b_x]
     mov     [rel ab_x], rax
     mov     rax, [rbx + CTX_DIM]
@@ -2433,6 +2546,7 @@ transformer_forward_batch:
     ; Q, K, V by heads with QK-norm, RoPE and the KV cache at pos0 + t
     mov     rax, [rsp + FB_QKV]
     mov     [rel ab_w], rax
+    SET_WTYPE 0
     mov     rax, [rsp + FB_QKVM]
     shl     rax, 2
     mov     [rel g_mm_m4], rax
@@ -2548,6 +2662,7 @@ transformer_forward_batch:
 .fb_proj:
     mov     rax, [rsp + FB_O]
     mov     [rel ab_w], rax
+    SET_WTYPE 3
     mov     rax, [rbx + CTX_BUF_BXB]
     mov     [rel ab_o], rax
     mov     rax, [rbx + CTX_DIM]
@@ -2569,6 +2684,7 @@ transformer_forward_batch:
     ; Gate and up by 32 rows with SwiGLU and its quantization
     mov     rax, [rsp + FB_GU]
     mov     [rel ab_w], rax
+    SET_WTYPE 4
     mov     rax, [rbx + CTX_HIDDEN_DIM]
     shl     rax, 3
     mov     [rel g_mm_m4], rax
@@ -2583,6 +2699,7 @@ transformer_forward_batch:
     ; adds the residual
     mov     rax, [rsp + FB_DOWN]
     mov     [rel ab_w], rax
+    SET_WTYPE 6
     lea     rax, [rel q8b_x2]           ; written by gu_item
     mov     [rel ab_x], rax
     mov     rax, [rbx + CTX_BUF_BXB]
@@ -2636,6 +2753,8 @@ transformer_forward_batch:
     mov     rdx, [rbx + CTX_BUF_LOGITS]
     mov     rcx, [rbx + CTX_VOCAB_SIZE]
     mov     r8, [rbx + CTX_DIM]
+    mov     eax, [rel g_emb_wt]
+    mov     [rel g_wtype], eax
     call    tp_matmul_q8_0
 .fb_done:
     add     rsp, 168
@@ -2649,6 +2768,10 @@ transformer_forward_batch:
 %endif ; FAST_Q8
 
 section .rodata
+proj_dims:                              ; CTX offsets of M and K of q .. down
+    db CTX_Q_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM
+    db CTX_DIM, CTX_Q_DIM, CTX_HIDDEN_DIM, CTX_DIM, CTX_HIDDEN_DIM, CTX_DIM
+    db CTX_DIM, CTX_HIDDEN_DIM
 align 4
 t_one: dd 1.0
 
@@ -2658,6 +2781,10 @@ g_ctx: resb CTX_SIZE
 g_use_hugepages: resd 1
 alignb 8
 g_kv_off: resq MAX_LAYERS               ; KV cache byte offset of each layer
+g_proj_off: resq 7                      ; q, k, v, o, gate, up, down: offset in a layer
+g_emb_rs: resq 1                        ; row stride of the embedding
+g_wt:     resd 7                        ; their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
+g_emb_wt: resd 1                        ; the embedding's (0 Q8_0, 1 Q4_0)
 %if FAST_Q8
 alignb 8
 ab_b:      resq 1                       ; tokens of the batched prefill pass (1 in decode)

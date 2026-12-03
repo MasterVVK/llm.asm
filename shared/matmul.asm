@@ -20,9 +20,17 @@
 ;                        and v2 (fp16) scales.
 ;   FAST_Q8=0 is not ported (assembly stops with %error).
 ;
+; Q4_0 and Q4_K weights (.asmbin v4, upstream's format, see matmul_q4.inc):
+;   matmul_q8_0_range and matmul_q8_0_batch_range run the Q4 kernels while
+;   g_wtype is 1 (Q4_0) or 2 (Q4_K). The main thread sets it before it
+;   publishes a job, like the other job parameters. While g_q4_on is set,
+;   quantization also writes per block 8 * the sums of x over the weights of
+;   each int32 lane (xc, 16 bytes) and scale * sum(x) (xf, float).
+;
 ; Functions:
 ;   matmul_set_fp16   : (uint64 is_fp16)
 ;   quantize_x_q8_0   : (const float *x, uint64 K)  [FAST_Q8=1]
+;   dequant_row_q4_0  : (const void *row_ptr, float *out, uint64 K)
 ;   dequant_row_q8_0  : (const void *row_ptr, float *out, uint64 K)
 ;   matmul_q8_0_range : (const void *W, const float *x, float *out,
 ;                        uint64 K, uint64 r0, uint64 r1)
@@ -43,14 +51,17 @@ default rel
 %define Q8_PREFETCH prefetcht0
 %endif
 
-%define Q8_MAX_K 16384
 %define XQ_STRIDE (Q8_MAX_K + 64)            ; per-token slot, +64 avoids L1 set aliasing
 %define XS_STRIDE ((Q8_MAX_K / 32) * 4 + 64)
 ; A slot set holds MAX_BATCH quantized activation vectors: int8 slots at +0,
-; fp32 block scales at +Q8B_XS. There are two sets (q8b_x, q8b_x2), so a pool
-; job can read one while it writes the other.
+; fp32 block scales at +Q8B_XS, and for Q4 weights the x sums of each block:
+; 16 bytes at +Q8B_XC (the same stride as the int8 slot, so token B of a pair
+; is at the same offset for both) and a float at +Q8B_XF. There are two sets
+; (q8b_x, q8b_x2), so a pool job can read one while it writes the other.
 %define Q8B_XS (MAX_BATCH * XQ_STRIDE)
-%define Q8B_SET (Q8B_XS + MAX_BATCH * XS_STRIDE)
+%define Q8B_XC (Q8B_XS + MAX_BATCH * XS_STRIDE)
+%define Q8B_XF (Q8B_XC + MAX_BATCH * XQ_STRIDE)
+%define Q8B_SET (Q8B_XF + MAX_BATCH * XS_STRIDE)
 
 section .text
 
@@ -64,6 +75,9 @@ global q8b_x
 global q8b_x2
 global g_mm_b
 global g_mm_m4
+global g_wtype
+global g_q4_on
+global dequant_row_q4_0
 %endif
 global dequant_row_q8_0
 global matmul_q8_0_range
@@ -158,9 +172,16 @@ quantize_x_q8_0:
     lea     r9, [rel q8_xq]
     lea     r10, [rel q8_xs]
     lea     r11, [rel q8_xa]
-; quantize_core: rdi = x, rsi = K, r9 = xq, r10 = xs, r11 = xa (0 = skip |x|).
-; Clobbers rax, rcx, rdx, r8 and SIMD registers only.
+    lea     rdx, [rel q8_xc]
+    lea     r8, [rel q8_xf]
+; quantize_core: rdi = x, rsi = K, r9 = xq, r10 = xs, r11 = xa (0 = skip |x|),
+; rdx = xc, r8 = xf (written only while g_q4_on). Keeps rdi and rsi.
+; Clobbers rax, rcx, rdx, r8-r11 and SIMD registers only.
 quantize_core:
+    cmp     dword [rel g_q4_on], 0
+    jne     .q4_sums
+    xor     edx, edx                    ; Q8_0 weights only: no x sums
+.q4_sums:
     mov     rcx, rsi
     shr     rcx, 5                      ; nb = K / 32
 
@@ -169,18 +190,17 @@ quantize_core:
     vmovss  xmm14, [rel q8_f127]
     vxorps  xmm15, xmm15, xmm15
     vmovdqa xmm10, [rel q8_min_i8x16]
+    vmovdqa xmm9, [rel q4_eights]
 
-    xor     eax, eax                    ; b = 0
-    xor     r8d, r8d                    ; x byte offset (b * 128)
-    xor     edx, edx                    ; xq byte offset (b * 32)
+    xor     eax, eax                    ; x byte offset (b * 128)
 .qlp:
-    cmp     rax, rcx
-    jae     .qdone
+    test    rcx, rcx
+    jz      .qdone
 
-    vmovups ymm0, [rdi + r8]
-    vmovups ymm1, [rdi + r8 + 32]
-    vmovups ymm2, [rdi + r8 + 64]
-    vmovups ymm3, [rdi + r8 + 96]
+    vmovups ymm0, [rdi + rax]
+    vmovups ymm1, [rdi + rax + 32]
+    vmovups ymm2, [rdi + rax + 64]
+    vmovups ymm3, [rdi + rax + 96]
 
     vandps  ymm4, ymm0, ymm12
     vandps  ymm5, ymm1, ymm12
@@ -197,8 +217,8 @@ quantize_core:
     vshufps xmm5, xmm4, xmm4, 0x01
     vmaxss  xmm4, xmm4, xmm5            ; xmm4 = max_abs
 
-    vmulss  xmm5, xmm4, xmm13           ; scale_x = max_abs / 127.0f
-    vmovss  [r10 + rax*4], xmm5
+    vmulss  xmm11, xmm4, xmm13          ; scale_x = max_abs / 127.0f
+    vmovss  [r10], xmm11
 
     vxorps  xmm6, xmm6, xmm6            ; inv_scale = 0.0f if max_abs == 0
     vucomiss xmm4, xmm15
@@ -231,18 +251,39 @@ quantize_core:
     vpmaxsb xmm0, xmm0, xmm10           ; clamp >= -127 (prevents -128 overflow)
     vpmaxsb xmm2, xmm2, xmm10
 
-    vmovdqa [r9 + rdx], xmm0            ; q8_xq[b*32 .. b*32+31]
-    vmovdqa [r9 + rdx + 16], xmm2
+    vmovdqa [r9], xmm0                  ; q8_xq[b*32 .. b*32+31]
+    vmovdqa [r9 + 16], xmm2
+    test    rdx, rdx
+    jz      .qabs
+    ; Q4 weights: lane i of a block's int32 dot product covers x[4i..4i+3]
+    ; and x[16+4i..16+4i+3]; xc gets 8 * their sum per lane, xf scale * sum(x)
+    vpmaddubsw xmm1, xmm9, xmm0         ; 8 * (x[2k] + x[2k+1])
+    vpmaddubsw xmm3, xmm9, xmm2
+    vpmaddwd   xmm1, xmm1, [rel q8_one16x8]
+    vpmaddwd   xmm3, xmm3, [rel q8_one16x8]
+    vpaddd     xmm1, xmm1, xmm3
+    vmovdqu    [rdx], xmm1
+    vphaddd    xmm1, xmm1, xmm1
+    vphaddd    xmm1, xmm1, xmm1
+    vpsrad     xmm1, xmm1, 3            ; sum of the 32 x (exact)
+    vcvtdq2ps  xmm1, xmm1
+    vmulss     xmm1, xmm1, xmm11
+    vmovss     [r8], xmm1
+    add     rdx, 16
+    add     r8, 4
+.qabs:
     test    r11, r11
     jz      .qnext                      ; batch slots keep no |x|
     vpabsb  xmm0, xmm0
     vpabsb  xmm2, xmm2
-    vmovdqa [r11 + rdx], xmm0           ; q8_xa[b*32 .. b*32+31]
-    vmovdqa [r11 + rdx + 16], xmm2
+    vmovdqa [r11], xmm0                 ; q8_xa[b*32 .. b*32+31]
+    vmovdqa [r11 + 16], xmm2
+    add     r11, 32
 .qnext:
-    add     r8, 128
-    add     rdx, 32
-    inc     rax
+    add     rax, 128
+    add     r9, 32
+    add     r10, 4
+    dec     rcx
     jmp     .qlp
 .qdone:
     ret
@@ -305,6 +346,8 @@ quantize_core:
 ; in a fixed order, so results do not depend on the thread count.
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
+    cmp     dword [rel g_wtype], 0
+    jne     matmul_q4_range             ; Q4_0 / Q4_K weights, same arguments
     push    rbx
     push    rbp
     push    r12
@@ -464,10 +507,12 @@ quantize_x_batch:
     imul    rax, rbx, XQ_STRIDE
     lea     r9, [rel q8b_x]
     add     r9, rax
+    lea     rdx, [r9 + Q8B_XC]
     xor     r11d, r11d                  ; no |x| slot: the tiled kernel does not read it
     imul    rax, rbx, XS_STRIDE
     lea     r10, [rel q8b_x + Q8B_XS]
     add     r10, rax
+    lea     r8, [r10 + Q8B_XF - Q8B_XS]
     call    quantize_core
     add     r12, r15
     inc     rbx
@@ -490,11 +535,15 @@ quantize_x_batch:
 quantize_x_slot:
     imul    rax, rdx, XQ_STRIDE
     lea     r9, [r8 + rax]
+    lea     r11, [r9 + Q8B_XC]
     add     r9, rcx                     ; int8 of element k0
     imul    rax, rdx, XS_STRIDE
     lea     r10, [r8 + rax + Q8B_XS]
-    shr     rcx, 3                      ; scale of block k0 / 32
+    shr     rcx, 1
+    lea     rdx, [r11 + rcx]            ; x sums of block k0 / 32 (16 bytes each)
+    shr     rcx, 2                      ; scale of block k0 / 32
     add     r10, rcx
+    lea     r8, [r10 + Q8B_XF - Q8B_XS]
     xor     r11d, r11d                  ; no |x| slot
     jmp     quantize_core
 
@@ -543,6 +592,8 @@ quantize_x_slot:
 ; out[t * M + r] for t < g_mm_b, token stride M * 4 in g_mm_m4; activations
 ; from slot set q8b_x or q8b_x2.
 matmul_q8_0_batch_range:
+    cmp     dword [rel g_wtype], 0
+    jne     matmul_q4_batch_range       ; Q4_0 / Q4_K weights, same arguments
     push    rbx
     push    rbp
     push    r12
@@ -662,6 +713,8 @@ align 16
     pop     rbx
     ret
 
+%include "matmul_q4.inc"
+
 %else
 %error "FAST_Q8=0 (FP32-activation path) is not ported to AVX1 / Ivy Bridge; build with FAST_Q8=1"
 %endif
@@ -742,11 +795,21 @@ q8_min_i8x16: times 16 db -127
 q8_abs_mask:  dd 0x7FFFFFFF
 q8_f127:      dd 127.0
 q8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
+align 16
+q4_eights:    times 16 db 8
+q4_mask0f:    times 16 db 0x0F
+q4k_hsel:     db 12,12,12,12, 13,13,13,13, 14,14,14,14, 15,15,15,15
+q4k_k0:       times 4 db 0x30, 0, 0, 0  ; positions of the bits 0..1 of their byte
+q4k_k1:       times 4 db 0, 0x30, 0, 0  ; bits 2..3
+q4k_k2:       times 4 db 0, 0, 0x30, 0  ; bits 4..5
+q4k_k3:       times 4 db 0, 0, 0, 0x30  ; bits 6..7
 %endif
 
 section .bss
 alignb 64
 g_fp16_scales: resd 1
+g_wtype:      resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (job parameter)
+g_q4_on:      resd 1                    ; the model has Q4 weights: write x sums
 %if FAST_Q8
 alignb 64
 q8_xq:        resb Q8_MAX_K
@@ -754,6 +817,10 @@ alignb 64
 q8_xa:        resb Q8_MAX_K
 alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
+alignb 64
+q8_xc:        resb (Q8_MAX_K / 32) * 16  ; Q4: 8 * x sums per int32 lane
+alignb 64
+q8_xf:        resb (Q8_MAX_K / 32) * 4   ; Q4_K: scale * sum(x) per block
 alignb 64
 q8b_x:        resb Q8B_SET              ; slot sets of the batched prefill
 q8b_x2:       resb Q8B_SET

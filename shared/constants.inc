@@ -46,9 +46,13 @@
 %define ALF2_MAGIC          0x32464C41  ; "ALF2", LFM2 descriptor format
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
+%define ASMBIN_VERSION_V4   4           ; v2 + Q4_0 / Q4_K tensors (upstream format)
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
+%define HDR_FLAG_Q4_LAYERS  8           ; v4: the projections in HDR_Q4_MASK are Q4
+%define HDR_FLAG_Q4_EMBED   16          ; v4: the tied embedding / LM head is Q4_0
+%define HDR_FLAG_Q4K        32          ; v4: the Q4 projections are Q4_K, not Q4_0
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -72,6 +76,10 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
+%define HDR_OFF_LM_HEAD     112         ; u64 offset of an untied LM head (0 = tied);
+                                        ; upstream writes it in v1/v2 files too (Qwen3-8B)
+%define HDR_Q4_MASK         120         ; v4: u32, bit i = projection i (q, k, v, o,
+                                        ; gate, up, down) is Q4; 0 = all seven
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 %define TOKH_OFF_B2T        0
@@ -184,6 +192,8 @@
 
 ; Batched prefill buffers (MAX_BATCH tokens per pass, all inside the arena)
 %define MAX_BATCH           16
+%define Q8_MAX_K            16384       ; largest K of a matmul (activation buffers,
+                                        ; the Q4_K header table of matmul_q4k_batch_range)
 %define DEFAULT_BATCH       16          ; best measured on Ivy Bridge with the 1x2 tile kernel
 %define CTX_BUF_BX          376         ; [MAX_BATCH][dim]
 %define CTX_BUF_BXB         384         ; [MAX_BATCH][dim]
