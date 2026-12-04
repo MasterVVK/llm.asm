@@ -22,10 +22,14 @@ low nibble and weight 64g+32+j in its high nibble.
     (sc_j & 15) | (m_j & 15) << 4, and a u32 whose bits 2j..2j+1 are sc_j >> 4
     and bits 16+2j..17+2j are m_j >> 4 (6-bit sc_j, m_j for the 32-weight
     sub-block j); code q in [0, 15] is w = d * sc_j * q - dmin * m_j.
-Header: offset 112 is a u64 offset of an untied lm_head (always 0 here: only
-tied models are exported), offset 120 a u32 mask of the projections that are
+Header: offset 112 is a u64 offset of an untied lm_head (Qwen3-8B; 0 when the
+embedding is tied), offset 120 a u32 mask of the projections that are
 Q4 (bit i: q, k, v, o, gate, up, down), flags FLAG_Q4_LAYERS / FLAG_Q4_EMBED
 (the tied embedding is Q4_0) / FLAG_Q4K (the Q4 projections are Q4_K).
+An untied lm_head is a Q8_0 [vocab, dim] matrix with the embedding's row
+layout, 64-byte aligned after the final norm, and FLAG_TIED_EMB is clear; as
+in upstream's exporter, it is always Q8_0 and the embedding of such a model
+is never Q4.
 """
 
 import argparse
@@ -128,6 +132,9 @@ class Checkpoint:
 
     def has(self, name: str) -> bool:
         return name in self.tensors
+
+    def shape(self, name: str) -> tuple:
+        return tuple(self.tensors[name][1]["shape"])
 
     def read(self, name: str) -> np.ndarray:
         path, meta, data_offset = self.tensors[name]
@@ -491,6 +498,15 @@ def quantize_rows(w: np.ndarray, kind: str, q4_search: str = "rmse", imp=None,
     return quantize_matrix_q4k_row_split(w, imp=imp)
 
 
+def write_rows(out, w: np.ndarray, kind: str, q4_search: str = "rmse", imp=None,
+               scale_dtype: str = "fp16"):
+    """Quantize the rows of w (quantize_rows) a block of rows at a time: the
+    bytes do not depend on the block size, the peak RAM does."""
+    step = max(1, CHUNK_ELEMS // w.shape[1])
+    for r0 in range(0, w.shape[0], step):
+        out.write(quantize_rows(w[r0 : r0 + step], kind, q4_search, imp, scale_dtype))
+
+
 def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
                  quant: str = "q8_0", embed_quant: str = "q8_0", q4_search: str = "rmse",
                  q8_keep=(), imatrix=None):
@@ -520,8 +536,9 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     rms_norm_eps = float(cfg["rms_norm_eps"])
     rope_theta = float(cfg["rope_theta"])
     tie_emb = bool(cfg.get("tie_word_embeddings", True))
-    if not tie_emb:
-        raise SystemExit("only models with tied embeddings (Qwen3-0.6B, 1.7B, 4B) are exported")
+    if q4_embed and not tie_emb:
+        raise SystemExit("a Q4 embedding / LM head needs tied embeddings; "
+                         "an untied lm_head is always written Q8_0")
     need = 256 if quant == "q4_k" else 64
     q4_ks = [k for k, bits in ((dim, 0x37), (n_heads * head_dim, 0x08), (hidden_dim, 0x40))
              if q4_mask & bits] + ([dim] if q4_embed else [])
@@ -536,6 +553,13 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
 
     tok_path = os.path.join(model_dir, "tokenizer.json")
     ck = Checkpoint(model_dir)
+    if not tie_emb:
+        # checked before the output file is written
+        if not ck.has("lm_head.weight"):
+            raise SystemExit("tie_word_embeddings is false but the checkpoint has no lm_head.weight")
+        if ck.shape("lm_head.weight") != (vocab_size, dim):
+            raise SystemExit(f"lm_head.weight: got {ck.shape('lm_head.weight')}, "
+                             f"expected (vocab_size={vocab_size}, hidden_size={dim})")
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     check_tokenizer(tok_path, "", QWEN3_ADDED)
@@ -549,7 +573,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         off_tokenizer = pad64(out)
         out.write(tok_blob)
 
-        # 2. Embeddings (tied with lm_head)
+        # 2. Embeddings (also the LM head when tied)
         off_embed = pad64(out)
         emb = ck.read("model.embed_tokens.weight")
         assert emb.shape == (vocab_size, dim), f"Unexpected embed shape {emb.shape}"
@@ -560,11 +584,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             print("Verified embed_tokens == lm_head exact (max_diff=0.0)")
             del lmh
         print(f"Quantizing embed_tokens {emb.shape} -> {embed_quant.upper()} (scale_dtype={scale_dtype}, v{version})...")
-        if q4_embed:
-            for r0 in range(0, vocab_size, max(1, CHUNK_ELEMS // dim)):
-                out.write(quantize_rows(emb[r0 : r0 + max(1, CHUNK_ELEMS // dim)], "q4_0", q4_search))
-        else:
-            out.write(quantize_matrix_q8_0_row_split(emb, scale_dtype=scale_dtype))
+        write_rows(out, emb, embed_quant, q4_search, scale_dtype=scale_dtype)
         del emb
 
         # 3. Transformer layers (fixed 64-byte aligned stride)
@@ -609,10 +629,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
                 assert mat.shape == expected_shape, f"{name}: got {mat.shape}, expected {expected_shape}"
                 kind = (quant if q4_mask >> bit & 1 else "q8_0")
                 imp = None if im is None else im[f"{l}.{grp}"]
-                M_, K_ = expected_shape
-                step = M_ if kind == "q8_0" else max(1, CHUNK_ELEMS // K_)
-                for r0 in range(0, M_, step):
-                    out.write(quantize_rows(mat[r0 : r0 + step], kind, q4_search, imp, scale_dtype))
+                write_rows(out, mat, kind, q4_search, imp, scale_dtype)
                 del mat
 
             layer_end = pad64(out)
@@ -630,6 +647,16 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         final_norm = ck.read("model.norm.weight")
         assert final_norm.shape == (dim,)
         out.write(final_norm.astype("<f4").tobytes())
+
+        # 5. Untied LM head (Qwen3-8B): Q8_0 [vocab, dim] with the embedding's
+        #    row layout, as upstream's exporter writes it
+        off_lm_head = 0
+        if not tie_emb:
+            off_lm_head = pad64(out)
+            lmh = ck.read("lm_head.weight")
+            print(f"Quantizing untied lm_head {lmh.shape} -> Q8_0 (scale_dtype={scale_dtype})...")
+            write_rows(out, lmh, "q8_0", scale_dtype=scale_dtype)
+            del lmh
         file_size = pad64(out)
 
         # Write 128-byte header
@@ -666,7 +693,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             layer_stride,
             off_final_norm,
             file_size,
-            0,  # 112: offset of an untied lm_head (only tied models are exported)
+            off_lm_head,  # 112: untied Q8_0 lm_head (0 = tied embeddings)
             q4_mask,  # 120: projections stored as Q4 (.asmbin v4)
             b"\x00" * 4,
         )
@@ -682,11 +709,13 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     print(f"  off_embed    : {off_embed:,}")
     print(f"  off_layers   : {off_layers:,} (stride={layer_stride:,} x {n_layers})")
     print(f"  off_final_nrm: {off_final_norm:,}")
+    if off_lm_head:
+        print(f"  off_lm_head  : {off_lm_head:,}")
     print(f"  Elapsed      : {dt:.2f} s")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Export Qwen3 (0.6B, 1.7B, 4B) safetensors to .asmbin Q8_0, Q4_0 or Q4_K")
+    ap = argparse.ArgumentParser(description="Export Qwen3 (0.6B, 1.7B, 4B tied; 8B untied) safetensors to .asmbin Q8_0, Q4_0 or Q4_K")
     ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16", help="Directory containing Qwen3-0.6B config.json, model.safetensors, tokenizer.json")
     ap.add_argument("--out", default="models/qwen3-0.6b-q8_0.asmbin", help="Output .asmbin path")
     ap.add_argument("--max-seq-len", type=int, default=4096)
@@ -694,7 +723,7 @@ def main():
     ap.add_argument("--quant", choices=["q8_0", "q4_0", "q4_k"], default="q8_0",
                     help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v4)")
     ap.add_argument("--embed-quant", choices=["q8_0", "q4_0"], default="q8_0",
-                    help="Weight type of the tied embedding / LM head")
+                    help="Weight type of the tied embedding / LM head (an untied lm_head is always Q8_0)")
     ap.add_argument("--q8-keep", default="",
                     help="with --quant q4_0 / q4_k: comma list of projection groups kept Q8_0 (qkv,o,gate_up,down)")
     ap.add_argument("--q4-search", choices=["rmse", "none"], default="rmse",

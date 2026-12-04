@@ -6,7 +6,8 @@ exactly the same weights. The Q4_0 kernels form the same int32 lanes and the
 same float operations as the Q8_0 kernels, so asm-llm must give bit-identical
 logits and tokens for the two files; this is the end-to-end test of the Q4_0
 kernels (x86 and AArch64). Q4_K has a per-sub-block minimum and no exact Q8_0
-copy, so such files are refused.
+copy, so such files are refused. An untied LM head (Qwen3-8B) is Q8_0 already
+and is copied as it is.
 
 usage: scripts/q4_to_q8.py model-q4_0.asmbin model-q4_0-as-q8_0.asmbin
 """
@@ -43,8 +44,6 @@ def main():
         raise SystemExit("not an .asmbin v4 file")
     if flags & FLAG_Q4K and flags & FLAG_Q4_LAYERS:
         raise SystemExit("Q4_K has no exact Q8_0 copy")
-    if off_lm_head:
-        raise SystemExit("untied LM head: not supported")
     mask = (q4_mask & 0x7F or 0x7F) if flags & FLAG_Q4_LAYERS else 0
     q8rs = lambda k: k + k // 16
     q4rs = lambda k: k // 2 + k // 16
@@ -83,10 +82,15 @@ def main():
     new_norm = len(out)
     out += data[off_norm : off_norm + 4 * dim]
     out += b"\0" * (align64(len(out)) - len(out))
+    new_lm_head = 0
+    if off_lm_head:                                      # untied LM head: Q8_0 [vocab, dim]
+        new_lm_head = len(out)
+        out += data[off_lm_head : off_lm_head + vocab * q8rs(dim)]
+        out += b"\0" * (align64(len(out)) - len(out))
     h[1] = 2
     h[15] = flags & ~(FLAG_Q4_LAYERS | FLAG_Q4_EMBED | FLAG_Q4K)
     h[17], h[18], h[19], h[20], h[21] = off_emb, new_layers, new_stride, new_norm, len(out)
-    h[22], h[23], h[24] = 0, 0, b"\0" * 4
+    h[22], h[23], h[24] = new_lm_head, 0, b"\0" * 4
     struct.pack_into(HEADER, out, 0, *h)
     open(dst, "wb").write(out)
     print(f"{dst}: {len(out):,} bytes, layer stride {new_stride:,}")
