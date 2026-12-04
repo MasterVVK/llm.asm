@@ -283,6 +283,10 @@ Qwen3-1.7B，同样的测量（llama.cpp：从官方 Q8_0 GGUF 重新量化的�
 
 在四个 A76 上，Q4_0 解码 Qwen3-1.7B 比 Q8_0 快 61%。
 
+## Qwen3-8B
+
+开发板读取与 x86-64 构建相同的带独立 Q8_0 LM head 的文件（[Qwen3-8B](../ivybridge/README.zh-CN.md#qwen3-8b)）。加载时重排的是这个矩阵而不是嵌入层，因为这样的模型只按行读取嵌入层（`repack_model`、`g_lmh_ptr`）。在 LM head 为嵌入层平移一行的 Qwen3-0.6B 副本上（`tests/untied_head.py`；导出器在开发板上写出的字节与 x86-64 上相同），logits 逐位等于绑定模型的 logits 平移一位：Q8_0、Q4_0 和 Q4_K，在 4×A76、4×A55、单个 A76 逐 token、4×A76 每次 7 个 token 以及全部 8 个核心上，还有 `--norepack`（Q8_0），20 和 227 个 token 的提示词都是如此。绑定的文件、Qwen3-1.7B、Q4_0 嵌入层和 LFM2-700M 给出与之前构建相同的位，错误的文件头与 x86-64 上一样被拒绝。Qwen3-8B 本身尚未在开发板上运行。
+
 ## LFM2-700M
 
 移植版也能运行 LiquidAI/LFM2-700M，使用与 x86-64 版本相同的 ALF2 文件（[LFM2.md](../ivybridge/LFM2.md)；在开发板上用 `scripts/export_lfm2.py` 导出，得到同样的 798,229,440 字节）。加载器与 x86-64 版本一样逐字段检查该文件的固定布局，并从各层描述符中读取张量偏移（`lfm2.s`、`transformer.s`）。16 层中有 10 层是带门控的短卷积：`in_proj` 输出 B、C、x 三个平面，B·x 在当前 token 和前两个 token 上做卷积，再乘以 C 后送入 `out_proj`；每层保存两个历史平面。6 个注意力层有 24 个查询头（每头 64 个值）和 8 个 kv 头，只有这些层分配 KV 缓存。

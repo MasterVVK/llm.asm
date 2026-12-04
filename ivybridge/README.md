@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 58,496 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,184 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 58,656 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,312 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -88,6 +88,34 @@ Prefill of the 227-token prompt in batched passes, tokens per second (median of 
 | 4B | 16 | 50.9 | 33.1 | +54% |
 
 `--hugepages` copies the weights into 2 MiB transparent huge pages: +8% at 4 threads for 1.7B and 4B, no gain at 8–16 threads, so it is off by default.
+
+### Qwen3-8B
+
+Qwen3-8B has its own LM head (`tie_word_embeddings: false`). Upstream's format stores it as a Q8_0 `vocab × dim` matrix with the embedding's row layout, 64-byte aligned after the final norm: header byte 112 holds its offset, and flag 1 (`HDR_FLAG_TIED_EMB`) is clear. `scripts/export_weights.py` now writes it the same way, also with `--quant q4_0` or `q4_k` (the LM head and the embedding stay Q8_0). For Qwen3-8B Q8_0 it writes the same 8.7 GB as upstream's exporter, byte for byte, and upstream's engine (its AVX1 build at `2e5203d`) prints the same 48 tokens from that file as this port. The engine takes the logits from this matrix instead of the embedding; the AArch64 build repacks it in place of the embedding, which a model with a separate head only reads by rows. The bootable OS has the same code, but QEMU and GRUB load its Multiboot module below 4 GiB, so the 8B files (5.2 GB with Q4_0 or Q4_K, 8.7 GB with Q8_0) do not fit there.
+
+- Check without the 16 GB checkpoint (`tests/untied_head.py`): a copy of Qwen3-0.6B with a separate LM head whose row i is the embedding row i + 1 must give the logits of the tied model shifted by one, bit for bit. It does for Q8_0, Q4_0 and Q4_K, at 1, 4 and 16 threads, in passes of 16 tokens and token by token, on the 20- and the 227-token prompt (36 runs), while the tied files give the bits of the previous build. In the bootable OS under KVM every answer starts one token ID lower. Headers with the tied flag and an offset, with neither, with an offset below 128, not 64-byte aligned or past the end of the file, or with a Q4_0 embedding are refused.
+- Qwen3-8B itself: Q8_0 gives the same bits at 4, 8 and 16 threads, in passes and token by token, Q4_0 gives the bits of its Q8_0 copy, and Q4_K the same bits at every thread count and pass size. Against PyTorch in fp32 on the dequantized weights of each file, the cosine similarity of the logits after the 20- and the 227-token prompt is 0.99977 and 0.99979 for Q8_0, 0.99971 and 0.99975 for Q4_0, 0.99971 and 0.99961 for Q4_K, with the same top token. Against the BF16 weights it is 0.99958 and 0.99965 for Q8_0; Q4_0 gives 0.94 and 0.96 there and Q4_K 0.97 and 0.98, which is the loss of the 4-bit weights themselves (PyTorch on them gives the same).
+
+Speed on the 32-vCPU guest, tokens per second, prefill of the 227-token prompt / decode of 64 tokens, medians of 3 runs of this port with the models in turn and `llama-bench -r 3` (b12810; the official Q8_0 GGUF, and Q4_0 and Q4_K_M requantized from it for speed only; `results/qwen3-8b.txt`):
+
+| Threads | This port Q8_0 | Q4_0 | Q4_K | llama.cpp Q8_0 | Q4_0 | Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 7.62 / 3.15 | 7.29 / **4.20** | 7.41 / 3.88 | 5.37 / 2.40 | 4.85 / 3.50 | 8.32 / 4.01 |
+| 8 | 15.1 / 4.72 | 14.5 / **7.48** | 14.9 / 7.11 | 10.6 / 4.01 | 9.39 / 6.27 | 15.9 / 6.68 |
+| 16 | 27.7 / 5.12 | 27.1 / **8.74** | 27.6 / 8.67 | 18.5 / 4.66 | 16.1 / 7.33 | 28.2 / 7.65 |
+
+Decode reads 4.6 GB per token with either Q4 type (3.9 GB of layers and the 0.66 GB Q8_0 LM head) instead of 8.0 GB with Q8_0; with Q4_0 it is 33–71% faster than with Q8_0, the more threads the more, 19–20% faster than llama.cpp's Q4_0 and 5–14% faster than its Q4_K_M. Q4_K decodes 6–13% faster than Q4_K_M at 8 and 16 threads and 3% slower at 4, where arithmetic is the limit. Prefill runs at the Q8_0 speed with both Q4 types, 1.4–1.5 times llama.cpp's Q8_0 and 1.5–1.7 times its Q4_0; its Q4_K_M prefills 2–12% faster than this port's Q4_K (see [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)). The Q4_K numbers come from a second series right after the first, in which Q4_0 again gave its numbers within 3%.
+
+Quality against the BF16 checkpoint, measured as for Qwen3-0.6B above but on 14 of its windows spread over the texts (7,154 tokens; `scripts/quant_quality.py --windows 14 --one-model`, which keeps one 8B model in memory):
+
+| Weights | Qwen3-8B: perplexity | KL divergence, mean / 99th pct. | Same top token | Qwen3-0.6B: KL divergence | Same top token |
+|---|---:|---:|---:|---:|---:|
+| BF16 | 10.88 | – | – | – | – |
+| Q8_0 | 10.89 | 0.0004 / 0.004 | 99.0% | 0.001 | 98.4% |
+| Q4_K (no importance matrix) | 11.22 | 0.060 / 0.56 | 88.3% | 0.176 | 80.3% |
+| Q4_0 | 11.10 | 0.067 / 0.61 | 87.5% | 0.174 | 79.8% |
+
+The 8B model loses far less at 4 bits than Qwen3-0.6B. Perplexity puts Q4_0 slightly ahead here; the KL divergence and the top token, which compare every position with the BF16 model, put Q4_K ahead. Upstream has no importance matrix for it, so its Q4_K is exported without one; for Qwen3-0.6B the matrix brings Q4_K from 0.176 to 0.101 in KL divergence on these windows.
 
 ## LFM2-700M
 
@@ -198,7 +226,7 @@ On 28–30 November upstream added 4-bit weights: `.asmbin` v4 stores the seven 
 
 - Export: `scripts/export_weights.py --quant q4_0` or `--quant q4_k` (with `--embed-quant q4_0`, `--q8-keep`, `--q4-search`, `--imatrix`) runs upstream's quantization code unchanged. For Qwen3-0.6B it writes the same bytes as upstream's exporter, for Q4_0 and for Q4_K with upstream's importance matrix, so files from either exporter load in either program. Qwen3-0.6B takes 404 MiB instead of 614 MiB, 1.7B 1.06 GiB instead of 1.71, 4B 2.30 GiB instead of 3.99.
 - Kernels (`shared/matmul_q4.inc`): the 4-bit codes are unsigned, so `vpmaddubsw` multiplies them with the int8 activations directly, 16 weights per instruction after one `vpand` (or `vpsrlw` and `vpand`). For Q4_0 the activation quantizer also stores, per block of 32, eight times the sums of x over the weights of each int32 lane. Subtracting them gives exactly the lanes that the Q8_0 kernel computes for the int8 weights c − 8, and the float steps that follow are the Q8_0 kernel's. A Q4_0 file therefore gives the bits of its Q8_0 copy, which `scripts/q4_to_q8.py` writes; this tests the kernels end to end. Q4_K multiplies the int32 sums by `d·sc·(x scale)` and subtracts `dmin·m·(x scale)·Σx` per 32 weights. The batched prefill decodes the super-block headers of a row once for all its tokens instead of once per pair of tokens (Q4_K prefill +8–13%).
-- Checks: with 1, 4, 16 and 32 threads, passes of 16 tokens and token by token, on a 20-token and a 227-token prompt, the Q8_0 logits and tokens are unchanged, Q4_0 gives the bits of its Q8_0 copy (also for Qwen3-1.7B, and with a Q4_0 embedding), and Q4_K gives the same bits at every thread count and pass size. Against PyTorch in fp32 on the same dequantized weights, the cosine similarity of the prefill logits is 0.99957 for Q4_0 and 0.99967 for Q4_K (0.99972 for Q8_0), with the same top token. The bootable OS runs the same files: under KVM with 8 vCPUs Q4_0 again equals its copy, in `/bench` and in a two-turn chat. Files with an untied LM head (offset 112 ≠ 0, Qwen3-8B, in any version) or with K above 16384 are now refused instead of being misread.
+- Checks: with 1, 4, 16 and 32 threads, passes of 16 tokens and token by token, on a 20-token and a 227-token prompt, the Q8_0 logits and tokens are unchanged, Q4_0 gives the bits of its Q8_0 copy (also for Qwen3-1.7B, and with a Q4_0 embedding), and Q4_K gives the same bits at every thread count and pass size. Against PyTorch in fp32 on the same dequantized weights, the cosine similarity of the prefill logits is 0.99957 for Q4_0 and 0.99967 for Q4_K (0.99972 for Q8_0), with the same top token. The bootable OS runs the same files: under KVM with 8 vCPUs Q4_0 again equals its copy, in `/bench` and in a two-turn chat. Files with K above 16384 are now refused instead of being misread.
 
 Quality against the BF16 checkpoint, on 55,370 tokens of text in English, Russian, Chinese and Python (documentation and scripts of this repository at fixed commits) in windows of 512 tokens. The weights of each file are dequantized into the PyTorch model, and its logits at every position are compared with those of the BF16 weights (`scripts/quant_quality.py`):
 
@@ -247,7 +275,7 @@ In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 
 ## Limitations
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
-- Dense Qwen3 models with tied embeddings (0.6B, 1.7B and 4B tested; Q8_0, Q4_0 or Q4_K weights; Qwen3-8B, whose LM head is separate, is refused) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
+- Dense Qwen3 models (0.6B, 1.7B, 4B and 8B tested; Q8_0, Q4_0 or Q4_K weights; a separate LM head is Q8_0) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
 - Under Linux the default is 32 threads. More threads than free cores no longer stall the pool (see [More threads than free cores](#more-threads-than-free-cores)), but on the 32-vCPU test guest 32 threads still decode about a quarter slower than 16.
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported; [upstream's AVX1 build](#upstreams-avx1-build) runs there.
 
@@ -265,6 +293,11 @@ python3 ivybridge/kbench.py build/kbench   # kernel cycles per row, token and bl
 # model export: see 01-qwen3-inference/README.md; 4-bit: --quant q4_0 or --quant q4_k [--imatrix upstream's scripts/imatrix/qwen3-0.6b.npz]
 python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q4_0.asmbin --quant q4_0
 python3 scripts/q4_to_q8.py models/qwen3-0.6b-q4_0.asmbin models/q4_0-as-q8_0.asmbin   # must give the same logits
+python3 scripts/export_weights.py --model-dir models/qwen3-8b-bf16 --out models/qwen3-8b-q4_0.asmbin --quant q4_0   # separate Q8_0 LM head
+python3 tests/untied_head.py make models/qwen3-0.6b-bf16 models/qwen3-0.6b-untied   # LM head = the embedding shifted by a row
+python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-untied --out models/untied-q8_0.asmbin
+build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin -p Hi -n 1 --dump-logits tied.bin; build/asm-llm -m models/untied-q8_0.asmbin -p Hi -n 1 --dump-logits untied.bin
+python3 tests/untied_head.py check tied.bin untied.bin   # the same logits shifted by one
 python3 scripts/quant_quality.py --hf-dir models/qwen3-0.6b-bf16 --text some.txt models/*.asmbin   # needs torch, transformers
 python3 tests/tokenizer_check.py expect /path/to/Qwen3-0.6B/tokenizer.json build/tok-qwen3.json   # needs tokenizers
 python3 tests/tokenizer_check.py run build/asm-llm models/qwen3-0.6b-q8_0.asmbin build/tok-qwen3.json -t 1 -c 16

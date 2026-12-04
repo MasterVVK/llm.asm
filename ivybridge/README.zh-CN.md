@@ -4,7 +4,7 @@
 
 本项目将 [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm)（上游提交 `48feccb`）移植到不支持 AVX2 和 FMA 的 x86-64 处理器上。它只需要 AVX 和 F16C，因此可以在 Intel Ivy Bridge（2012 年）及更新的处理器上运行，包括至今仍常见于家庭实验室和 Proxmox 集群的至强 E5 v2 服务器。当时的上游版本要求 AVX2 + FMA（Haswell 或更新），在这些机器上会以 `Illegal instruction`（Linux）或 `[FATAL] CPU lacks AVX2+FMA`（裸机操作系统）退出；自 2026 年 11 月 29 日起，上游有了自己的 AVX1 构建，见[上游的 AVX1 构建](#上游的-avx1-构建)。
 
-上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，58,496 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，68,184 字节）。两者也都能运行 4 位的 Q4_0 和 Q4_K 权重，上游只为 AVX2 提供了对应内核（[Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)）。
+上游的两个程序都已移植：Linux 推理引擎（`build/asm-llm`，58,656 字节）和可引导的裸机操作系统（`build/asm-llm-os.elf`，68,312 字节）。两者也都能运行 4 位的 Q4_0 和 Q4_K 权重，上游只为 AVX2 提供了对应内核（[Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)）。
 
 ## 改动内容
 
@@ -88,6 +88,34 @@
 | 4B | 16 | 50.9 | 33.1 | +54% |
 
 `--hugepages` 会把权重复制到 2 MiB 透明大页中：1.7B 和 4B 在 4 线程时提升 8%，8–16 线程时没有提升，因此默认关闭。
+
+### Qwen3-8B
+
+Qwen3-8B 有独立的 LM head（`tie_word_embeddings: false`）。上游格式把它存为 Q8_0 的 `vocab × dim` 矩阵，行布局与嵌入层相同，在最终归一化之后按 64 字节对齐：文件头第 112 字节是它的偏移，标志位 1（`HDR_FLAG_TIED_EMB`）清零。`scripts/export_weights.py` 现在也这样写出它，包括 `--quant q4_0` 或 `q4_k` 时（LM head 和嵌入层保持 Q8_0）。对 Qwen3-8B Q8_0，它写出的 8.7 GB 与上游导出器逐字节相同，上游引擎（其 `2e5203d` 的 AVX1 构建）用该文件输出的 48 个 token 也与本移植相同。引擎从这个矩阵而不是嵌入层计算 logits；AArch64 构建在加载时重排它而不是嵌入层，因为带独立 LM head 的模型只按行读取嵌入层。可引导系统使用同样的代码，但 QEMU 和 GRUB 把它的 Multiboot 模块放在 4 GiB 以下，所以 8B 的文件（Q4_0 或 Q4_K 为 5.2 GB，Q8_0 为 8.7 GB）放不进去。
+
+- 不需要 16 GB 检查点的检查（`tests/untied_head.py`）：Qwen3-0.6B 的一个副本带有独立的 LM head，其第 i 行是嵌入层的第 i + 1 行，它的 logits 必须逐位等于绑定模型的 logits 平移一位。对 Q8_0、Q4_0 和 Q4_K，在 1、4、16 个线程，每次 16 个 token 的批量和逐 token 两种方式，20 和 227 个 token 的提示词下（36 次运行）都是如此，而绑定的文件给出与之前构建相同的位。在 KVM 下的可引导系统中，每个回答的第一个 token ID 都小 1。同时带有绑定标志和偏移、两者都没有、偏移小于 128、不是 64 的倍数或超出文件末尾、以及嵌入层为 Q4_0 的文件头都会被拒绝。
+- Qwen3-8B 本身：Q8_0 在 4、8、16 个线程、批量和逐 token 方式下给出相同的位，Q4_0 与其 Q8_0 副本逐位相同，Q4_K 在任何线程数和批量大小下都给出相同的位。与在每个文件的反量化权重上以 fp32 运行的 PyTorch 相比，20 和 227 个 token 提示词之后 logits 的余弦相似度 Q8_0 为 0.99977 和 0.99979，Q4_0 为 0.99971 和 0.99975，Q4_K 为 0.99971 和 0.99961，首选 token 相同。与 BF16 权重相比，Q8_0 为 0.99958 和 0.99965；Q4_0 为 0.94 和 0.96，Q4_K 为 0.97 和 0.98，这是 4 位权重本身的损失（PyTorch 在这些权重上也得到同样的结果）。
+
+在 32 个 vCPU 的虚拟机上的速度，每秒 token 数，227 个 token 提示词的预填充 / 64 个 token 的解码，本移植 3 次运行的中位数（各模型轮流运行）和 `llama-bench -r 3`（b12810；官方 Q8_0 GGUF，Q4_0 和 Q4_K_M 由它重新量化，仅用于测速；`results/qwen3-8b.txt`）：
+
+| 线程 | 本移植 Q8_0 | Q4_0 | Q4_K | llama.cpp Q8_0 | Q4_0 | Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 7.62 / 3.15 | 7.29 / **4.20** | 7.41 / 3.88 | 5.37 / 2.40 | 4.85 / 3.50 | 8.32 / 4.01 |
+| 8 | 15.1 / 4.72 | 14.5 / **7.48** | 14.9 / 7.11 | 10.6 / 4.01 | 9.39 / 6.27 | 15.9 / 6.68 |
+| 16 | 27.7 / 5.12 | 27.1 / **8.74** | 27.6 / 8.67 | 18.5 / 4.66 | 16.1 / 7.33 | 28.2 / 7.65 |
+
+两种 Q4 类型下，解码每个 token 读取 4.6 GB（3.9 GB 的层和 0.66 GB 的 Q8_0 LM head），而 Q8_0 为 8.0 GB；使用 Q4_0 时比 Q8_0 快 33–71%，线程越多差距越大，比 llama.cpp 的 Q4_0 快 19–20%，比它的 Q4_K_M 快 5–14%。Q4_K 在 8 和 16 个线程时解码比 Q4_K_M 快 6–13%，在 4 个线程时慢 3%，此时瓶颈是算术运算。两种 Q4 类型的预填充都与 Q8_0 速度相同，是 llama.cpp Q8_0 的 1.4–1.5 倍、其 Q4_0 的 1.5–1.7 倍；它的 Q4_K_M 预填充比本移植的 Q4_K 快 2–12%（见 [Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)）。Q4_K 的数据来自紧接着第一轮的第二轮测量，其中 Q4_0 的结果与第一轮相差不超过 3%。
+
+相对 BF16 检查点的质量，测量方式与上面的 Qwen3-0.6B 相同，但只用其中均匀分布在各文本中的 14 个窗口（7,154 个 token；`scripts/quant_quality.py --windows 14 --one-model`，内存中只保留一个 8B 模型）：
+
+| 权重 | Qwen3-8B：困惑度 | KL 散度，均值 / 第 99 百分位 | 首选 token 相同 | Qwen3-0.6B：KL 散度 | 首选 token 相同 |
+|---|---:|---:|---:|---:|---:|
+| BF16 | 10.88 | – | – | – | – |
+| Q8_0 | 10.89 | 0.0004 / 0.004 | 99.0% | 0.001 | 98.4% |
+| Q4_K（无重要性矩阵） | 11.22 | 0.060 / 0.56 | 88.3% | 0.176 | 80.3% |
+| Q4_0 | 11.10 | 0.067 / 0.61 | 87.5% | 0.174 | 79.8% |
+
+8B 模型在 4 位下的损失远小于 Qwen3-0.6B。按困惑度这里 Q4_0 略好，而按 KL 散度和首选 token（逐个位置与 BF16 模型比较）则是 Q4_K 更好。上游没有它的重要性矩阵，所以它的 Q4_K 是在没有矩阵的情况下导出的；对 Qwen3-0.6B，矩阵在这些窗口上把 Q4_K 的 KL 散度从 0.176 降到 0.101。
 
 ## LFM2-700M
 
@@ -198,7 +226,7 @@ Qwen3 的上下文为 `-c` 个 token，默认 2048，上限是模型文件头中
 
 - 导出：`scripts/export_weights.py --quant q4_0` 或 `--quant q4_k`（另有 `--embed-quant q4_0`、`--q8-keep`、`--q4-search`、`--imatrix`）原样运行上游的量化代码。对 Qwen3-0.6B，它写出的字节与上游导出器相同（Q4_0，以及使用上游重要性矩阵的 Q4_K），因此两个导出器的文件都能被两个程序加载。Qwen3-0.6B 的文件从 614 MiB 降到 404 MiB，1.7B 从 1.71 GiB 降到 1.06 GiB，4B 从 3.99 GiB 降到 2.30 GiB。
 - 内核（`shared/matmul_q4.inc`）：4 位编码是无符号的，所以 `vpmaddubsw` 直接把它们与 int8 激活相乘，经过一次 `vpand`（或 `vpsrlw` 加 `vpand`）后每条指令处理 16 个权重。对 Q4_0，激活量化器还会为每个 32 元素块保存每个 int32 通道所对应权重上 x 之和的 8 倍。减去这些值，得到的正好是 Q8_0 内核对 int8 权重 c − 8 计算出的通道值，之后的浮点步骤也与 Q8_0 内核相同。因此 Q4_0 文件与其 Q8_0 副本（由 `scripts/q4_to_q8.py` 生成）给出逐位相同的结果，这是对内核的端到端检验。Q4_K 把 int32 和乘以 `d·sc·(x 的缩放)`，并且每 32 个权重减去 `dmin·m·(x 的缩放)·Σx`。批量预填充对一行的超块头只解码一次供该行所有 token 使用，而不是每两个 token 解码一次（Q4_K 预填充提升 8–13%）。
-- 检查：在 1、4、16、32 个线程，每次 16 个 token 的批量和逐 token 两种方式，20 和 227 个 token 的提示词下，Q8_0 的 logits 和 token 不变；Q4_0 与其 Q8_0 副本逐位相同（Qwen3-1.7B 以及嵌入为 Q4_0 时也如此）；Q4_K 在任何线程数和批量大小下都给出相同的位。与在相同反量化权重上以 fp32 运行的 PyTorch 相比，预填充后 logits 的余弦相似度 Q4_0 为 0.99957，Q4_K 为 0.99967（Q8_0 为 0.99972），首个 token 相同。可引导系统使用同样的文件：在 8 个 vCPU 的 KVM 下，Q4_0 在 `/bench` 和两轮对话中同样与其副本一致。带有独立 LM head（偏移 112 ≠ 0，即 Qwen3-8B，任何版本）或 K 大于 16384 的文件现在会被拒绝，而不是被错误读取。
+- 检查：在 1、4、16、32 个线程，每次 16 个 token 的批量和逐 token 两种方式，20 和 227 个 token 的提示词下，Q8_0 的 logits 和 token 不变；Q4_0 与其 Q8_0 副本逐位相同（Qwen3-1.7B 以及嵌入为 Q4_0 时也如此）；Q4_K 在任何线程数和批量大小下都给出相同的位。与在相同反量化权重上以 fp32 运行的 PyTorch 相比，预填充后 logits 的余弦相似度 Q4_0 为 0.99957，Q4_K 为 0.99967（Q8_0 为 0.99972），首个 token 相同。可引导系统使用同样的文件：在 8 个 vCPU 的 KVM 下，Q4_0 在 `/bench` 和两轮对话中同样与其副本一致。K 大于 16384 的文件现在会被拒绝，而不是被错误读取。
 
 相对 BF16 检查点的质量：55,370 个 token 的英文、俄文、中文和 Python 文本（本仓库在固定提交上的文档和脚本），窗口为 512 个 token。把每个文件的权重反量化后放入 PyTorch 模型，将其在每个位置的 logits 与 BF16 权重的 logits 比较（`scripts/quant_quality.py`）：
 
@@ -247,7 +275,7 @@ Qwen3 的 `tokenizer.json` 使用 NFC 规范化，因此添加 token 之间的�
 ## 局限
 
 - 预填充（见上文）在 227 个 token 的提示词上，1–16 线程均快于 llama.cpp（16 线程时快 32%）；在 34 个 token 的提示词上，16 线程时与 llama.cpp 持平。
-- 仅支持嵌入层绑定的 Qwen3 稠密模型（已测试 0.6B、1.7B 和 4B；权重为 Q8_0、Q4_0 或 Q4_K；LM head 独立的 Qwen3-8B 会被拒绝）和一个特定的 [LiquidAI/LFM2-700M 检查点](LFM2.md)（英文说明），后者有自己的模型格式、上下文上限和测量结果。模型结构写死在代码中，Qwen3 的提示词最多 8192 个 token，上下文受导出文件的 `max_seq_len` 限制（默认 4096，见[长上下文](#长上下文)），不支持 GPU，也没有网络 API。
+- 仅支持 Qwen3 稠密模型（已测试 0.6B、1.7B、4B 和 8B；权重为 Q8_0、Q4_0 或 Q4_K；独立的 LM head 为 Q8_0）和一个特定的 [LiquidAI/LFM2-700M 检查点](LFM2.md)（英文说明），后者有自己的模型格式、上下文上限和测量结果。模型结构写死在代码中，Qwen3 的提示词最多 8192 个 token，上下文受导出文件的 `max_seq_len` 限制（默认 4096，见[长上下文](#长上下文)），不支持 GPU，也没有网络 API。
 - 在 Linux 下默认使用 32 个线程。线程数多于空闲核心时，线程池不再停滞（见[线程数多于空闲核心](#线程数多于空闲核心)），但在 32 vCPU 的测试虚拟机上，32 个线程的解码速度仍比 16 个线程慢约四分之一。
 - FP16 块缩放因子需要 F16C，因此不支持 Sandy Bridge（至强 E5 v1）；[上游的 AVX1 构建](#上游的-avx1-构建)可以在其上运行。
 
@@ -265,6 +293,11 @@ python3 ivybridge/kbench.py build/kbench   # 内核每行、每个 token、每�
 # 模型导出：见 01-qwen3-inference/README.md；4 位：--quant q4_0 或 --quant q4_k [--imatrix 上游的 scripts/imatrix/qwen3-0.6b.npz]
 python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q4_0.asmbin --quant q4_0
 python3 scripts/q4_to_q8.py models/qwen3-0.6b-q4_0.asmbin models/q4_0-as-q8_0.asmbin   # logits 必须相同
+python3 scripts/export_weights.py --model-dir models/qwen3-8b-bf16 --out models/qwen3-8b-q4_0.asmbin --quant q4_0   # 独立的 Q8_0 LM head
+python3 tests/untied_head.py make models/qwen3-0.6b-bf16 models/qwen3-0.6b-untied   # LM head = 平移一行的嵌入层
+python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-untied --out models/untied-q8_0.asmbin
+build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin -p Hi -n 1 --dump-logits tied.bin; build/asm-llm -m models/untied-q8_0.asmbin -p Hi -n 1 --dump-logits untied.bin
+python3 tests/untied_head.py check tied.bin untied.bin   # 相同的 logits 平移一位
 python3 scripts/quant_quality.py --hf-dir models/qwen3-0.6b-bf16 --text some.txt models/*.asmbin   # 需要 torch 和 transformers
 python3 tests/tokenizer_check.py expect /path/to/Qwen3-0.6B/tokenizer.json build/tok-qwen3.json   # 需要 tokenizers 包
 python3 tests/tokenizer_check.py run build/asm-llm models/qwen3-0.6b-q8_0.asmbin build/tok-qwen3.json -t 1 -c 16

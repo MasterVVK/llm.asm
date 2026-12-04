@@ -1,0 +1,210 @@
+# Qwen3-8B: a separate Q8_0 LM head in upstream's .asmbin layout, on Ivy Bridge.
+# Host: the 32-vCPU KVM guest on 2x Xeon E5-2696 v2 (DDR3-1600) of the main
+# results; other users' jobs run there too (load is noted per series).
+# Model: Qwen/Qwen3-8B, BF16 safetensors in 5 shards (revision b968826d9c46).
+
+# 1. Export (scripts/export_weights.py, NumPy 1.26.4); the LM head follows the
+# final norm, 64-byte aligned; flags without HDR_FLAG_TIED_EMB:
+#   --quant q8_0  8,713,535,680 B  866b9721ffadc1fc4eef9f26fbb56fb8  v2, lm_head at 8,052,310,208
+#   --quant q4_0  5,240,651,968 B  17c990be5fe7b64395704ece7bca8d17  v4, lm_head at 4,579,426,496
+#   --quant q4_k  5,240,651,968 B  c7fcef353508bdb4aec0deae3adcaed0  v4, no importance matrix (upstream has none for 8B)
+# Upstream 2e5203d's exporter (network-less container, same NumPy) writes the
+# same Q8_0 file, md5 866b9721ffadc1fc4eef9f26fbb56fb8. Upstream 2e5203d's
+# engine (make AVX1=1, same container) on that file, -t 16 -n 48, "Explain what
+# a hash table is in two sentences.": the same 48 tokens of text as this port.
+
+# 2. Separate LM head without the 8B checkpoint (u8b/chk_untied_x86.sh):
+# tests/untied_head.py make on Qwen3-0.6B, i.e. lm_head row i = embedding row
+# (i + 1) % vocab; exported as Q8_0, Q4_0 and Q4_K (no importance matrix; the
+# tied files the same way). "tied head/new": the previous build (58,496 B) and
+# this one on the tied file, md5 of the dumped prefill logits; "untied": the
+# logits of the untied file equal the tied ones shifted by one (np.roll -1).
+# S = "Explain what a hash table is." (20 tokens), L = long_prompt.txt (227).
+# Export md5: untied Q8_0 8ed59341153e47bf60742f19f81b5ec5, Q4_0
+# 4f70abde1158aa292cae21e27e4bb0ea, Q4_K ef97a3a3a86e15f7e13a2ff6bfa839b4
+# (tied Q4_K 853de908b37662becacc98ad50e0a805); the same bytes on the CM3588.
+q8_0 S t=1 b=16 | tied head/new same (0d1abb0d) | untied roll-same
+q8_0 S t=1 b=1 | tied head/new same (0d1abb0d) | untied roll-same
+q8_0 S t=4 b=16 | tied head/new same (0d1abb0d) | untied roll-same
+q8_0 S t=4 b=1 | tied head/new same (0d1abb0d) | untied roll-same
+q8_0 S t=16 b=16 | tied head/new same (0d1abb0d) | untied roll-same
+q8_0 S t=16 b=1 | tied head/new same (0d1abb0d) | untied roll-same
+q8_0 L t=1 b=16 | tied head/new same (43b6537e) | untied roll-same
+q8_0 L t=1 b=1 | tied head/new same (43b6537e) | untied roll-same
+q8_0 L t=4 b=16 | tied head/new same (43b6537e) | untied roll-same
+q8_0 L t=4 b=1 | tied head/new same (43b6537e) | untied roll-same
+q8_0 L t=16 b=16 | tied head/new same (43b6537e) | untied roll-same
+q8_0 L t=16 b=1 | tied head/new same (43b6537e) | untied roll-same
+q4_0 S t=1 b=16 | tied head/new same (b19347da) | untied roll-same
+q4_0 S t=1 b=1 | tied head/new same (b19347da) | untied roll-same
+q4_0 S t=4 b=16 | tied head/new same (b19347da) | untied roll-same
+q4_0 S t=4 b=1 | tied head/new same (b19347da) | untied roll-same
+q4_0 S t=16 b=16 | tied head/new same (b19347da) | untied roll-same
+q4_0 S t=16 b=1 | tied head/new same (b19347da) | untied roll-same
+q4_0 L t=1 b=16 | tied head/new same (a80f117d) | untied roll-same
+q4_0 L t=1 b=1 | tied head/new same (a80f117d) | untied roll-same
+q4_0 L t=4 b=16 | tied head/new same (a80f117d) | untied roll-same
+q4_0 L t=4 b=1 | tied head/new same (a80f117d) | untied roll-same
+q4_0 L t=16 b=16 | tied head/new same (a80f117d) | untied roll-same
+q4_0 L t=16 b=1 | tied head/new same (a80f117d) | untied roll-same
+q4_k S t=1 b=16 | tied head/new same (205645d9) | untied roll-same
+q4_k S t=1 b=1 | tied head/new same (205645d9) | untied roll-same
+q4_k S t=4 b=16 | tied head/new same (205645d9) | untied roll-same
+q4_k S t=4 b=1 | tied head/new same (205645d9) | untied roll-same
+q4_k S t=16 b=16 | tied head/new same (205645d9) | untied roll-same
+q4_k S t=16 b=1 | tied head/new same (205645d9) | untied roll-same
+q4_k L t=1 b=16 | tied head/new same (430c630e) | untied roll-same
+q4_k L t=1 b=1 | tied head/new same (430c630e) | untied roll-same
+q4_k L t=4 b=16 | tied head/new same (430c630e) | untied roll-same
+q4_k L t=4 b=1 | tied head/new same (430c630e) | untied roll-same
+q4_k L t=16 b=16 | tied head/new same (430c630e) | untied roll-same
+q4_k L t=16 b=1 | tied head/new same (430c630e) | untied roll-same
+HEAD on untied: rc=2 error: failed to load .asmbin model
+
+# 3. Bootable OS under KVM, 8 vCPUs, ctx 2048 (qemu_check.py, the first
+# generated ID added): the previous OS build and this one on the tied file
+# give the same IDs; on the untied file each answer starts one ID lower.
+== head new-0.6b-q8_0
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 50 8fab669f200cc784 first 32
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 50 8fab669f200cc784 first 32
+PROMPT_TOKENS 23 8cb72d13fd6720a6 first 151644
+GEN_TOKENS 22 b5cc211ed1077336 first 32
+PROMPT_TOKENS 35 b2004360686bac86 first 151644
+GEN_TOKENS 9 48427baf853b32a1 first 16
+== new new-0.6b-q8_0
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 50 8fab669f200cc784 first 32
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 50 8fab669f200cc784 first 32
+PROMPT_TOKENS 23 8cb72d13fd6720a6 first 151644
+GEN_TOKENS 22 b5cc211ed1077336 first 32
+PROMPT_TOKENS 35 b2004360686bac86 first 151644
+GEN_TOKENS 9 48427baf853b32a1 first 16
+== new untied-0.6b-q8_0
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 7bb71bd13a2f5ae2 first 31
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 7bb71bd13a2f5ae2 first 31
+PROMPT_TOKENS 23 8cb72d13fd6720a6 first 151644
+GEN_TOKENS 48 4a24b545688576f9 first 31
+PROMPT_TOKENS 35 b2004360686bac86 first 151644
+GEN_TOKENS 22 5ca6d50ef72911b8 first 15
+== head new-0.6b-q4_0
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 60890aed03171fdd first 16
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 60890aed03171fdd first 16
+PROMPT_TOKENS 23 8cb72d13fd6720a6 first 151644
+GEN_TOKENS 29 2f16aa375b201df3 first 32
+PROMPT_TOKENS 35 b2004360686bac86 first 151644
+GEN_TOKENS 9 48427baf853b32a1 first 16
+== new new-0.6b-q4_0
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 60890aed03171fdd first 16
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 60890aed03171fdd first 16
+PROMPT_TOKENS 23 8cb72d13fd6720a6 first 151644
+GEN_TOKENS 29 2f16aa375b201df3 first 32
+PROMPT_TOKENS 35 b2004360686bac86 first 151644
+GEN_TOKENS 9 48427baf853b32a1 first 16
+== new untied-0.6b-q4_0
+all steps answered: True
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 860b768097698671 first 15
+PROMPT_TOKENS 25 5eeb5aedd111f932 first 151644
+GEN_TOKENS 64 860b768097698671 first 15
+PROMPT_TOKENS 23 8cb72d13fd6720a6 first 151644
+GEN_TOKENS 48 bf4fcaa84fbc771e first 31
+PROMPT_TOKENS 35 b2004360686bac86 first 151644
+GEN_TOKENS 48 0b1892ec3d24440d first 15
+
+# 4. Refused headers (sparse copies of the untied Q8_0 file, header patched;
+# rc 2 = "failed to load .asmbin model"): tied flag with the offset, no flag
+# and offset 0, offset + 32 (not 64-byte aligned), offset 64, the file 64
+# bytes short of the LM head's end, flag 16 (Q4_0 embedding) with the head.
+# The unpatched sparse copy loads (rc 0). The same on the CM3588 (rc 1), with
+# and without --norepack.
+ok rc=0 | tiedflag rc=2 | nooff rc=2 | misal rc=2 | low rc=2 | short rc=2 | q4emb rc=2
+
+# 5. Qwen3-8B bit-identity (u8b/chk_8b_x86.sh): md5 of the prefill logits and
+# of the token lines; Q4_0 against its Q8_0 copy (scripts/q4_to_q8.py, the LM
+# head copied as it is).
+t=16 b=16 S | q8_0 14672a30 8ba2f157 | q4_0 c84fe227 d7f009cb copy same | q4_k 1154eac3 bb529875
+t=4 b=1 S | q8_0 14672a30 8ba2f157 | q4_0 c84fe227 d7f009cb copy same | q4_k 1154eac3 bb529875
+t=16 b=16 L | q8_0 2c2853ca a6b43e69 | q4_0 b086c3a2 dd59f04c copy same | q4_k 69020d4b 55ca441a
+t=8 b=5 L | q8_0 2c2853ca a6b43e69 | q4_0 b086c3a2 dd59f04c copy same | q4_k 69020d4b 55ca441a
+
+# 6. Against PyTorch fp32 (transformers 4.51.3, torch 2.4): the logits at the
+# last position of the S and L prompts (the IDs this port prints), with the
+# dequantized weights of each file loaded into the model (quant_quality.py
+# load_asmbin / load_into) and with the BF16 weights; cosine, top-1, top-5.
+#            vs the same weights in PyTorch          vs BF16 weights
+#   Q8_0  S  0.999767 top1 same 5/5                  0.999575 top1 same 5/5
+#   Q8_0  L  0.999794 top1 same 5/5                  0.999648 top1 same 5/5
+#   Q4_0  S  0.999709 top1 same 5/5                  0.942341 top1 same 5/5
+#   Q4_0  L  0.999753 top1 same 5/5                  0.960120 top1 same 3/5
+#   Q4_K  S  0.999710 top1 same 4/5                  0.971917 top1 same 4/5
+#   Q4_K  L  0.999606 top1 same 5/5                  0.983919 top1 same 4/5
+# (S: p(top1) = 1.000, the other four are near zero.) PyTorch on the Q4_0
+# weights against BF16: 0.94097 (S), 0.95885 (L); on the Q4_K ones 0.97252, 0.98425.
+
+# 7. Quality against BF16 (scripts/quant_quality.py --windows 14 --one-model,
+# ctx 512: 14 of the 110 windows of the Qwen3-0.6B corpus of
+# results/q4-x86.txt, spread evenly, 7,154 predicted tokens):
+14 chunks, 7154 predicted tokens (ctx 512)
+BF16 (fp32 compute)              PPL   10.877
+qwen3-8b-q8_0.asmbin             PPL   10.893  KLD mean 0.00040 p99 0.0036  top-1 same 98.98%
+qwen3-8b-q4_0.asmbin             PPL   11.095  KLD mean 0.06652 p99 0.6143  top-1 same 87.49%
+qwen3-8b-q4_k.asmbin             PPL   11.215  KLD mean 0.06014 p99 0.5610  top-1 same 88.33%   (second run, same BF16 numbers)
+# Qwen3-0.6B on the same windows (both modes of quant_quality.py give these):
+BF16 (fp32 compute)              PPL   18.556
+qwen3-0.6b-q8_0.asmbin           PPL   18.509  KLD mean 0.00110 p99 0.0083  top-1 same 98.36%
+qwen3-0.6b-q4_0.asmbin           PPL   20.567  KLD mean 0.17394 p99 1.2789  top-1 same 79.79%
+qwen3-0.6b-q4_k.asmbin           PPL   19.713  KLD mean 0.10069 p99 0.7663  top-1 same 84.72%   (upstream's importance matrix)
+qwen3-0.6b-q4_k-noim.asmbin      PPL   20.851  KLD mean 0.17600 p99 1.2413  top-1 same 80.28%   (none)
+
+# 8. Speed (u8b/bench_x86_8b.sh): prefill of the 227-token long_prompt.txt
+# (pp, tokens:tok/s) and decode of 64 tokens after "Explain how a CPU cache
+# works in 3 concise sentences." (tg), this port 3 runs per model in turn;
+# llama.cpp b12810 llama-bench -p 227 -n 64 -r 3, mean (sd). llama.cpp files:
+# the official Qwen3-8B-Q8_0.gguf (sha256 408b9555...) and Q4_0 / Q4_K_M
+# requantized from it (llama-quantize --allow-requantize), for speed only.
+ 09:11:17 up 82 days, 23:45, 38 users,  load average: 2.69, 3.04, 6.30
+8b t=4 asm q8_0 pp 227:7.54 227:7.70 227:7.62 | tg 64:2.95 64:3.15 64:3.19
+8b t=4 asm q4_0 pp 227:7.35 227:7.29 227:7.25 | tg 64:4.23 64:4.14 64:4.20
+8b t=4 llama q8_0 pp227:5.37(0.07) tg64:2.40(0.03)
+8b t=4 llama q4_0 pp227:4.85(0.02) tg64:3.50(0.06)
+8b t=4 llama q4_k pp227:8.32(0.01) tg64:4.01(0.02)
+ 09:27:36 up 83 days, 1 min, 38 users,  load average: 5.94, 6.15, 6.52
+8b t=8 asm q8_0 pp 227:14.96 227:15.11 227:15.16 | tg 64:4.74 64:4.67 64:4.72
+8b t=8 asm q4_0 pp 227:14.40 227:14.59 227:14.50 | tg 64:7.46 64:7.52 64:7.48
+8b t=8 llama q8_0 pp227:10.63(0.11) tg64:4.01(0.02)
+8b t=8 llama q4_0 pp227:9.39(0.08) tg64:6.27(0.01)
+8b t=8 llama q4_k pp227:15.94(0.09) tg64:6.68(0.01)
+ 09:36:20 up 83 days, 10 min, 38 users,  load average: 10.32, 9.64, 8.23
+8b t=16 asm q8_0 pp 227:27.63 227:27.72 227:27.77 | tg 64:5.08 64:5.13 64:5.12
+8b t=16 asm q4_0 pp 227:27.85 227:27.08 227:26.75 | tg 64:8.63 64:8.74 64:8.74
+8b t=16 llama q8_0 pp227:18.52(0.21) tg64:4.66(0.02)
+8b t=16 llama q4_0 pp227:16.12(0.47) tg64:7.33(0.01)
+8b t=16 llama q4_k pp227:28.20(0.89) tg64:7.65(0.03)
+ 09:42:12 up 83 days, 16 min, 38 users,  load average: 17.75, 15.47, 11.40
+BENCH_DONE
+# Second series right after (Q4_K, with Q4_0 again as a check of the first):
+ 09:42:23 up 83 days, 16 min, 38 users,  load average: 15.10, 14.98, 11.28
+8b t=4 asm q4_k pp 227:7.10 227:7.51 227:7.41 | tg 64:3.87 64:3.88 64:3.89
+8b t=4 asm q4_0 pp 227:7.38 227:7.38 227:7.38 | tg 64:4.22 64:4.26 64:4.27
+ 09:47:26 up 83 days, 21 min, 38 users,  load average: 6.08, 9.13, 9.73
+8b t=8 asm q4_k pp 227:14.90 227:14.74 227:14.94 | tg 64:7.11 64:7.09 64:7.12
+8b t=8 asm q4_0 pp 227:14.51 227:14.64 227:14.52 | tg 64:7.43 64:7.47 64:7.48
+ 09:50:05 up 83 days, 24 min, 38 users,  load average: 10.41, 9.69, 9.84
+8b t=16 asm q4_k pp 227:27.87 227:27.60 227:27.57 | tg 64:8.67 64:8.48 64:8.77
+8b t=16 asm q4_0 pp 227:27.60 227:27.56 227:26.64 | tg 64:8.46 64:8.68 64:8.41
+ 09:51:48 up 83 days, 26 min, 38 users,  load average: 19.54, 13.18, 11.09
+BENCH_DONE

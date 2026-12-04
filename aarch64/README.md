@@ -283,6 +283,10 @@ Qwen3-1.7B, the same measurement (llama.cpp: its default Q4_0 and Q4_K_M, requan
 
 On four A76 Q4_0 decodes Qwen3-1.7B 61% faster than Q8_0.
 
+## Qwen3-8B
+
+The board reads the same files with a separate Q8_0 LM head as the x86-64 build ([Qwen3-8B](../ivybridge/README.md#qwen3-8b)). At load time this matrix is repacked in place of the embedding, which such a model only reads by rows (`repack_model`, `g_lmh_ptr`). With the copy of Qwen3-0.6B whose LM head is the embedding shifted by a row (`tests/untied_head.py`; the exporter wrote the same bytes on the board as on x86-64), the logits are those of the tied model shifted by one, bit for bit: for Q8_0, Q4_0 and Q4_K, on 4×A76, 4×A55, one A76 token by token, 4×A76 in passes of 7 tokens and all 8 cores, and with `--norepack` (Q8_0), on the 20- and the 227-token prompt. The tied files, Qwen3-1.7B, the Q4_0 embedding and LFM2-700M give the bits of the previous build, and faulty headers are refused as on x86-64. Qwen3-8B itself has not run on the board yet.
+
 ## LFM2-700M
 
 The port also runs LiquidAI/LFM2-700M from the ALF2 file of the x86-64 build ([LFM2.md](../ivybridge/LFM2.md); `scripts/export_lfm2.py` wrote the same 798,229,440 bytes on the board). The loader checks the fixed layout of the file field by field, like the x86-64 reader, and takes the tensor offsets from the layer descriptors (`lfm2.s`, `transformer.s`). Ten of the 16 layers are gated short convolutions: `in_proj` gives the B, C and x planes, and C times the convolution of B·x over the current and the two previous tokens goes to `out_proj`; the history is two planes per layer. The six attention layers have 24 query heads of 64 values over 8 kv heads, and only they get a KV cache slot.
