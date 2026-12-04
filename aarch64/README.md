@@ -285,7 +285,20 @@ On four A76 Q4_0 decodes Qwen3-1.7B 61% faster than Q8_0.
 
 ## Qwen3-8B
 
-The board reads the same files with a separate Q8_0 LM head as the x86-64 build ([Qwen3-8B](../ivybridge/README.md#qwen3-8b)). At load time this matrix is repacked in place of the embedding, which such a model only reads by rows (`repack_model`, `g_lmh_ptr`). With the copy of Qwen3-0.6B whose LM head is the embedding shifted by a row (`tests/untied_head.py`; the exporter wrote the same bytes on the board as on x86-64), the logits are those of the tied model shifted by one, bit for bit: for Q8_0, Q4_0 and Q4_K, on 4×A76, 4×A55, one A76 token by token, 4×A76 in passes of 7 tokens and all 8 cores, and with `--norepack` (Q8_0), on the 20- and the 227-token prompt. The tied files, Qwen3-1.7B, the Q4_0 embedding and LFM2-700M give the bits of the previous build, and faulty headers are refused as on x86-64. Qwen3-8B itself has not run on the board yet.
+The board reads the same files with a separate Q8_0 LM head as the x86-64 build ([Qwen3-8B](../ivybridge/README.md#qwen3-8b)). At load time this matrix is repacked in place of the embedding, which such a model only reads by rows (`repack_model`, `g_lmh_ptr`). With the copy of Qwen3-0.6B whose LM head is the embedding shifted by a row (`tests/untied_head.py`; the exporter wrote the same bytes on the board as on x86-64), the logits are those of the tied model shifted by one, bit for bit: for Q8_0, Q4_0 and Q4_K, on 4×A76, 4×A55, one A76 token by token, 4×A76 in passes of 7 tokens and all 8 cores, and with `--norepack` (Q8_0), on the 20- and the 227-token prompt. The tied files, Qwen3-1.7B, the Q4_0 embedding and LFM2-700M give the bits of the previous build, and faulty headers are refused as on x86-64.
+
+Qwen3-8B itself runs on the board from the Q4_0 and Q4_K files of the x86-64 series (5.2 GB each, copied, the same md5) while the board's other services keep running. With either type the 16 tokens generated on 4×A76 after the 20- and the 227-token prompt are those of the x86-64 build. Against PyTorch in fp32 on the same dequantized weights, the cosine similarity of the logits after these prompts is 0.99968 and 0.99971 for Q4_0 and 0.99968 and 0.99965 for Q4_K (x86-64: 0.99971 / 0.99975 and 0.99971 / 0.99961), with the same top token. 4×A55, one A76 token by token and all 8 cores give the bits of 4×A76.
+
+Speed, tokens per second, prefill of the 227-token prompt / decode of 64 tokens, medians of 3 runs; llama.cpp b12810 with its default Q4_0 and Q4_K_M mixes of the x86-64 series, `llama-bench -r 3`. That evening the idle board stayed at about 66 °C, so every run started below 70 °C instead of 65 °C, and the A76 reached 80–82 °C (`results/qwen3-8b.txt`):
+
+| Cores | This port Q4_0 | Q4_K | llama.cpp Q4_0 | Q4_K_M |
+|---|---:|---:|---:|---:|
+| 4×A76 | 17.7 / **5.15** | 14.5 / 4.97 | **20.7** / 4.06 | 9.08 / 3.35 |
+| 8 cores, `-t 8` | 21.0 / 3.86 | 15.6 / 3.69 | **21.7** / 2.72 | 10.1 / 2.33 |
+| 4×A55 | **5.73** / **2.38** | 2.55 / 1.55 | 5.18 / 1.72 | 2.44 / 1.32 |
+| 1×A76 | 4.64 / **2.64** | 3.77 / 1.76 | **5.33** / 2.18 | 2.06 / 1.56 |
+
+Decode reads 4.6 GB per token: with Q4_0 at 5.15 tok/s on four A76 that is about 24 GB/s, 27% faster than llama.cpp's Q4_0; on four A55 it is 38% faster and on one A76 21%. Q4_K decodes 13–58% faster than llama.cpp's Q4_K_M and prefills 5–83% faster. llama.cpp's Q4_0 prefills this model faster on the A76: by 17% on four of them and 15% on one, by about 4% on all 8 cores; on four A55 this port is 11% faster. On all 8 cores both programs decode slower than on the four A76 alone.
 
 ## LFM2-700M
 

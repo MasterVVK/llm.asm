@@ -1,0 +1,104 @@
+# Qwen3-8B on the CM3588 (RK3588, 4x A76 + 4x A55, 32 GB, default DDR
+# governor), the build of this commit (97,920 B). The files of the x86-64
+# series (ivybridge/results/qwen3-8b.txt), copied to the board, same md5:
+#   qwen3-8b-q4_0.asmbin    5,240,651,968 B 17c990be5fe7b64395704ece7bca8d17
+#   qwen3-8b-q4_k.asmbin    5,240,651,968 B c7fcef353508bdb4aec0deae3adcaed0
+# llama.cpp b12810 built on the board, its default Q4_0 and Q4_K_M mixes
+# requantized by llama-quantize from the official Qwen3-8B Q8_0 GGUF (the
+# files of the x86-64 series, for speed only):
+#   qwen3-8B-Q4_0-rq.gguf   4,774,748,960 B f1de1ae40b558aa51ec5b99be8d0c165
+#   qwen3-8B-Q4_K_M-rq.gguf 5,027,783,456 B f89af74bc85c76dacea546e75584b8fd
+
+# 1. Checks (chk_8b_arm.sh): S = "Explain what a hash table is." (20 tokens),
+# L = the 227-token prompt, 16 tokens generated; md5 prefixes of the logits
+# after the prompt (--dump-logits) and of the PROMPT/GEN token lines, and the
+# speeds of these short runs. Then cmp8b.py: the 4xA76 logits against the
+# PyTorch fp32 logits on the same dequantized weights (the references of
+# ivybridge/results/qwen3-8b.txt, section 6) and against the x86-64 build's
+# logits; the other core sets against 4xA76. The token lines are those of the
+# x86-64 build: Q4_0 S d7f009cb, L dd59f04c; Q4_K S bb529875, L 55ca441a.
+q4_0 a76-S cpus=4-7  rc=0 logits 1cce7cb3 tokens d7f009cb | prefill: 20 tok in 1158.41 ms (17.27 tok/s) decode : 16 tok in 3013.35 ms (4.98 tok/s, threads=4, a55=0) 
+q4_0 a76-L cpus=4-7  rc=0 logits a80a3445 tokens dd59f04c | prefill: 227 tok in 12747.94 ms (17.81 tok/s) decode : 16 tok in 3035.87 ms (4.94 tok/s, threads=4, a55=0) 
+q4_0 a55-S cpus=0-3  rc=0 logits 1cce7cb3 tokens d7f009cb | prefill: 20 tok in 3698.98 ms (5.41 tok/s) decode : 16 tok in 6584.39 ms (2.28 tok/s, threads=4, a55=4) 
+q4_0 a76x1-b1-S cpus=4 --batch 1 rc=0 logits 1cce7cb3 tokens d7f009cb | prefill: 20 tok in 6862.30 ms (2.91 tok/s) decode : 16 tok in 5687.92 ms (2.64 tok/s, threads=1, a55=0) 
+q4_0 all8-L cpus=0-7 -t 8 rc=0 logits a80a3445 tokens dd59f04c | prefill: 227 tok in 11908.52 ms (19.06 tok/s) decode : 16 tok in 4327.34 ms (3.47 tok/s, threads=8, a55=4) 
+q4_0 S: ARM 4xA76 vs PyTorch fp32: cosine 0.999679, max |diff| 0.5783, top-1 same (32 / 32), top-5 common 5/5
+q4_0 S: ARM 4xA76 vs x86 build: cosine 0.999694, max |diff| 0.3183, top-1 same (32 / 32), top-5 common 5/5
+q4_0 S: x86 build vs PyTorch fp32: cosine 0.999709
+q4_0 L: ARM 4xA76 vs PyTorch fp32: cosine 0.999706, max |diff| 0.3928, top-1 same (1986 / 1986), top-5 common 5/5
+q4_0 L: ARM 4xA76 vs x86 build: cosine 0.999746, max |diff| 0.5825, top-1 same (1986 / 1986), top-5 common 5/5
+q4_0 L: x86 build vs PyTorch fp32: cosine 0.999753
+q4_0 a55-S: same bits as 4xA76 S
+q4_0 a76-L: same bits as 4xA76 L
+q4_0 a76-S: same bits as 4xA76 S
+q4_0 a76x1-b1-S: same bits as 4xA76 S
+q4_0 all8-L: same bits as 4xA76 L
+q4_k a76-S cpus=4-7  rc=0 logits dfcdbf87 tokens bb529875 | prefill: 20 tok in 1426.38 ms (14.02 tok/s) decode : 16 tok in 3027.53 ms (4.95 tok/s, threads=4, a55=0) 
+q4_k a76-L cpus=4-7  rc=0 logits ce1a8496 tokens 55ca441a | prefill: 227 tok in 15691.22 ms (14.47 tok/s) decode : 16 tok in 3245.11 ms (4.62 tok/s, threads=4, a55=0) 
+q4_k a55-S cpus=0-3  rc=0 logits dfcdbf87 tokens bb529875 | prefill: 20 tok in 8190.38 ms (2.44 tok/s) decode : 16 tok in 10119.91 ms (1.48 tok/s, threads=4, a55=4) 
+q4_k a76x1-b1-S cpus=4 --batch 1 rc=0 logits dfcdbf87 tokens bb529875 | prefill: 20 tok in 10608.81 ms (1.89 tok/s) decode : 16 tok in 8564.47 ms (1.75 tok/s, threads=1, a55=0) 
+q4_k all8-L cpus=0-7 -t 8 rc=0 logits ce1a8496 tokens 55ca441a | prefill: 227 tok in 16470.96 ms (13.78 tok/s) decode : 16 tok in 4450.42 ms (3.37 tok/s, threads=8, a55=4) 
+q4_k S: ARM 4xA76 vs PyTorch fp32: cosine 0.999678, max |diff| 0.4126, top-1 same (32 / 32), top-5 common 5/5
+q4_k S: ARM 4xA76 vs x86 build: cosine 0.999718, max |diff| 0.4046, top-1 same (32 / 32), top-5 common 4/5
+q4_k S: x86 build vs PyTorch fp32: cosine 0.999710
+q4_k L: ARM 4xA76 vs PyTorch fp32: cosine 0.999646, max |diff| 0.3931, top-1 same (1986 / 1986), top-5 common 5/5
+q4_k L: ARM 4xA76 vs x86 build: cosine 0.999804, max |diff| 0.3266, top-1 same (1986 / 1986), top-5 common 5/5
+q4_k L: x86 build vs PyTorch fp32: cosine 0.999606
+q4_k a55-S: same bits as 4xA76 S
+q4_k a76-L: same bits as 4xA76 L
+q4_k a76-S: same bits as 4xA76 S
+q4_k a76x1-b1-S: same bits as 4xA76 S
+q4_k all8-L: same bits as 4xA76 L
+
+# 2. Speed (bench_8b_arm.sh): prefill of the 227-token prompt (-n 1, pp
+# tokens:tok/s) and decode of 64 tokens after a 25-token prompt (tg), 3 runs
+# per point, taskset to the cores; llama-bench -r 3 -p 227 -n 64 on the same
+# cores. Every run started below 70 C instead of the 65 C of the other series:
+# this evening the idle board stayed at about 66 C. The line after each core
+# set gives the time (UTC) and the temperature (millidegrees) when it ended;
+# the A76 reached 80-82 C in these runs, close to their 85 C limit. Q4_0,
+# asm-llm and llama.cpp in turn per core set:
+17:56:04 up 21:46,  0 user,  load average: 1.23, 1.26, 1.36
+8b cpus=4-7 t=4 asm q4_0 pp 227:17.74 227:17.62 227:17.67 | tg 64:5.16 64:5.15 64:5.15
+8b cpus=4-7 t=4 llama q4_0 pp227:20.68(0.27) tg64:4.06(0.18)
+  18:01 81307
+8b cpus=0-7 t=8 asm q4_0 pp 227:20.92 227:20.96 227:21.05 | tg 64:3.80 64:3.86 64:3.90
+8b cpus=0-7 t=8 llama q4_0 pp227:21.72(0.70) tg64:2.72(0.20)
+  18:10 81307
+8b cpus=0-3 t=4 asm q4_0 pp 227:5.73 227:5.75 227:5.71 | tg 64:2.38 64:2.38 64:2.38
+8b cpus=0-3 t=4 llama q4_0 pp227:5.18(0.00) tg64:1.72(0.00)
+  18:24 75769
+8b cpus=4 t=1 asm q4_0 pp 227:4.64 227:4.65 227:4.63 | tg 64:2.63 64:2.64 64:2.64
+8b cpus=4 t=1 llama q4_0 pp227:5.33(0.00) tg64:2.18(0.00)
+  18:36 77615
+18:36:01 up 22:26,  0 user,  load average: 2.17, 2.42, 2.86
+
+# Q4_K: asm-llm on all four core sets, then llama.cpp's Q4_K_M on them (its
+# GGUF arrived after the first runs; same start rule):
+18:39:41 up 22:30,  0 user,  load average: 3.52, 2.89, 2.93
+8b cpus=4-7 t=4 asm q4_k pp 227:14.46 227:14.49 227:14.51 | tg 64:4.95 64:5.02 64:4.97
+  18:47 80384
+8b cpus=0-7 t=8 asm q4_k pp 227:15.55 227:15.90 227:14.88 | tg 64:3.68 64:3.73 64:3.69
+  18:54 77615
+8b cpus=0-3 t=4 asm q4_k pp 227:2.55 227:2.55 227:2.55 | tg 64:1.55 64:1.55 64:1.55
+  19:05 72076
+8b cpus=4 t=1 asm q4_k pp 227:3.77 227:3.80 227:3.76 | tg 64:1.75 64:1.76 64:1.76
+  19:11 73923
+19:11:50 up 23:02,  0 user,  load average: 2.00, 2.66, 3.06
+19:11:54 up 23:02,  0 user,  load average: 2.00, 2.66, 3.06
+8b cpus=4-7 t=4 llama q4_k pp227:9.08(0.37) tg64:3.35(0.13)
+  19:15 82230
+8b cpus=0-7 t=8 llama q4_k pp227:10.14(0.45) tg64:2.33(0.11)
+  19:20 82230
+8b cpus=0-3 t=4 llama q4_k pp227:2.44(0.00) tg64:1.32(0.00)
+  19:32 74846
+8b cpus=4 t=1 llama q4_k pp227:2.06(0.01) tg64:1.56(0.00)
+  19:42 76692
+19:42:43 up 23:33,  0 user,  load average: 2.18, 2.69, 3.40
+
+# Medians, prefill / decode, tok/s:
+#   cores    asm Q4_0      asm Q4_K      llama Q4_0    llama Q4_K_M
+#   4xA76    17.7 / 5.15   14.5 / 4.97   20.7 / 4.06    9.08 / 3.35
+#   8, -t 8  21.0 / 3.86   15.6 / 3.69   21.7 / 2.72   10.1 / 2.33
+#   4xA55    5.73 / 2.38   2.55 / 1.55   5.18 / 1.72   2.44 / 1.32
+#   1xA76    4.64 / 2.64   3.77 / 1.76   5.33 / 2.18   2.06 / 1.56
