@@ -28,6 +28,7 @@ extern write_f64_2dp
 extern argmax_f32
 extern sample_top_p
 extern tp_init
+extern tp_affinity_cpus
 extern tp_shutdown
 extern tok_continue_prompt
 extern tok_build_chat_prompt
@@ -52,7 +53,7 @@ _start:
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
     mov     qword [rel opt_max_tok], 128
-    mov     qword [rel opt_threads], 32
+    mov     qword [rel opt_threads], 0  ; 0 = by the affinity mask
     mov     qword [rel opt_ctx_len], 2048
     mov     qword [rel opt_batch], DEFAULT_BATCH
     mov     dword [rel opt_think], 0
@@ -326,8 +327,28 @@ _start:
     test    rax, rax
     js      .err_model
 
-    ; Start thread pool
+    ; Start thread pool. Without -t: every CPU of the affinity mask up to 16,
+    ; above that half of them, at least 16 (16 if the mask cannot be read).
+    ; Decode is bound by memory bandwidth well before 16 threads, and on a
+    ; guest the CPUs past half of a large mask are often hyperthreads of busy
+    ; cores.
     mov     rdi, [rel opt_threads]
+    test    rdi, rdi
+    jnz     .threads_set
+    call    tp_affinity_cpus
+    mov     edi, 16
+    cmp     rax, rdi
+    jbe     .threads_few                ; up to 16 CPUs (0: the mask is unreadable)
+    shr     rax, 1
+    cmp     rax, rdi
+    cmova   rdi, rax                    ; max(16, half)
+    jmp     .threads_auto
+.threads_few:
+    test    rax, rax
+    cmovnz  rdi, rax
+.threads_auto:
+    mov     [rel opt_threads], rdi
+.threads_set:
     call    tp_init
 
     lea     rbp, [rel g_ctx]
@@ -1098,7 +1119,8 @@ msg_usage:
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
-    db "  -t <threads>         Thread count (default: 32)", 10
+    db "  -t <threads>         Thread count (default: the CPUs of the affinity mask,", 10
+    db "                       at most 16 or half of them, whichever is more)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10

@@ -80,6 +80,7 @@ extern write_u64
 section .text
 
 global tp_init
+global tp_affinity_cpus
 global tp_shutdown
 global tp_matmul_q8_0
 global tp_gqa_attn
@@ -175,26 +176,8 @@ tp_init:
     ; Wait bounds by the threads we got against the CPUs in the affinity mask
     ; (0 if the call fails: treated as busy). Workers that already wait read
     ; them at their next wait.
-    sub     rsp, 128
-    xor     edi, edi
-    mov     esi, 128
-    mov     rdx, rsp
-    mov     eax, SYS_sched_getaffinity
-    syscall
-    xor     ecx, ecx
-    test    rax, rax
-    jle     .cpus_done
-    shr     eax, 3                      ; 64-bit words of the mask
-    xor     edx, edx
-.cpus_lp:
-    popcnt  r8, [rsp + rdx * 8]
-    add     rcx, r8
-    inc     edx
-    cmp     edx, eax
-    jb      .cpus_lp
-.cpus_done:
-    add     rsp, 128
-    cmp     [rel tp_n_threads], rcx
+    call    tp_affinity_cpus
+    cmp     [rel tp_n_threads], rax
     jb      .spin_fast
     imul    rcx, r13, WORKER_SPIN_BUSY_US
     mov     [rel tp_spin_worker], rcx
@@ -283,6 +266,33 @@ tp_init:
     mov     eax, SYS_exit
     syscall
     hlt
+
+; ----------------------------------------------------------------------------
+; rax = CPUs in the affinity mask of the calling thread, 0 if the call fails
+; (clobbers rcx, rdx, rsi, rdi, r8, r11)
+; ----------------------------------------------------------------------------
+tp_affinity_cpus:
+    sub     rsp, 128
+    xor     edi, edi
+    mov     esi, 128
+    mov     rdx, rsp
+    mov     eax, SYS_sched_getaffinity
+    syscall
+    xor     ecx, ecx
+    test    rax, rax
+    jle     .done
+    shr     eax, 3                      ; 64-bit words of the mask
+    xor     edx, edx
+.lp:
+    popcnt  r8, [rsp + rdx * 8]
+    add     rcx, r8
+    inc     edx
+    cmp     edx, eax
+    jb      .lp
+.done:
+    add     rsp, 128
+    mov     rax, rcx
+    ret
 
 ; ----------------------------------------------------------------------------
 ; rax = TSC ticks per microsecond: the smallest ratio of three 0.5 ms windows

@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 58,656 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,312 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 58,792 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,312 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -200,7 +200,7 @@ Decode, tokens per second, after the 34-token prompt and after 1732 tokens (llam
 | 8 | 1732 | **31.7** | 24.4 | 19.4 |
 | 16 | 1732 | **33.0** | 23.0 | 21.0 |
 
-Upstream's build needs no F16C, so it also runs on Sandy Bridge (Xeon E5 v1), which this port does not. Without `-t` it picks 31 threads on this guest (the CPUs it may use, minus one) and gave 92 / 28.4 tok/s (prefill / decode) on the 34-token prompt; this port's default of 32 threads gave 114 / 12.1 in the same series, and 248 / 40.8 after the change below.
+Upstream's build needs no F16C, so it also runs on Sandy Bridge (Xeon E5 v1), which this port does not. Without `-t` it picks 31 threads on this guest (the CPUs it may use, minus one) and gave 92 / 28.4 tok/s (prefill / decode) on the 34-token prompt; this port, with its then default of 32 threads, gave 114 / 12.1 in the same series, and 248 / 40.8 after the change below.
 
 ## More threads than free cores
 
@@ -218,7 +218,20 @@ Qwen3-0.6B on the 32-vCPU guest, prefill / decode in tokens per second, medians 
 | 48 | 40 / 3.8 | **278 / 34.1** | 30 / 3.8 | **198 / 36.2** |
 | 2 × 24, two instances at once | 50–59 / 5.5–6.2 | **140–154 / 19.9–21.3** | – | – |
 
-The default is still 32 threads; on this guest decode is fastest at 16 threads and prefill at 16–24.
+## Default thread count
+
+Without `-t` the Linux build used to start 32 threads, upstream's default when the port began. It now takes every CPU of its affinity mask, but no more than 16 or half of them, whichever is larger: 8 on an 8-vCPU guest, 16 on the 32-vCPU test guest, 24 on 48 CPUs. Decode is bound by memory bandwidth well before 16 threads, and on a guest the CPUs past half of a large mask often share a core with another vCPU or with the host's other work. On the 32-vCPU guest, prefill of the 227-token prompt / decode of 64 tokens, tokens per second, medians of 3 runs (`results/default-threads.txt`):
+
+| Threads | Qwen3-0.6B Q8_0 | Qwen3-8B Q4_0 |
+|---:|---:|---:|
+| 8 | 195 / 48.6 | 14.6 / 7.51 |
+| 12 | 283 / 52.1 | 21.5 / 8.46 |
+| 16, the new default | 331 / 51.4 | 27.4 / **8.59** |
+| 20 | **365** / 51.5 | 32.4 / 8.50 |
+| 24 | 346 / 46.6 | **34.3** / 8.24 |
+| 32, the old default | 290 / 41.6 | 33.4 / 7.31 |
+
+Both models decode fastest at 12–20 threads; 32 threads decode 19% (0.6B) and 15% (8B) slower than 16. Prefill keeps getting faster up to 20–24 threads, and at 16 it is 9% (0.6B) and 20% (8B) below its best. The default favours decode; for long prompts on a large model `-t 24` prefills faster (8B: 34.3 against 27.4 tok/s) and decodes 4% slower. The logits and tokens are those of the same thread count before.
 
 ## Q4_0 and Q4_K weights
 
@@ -276,7 +289,7 @@ In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 
 
 - Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
 - Dense Qwen3 models (0.6B, 1.7B, 4B and 8B tested; Q8_0, Q4_0 or Q4_K weights; a separate LM head is Q8_0) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
-- Under Linux the default is 32 threads. More threads than free cores no longer stall the pool (see [More threads than free cores](#more-threads-than-free-cores)), but on the 32-vCPU test guest 32 threads still decode about a quarter slower than 16.
+- Under Linux the default thread count follows the affinity mask ([Default thread count](#default-thread-count)). It was chosen on the 32-vCPU test guest; another machine may do better with another `-t`. More threads than free cores no longer stall the pool ([More threads than free cores](#more-threads-than-free-cores)).
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported; [upstream's AVX1 build](#upstreams-avx1-build) runs there.
 
 ## Reproduce

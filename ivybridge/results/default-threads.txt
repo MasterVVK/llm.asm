@@ -1,0 +1,50 @@
+# Default thread count of the Linux build (01-qwen3-inference/main.asm).
+# Before: 32 threads without -t. Now: every CPU of the affinity mask up to 16;
+# above that half of them, at least 16 (tp_affinity_cpus in shared/threads.asm;
+# 16 if the mask cannot be read). -t N still sets N; -t 0 means the default.
+# 2x Xeon E5-2696 v2, 32-vCPU KVM guest shared with other jobs (load average
+# 1.1 at the start of the sweep). The build of the commit before this change,
+# 3 runs per point, prefill of the 227-token prompt (-n 1) / decode of 64
+# tokens after a 25-token prompt, tok/s.
+
+Sweep (old build, -t N):
+qwen3-0.6b-q8_0 t=8 pp 193.69 195.81 195.02 | tg 49.07 48.55 46.64
+qwen3-0.6b-q8_0 t=12 pp 278.76 283.44 285.47 | tg 52.05 50.48 53.38
+qwen3-0.6b-q8_0 t=16 pp 319.51 331.22 337.37 | tg 52.37 51.41 50.42
+qwen3-0.6b-q8_0 t=20 pp 355.44 372.22 364.86 | tg 52.95 51.46 50.88
+qwen3-0.6b-q8_0 t=24 pp 393.70 306.66 345.82 | tg 48.95 43.78 46.61
+qwen3-0.6b-q8_0 t=32 pp 320.74 287.14 290.23 | tg 41.28 41.61 41.68
+qwen3-8b-q4_0 t=8 pp 14.26 14.90 14.56 | tg 7.51 7.47 7.54
+qwen3-8b-q4_0 t=12 pp 21.46 21.62 21.31 | tg 8.43 8.46 8.46
+qwen3-8b-q4_0 t=16 pp 27.43 27.63 27.37 | tg 8.59 8.52 8.63
+qwen3-8b-q4_0 t=20 pp 32.76 32.35 32.19 | tg 8.57 8.48 8.50
+qwen3-8b-q4_0 t=24 pp 34.28 34.08 34.41 | tg 8.24 8.24 8.16
+qwen3-8b-q4_0 t=32 pp 32.77 33.81 33.42 | tg 7.33 7.30 7.31
+
+Medians, prefill / decode:
+threads  Qwen3-0.6B Q8_0   Qwen3-8B Q4_0
+   8      195 / 48.6       14.6 / 7.51
+  12      283 / 52.1       21.5 / 8.46
+  16      331 / 51.4       27.4 / 8.59   <- new default here
+  20      365 / 51.5       32.4 / 8.50
+  24      346 / 46.6       34.3 / 8.24
+  32      290 / 41.6       33.4 / 7.31   <- old default
+
+Threads chosen without -t (new build; the decode line prints threads=N):
+  no taskset: 16     taskset -c 0-7: 8     taskset -c 0-16: 16
+  taskset -c 0-19: 16     taskset -c 5: 1     -t 5: 5     -t 0: 16     -t 40: 40
+The same instructions with a stubbed mask count (a harness built from the
+lines of main.asm): 0->16 1->1 2->2 8->8 15->15 16->16 17->16 20->16 31->16
+32->16 33->16 34->17 40->20 48->24 63->31 64->32 96->48 128->64 (tp_init then
+limits the pool to MAX_THREADS = 64).
+
+Bit-identity (logits after the 20-token prompt "Explain what a hash table is."
+and the prompt + 16 generated token IDs, md5 prefixes):
+  Qwen3-0.6B Q8_0: old -t 16 0d1abb0d cfb4d0f8, new default (16) 0d1abb0d cfb4d0f8, new -t 4 0d1abb0d cfb4d0f8
+  Qwen3-8B Q4_0:   new default (16) c84fe227 d7f009cb (old build at 16 threads: c84fe227 d7f009cb)
+
+Same speed (Qwen3-0.6B Q8_0, prefill / decode, builds in alternating runs):
+  old -t 16  303 / 51.4   322 / 52.8   330 / 51.4
+  new default 328 / 50.1  336 / 50.4   316 / 52.1
+  old -t 32  316 / 40.7   312 / 42.2   309 / 40.2
+  new -t 32  300 / 40.7   304 / 40.2   293 / 41.1
