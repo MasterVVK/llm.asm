@@ -21,6 +21,12 @@
 ; same property against matmul_q8_0_batch_range (scripts/q4_to_q8.py makes
 ; that copy). Q4_K subtracts dmin * m_j * scale_x * sum(x) (q8_xf) per
 ; sub-block in float.
+;
+; vpmaddubsw of a 4-bit code and an int8 x gives int16 pair sums of at most
+; 2 * 15 * 128 = 3840 in magnitude, so the two 16-byte halves of a block are
+; added as int16 before a single vpmaddwd: every int32 lane is the same sum as
+; with a vpmaddwd per half and a vpaddd, and a block takes one vpmaddwd
+; instead of two.
 ; ============================================================================
 
 ; matmul_q8_0_range with g_wtype != 0
@@ -118,9 +124,8 @@ dequant_row_q4_0:
     vpand      xmm7, xmm7, xmm14
     vpmaddubsw xmm4, xmm4, [r11 + rbx*2 + 2*%1]
     vpmaddubsw xmm5, xmm5, [r11 + rbx*2 + 2*%1 + 16]
+    vpaddw     xmm4, xmm4, xmm5         ; int16 sum of both halves (see top)
     vpmaddwd   xmm4, xmm4, xmm15
-    vpmaddwd   xmm5, xmm5, xmm15
-    vpaddd     xmm4, xmm4, xmm5
     vpsubd     xmm4, xmm4, [r10 + rbx + %1]
     vcvtdq2ps  xmm4, xmm4
     vpermilps  xmm5, xmm12, %3
@@ -128,9 +133,8 @@ dequant_row_q4_0:
     vaddps     %2, %2, xmm4
     vpmaddubsw xmm6, xmm6, [r11 + rbx*2 + 2*%1 + 32]
     vpmaddubsw xmm7, xmm7, [r11 + rbx*2 + 2*%1 + 48]
+    vpaddw     xmm6, xmm6, xmm7         ; int16 sum of both halves (see top)
     vpmaddwd   xmm6, xmm6, xmm15
-    vpmaddwd   xmm7, xmm7, xmm15
-    vpaddd     xmm6, xmm6, xmm7
     vpsubd     xmm6, xmm6, [r10 + rbx + %1 + 16]
     vcvtdq2ps  xmm6, xmm6
     vpermilps  xmm7, xmm12, %5
@@ -228,15 +232,13 @@ align 16
 %macro Q4P_BLK 6
     vpmaddubsw xmm4, %1, [r11 + %3]
     vpmaddubsw xmm5, %2, [r11 + %3 + 16]
+    vpaddw     xmm4, xmm4, xmm5         ; int16 sum of both halves (see top)
     vpmaddwd   xmm4, xmm4, xmm15
-    vpmaddwd   xmm5, xmm5, xmm15
-    vpaddd     xmm4, xmm4, xmm5
     vpsubd     xmm4, xmm4, [rbx + rax + %4]
     vpmaddubsw xmm5, %1, [r11 + r12 + %3]
     vpmaddubsw xmm6, %2, [r11 + r12 + %3 + 16]
+    vpaddw     xmm5, xmm5, xmm6         ; int16 sum of both halves (see top)
     vpmaddwd   xmm5, xmm5, xmm15
-    vpmaddwd   xmm6, xmm6, xmm15
-    vpaddd     xmm5, xmm5, xmm6
     vpsubd     xmm5, xmm5, [r10 + rax + %4]
     vinsertf128 ymm4, ymm4, xmm5, 1
     vcvtdq2ps  ymm4, ymm4
@@ -438,18 +440,16 @@ align 16
     vpand      xmm7, xmm7, xmm14
     vpmaddubsw xmm4, xmm4, [r11 + rbx*2 + 2*%1]
     vpmaddubsw xmm5, xmm5, [r11 + rbx*2 + 2*%1 + 16]
+    vpaddw     xmm4, xmm4, xmm5         ; int16 sum of both halves (see top)
     vpmaddwd   xmm4, xmm4, xmm15
-    vpmaddwd   xmm5, xmm5, xmm15
-    vpaddd     xmm4, xmm4, xmm5
     vcvtdq2ps  xmm4, xmm4
     vpermilps  xmm5, %3, %4
     vmulps     xmm4, xmm4, xmm5
     vaddps     %2, %2, xmm4
     vpmaddubsw xmm6, xmm6, [r11 + rbx*2 + 2*%1 + 32]
     vpmaddubsw xmm7, xmm7, [r11 + rbx*2 + 2*%1 + 48]
+    vpaddw     xmm6, xmm6, xmm7         ; int16 sum of both halves (see top)
     vpmaddwd   xmm6, xmm6, xmm15
-    vpmaddwd   xmm7, xmm7, xmm15
-    vpaddd     xmm6, xmm6, xmm7
     vcvtdq2ps  xmm6, xmm6
     vpermilps  xmm7, %6, %7
     vmulps     xmm6, xmm6, xmm7
@@ -539,14 +539,12 @@ align 16
 %macro Q4KP_BLK 6
     vpmaddubsw xmm4, %1, [r11 + %3]
     vpmaddubsw xmm5, %2, [r11 + %3 + 16]
+    vpaddw     xmm4, xmm4, xmm5         ; int16 sum of both halves (see top)
     vpmaddwd   xmm4, xmm4, xmm15
-    vpmaddwd   xmm5, xmm5, xmm15
-    vpaddd     xmm4, xmm4, xmm5
     vpmaddubsw xmm5, %1, [r11 + r12 + %3]
     vpmaddubsw xmm6, %2, [r11 + r12 + %3 + 16]
+    vpaddw     xmm5, xmm5, xmm6         ; int16 sum of both halves (see top)
     vpmaddwd   xmm5, xmm5, xmm15
-    vpmaddwd   xmm6, xmm6, xmm15
-    vpaddd     xmm5, xmm5, xmm6
     vinsertf128 ymm4, ymm4, xmm5, 1
     vcvtdq2ps  ymm4, ymm4
     vpermilps  ymm5, %5, %6
