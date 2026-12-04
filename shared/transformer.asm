@@ -2,11 +2,12 @@
 ; transformer.asm — Full Qwen3-0.6B Transformer Forward Pass & Model Loader
 ;
 ; Implements exact Qwen3 architecture:
-;   - Q8_0 tied embeddings + LM head
+;   - Q8_0 embeddings, tied with the LM head (Qwen3-0.6B .. 4B) or a separate
+;     Q8_0 LM head (Qwen3-8B)
 ;   - 28 layers: RMSNorm -> Q/K/V (shared Q8_0 activation quant) -> per-head
 ;     QK-Norm -> split-half NeoX RoPE -> KV-cache -> GQA Attention (16Q/8KV)
 ;     -> O-proj + residual -> RMSNorm -> SwiGLU MLP + residual
-;   - Final RMSNorm -> tied LM head logits
+;   - Final RMSNorm -> LM head logits
 ; ============================================================================
 
 bits 64
@@ -250,6 +251,15 @@ model_init:
     mov     rax, [r15 + HDR_OFF_EMBED]
     add     rax, r15
     mov     [rbx + CTX_EMB_PTR], rax
+    mov     ecx, [rel g_emb_wt]         ; LM head: the embedding when tied,
+    mov     rdx, [rel g_lmh_off]        ; else the Q8_0 matrix at offset 112
+    test    rdx, rdx
+    jz      .lmh_set
+    lea     rax, [r15 + rdx]
+    xor     ecx, ecx
+.lmh_set:
+    mov     [rel g_lmh_ptr], rax
+    mov     [rel g_lmh_wt], ecx
     mov     rax, [r15 + HDR_OFF_LAYERS]
     add     rax, r15
     mov     [rbx + CTX_LAYERS_PTR], rax
@@ -504,8 +514,12 @@ model_init:
 ; bit. Rows are K + (K >> scale_shift) bytes (Q8_0) or K/2 + K/16 (Q4); each
 ; matrix starts 64-byte aligned, except that k, v and up follow q, k and gate
 ; directly (fused matmuls). The layer size must match the header's stride.
-; Also the embedding's type and row stride, and g_q4_on. Refused: an untied
-; LM head (offset 112 != 0, in any version) and K > Q8_MAX_K. eax = 0 if valid.
+; Also the embedding's type and row stride, g_q4_on, and g_lmh_off: 0 when
+; the embedding is the LM head (HDR_FLAG_TIED_EMB, offset 112 = 0), else
+; (Qwen3-8B) the offset 112 of a Q8_0 [vocab, dim] LM head with the
+; embedding's row layout, 64-byte aligned and inside the file (upstream's
+; format; the embedding is then Q8_0). Refused: anything else and
+; K > Q8_MAX_K. eax = 0 if valid.
 ; ----------------------------------------------------------------------------
 layer_layout:
     push    r12
@@ -514,10 +528,35 @@ layer_layout:
     xor     r8d, r8d                    ; Q4 projections (mask)
     xor     r9d, r9d                    ; their type: 1 Q4_0, 2 Q4_K
     xor     r10d, r10d                  ; embedding type
+    xor     r11d, r11d                  ; offset of an untied LM head
     cmp     dword [rbx + CTX_IS_LFM2], 0
-    jne     .emb                        ; ALF2: descriptors, Q8_0 only
-    cmp     qword [r15 + HDR_OFF_LM_HEAD], 0
-    jne     .bad                        ; untied LM head (Qwen3-8B, any version): not supported
+    jne     .emb                        ; ALF2: descriptors, Q8_0 only, tied
+    mov     r11, [r15 + HDR_OFF_LM_HEAD]
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_TIED_EMB
+    jz      .untied
+    test    r11, r11                    ; tied: offset 112 = 0
+    jnz     .bad
+    jmp     .head_ok
+.untied:
+    test    r11, r11
+    jz      .bad
+    test    r11d, 63
+    jnz     .bad
+    cmp     r11, 128                    ; past the header
+    jb      .bad
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_Q4_EMBED
+    jnz     .bad
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     rax, [rbx + CTX_DIM]
+    mov     rdx, rax
+    shr     rdx, cl
+    add     rax, rdx                    ; Q8_0 row stride of dim
+    imul    rax, [rbx + CTX_VOCAB_SIZE]
+    add     rax, r11
+    jc      .bad
+    cmp     rax, [rbx + CTX_MMAP_SIZE]
+    ja      .bad
+.head_ok:
     cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V4
     jne     .groups
     mov     ecx, [r15 + HDR_FLAGS]
@@ -609,6 +648,7 @@ layer_layout:
     cmp     r12, [r15 + HDR_LAYER_STRIDE]
     jne     .bad
 .emb:
+    mov     [rel g_lmh_off], r11
     mov     [rel g_emb_wt], r10d
     mov     rsi, [rbx + CTX_DIM]
     test    r10d, r10d
@@ -1175,7 +1215,7 @@ transformer_forward:
     cmp     qword [rsp + 8], 0
     je      .done
 
-    ; 4. Final RMSNorm + tied LM-head projection -> buf_logits
+    ; 4. Final RMSNorm + LM-head projection -> buf_logits
     mov     rdi, [rbx + CTX_BUF_X]
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
@@ -1183,12 +1223,12 @@ transformer_forward:
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
 
-    mov     rdi, [rbx + CTX_EMB_PTR]    ; tied embeddings!
+    mov     rdi, [rel g_lmh_ptr]        ; the embedding when tied
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]
     mov     rcx, [rbx + CTX_VOCAB_SIZE]
     mov     r8,  [rbx + CTX_DIM]
-    mov     eax, [rel g_emb_wt]         ; the embedding's weight type
+    mov     eax, [rel g_lmh_wt]         ; the LM head's weight type
     mov     [rel g_wtype], eax
     call    tp_matmul_q8_0
 
@@ -2737,7 +2777,7 @@ transformer_forward_batch:
 .fb_r2_done:
     cmp     qword [rsp + FB_LOGITS], 0
     je      .fb_done
-    ; Final RMSNorm of the last token into buf_x + tied LM head
+    ; Final RMSNorm of the last token into buf_x + LM head
     lea     rax, [r12 - 1]
     imul    rax, [rbx + CTX_DIM]
     shl     rax, 2
@@ -2748,12 +2788,12 @@ transformer_forward_batch:
     mov     rcx, [rbx + CTX_DIM]
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
-    mov     rdi, [rbx + CTX_EMB_PTR]
+    mov     rdi, [rel g_lmh_ptr]
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]
     mov     rcx, [rbx + CTX_VOCAB_SIZE]
     mov     r8, [rbx + CTX_DIM]
-    mov     eax, [rel g_emb_wt]
+    mov     eax, [rel g_lmh_wt]
     mov     [rel g_wtype], eax
     call    tp_matmul_q8_0
 .fb_done:
@@ -2783,8 +2823,11 @@ alignb 8
 g_kv_off: resq MAX_LAYERS               ; KV cache byte offset of each layer
 g_proj_off: resq 7                      ; q, k, v, o, gate, up, down: offset in a layer
 g_emb_rs: resq 1                        ; row stride of the embedding
+g_lmh_off: resq 1                       ; file offset of an untied LM head (0 = tied)
+g_lmh_ptr: resq 1                       ; the LM head (the embedding when tied)
 g_wt:     resd 7                        ; their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
 g_emb_wt: resd 1                        ; the embedding's (0 Q8_0, 1 Q4_0)
+g_lmh_wt: resd 1                        ; the LM head's
 %if FAST_Q8
 alignb 8
 ab_b:      resq 1                       ; tokens of the batched prefill pass (1 in decode)
