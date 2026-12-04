@@ -18,7 +18,7 @@
         .endm
 
 // g_ktab = 40 * g_wt[idx]: the kernels of the weight type of projection idx
-// (0 q .. 6 down) for the next matmul job (SET_KTAB_EMB: the LM head's); the
+// (0 q .. 6 down) for the next matmul job (SET_KTAB_LMH: the LM head's); the
 // main thread sets it before it publishes the job. Clobbers x9, x10.
         .macro  SET_KTAB idx
         ADR_L   x9, g_wt
@@ -28,8 +28,8 @@
         ADR_L   x9, g_ktab
         str     x10, [x9]
         .endm
-        .macro  SET_KTAB_EMB
-        ADR_L   x9, g_emb_wt
+        .macro  SET_KTAB_LMH
+        ADR_L   x9, g_lmh_wt
         ldr     w10, [x9]
         mov     x9, #40
         mul     x10, x10, x9
@@ -190,6 +190,17 @@ model_init:
         ldr     x0, [x23, #HDR_OFF_EMBED]
         add     x0, x0, x23
         str     x0, [x19, #CTX_EMB_PTR]
+        ADR_L   x2, g_emb_wt            // LM head: the embedding when tied,
+        ldr     w2, [x2]                // else the Q8_0 matrix at offset 112
+        ADR_L   x1, g_lmh_off
+        ldr     x1, [x1]
+        cbz     x1, 77f
+        add     x0, x23, x1
+        mov     w2, #0
+77:     ADR_L   x1, g_lmh_ptr
+        str     x0, [x1]
+        ADR_L   x1, g_lmh_wt
+        str     w2, [x1]
         ldr     x0, [x23, #HDR_OFF_LAYERS]
         add     x0, x0, x23
         str     x0, [x19, #CTX_LAYERS_PTR]
@@ -363,19 +374,42 @@ model_init:
 // Q4_0 / Q4_K where HDR_Q4_MASK has the bit; rows of K + K/16 (Q8_0) or
 // K/2 + K/16 (Q4) bytes, each matrix 64-byte aligned except k, v and up, which
 // follow q, k and gate directly (fused matmuls); the layer size must match
-// the header's stride. Also the embedding's type and row stride, g_q4_on and
-// g_q4k_on. Refused: an untied LM head (offset 112 != 0, in any version) and
-// K > Q8_MAX_K. w0 = 0 if valid (shared/transformer.asm has the same function).
+// the header's stride. Also the embedding's type and row stride, g_q4_on,
+// g_q4k_on, and g_lmh_off: 0 when the embedding is the LM head
+// (HDR_FLAG_TIED_EMB, offset 112 = 0), else (Qwen3-8B) the offset 112 of a
+// Q8_0 [vocab, dim] LM head with the embedding's row layout, 64-byte aligned
+// and inside the file (the embedding is then Q8_0). Refused: anything else
+// and K > Q8_MAX_K. w0 = 0 if valid (shared/transformer.asm has the same
+// function).
 layer_layout:
         ADR_L   x8, g_ctx
         mov     w9, #0                  // Q4 projections (mask)
         mov     w10, #0                 // their type (1 = Q4_0, 2 = Q4_K)
         mov     w11, #0                 // embedding type
+        mov     x15, #0                 // offset of an untied LM head
         ldr     x1, [x8, #CTX_IS_LFM2]
-        cbnz    x1, 6f                  // ALF2: Q8_0 descriptors
-        ldr     x1, [x0, #HDR_OFF_LM_HEAD]
-        cbnz    x1, 9f                  // untied LM head (Qwen3-8B, any version): not supported
-        ldr     w1, [x0, #HDR_VERSION]
+        cbnz    x1, 6f                  // ALF2: Q8_0 descriptors, tied
+        ldr     x15, [x0, #HDR_OFF_LM_HEAD]
+        ldr     w2, [x0, #HDR_FLAGS]
+        tbz     w2, #0, 1f              // HDR_FLAG_TIED_EMB
+        cbnz    x15, 9f                 // tied: offset 112 = 0
+        b       11f
+1:      cbz     x15, 9f
+        tst     x15, #63
+        b.ne    9f
+        cmp     x15, #128               // past the header
+        b.lo    9f
+        tbnz    w2, #4, 9f              // HDR_FLAG_Q4_EMBED
+        ldr     x3, [x8, #CTX_DIM]
+        add     x3, x3, x3, lsr #4      // Q8_0 row stride of dim
+        ldr     x4, [x8, #CTX_VOCAB_SIZE]
+        mul     x3, x3, x4
+        adds    x3, x3, x15
+        b.cs    9f
+        ldr     x4, [x8, #CTX_MMAP_SIZE]
+        cmp     x3, x4
+        b.hi    9f
+11:     ldr     w1, [x0, #HDR_VERSION]
         cmp     w1, #ASMBIN_VERSION_V4
         b.ne    2f
         ldr     w2, [x0, #HDR_FLAGS]
@@ -446,7 +480,9 @@ layer_layout:
         ldr     x1, [x0, #HDR_LAYER_STRIDE]
         cmp     x12, x1
         b.ne    9f
-6:      ADR_L   x5, g_emb_wt
+6:      ADR_L   x5, g_lmh_off
+        str     x15, [x5]
+        ADR_L   x5, g_emb_wt
         str     w11, [x5]
         ldr     x3, [x8, #CTX_DIM]
         cbz     w11, 7f
@@ -491,8 +527,9 @@ emb_row:
         b       dequant_row_q8_0
 
 // int64 repack_model(int hugepages x0) — copy every matrix (Q8_0, Q4_0 or
-// Q4_K, by g_wt / g_emb_wt) into a 4-row interleaved buffer at the same offsets
-// as in the file; sets g_mm_delta.
+// Q4_K, by g_wt / g_lmh_wt) into a 4-row interleaved buffer at the same offsets
+// as in the file; sets g_mm_delta. The LM head is the embedding when tied; an
+// untied model reads its embedding by rows only, so that is not repacked.
 repack_model:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -608,11 +645,12 @@ repack_model:
         bl      repack_q8_0_4x4
         add     x23, x23, #1
         b       20b
-3:      ldr     x0, [x19, #CTX_EMB_PTR] // tied embeddings / LM head
+3:      ADR_L   x9, g_lmh_ptr       // LM head
+        ldr     x0, [x9]
         add     x1, x0, x20
         ldr     x2, [x19, #CTX_VOCAB_SIZE]
         mov     x3, x21
-        ADR_L   x9, g_emb_wt
+        ADR_L   x9, g_lmh_wt
         ldr     w9, [x9]
         cbz     w9, 31f
         bl      repack_q4_0_4x4
@@ -934,18 +972,19 @@ transformer_forward:
 .Llayers_done:
         ldr     x0, [sp, #F_LOGITS]
         cbz     x0, 9f
-        ldr     x0, [x19, #CTX_BUF_X]   // final RMSNorm + tied LM head
+        ldr     x0, [x19, #CTX_BUF_X]   // final RMSNorm + LM head
         mov     x1, x0
         ldr     x2, [x19, #CTX_FINAL_NORM_PTR]
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
-        ldr     x0, [x19, #CTX_EMB_PTR]
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
         ldr     x1, [x19, #CTX_BUF_X]
         ldr     x2, [x19, #CTX_BUF_LOGITS]
         ldr     x3, [x19, #CTX_VOCAB_SIZE]
         mov     x4, x21
-        SET_KTAB_EMB
+        SET_KTAB_LMH
         bl      tp_matmul
 9:      ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -1620,12 +1659,13 @@ transformer_forward_batch:
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
-        ldr     x0, [x19, #CTX_EMB_PTR]
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
         ldr     x1, [x19, #CTX_BUF_X]
         ldr     x2, [x19, #CTX_BUF_LOGITS]
         ldr     x3, [x19, #CTX_VOCAB_SIZE]
         mov     x4, x21
-        SET_KTAB_EMB
+        SET_KTAB_LMH
         bl      tp_matmul
 19:     ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -2948,3 +2988,6 @@ g_emb_rs: .skip 8                       // row stride of the embedding
 g_wt:     .skip 4 * 7                   // their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
 g_emb_wt: .skip 4                       // the embedding's
 g_q4_on:  .skip 4                       // the model has Q4 weights
+g_lmh_wt: .skip 4                       // the LM head's weight type
+g_lmh_off: .skip 8                      // file offset of an untied LM head (0 = tied)
+g_lmh_ptr: .skip 8                      // the LM head (the embedding when tied)
