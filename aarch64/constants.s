@@ -165,6 +165,9 @@
         .ifndef ATT_DEC_VPF
         .equ ATT_DEC_VPF,       16              // V rows prefetched this many rows ahead (at most 63)
         .endif
+        .ifndef KV_CVT_PF
+        .equ KV_CVT_PF,         2048            // f16 K/V rows prefetched this many bytes ahead (ap_cvt)
+        .endif
         .ifndef ATT_DEC_KPF
         .equ ATT_DEC_KPF,       3072            // K rows this many bytes ahead on an A76
         .endif

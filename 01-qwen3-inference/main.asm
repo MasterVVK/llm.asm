@@ -37,6 +37,7 @@ extern model_init
 extern model_free
 extern transformer_forward
 extern transformer_forward_batch
+extern g_kv16
 
 section .text
 
@@ -188,7 +189,7 @@ _start:
     lea     rsi, [rel flg_batch]
     call    str_eq
     test    eax, eax
-    jz      .chk_tokens
+    jz      .chk_kv
     inc     rbx
     cmp     rbx, r12
     jae     .usage
@@ -200,6 +201,29 @@ _start:
 .batch_ok:
     mov     [rel opt_batch], rax
     jmp     .arg_next
+
+.chk_kv:                                ; --kv f16 | f32 (g_kv16, before model_init)
+    mov     rdi, r14
+    lea     rsi, [rel flg_kv]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_tokens
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     r14, [r13 + rbx*8]
+    mov     rdi, r14
+    lea     rsi, [rel val_f16]
+    call    str_eq
+    mov     [rel g_kv16], rax
+    test    eax, eax
+    jnz     .arg_next
+    mov     rdi, r14
+    lea     rsi, [rel val_f32]
+    call    str_eq
+    test    eax, eax
+    jnz     .arg_next
+    jmp     .usage
 
 .chk_tokens:
     mov     rdi, r14
@@ -1071,6 +1095,9 @@ flg_raw:        db "--raw", 0
 flg_hp:         db "--hugepages", 0
 flg_nohp:       db "--nohugepages", 0
 flg_batch:      db "--batch", 0
+flg_kv:         db "--kv", 0
+val_f16:        db "f16", 0
+val_f32:        db "f32", 0
 flg_tokens:     db "--tokens", 0
 flg_tokenize:   db "--tokenize", 0
 flg_temp:       db "--temp", 0
@@ -1122,6 +1149,7 @@ msg_usage:
     db "  -t <threads>         Thread count (default: the CPUs of the affinity mask,", 10
     db "                       at most 16 or half of them, whichever is more)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
+    db "  --kv <f32|f16>       KV cache element type (default: f32; f16 halves it)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
     db "  --raw                Do not wrap prompt in Qwen3 chat template", 10

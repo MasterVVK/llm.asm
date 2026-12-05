@@ -186,6 +186,9 @@
 %ifndef ATT_GRP
 %define ATT_GRP             8
 %endif
+%ifndef KV_CVT_PF
+%define KV_CVT_PF           2048        ; f16 K/V rows prefetched this many bytes ahead (ap_cvt16)
+%endif
 %ifndef ATT_VPF
 %define ATT_VPF             32          ; positions ahead the first token of a group prefetches V
 %endif

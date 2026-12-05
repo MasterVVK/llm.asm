@@ -76,6 +76,7 @@ global model_free
 global transformer_forward
 %if FAST_Q8
 global gqa_attn_range
+global g_kv16
 global transformer_forward_batch
 %endif
 
@@ -335,11 +336,13 @@ model_init:
     ALLOC_BUF CTX_BUF_GEN,    MAX_GEN_TOKENS * 4
 
     ; KV-cache: max_seq * kv_dim * 4 bytes in K and in V for every layer
-    ; with attention (all Qwen3 layers, the six attention layers of LFM2);
-    ; g_kv_off[l] = byte offset of layer l in both caches
+    ; with attention (all Qwen3 layers, the six attention layers of LFM2),
+    ; 2 with g_kv16 (--kv f16); g_kv_off[l] = byte offset of layer l in both
     mov     rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_KV_DIM]
-    shl     rax, 2
+    mov     ecx, 2
+    sub     rcx, [rel g_kv16]
+    shl     rax, cl
     xor     ecx, ecx                    ; l
     xor     edx, edx                    ; offset of the next layer with attention
     lea     rdi, [rel g_kv_off]
@@ -944,10 +947,13 @@ transformer_forward:
     ; Eliminates 4KB L1D set aliasing & TLB thrashing across timesteps!
     mov     r14, [rbx + CTX_HEAD_DIM]
     shl     r14, 2                      ; head_bytes (512)
+    mov     r10, r14
+    mov     rcx, [rel g_kv16]
+    shr     r10, cl                     ; bytes of a cache row (f32, f16)
     mov     r15, [rbx + CTX_MAX_SEQ]
-    imul    r15, r14                    ; kv_head_stride = max_seq * head_bytes
+    imul    r15, r10                    ; kv_head_stride = max_seq * row bytes
     mov     rcx, [rsp + 0]              ; pos
-    imul    rcx, r14                    ; pos_off = pos * head_bytes
+    imul    rcx, r10                    ; pos_off = pos * row bytes
     add     rax, rcx                    ; layer_kv_base + pos_off
 
     mov     rdi, [rbx + CTX_BUF_K_CACHE]
@@ -959,6 +965,9 @@ transformer_forward:
     mov     r12, [rbx + CTX_N_KV_HEADS]
 .kv_head_lp:
     xor     r9d, r9d
+    xor     r11d, r11d
+    cmp     qword [rel g_kv16], 0
+    jne     .kv16_lp
 .kv_copy_lp:
     cmp     r9, r14
     jae     .kv_head_next
@@ -968,6 +977,16 @@ transformer_forward:
     vmovups [rdx + r9], ymm1
     add     r9, 32
     jmp     .kv_copy_lp
+.kv16_lp:                               ; f16 cache: VCVTPS2PH, round to nearest even
+    cmp     r9, r14
+    jae     .kv_head_next
+    vmovups ymm0, [rsi + r9]
+    vmovups ymm1, [r8 + r9]
+    vcvtps2ph [rdi + r11], ymm0, 0
+    vcvtps2ph [rdx + r11], ymm1, 0
+    add     r9, 32
+    add     r11, 16
+    jmp     .kv16_lp
 .kv_head_next:
     add     rsi, r14
     add     r8,  r14
@@ -1257,13 +1276,15 @@ gqa_attn_range:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 40                     ; 6 pushes(48) + 40 + ret(8) = 96 (16B aligned)
+    sub     rsp, 568                    ; 6 pushes(48) + 568 + ret(8) = 624 (16B aligned)
     ; [rsp + 0]  = layer_kv_base
     ; [rsp + 8]  = pos
     ; [rsp + 16] = att_scale (f32)
     ; [rsp + 20] = gqa_ratio (u32)
     ; [rsp + 24] = h1
-    ; [rsp + 32] = kv_head_stride (max_seq * head_dim * 4)
+    ; [rsp + 32] = kv_head_stride (max_seq * cache row bytes)
+    ; [rsp + 40] = bytes of a cache row (head_dim * 4, f16: * 2)
+    ; [rsp + 64] = an f16 row as f32 (512 bytes)
 
     mov     [rsp + 0], rdi
     mov     [rsp + 8], rsi
@@ -1274,9 +1295,14 @@ gqa_attn_range:
 
     lea     rbx, [rel g_ctx]
     mov     rbp, [rbx + CTX_HEAD_DIM]
-    shl     rbp, 2                      ; rbp = head_bytes (step per t = 512B contiguous!)
-    mov     rax, [rbx + CTX_MAX_SEQ]
-    imul    rax, rbp
+    shl     rbp, 2                      ; rbp = head_bytes
+    mov     rax, rbp                    ; (rcx = h0 still)
+    cmp     qword [rel g_kv16], 0
+    je      .rb_set
+    shr     rax, 1
+.rb_set:
+    mov     [rsp + 40], rax             ; bytes of a cache row (step per t)
+    imul    rax, [rbx + CTX_MAX_SEQ]
     mov     [rsp + 32], rax             ; kv_head_stride
 
     mov     r12, rcx                    ; h = h0
@@ -1311,17 +1337,28 @@ gqa_attn_range:
 .sc_lp:
     cmp     rcx, [rsp + 8]
     ja      .sc_done
+    mov     rsi, r15
+    cmp     qword [rel g_kv16], 0
+    je      .sc_dot
+    lea     rsi, [rsp + 64]             ; f16 cache: the row as f32 first
+    xor     eax, eax
+.sc_cvt:
+    vcvtph2ps ymm0, [r15 + rax]
+    vmovups [rsi + rax*2], ymm0
+    add     rax, 16
+    cmp     rax, [rsp + 40]
+    jb      .sc_cvt
+.sc_dot:
     push    rcx
     push    r11
     mov     rdi, r14
-    mov     rsi, r15
     mov     rdx, [rbx + CTX_HEAD_DIM]
     call    dot_f32_avx2
     pop     r11
     pop     rcx
     vmulss  xmm0, xmm0, [rsp + 16]
     vmovss  [r11 + rcx*4], xmm0
-    add     r15, rbp                    ; contiguous +512B!
+    add     r15, [rsp + 40]             ; the next row, contiguous
     inc     rcx
     jmp     .sc_lp
 
@@ -1356,16 +1393,27 @@ gqa_attn_range:
 .v_lp:
     cmp     rcx, [rsp + 8]
     ja      .h_next
+    mov     rsi, r15
+    cmp     qword [rel g_kv16], 0
+    je      .v_saxpy
+    lea     rsi, [rsp + 64]             ; f16 cache: the row as f32 first
+    xor     eax, eax
+.v_cvt:
+    vcvtph2ps ymm1, [r15 + rax]
+    vmovups [rsi + rax*2], ymm1
+    add     rax, 16
+    cmp     rax, [rsp + 40]
+    jb      .v_cvt
+.v_saxpy:
     vmovss  xmm0, [r11 + rcx*4]
     push    rcx
     push    r11
     mov     rdi, r14
-    mov     rsi, r15
     mov     rdx, [rbx + CTX_HEAD_DIM]
     call    saxpy_f32_avx2
     pop     r11
     pop     rcx
-    add     r15, rbp                    ; contiguous +512B!
+    add     r15, [rsp + 40]             ; the next row, contiguous
     inc     rcx
     jmp     .v_lp
 
@@ -1374,7 +1422,7 @@ gqa_attn_range:
     jmp     .h_lp
 
 .h_done:
-    add     rsp, 40
+    add     rsp, 568
     pop     r15
     pop     r14
     pop     r13
@@ -1420,7 +1468,16 @@ gqa_attn_range:
 %define AP_B     56                     ; current token
 %define AP_NL    64                     ; positions of the last token
 %define AP_OUT   72                     ; outputs of the current token, head h
-%define AP_FRAME 88                     ; 6 pushes + 88 + ret = 144
+%define AP_KCUR  80                     ; K / V rows the loops read: the cache,
+%define AP_VCUR  88                     ; or f32 copies of the chunk's f16 rows
+%define AP_PFB   96                     ; token that prefetches V rows (-1: none)
+%define AP_SCRP  104                    ; the f32 copy (64-byte aligned)
+%define AP_RB    112                    ; bytes of an f16 cache row
+%ifdef BARE_METAL
+%define AP_FRAME 120                    ; f32 cache only: 32 KiB stacks
+%else
+%define AP_FRAME (120 + ATT_CHUNK*512 + 64) ; 6 pushes + frame + ret = 0 mod 16
+%endif
 
 ; score chunk c (8 floats at byte 32c) into accumulators a (head h), b (h + 1)
 %macro AP_SC 3
@@ -1479,6 +1536,71 @@ gqa_attn_range:
     mov     [rsp + AP_T1], rcx
 %endmacro
 
+; ap_kv_setup (attn_pair_item / attn_tri_item, after their frame is set up;
+; rax = byte offset of the kv head in the layer, [AP_RB] = bytes of its f16
+; rows): the K and V rows of the kv head, the rows the loops read (the cache
+; itself, until ap_cvt16 copies a chunk of an f16 cache), the token that
+; prefetches V rows ahead (the first of the group; none with an f16 cache,
+; whose copies are already in L1) and the aligned f32 copy. Reads the frame
+; through rsp + 8. Clobbers rax, rcx.
+ap_kv_setup:
+    add     rax, [rel ab_kvbase]
+    mov     rcx, [rbx + CTX_BUF_K_CACHE]
+    add     rcx, rax
+    mov     [rsp + 8 + AP_KBASE], rcx   ; K rows of the kv head
+    mov     [rsp + 8 + AP_KCUR], rcx
+    add     rax, [rbx + CTX_BUF_V_CACHE]
+    mov     [rsp + 8 + AP_VBASE], rax   ; V rows
+    mov     [rsp + 8 + AP_VCUR], rax
+    mov     rax, [rsp + 8 + AP_B0]
+    mov     rcx, -1
+    cmp     qword [rel g_kv16], 0
+    cmovne  rax, rcx
+    mov     [rsp + 8 + AP_PFB], rax
+    lea     rax, [rsp + 8 + AP_SCRP + 16 + 63]
+    and     rax, -64
+    mov     [rsp + 8 + AP_SCRP], rax
+    ret
+
+; ap_cvt16 (rsi = the K or V rows of the kv head; the chunk AP_T0 .. AP_T1 - 1
+; of the caller's frame): with an f16 cache, the rows of the chunk as f32 into
+; the copy at AP_SCRP (VCVTPH2PS, exact), the source prefetched KV_CVT_PF
+; bytes ahead; rax = the base the loops take (f32 row t at rax + t * 2 *
+; AP_RB), so every token and core computes on the same widened values and
+; the paths stay bit-identical with each other. f32 cache: rax = rsi.
+; Clobbers rax, rcx, rdx, rsi, r9, ymm0-ymm3.
+ap_cvt16:
+    mov     rax, rsi
+    cmp     qword [rel g_kv16], 0
+    je      .ret
+    mov     rcx, [rsp + 8 + AP_RB]
+    mov     rax, [rsp + 8 + AP_T0]
+    imul    rax, rcx
+    add     rsi, rax                    ; f16 row T0
+    mov     rdx, [rsp + 8 + AP_T1]
+    sub     rdx, [rsp + 8 + AP_T0]
+    imul    rdx, rcx                    ; f16 bytes of the chunk
+    mov     r9, [rsp + 8 + AP_SCRP]
+    lea     rax, [rax + rax]            ; T0 * f32 row bytes
+    neg     rax
+    add     rax, r9
+.lp:
+    prefetcht0 [rsi + KV_CVT_PF]
+    vcvtph2ps ymm0, [rsi]
+    vcvtph2ps ymm1, [rsi + 16]
+    vcvtph2ps ymm2, [rsi + 32]
+    vcvtph2ps ymm3, [rsi + 48]
+    vmovaps [r9], ymm0
+    vmovaps [r9 + 32], ymm1
+    vmovaps [r9 + 64], ymm2
+    vmovaps [r9 + 96], ymm3
+    add     rsi, 64
+    add     r9, 128
+    sub     rdx, 64
+    ja      .lp
+.ret:
+    ret
+
 attn_pair_item:
     push    rbx
     push    rbp
@@ -1509,18 +1631,19 @@ attn_pair_item:
     xor     edx, edx
     div     qword [rel ab_gqa]          ; kv head
     imul    rax, rbp
-    shl     rax, 7                      ; kv_h * max_seq * 512
-    add     rax, [rel ab_kvbase]
-    mov     rcx, [rbx + CTX_BUF_K_CACHE]
-    add     rcx, rax
-    mov     [rsp + AP_KBASE], rcx       ; K rows of the kv head
-    add     rax, [rbx + CTX_BUF_V_CACHE]
-    mov     [rsp + AP_VBASE], rax       ; V rows
+    mov     ecx, 7
+    sub     rcx, [rel g_kv16]
+    shl     rax, cl                     ; kv_h * max_seq * 512 (f16: 256)
+    mov     qword [rsp + AP_RB], 256
+    call    ap_kv_setup
 
     ; Scores of both heads, one position at a time
     xor     ecx, ecx
 .sc_chunk:
     AP_CHUNK
+    mov     rsi, [rsp + AP_KBASE]
+    call    ap_cvt16
+    mov     [rsp + AP_KCUR], rax
     mov     r8, [rsp + AP_B0]
 .sc_tok:
     mov     [rsp + AP_B], r8
@@ -1534,7 +1657,7 @@ attn_pair_item:
     mov     rax, [rsp + AP_H]
     shl     rax, 9
     add     r13, rax                    ; r13 = q of head h (h + 1 at +512)
-    mov     r15, [rsp + AP_KBASE]
+    mov     r15, [rsp + AP_KCUR]
     vbroadcastss ymm11, [rel ab_scale]
 .sc_lp:
     mov     rax, rcx
@@ -1619,6 +1742,9 @@ attn_pair_item:
     xor     ecx, ecx
 .v_chunk:
     AP_CHUNK
+    mov     rsi, [rsp + AP_VBASE]
+    call    ap_cvt16
+    mov     [rsp + AP_VCUR], rax
     mov     r8, [rsp + AP_B0]
 .v_tok:
     mov     [rsp + AP_B], r8
@@ -1661,10 +1787,10 @@ attn_pair_item:
 .v_go:
     mov     rax, rcx
     shl     rax, 9
-    add     rax, [rsp + AP_VBASE]
+    add     rax, [rsp + AP_VCUR]
     add     rax, r9                     ; block of the V row of position T0
     mov     r11, rcx
-    cmp     r8, [rsp + AP_B0]           ; the first token of the group also
+    cmp     r8, [rsp + AP_PFB]          ; the first token of the group also
     jne     .v_lp                       ; asks for the same lines of the row
 .v_pf:                                  ; ATT_VPF positions ahead
     prefetcht0 [rax + ATT_VPF*512]
@@ -1809,18 +1935,19 @@ attn_tri_item:
     mov     rbp, [rbx + CTX_MAX_SEQ]
     shl     rbp, 2                      ; rbp = score row bytes
     imul    rax, rbp
-    shl     rax, 6                      ; g * max_seq * 256
-    add     rax, [rel ab_kvbase]
-    mov     rcx, [rbx + CTX_BUF_K_CACHE]
-    add     rcx, rax
-    mov     [rsp + AP_KBASE], rcx       ; K rows of the kv head
-    add     rax, [rbx + CTX_BUF_V_CACHE]
-    mov     [rsp + AP_VBASE], rax       ; V rows
+    mov     ecx, 6
+    sub     rcx, [rel g_kv16]
+    shl     rax, cl                     ; g * max_seq * 256 (f16: 128)
+    mov     qword [rsp + AP_RB], 128
+    call    ap_kv_setup
 
     ; Scores of the three heads, one position at a time
     xor     ecx, ecx
 .sc_chunk:
     AP_CHUNK
+    mov     rsi, [rsp + AP_KBASE]
+    call    ap_cvt16
+    mov     [rsp + AP_KCUR], rax
     mov     r8, [rsp + AP_B0]
 .sc_tok:
     mov     [rsp + AP_B], r8
@@ -1835,7 +1962,7 @@ attn_tri_item:
     mov     rax, [rsp + AP_H]
     shl     rax, 8
     add     r13, rax                    ; r13 = q of head h (h + 1 at +256, h + 2 at +512)
-    mov     r9, [rsp + AP_KBASE]
+    mov     r9, [rsp + AP_KCUR]
 .sc_lp:
     mov     rax, rcx
     shl     rax, 8
@@ -1928,6 +2055,9 @@ attn_tri_item:
     xor     ecx, ecx
 .v_chunk:
     AP_CHUNK
+    mov     rsi, [rsp + AP_VBASE]
+    call    ap_cvt16
+    mov     [rsp + AP_VCUR], rax
     mov     r8, [rsp + AP_B0]
 .v_tok:
     mov     [rsp + AP_B], r8
@@ -1979,10 +2109,10 @@ attn_tri_item:
 .v_go:
     mov     rax, rcx
     shl     rax, 8
-    add     rax, [rsp + AP_VBASE]
+    add     rax, [rsp + AP_VCUR]
     add     rax, r9                     ; block of the V row of position T0
     mov     r11, rcx
-    cmp     r8, [rsp + AP_B0]           ; the first token of the group also
+    cmp     r8, [rsp + AP_PFB]          ; the first token of the group also
     jne     .v_lp                       ; asks for the same lines of the row
 .v_pf:                                  ; ATT_VPF positions ahead
     prefetcht0 [rax + ATT_VPF*256]
@@ -2165,10 +2295,12 @@ qkv_item:
 .k_head:
     add     r13, [rbx + CTX_N_KV_HEADS]
 .cache_row:
-    imul    r13, [rbx + CTX_MAX_SEQ]    ; (kv head * max_seq + pos0) * head bytes
+    imul    r13, [rbx + CTX_MAX_SEQ]    ; (kv head * max_seq + pos0) * row bytes
     add     r13, [rel ab_pos0]
     imul    r13, [rbx + CTX_HEAD_DIM]
-    shl     r13, 2
+    mov     ecx, 2
+    sub     rcx, [rel g_kv16]
+    shl     r13, cl                     ; f32 or f16 elements
     add     r13, [rel ab_kvbase]
     lea     r12, [rax + r13]
 .tokens:
@@ -2199,12 +2331,25 @@ qkv_item:
     mov     rcx, [rbx + CTX_HEAD_DIM]
     shl     rcx, 2
     xor     eax, eax
+    cmp     qword [rel g_kv16], 0
+    jne     .cp16
 .cp:
     vmovups ymm0, [r14 + rax]
     vmovups [r12 + rax], ymm0
     add     rax, 32
     cmp     rax, rcx
     jb      .cp
+    add     r12, rcx
+    jmp     .next
+.cp16:                                  ; f16 cache (VCVTPS2PH, round to nearest even)
+    vmovups ymm0, [r14 + rax]
+    mov     rdx, rax
+    shr     rdx, 1
+    vcvtps2ph [r12 + rdx], ymm0, 0
+    add     rax, 32
+    cmp     rax, rcx
+    jb      .cp16
+    shr     rcx, 1
     add     r12, rcx
 .next:
     add     r14, [rel g_mm_m4]
@@ -2828,6 +2973,7 @@ g_lmh_ptr: resq 1                       ; the LM head (the embedding when tied)
 g_wt:     resd 7                        ; their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
 g_emb_wt: resd 1                        ; the embedding's (0 Q8_0, 1 Q4_0)
 g_lmh_wt: resd 1                        ; the LM head's
+g_kv16:   resq 1                        ; 1: K/V cache in f16 (--kv f16), set before model_init
 %if FAST_Q8
 alignb 8
 ab_b:      resq 1                       ; tokens of the batched prefill pass (1 in decode)

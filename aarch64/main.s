@@ -85,6 +85,7 @@ _start:
         FLAG    flg_batch, .Lopt_batch
         FLAG    flg_tokens, .Lopt_tokens
         FLAG    flg_tokenize, .Lopt_tokenize
+        FLAG    flg_kv, .Lopt_kv
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -146,6 +147,15 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_TOKENIZE]
         b       .Lnext
+.Lopt_kv: NEXT_ARG x22               // --kv f16 | f32
+        mov     x0, x22
+        ADR_L   x1, val_f16
+        bl      str_eq
+        ADR_L   x1, g_kv16
+        str     x0, [x1]
+        cbnz    x0, .Lnext
+        FLAG    val_f32, .Lnext
+        b       .Lusage
 .Lopt_dump: NEXT_ARG x0
         str     x0, [x24, #O_DUMP]
 .Lnext: add     x21, x21, #1
@@ -499,6 +509,9 @@ flg_chunk: .asciz "--chunk-shift"
 flg_batch: .asciz "--batch"
 flg_tokens: .asciz "--tokens"
 flg_tokenize: .asciz "--tokenize"
+flg_kv: .asciz "--kv"
+val_f16: .asciz "f16"
+val_f32: .asciz "f32"
 msg_empty: .asciz ""
 msg_little: .asciz ", a55="
 msg_load: .asciz "[asm-llm] load   : "
@@ -524,6 +537,7 @@ msg_usage:
         .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
         .ascii "  -t <threads>         Threads (default: one per big core of the taskset mask)\n"
         .ascii "  -c <ctx_len>         KV cache length (default: 2048)\n"
+        .ascii "  --kv <f32|f16>       KV cache element type (default: f32; f16 halves it)\n"
         .ascii "  --think | --raw      Qwen3 reasoning mode | no chat template\n"
         .ascii "  --tokens <csv>       Pass exact comma-separated token IDs\n"
         .ascii "  --tokenize           Print the prompt token IDs to stdout and exit\n"
