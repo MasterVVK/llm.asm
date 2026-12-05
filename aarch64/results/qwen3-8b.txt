@@ -1,5 +1,5 @@
 # Qwen3-8B on the CM3588 (RK3588, 4x A76 + 4x A55, 32 GB, default DDR
-# governor), the build of this commit (97,920 B). The files of the x86-64
+# governor), the build of commit 13e0231 (97,920 B). The files of the x86-64
 # series (ivybridge/results/qwen3-8b.txt), copied to the board, same md5:
 #   qwen3-8b-q4_0.asmbin    5,240,651,968 B 17c990be5fe7b64395704ece7bca8d17
 #   qwen3-8b-q4_k.asmbin    5,240,651,968 B c7fcef353508bdb4aec0deae3adcaed0

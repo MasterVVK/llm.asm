@@ -260,6 +260,7 @@ Qwen3-0.6B on the 34-token prompt unless noted, tokens per second, prefill / dec
 The port also runs the 4-bit `.asmbin` v4 files, Q4_0 and Q4_K, with the export, the formats and the checks of the x86-64 build ([Q4_0 and Q4_K weights](../ivybridge/README.md#q4_0-and-q4_k-weights)); on the board the exporter wrote the same bytes with its own NumPy. At load time the Q4 matrices are repacked like the Q8_0 ones, four rows interleaved per 4-byte group, and each 4-row group keeps its size and offset (`aarch64/matmulq4.s`):
 
 - Q4_0: per pair of blocks the 16 bytes of fp16 scales, then 8 vectors of 16 bytes, each a 4-byte group of 4 rows for both blocks of the pair (block A in the low nibbles, B in the high ones). The repack XORs the bytes with 0x88, which turns each code c into the 4-bit two's complement of c − 8. Then `shl #4` gives 16·(c − 8) of block A and `and #0xf0` (GEMV) or `sshr #4` (prefill) that of block B as signed bytes, one operation per 16 bytes; llama.cpp's `q4_0_4x4` kernels use the same trick. `scvtf #4` converts the 16-fold `sdot` sums exactly, so a Q4_0 file gives the bits of its Q8_0 copy here too. The A55 copy of the prefill kernel loads in 64-bit halves like the Q8_0 one: 4.0 cycles per row, token and block instead of 7.7 with 128-bit loads (Q8_0: 3.8; `aarch64/kbench_q4.s`).
+- Q4_0 prefill on the A76 (`matmul_q4_0_4x4b_u`): a pass of more than 8 tokens unpacks each 4-row group once into the Q8_0 repack of its Q8_0 copy on the stack (block A `sshr #4` of `shl #4`, block B `sshr #4`, the scales as they are) and runs the Q8_0 prefill kernel on that copy for all tokens of the pass. The bits stay those of the Q8_0 copy, and the unpacking is paid once per pass instead of once per four tokens: 1.85–1.87 cycles per row, token and block on one A76 against 2.1–2.2 in place, with 24 tokens and K from 1024 to 12288 (`aarch64/kbench_q4.s`, pf = 2). With prefetching, the Q8_0 kernel took up to 2.5 times as long there depending on where the copy ended in its page: its prefetches past the end walked the page tables of stack pages nothing had touched yet. Without prefetch the time no longer depends on it. Passes of up to 8 tokens and the A55 keep the in-place kernels.
 - Q4_K: per super-block the 16-byte headers of the 4 rows, then the codes as for Q4_0 but unsigned (`and #15` / `ushr #4`). Seven `tbl` over the 64 header bytes and `ushl` with per-byte shifts unpack the 6-bit scales and minima of the 32 sub-blocks. The prefill kernel does this once per 4-row group for all its passes of four tokens (prefill +12% on four A76).
 - Checks: on 4×A76, 1×A76, 2×A76, 4×A55 and all 8 cores with 6 or 8 threads, in passes of 16 or 24 tokens and token by token, on a 20-token and a 227-token prompt, Q8_0 is unchanged, Q4_0 gives the bits of its Q8_0 copy, and Q4_K gives the same bits on every core set and pass size. Against PyTorch in fp32 on the same dequantized weights, the cosine similarity of the prefill logits is 0.99938 for Q4_0 and 0.99946 for Q4_K (0.99939 for Q8_0); against the x86-64 build 0.9992 and 0.9996 (Q8_0: 0.9996).
 
@@ -283,6 +284,17 @@ Qwen3-1.7B, the same measurement (llama.cpp: its default Q4_0 and Q4_K_M, requan
 
 On four A76 Q4_0 decodes Qwen3-1.7B 61% faster than Q8_0.
 
+Prefill with Q4_0 before and after the unpacking once per pass, tokens per second, 227-token prompt, 3 runs in turn, every run started below 70 °C (`results/q4-arm.txt`, section 5; the tables above are from before):
+
+| Cores | Qwen3-0.6B | Qwen3-1.7B | Qwen3-8B |
+|---|---:|---:|---:|
+| 4×A76 | 242 → **271** | 84.9 → **93.8** | 17.7 → **20.1** |
+| 1×A76 | 64.4 → **70.7** | 22.0 → **24.2** | 4.64 → **5.15** |
+| 2×A76 | 121 → **129** | 42.5 → 43.2 | 9.01 → 8.98 |
+| 8 cores, `-t 8` | 291 → **317** | 103 → **113** | 20.7 → **22.1** |
+
+Two A76 run passes of 16 tokens, which share the unpacking among fewer tokens. There Qwen3-8B reaches 9.65 tok/s with `--batch 24` and 10.1 with `--batch 32`, while the in-place kernel stays at 9.0–9.1 with any pass; the default pass was chosen with Q8_0 weights and stays.
+
 ## Qwen3-8B
 
 The board reads the same files with a separate Q8_0 LM head as the x86-64 build ([Qwen3-8B](../ivybridge/README.md#qwen3-8b)). At load time this matrix is repacked in place of the embedding, which such a model only reads by rows (`repack_model`, `g_lmh_ptr`). With the copy of Qwen3-0.6B whose LM head is the embedding shifted by a row (`tests/untied_head.py`; the exporter wrote the same bytes on the board as on x86-64), the logits are those of the tied model shifted by one, bit for bit: for Q8_0, Q4_0 and Q4_K, on 4×A76, 4×A55, one A76 token by token, 4×A76 in passes of 7 tokens and all 8 cores, and with `--norepack` (Q8_0), on the 20- and the 227-token prompt. The tied files, Qwen3-1.7B, the Q4_0 embedding and LFM2-700M give the bits of the previous build, and faulty headers are refused as on x86-64.
@@ -298,7 +310,7 @@ Speed, tokens per second, prefill of the 227-token prompt / decode of 64 tokens,
 | 4×A55 | **5.73** / **2.38** | 2.55 / 1.55 | 5.18 / 1.72 | 2.44 / 1.32 |
 | 1×A76 | 4.64 / **2.64** | 3.77 / 1.76 | **5.33** / 2.18 | 2.06 / 1.56 |
 
-Decode reads 4.6 GB per token: with Q4_0 at 5.15 tok/s on four A76 that is about 24 GB/s, 27% faster than llama.cpp's Q4_0; on four A55 it is 38% faster and on one A76 21%. Q4_K decodes 13–58% faster than llama.cpp's Q4_K_M and prefills 5–83% faster. llama.cpp's Q4_0 prefills this model faster on the A76: by 17% on four of them and 15% on one, by about 4% on all 8 cores; on four A55 this port is 11% faster. On all 8 cores both programs decode slower than on the four A76 alone.
+Decode reads 4.6 GB per token: with Q4_0 at 5.15 tok/s on four A76 that is about 24 GB/s, 27% faster than llama.cpp's Q4_0; on four A55 it is 38% faster and on one A76 21%. Q4_K decodes 13–58% faster than llama.cpp's Q4_K_M and prefills 5–83% faster. llama.cpp's Q4_0 prefills this model faster on the A76: by 17% on four of them and 15% on one, by about 4% on all 8 cores; on four A55 this port is 11% faster. On all 8 cores both programs decode slower than on the four A76 alone. With the Q4_0 prefill that unpacks once per pass ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)) this model prefills at 20.1 tok/s on four A76, 5.15 on one and 22.1 on all 8 cores, within 3% of llama.cpp's Q4_0 above (20.7, 5.33, 21.7).
 
 ## LFM2-700M
 
