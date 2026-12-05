@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 58,600 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,120 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 59,296 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,632 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -169,6 +169,37 @@ The Qwen3 context is `-c` tokens, 2048 by default, up to `max_seq_len` in the he
 | 16 | 8000 | **12.5** | 7.6 | **128.8** | 115.6 |
 
 After 8000 tokens a decoded token reads 1.8 GB of K and V rows and the 0.63 GB of weights: about 33 GB/s on 8 threads, the rate at which decode after a short prompt reads the weights on 16, so 16 threads add nothing here. llama.cpp reads half of those bytes (f16 K and V) and still decodes 1.6–3.2 times slower; prefill is 11–27% faster here.
+
+## f16 K and V cache
+
+With `--kv f16` the K and V rows are kept in f16 instead of f32: half the memory (Qwen3-8B at 32,768 positions: 4.8 GB for both caches instead of 9.7 GB) and half the bytes that attention reads per token. A row is rounded to the nearest f16 (`vcvtps2ph`) when it is written. The attention items widen each chunk of 32 rows into an f32 copy on their stack (`vcvtph2ps`, exact) and run the f32 code on it; the per-head fallback widens one row at a time. So every path still gives the same bits as the others: token by token, in passes of 1–32 tokens and on 1–16 threads, for Qwen3-0.6B Q8_0, Q4_0 and Q4_K, Qwen3-4B and LFM2-700M (50 runs). Without the option nothing changes: the logits are those of the previous build (40 runs), and the bootable OS, whose cores have 32 KiB stacks, keeps f32 rows and gives the IDs of `results/os-batched-prefill.txt` (`results/kv-f16.txt`).
+
+Quality, the KL divergence between the logits with f16 and with f32 rows after the first 64, 128, … 1792 tokens of this README (28 points): Qwen3-0.6B Q8_0 1.2·10⁻³ on average and at most 9.9·10⁻³, the same top token at all 28 points; Qwen3-1.7B 5.3·10⁻⁴ and 2.7·10⁻³, 28 of 28; LFM2-700M 1.5·10⁻³ and 1.4·10⁻², 27 of 28. llama.cpp's own f16 rows against f32 rows on Qwen3-0.6B Q8_0 (`llama-perplexity --kl-divergence -fa off`, 6 chunks of 1024 tokens of the same README) give 1.34·10⁻³ on average and the same top token at 98.3% of the positions. Against Qwen3-0.6B in FP32 ([Long contexts](#long-contexts)) the f16 rows stay as close as the f32 ones after 512–8192 tokens: cosine 0.99938–0.99987 against 0.99926–0.99987, the same top token and top five, KL 0.00000–0.00244 against 0.00000–0.00248. The distance comes from the Q8_0 weights, not from the cache.
+
+Speed, Qwen3-0.6B Q8_0, prefill / decode of 64 tokens after the 227-token prompt and that prompt 4 and 8 times over, `-c 2048`, the two modes in turn, medians of 3 runs; other jobs loaded the host (load average 6–17):
+
+| Threads | Context | f32 | f16 |
+|---:|---:|---:|---:|
+| 4 | 227 | 102.6 / 30.9 | 105.1 / 30.5 |
+| 4 | 872 | 93.9 / 25.5 | 94.6 / **27.9** |
+| 4 | 1732 | 82.2 / 20.0 | 84.7 / **22.6** |
+| 8 | 227 | 198.3 / 45.7 | 202.5 / 48.9 |
+| 8 | 872 | 178.0 / 38.2 | 180.8 / **43.0** |
+| 8 | 1732 | 155.3 / 31.3 | 161.3 / **37.5** |
+| 16 | 227 | 325.8 / 50.3 | 353.8 / 52.8 |
+| 16 | 872 | 305.3 / 40.4 | 316.1 / **44.9** |
+| 16 | 1732 | 259.3 / 32.6 | 271.9 / **38.5** |
+
+After 4000 and 8000 tokens of the documentation text of [Long contexts](#long-contexts), `-c 8272`, means of 2 runs:
+
+| Threads | Context | f32 | f16 |
+|---:|---:|---:|---:|
+| 8 | 4000 | 112.9 / 20.6 | 117.2 / **26.3** |
+| 16 | 4000 | 183.0 / 20.4 | 197.8 / **27.6** |
+| 8 | 8000 | 78.9 / 13.3 | 83.9 / **18.6** |
+| 16 | 8000 | 126.5 / 13.2 | 136.2 / **18.3** |
+
+Decode gains −1…+7% after 227 tokens, 9–20% after 872 and 1732 and 28–40% after 4000 and 8000, where the K and V rows outweigh the weights (after 8000 tokens a decoded token reads 0.9 GB of them instead of 1.8 GB); prefill gains 1–9%. llama.cpp, which keeps f16 rows by default, decodes 2.4–4.3 times slower after 8000 tokens (4.3 and 7.6 tok/s above). f32 stays the default, as it keeps the bits of all earlier results.
 
 ## Upstream's AVX1 build
 
