@@ -115,6 +115,10 @@
         // A76, 2-6% faster there than 16, which stays best on the A55 and on
         // two or three A76; and a last pass of up to BATCH_MERGE tokens joins
         // the one before (34 tokens at 16: 16 + 18 instead of 16 + 16 + 2).
+        // With Q4_0 gate/up weights the A76 alone take BATCH_Q4: their kernel
+        // unpacks a group once per pass (matmul_q4_0_4x4b_u*), so more tokens
+        // share it (Qwen3 0.6B-8B: +1-8% against 24 or 16, but 3-4% slower
+        // with the A55 cores too, which keep BATCH_MIX).
         .ifndef DEFAULT_BATCH
         .equ DEFAULT_BATCH,     16
         .endif
@@ -123,6 +127,9 @@
         .endif
         .ifndef BATCH_MERGE
         .equ BATCH_MERGE,       8
+        .endif
+        .ifndef BATCH_Q4
+        .equ BATCH_Q4,          32              // Q4_0 on A76 cores alone
         .endif
         .ifndef BATCH_MIX
         .equ BATCH_MIX,         24              // A76 and A55 together

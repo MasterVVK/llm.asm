@@ -11,6 +11,7 @@
 
         .text
         .global g_ctx, model_init, transformer_forward, gqa_attn_head, transformer_forward_batch
+        .global g_wt
 
         .macro ALIGN64 reg
         add     \reg, \reg, #63

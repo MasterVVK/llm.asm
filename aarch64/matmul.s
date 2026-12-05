@@ -16,7 +16,7 @@
         .global matmul_q8_0_4x4_pf2, matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
         .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1
         .global matmul_q8_0_4x4b_pf2, matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
-        .global matmul_q8_0_4x4b_nopf
+        .global matmul_q8_0_4x4b_pfx
         .global g_mm_b, g_mm_m4, q8b_xq, q8b_xs, q8_xf, g_q4k_on
 
 // void quantize_x_q8_0(const float *x x0, uint64 K x1)
@@ -547,7 +547,16 @@ repack_q8_0_4x4:
 // loads read 16 + 64 bytes past the group, inside the next group, the next
 // tensor or the padding of the repacked buffer and of the slots, and are not
 // used; BLKD reads as far).
-        .macro  BLK4 a0, a1, a2, a3, cvt, skip=0
+// CVTI r, fb: SCVTF of the int32 sums r, divided by 2^fb when fb > 0 (codes
+// that were 2^fb times the int8 values: exact, the sums stay below 2^24)
+        .macro  CVTI r, fb
+        .if \fb
+        scvtf   \r\().4s, \r\().4s, #\fb
+        .else
+        scvtf   \r\().4s, \r\().4s
+        .endif
+        .endm
+        .macro  BLK4 a0, a1, a2, a3, cvt, skip=0, fb=0
         movi    v16.4s, #0
         movi    v17.4s, #0
         movi    v18.4s, #0
@@ -600,12 +609,12 @@ repack_q8_0_4x4:
         \cvt
         ldr     s30, [x16], #4          // x scales: plain loads (LD1R also
         ldr     s31, [x26], #4          // takes a SIMD slot on the A76)
-        scvtf   v16.4s, v16.4s
-        scvtf   v17.4s, v17.4s
+        CVTI    v16, \fb
+        CVTI    v17, \fb
         fmul    v30.4s, v28.4s, v30.s[0]
         fmul    v31.4s, v28.4s, v31.s[0]
-        scvtf   v18.4s, v18.4s
-        scvtf   v19.4s, v19.4s
+        CVTI    v18, \fb
+        CVTI    v19, \fb
         fmla    \a0\().4s, v16.4s, v30.4s
         fmla    \a1\().4s, v17.4s, v31.4s
         ldr     s30, [x27], #4
@@ -736,7 +745,7 @@ repack_q8_0_4x4:
         fmla    \a3\().4s, v19.4s, v7.4s
         .endm
 
-        .macro MM4X4B name, pfn, pfop, pfdist, d64=0
+        .macro MM4X4B name, pfn, pfop, pfdist, d64=0, pfx=0, fba=0
 \name:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -746,8 +755,8 @@ repack_q8_0_4x4:
         stp     x27, x28, [sp, #80]
         cmp     x4, x3
         b.ls    9f
-        add     x5, x2, x2, lsr #4      // row_stride
-        lsl     x6, x5, #2              // group stride
+        add     x6, x2, x2, lsr #4      // row_stride
+        lsl     x6, x6, #2              // group stride
         lsr     x7, x3, #2
         madd    x10, x7, x6, x0         // first group
         add     x1, x1, x3, lsl #2      // out of token 0, first row
@@ -826,10 +835,16 @@ repack_q8_0_4x4:
         ldr     q10, [x23], #16
         ldr     q12, [x24], #16
         ldr     q14, [x25], #16
-3:      BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h"
+3:      BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h", 0, \fba
         .if \pfn
         prfm    #\pfop, [x11, #\pfdist]
         prfm    #\pfop, [x11, #(\pfdist + 64)]
+        .endif
+        .if \pfx
+        prfm    PLDL2KEEP, [x12]        // a line of the caller's next group
+        add     x12, x12, #64
+        cmp     x12, x5
+        csel    x12, x12, x5, lo        // then its last line again
         .endif
         fcvtl2  v28.4s, v29.8h          // before v29 takes the next pair's scales
         BLK4    v24, v25, v26, v27, "", 1
@@ -886,10 +901,13 @@ repack_q8_0_4x4:
         MM4X4B matmul_q8_0_4x4b_pf2, 2, PLDL2KEEP, 6144
         MM4X4B matmul_q8_0_4x4b_pf3, 2, PLDL2KEEP, 4096
         MM4X4B matmul_q8_0_4x4b_pf, 2, PLDL2KEEP, 3072
-        // no prefetch: matmul_q4_0_4x4b_u* run it on a group unpacked into
-        // their stack frame, already in L1/L2; prefetches past its end would
-        // walk the page tables for stack pages nobody has touched yet
-        MM4X4B matmul_q8_0_4x4b_nopf, 0, 0, 0
+        // for matmul_q4_0_4x4b_u*, which run it on a group unpacked into
+        // their stack frame (already in L1/L2): no prefetch along the copy,
+        // as prefetches past its end walked the page tables for stack pages
+        // nobody had touched yet; instead one L2 prefetch per block pair
+        // along the caller's next Q4_0 group (pfx: from x12 up to its last
+        // line x5); block A codes 16 times the int8 values (fba: SCVTF #4)
+        MM4X4B matmul_q8_0_4x4b_pfx, 0, 0, 0, 0, 1, 4
 
 // void quantize_x_batch(const float *X x0, uint64 K x1, uint64 B x2, uint64 stride x3)
 quantize_x_batch:

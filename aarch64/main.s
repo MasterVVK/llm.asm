@@ -533,7 +533,7 @@ msg_usage:
         .ascii "  --hugepages          (default) 2 MiB pages; with --norepack copies the file\n"
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved (Q8_0 only)\n"
         .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default: by core type and thread count)\n"
-        .asciz "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76, else 16; 1 = per token)\n"
+        .asciz "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
 
         .bss
         .balign 8

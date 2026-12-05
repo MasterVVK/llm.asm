@@ -175,12 +175,18 @@ tp_init:
         str     x9, [x1]
         ADR_L   x1, tp_big_count        // tokens per prefill pass (constants.s):
         ldr     x2, [x1]                // BATCH_A76 on one or four A76, BATCH_MIX
-        mov     x3, #DEFAULT_BATCH      // on A76 and A55 together, else
-        cbz     x2, 12f                 // DEFAULT_BATCH
-        cmp     x20, x2
-        mov     x4, #BATCH_MIX
+        mov     x3, #DEFAULT_BATCH      // on A76 and A55 together, BATCH_Q4 on
+        cbz     x2, 12f                 // A76 alone with Q4_0 gate/up weights,
+        cmp     x20, x2                 // else DEFAULT_BATCH (the model is
+        mov     x4, #BATCH_MIX          // loaded before tp_init)
         csel    x3, x4, x3, hi          // some threads on A55
         b.hi    12f
+        ADR_L   x1, g_wt
+        ldr     w1, [x1, #16]           // weight type of gate (projection 4)
+        cmp     w1, #1
+        mov     x3, #BATCH_Q4
+        b.eq    12f
+        mov     x3, #DEFAULT_BATCH
         cmp     x20, #2
         b.eq    12f
         cmp     x20, #3

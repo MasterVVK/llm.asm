@@ -617,17 +617,22 @@ dequant_row_q4_0:
 // A76 batched prefill on the Q4_0 repack for passes of more than 8 tokens.
 // Each 4-row group is unpacked once into the Q8_0 repack of its Q8_0 copy on
 // the stack: per block pair the 16 bytes of fp16 scales as they are, then the
-// 8 k-group vectors of block A as int8 c - 8 (SSHR #4 of SHL #4), then those of
-// block B (SSHR #4). matmul_q8_0_4x4b_nopf computes the group for all tokens
-// of the pass from that copy, so the outputs keep their bits (the in-place
-// kernels above and the Q8_0 kernels on the Q8_0 copy give the same ones), and
-// the unpacking is paid once per pass instead of once per 4 tokens: in L1 the
-// Q8_0 kernel takes 1.6-1.8 cycles per row, token and block on an A76 against
-// 2.1-2.2 for the in-place one (passes of 24 tokens). With up to 8 tokens
-// (two tiles) the unpacking does not pay: such a pass goes to the in-place
-// kernel \direct.
+// 8 k-group vectors of block A as 16 * (c - 8) (SHL #4, as in the in-place
+// kernel), then those of block B as c - 8 (SSHR #4). matmul_q8_0_4x4b_pfx
+// computes the group for all tokens of the pass from that copy, with SCVTF #4
+// for block A, so the outputs keep their bits (the in-place kernels above and
+// the Q8_0 kernels on the Q8_0 copy give the same ones), and the unpacking is
+// paid once per pass instead of once per 4 tokens: in L1 the Q8_0 kernel
+// takes 1.6-1.8 cycles per row, token and block on an A76 against 2.1-2.2 for
+// the in-place one (passes of 24 tokens). With up to 8 tokens (two tiles) the
+// unpacking does not pay: such a pass goes to the in-place kernel \direct.
+// While the kernel computes a group it prefetches the next group of the
+// tensor into L2, one line per block pair (all of it within the first 2.25
+// tiles), so the unpacking of that group reads L2 instead of DRAM; the next
+// group of the last one of a call is the first of the next chunk, the next
+// call's on one A76.
 //   x0 W, x1 out, x2 K, x3 r0, x4 r1: the contract of matmul_q4_0_4x4b_pf.
-// The source is prefetched \pfdist ahead, as in the in-place kernel.
+// The source is prefetched \pfdist ahead as well, as in the in-place kernel.
 // ----------------------------------------------------------------------------
         .equ    Q4U_BUF, 4 * (Q8_MAX_K + Q8_MAX_K / 16)    // one group as Q8_0
         .if     Q4U_BUF % 4096
@@ -673,7 +678,7 @@ dequant_row_q4_0:
         ldp     q4, q5, [x10], #32
         ldp     q6, q7, [x10], #32
         str     q16, [x11], #16
-        shl     v16.16b, v0.16b, #4
+        shl     v16.16b, v0.16b, #4     // block A: the low nibbles, times 16
         shl     v17.16b, v1.16b, #4
         shl     v18.16b, v2.16b, #4
         shl     v19.16b, v3.16b, #4
@@ -689,14 +694,6 @@ dequant_row_q4_0:
         sshr    v29.16b, v5.16b, #4
         sshr    v30.16b, v6.16b, #4
         sshr    v31.16b, v7.16b, #4
-        sshr    v16.16b, v16.16b, #4    // block A: the low nibbles
-        sshr    v17.16b, v17.16b, #4
-        sshr    v18.16b, v18.16b, #4
-        sshr    v19.16b, v19.16b, #4
-        sshr    v20.16b, v20.16b, #4
-        sshr    v21.16b, v21.16b, #4
-        sshr    v22.16b, v22.16b, #4
-        sshr    v23.16b, v23.16b, #4
         stp     q16, q17, [x11], #32
         stp     q18, q19, [x11], #32
         stp     q20, q21, [x11], #32
@@ -715,7 +712,10 @@ dequant_row_q4_0:
         mov     x2, x20
         mov     x3, x21
         add     x4, x21, #4
-        bl      matmul_q8_0_4x4b_nopf
+        add     x12, x25, x23           // the next group, into L2 meanwhile
+        add     x5, x12, x23
+        sub     x5, x5, #64
+        bl      matmul_q8_0_4x4b_pfx
         add     x21, x21, #4
         add     x25, x25, x23
         cmp     x21, x22
