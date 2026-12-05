@@ -29,6 +29,8 @@
         .global matmul_q4_0_4x4_pf3, matmul_q4_0_4x4_pf
         .global matmul_q4_0_4x4b_a55, matmul_q4_0_4x4b_pf1, matmul_q4_0_4x4b_pf2
         .global matmul_q4_0_4x4b_pf3, matmul_q4_0_4x4b_pf
+        .global matmul_q4_0_4x4b_u1, matmul_q4_0_4x4b_u2, matmul_q4_0_4x4b_u3
+        .global matmul_q4_0_4x4b_u
 
 // TRN4ST a, b, c, d: the 16-byte vectors of rows 0..3 -> 4 k-groups of
 // 16 bytes (rows 0..3 x 4 bytes each), stored at x11 (as repack_q8_0_4x4)
@@ -610,6 +612,127 @@ dequant_row_q4_0:
         MM4X4BQ4 matmul_q4_0_4x4b_pf2, 2, PLDL2KEEP, 6144
         MM4X4BQ4 matmul_q4_0_4x4b_pf3, 2, PLDL2KEEP, 4096
         MM4X4BQ4 matmul_q4_0_4x4b_pf, 2, PLDL2KEEP, 3072
+
+// ----------------------------------------------------------------------------
+// A76 batched prefill on the Q4_0 repack for passes of more than 8 tokens.
+// Each 4-row group is unpacked once into the Q8_0 repack of its Q8_0 copy on
+// the stack: per block pair the 16 bytes of fp16 scales as they are, then the
+// 8 k-group vectors of block A as int8 c - 8 (SSHR #4 of SHL #4), then those of
+// block B (SSHR #4). matmul_q8_0_4x4b_nopf computes the group for all tokens
+// of the pass from that copy, so the outputs keep their bits (the in-place
+// kernels above and the Q8_0 kernels on the Q8_0 copy give the same ones), and
+// the unpacking is paid once per pass instead of once per 4 tokens: in L1 the
+// Q8_0 kernel takes 1.6-1.8 cycles per row, token and block on an A76 against
+// 2.1-2.2 for the in-place one (passes of 24 tokens). With up to 8 tokens
+// (two tiles) the unpacking does not pay: such a pass goes to the in-place
+// kernel \direct.
+//   x0 W, x1 out, x2 K, x3 r0, x4 r1: the contract of matmul_q4_0_4x4b_pf.
+// The source is prefetched \pfdist ahead, as in the in-place kernel.
+// ----------------------------------------------------------------------------
+        .equ    Q4U_BUF, 4 * (Q8_MAX_K + Q8_MAX_K / 16)    // one group as Q8_0
+        .if     Q4U_BUF % 4096
+        .error  "Q4U_BUF must be a multiple of 4096 (sub sp, #n, lsl #12)"
+        .endif
+        .macro MM4X4BQ4U name, direct, pfdist
+\name:
+        ADR_L   x9, g_mm_b
+        ldr     x9, [x9]
+        cmp     x9, #8
+        b.ls    \direct                 // same arguments
+        cmp     x4, x3
+        b.ls    9f
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        mov     x29, sp
+        sub     x9, sp, #(Q4U_BUF / 4096 + 1), lsl #12
+        and     x9, x9, #~4095          // the buffer at a page start
+        mov     sp, x9
+        mov     x19, x1                 // out of token 0, row 0
+        mov     x20, x2                 // K
+        mov     x21, x3                 // first row of the group
+        mov     x22, x4                 // r1
+        lsr     x5, x2, #1
+        add     x5, x5, x2, lsr #4      // Q4_0 row stride K/2 + K/16
+        lsl     x23, x5, #2             // Q4_0 group stride
+        add     x5, x2, x2, lsr #4      // Q8_0 row stride K + K/16
+        lsl     x24, x5, #2             // Q8_0 group stride
+        lsr     x7, x3, #2
+        madd    x25, x7, x23, x0        // Q4_0 group of row r0
+        lsr     x26, x2, #6             // block pairs (K % 64 == 0)
+1:      mov     x10, x25
+        mov     x11, sp
+        mov     x12, x26
+2:      prfm    PLDL2KEEP, [x10, #\pfdist]
+        prfm    PLDL2KEEP, [x10, #(\pfdist + 64)]
+        ldr     q16, [x10], #16         // fp16 scales of the pair
+        ldp     q0, q1, [x10], #32      // k-group vectors 0-7 of both blocks
+        ldp     q2, q3, [x10], #32
+        ldp     q4, q5, [x10], #32
+        ldp     q6, q7, [x10], #32
+        str     q16, [x11], #16
+        shl     v16.16b, v0.16b, #4
+        shl     v17.16b, v1.16b, #4
+        shl     v18.16b, v2.16b, #4
+        shl     v19.16b, v3.16b, #4
+        shl     v20.16b, v4.16b, #4
+        shl     v21.16b, v5.16b, #4
+        shl     v22.16b, v6.16b, #4
+        shl     v23.16b, v7.16b, #4
+        sshr    v24.16b, v0.16b, #4     // block B: the high nibbles
+        sshr    v25.16b, v1.16b, #4
+        sshr    v26.16b, v2.16b, #4
+        sshr    v27.16b, v3.16b, #4
+        sshr    v28.16b, v4.16b, #4
+        sshr    v29.16b, v5.16b, #4
+        sshr    v30.16b, v6.16b, #4
+        sshr    v31.16b, v7.16b, #4
+        sshr    v16.16b, v16.16b, #4    // block A: the low nibbles
+        sshr    v17.16b, v17.16b, #4
+        sshr    v18.16b, v18.16b, #4
+        sshr    v19.16b, v19.16b, #4
+        sshr    v20.16b, v20.16b, #4
+        sshr    v21.16b, v21.16b, #4
+        sshr    v22.16b, v22.16b, #4
+        sshr    v23.16b, v23.16b, #4
+        stp     q16, q17, [x11], #32
+        stp     q18, q19, [x11], #32
+        stp     q20, q21, [x11], #32
+        stp     q22, q23, [x11], #32
+        stp     q24, q25, [x11], #32
+        stp     q26, q27, [x11], #32
+        stp     q28, q29, [x11], #32
+        stp     q30, q31, [x11], #32
+        subs    x12, x12, #1
+        b.ne    2b
+        lsr     x7, x21, #2
+        mul     x7, x7, x24
+        mov     x0, sp
+        sub     x0, x0, x7              // the kernel adds (r / 4) * stride back
+        mov     x1, x19
+        mov     x2, x20
+        mov     x3, x21
+        add     x4, x21, #4
+        bl      matmul_q8_0_4x4b_nopf
+        add     x21, x21, #4
+        add     x25, x25, x23
+        cmp     x21, x22
+        b.lo    1b
+        mov     sp, x29
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+9:      ret
+        .endm
+
+        MM4X4BQ4U matmul_q4_0_4x4b_u1, matmul_q4_0_4x4b_pf1, 12288
+        MM4X4BQ4U matmul_q4_0_4x4b_u2, matmul_q4_0_4x4b_pf2, 6144
+        MM4X4BQ4U matmul_q4_0_4x4b_u3, matmul_q4_0_4x4b_pf3, 4096
+        MM4X4BQ4U matmul_q4_0_4x4b_u, matmul_q4_0_4x4b_pf, 3072
 
 // ============================================================================
 // Q4_K (asm layout of upstream's exporter): per row and 256 weights a 16-byte

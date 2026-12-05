@@ -16,6 +16,7 @@
         .global matmul_q8_0_4x4_pf2, matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
         .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1
         .global matmul_q8_0_4x4b_pf2, matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
+        .global matmul_q8_0_4x4b_nopf
         .global g_mm_b, g_mm_m4, q8b_xq, q8b_xs, q8_xf, g_q4k_on
 
 // void quantize_x_q8_0(const float *x x0, uint64 K x1)
@@ -885,6 +886,10 @@ repack_q8_0_4x4:
         MM4X4B matmul_q8_0_4x4b_pf2, 2, PLDL2KEEP, 6144
         MM4X4B matmul_q8_0_4x4b_pf3, 2, PLDL2KEEP, 4096
         MM4X4B matmul_q8_0_4x4b_pf, 2, PLDL2KEEP, 3072
+        // no prefetch: matmul_q4_0_4x4b_u* run it on a group unpacked into
+        // their stack frame, already in L1/L2; prefetches past its end would
+        // walk the page tables for stack pages nobody has touched yet
+        MM4X4B matmul_q8_0_4x4b_nopf, 0, 0, 0
 
 // void quantize_x_batch(const float *X x0, uint64 K x1, uint64 B x2, uint64 stride x3)
 quantize_x_batch:

@@ -8,10 +8,14 @@
 //   stdin : [u64 K][u64 M][u64 B][u64 R][u64 pf]
 //   stdout: [u64 cal_ns][u64 batch_ns][u64 gemv_ns][u64 0][M*B f32 of the batch
 //           kernel][M*B f32: the GEMV output of token 0, then zeros]
+// pf = 0: the A55 kernels; 1: the A76 ones that unpack in place; 2: the batch
+// kernel matmul_q4_0_4x4b_u (each 4-row group unpacked once into Q8_0 on the
+// stack, then the Q8_0 kernel; passes of more than 8 tokens). K up to 12288
+// (Qwen3-8B down_proj), B up to 24 (the A76 pass).
         .include "constants.s"
-        .equ MAX_K, 4096
+        .equ MAX_K, 12288
         .equ MAX_M, 256
-        .equ MAX_B, 16
+        .equ MAX_B, 24
         .text
         .global _start
 
@@ -111,6 +115,9 @@ _start:
         ADR_L   x26, matmul_q4_0_4x4b_a55
         cbz     x23, 9f
         ADR_L   x26, matmul_q4_0_4x4b_pf
+        cmp     x23, #2
+        b.ne    9f
+        ADR_L   x26, matmul_q4_0_4x4b_u
 9:      ADR_L   x0, W
         ADR_L   x1, OUT
         mov     x2, x19

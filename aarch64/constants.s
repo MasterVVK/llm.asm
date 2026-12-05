@@ -106,7 +106,7 @@
 // --- Limits ---
         .equ MAX_THREADS,       64
         .equ MAX_LAYERS,        64              // size of the per-layer KV offset table
-        .equ WORKER_STACK_SIZE, 65536
+        .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* keeps a 68 KiB group on it
         .equ MAX_PROMPT_TOKENS, 8192
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
