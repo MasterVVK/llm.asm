@@ -265,3 +265,157 @@ qwen3-8b-q4_0 cpus=0-7 -t 8 | old 20.76 20.72 19.92 | new 22.71 22.10 22.05  22:
 # 20.1), and 3072 bytes of prefetch distance in every unpacking loop instead of
 # those of the in-place kernels (2 A76: 9.19 against 8.97; 1 A76: 5.02 against
 # 5.14).
+
+# 6. The next group prefetched, block A as 16 (c - 8), passes of 32 tokens with
+# Q4_0 (5 December 2026). matmul_q8_0_4x4b_pfx (instead of _nopf): while it
+# computes a group unpacked on the stack, one PRFM PLDL2KEEP per block pair
+# along the caller's next Q4_0 group (2.25 K bytes, from x12 up to its last
+# line x5, then that line again), so the next unpacking reads L2 instead of
+# DRAM; block A stays SHL #4 = 16 (c - 8) as in the in-place kernel, and the
+# kernel converts its sums with SCVTF #4 (16 shifts per block pair instead of
+# 24); tp_init: BATCH_Q4 = 32 tokens per pass with Q4_0 gate/up weights on A76
+# cores alone. Builds on the board:
+#   old  the build of section 5 (9ea1a72, md5 6efa91e1...)
+#   q4x  the prefetch only (edc656bb...)
+#   q4y  q4x + block A as 16 (c - 8) (bfa5a11f...)
+#   q4z  q4y, but on 2-4 A76 the last group of a call prefetches itself, not
+#        the next call's first group (643869ca...)
+#   new  q4y without matmul_q8_0_4x4b_nopf, passes of 32 (this build, 79c374a2...,
+#        100,336 B)
+# Bits: q4x, q4y and q4z against old in 15 runs each (Qwen3-0.6B Q4_0 on all
+# core sets and --batch 9, Qwen3-1.7B Q4_0, Q8_0 and Q4_K controls, Qwen3-8B
+# Q4_0 on 4xA76 and 2xA76): Q4X_CHK_DONE 15 runs, 0 differ / CHK_DONE 15 runs, 0 differ / CHK_DONE 15 runs, 0 differ;
+# new against old in the 50 runs of section 5:
+qwen3-0.6b-q4_0 cpus=4-7  S | old rc=0 fadd382d 4c767825 | new rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0 cpus=4-7  L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 cpus=4-7 --batch 9 L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 cpus=4-7 --batch 8 L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 cpus=4  L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 cpus=4-5 -t 2 L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 cpus=4-6 -t 3 L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 cpus=0-3  L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 cpus=0-7 -t 8 L | old rc=0 d0665ca7 ba2474c7 | new rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=4-7  S | old rc=0 48b786fd 4c767825 | new rc=0 48b786fd 4c767825 | same
+qwen3-0.6b-q4_0-emb4 cpus=4-7  L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=4-7 --batch 9 L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=4-7 --batch 8 L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=4  L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=4-5 -t 2 L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=4-6 -t 3 L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=0-3  L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4 cpus=0-7 -t 8 L | old rc=0 5a1d9aba ba2474c7 | new rc=0 5a1d9aba ba2474c7 | same
+qwen3-1.7b-q4_0 cpus=4-7  S | old rc=0 9b501960 5b14ec49 | new rc=0 9b501960 5b14ec49 | same
+qwen3-1.7b-q4_0 cpus=4-7  L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0 cpus=4-7 --batch 9 L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0 cpus=4-7 --batch 8 L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0 cpus=4  L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0 cpus=4-5 -t 2 L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0 cpus=4-6 -t 3 L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0 cpus=0-3  L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0 cpus=0-7 -t 8 L | old rc=0 8b30b4e4 48b74ab6 | new rc=0 8b30b4e4 48b74ab6 | same
+qwen3-0.6b-q8_0 cpus=4-7  S | old rc=0 9565ffce cfb4d0f8 | new rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0 cpus=4-7  L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 cpus=4-7 --batch 9 L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 cpus=4-7 --batch 8 L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 cpus=4  L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 cpus=4-5 -t 2 L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 cpus=4-6 -t 3 L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 cpus=0-3  L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 cpus=0-7 -t 8 L | old rc=0 04e94def 0fef5c0d | new rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q4_k cpus=4-7  S | old rc=0 e37dfb5e cfb4d0f8 | new rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k cpus=4-7  L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k cpus=4-7 --batch 9 L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k cpus=4-7 --batch 8 L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k cpus=4  L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k cpus=4-5 -t 2 L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k cpus=4-6 -t 3 L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k cpus=0-3  L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k cpus=0-7 -t 8 L | old rc=0 548fdff8 202502da | new rc=0 548fdff8 202502da | same
+qwen3-8b-q4_0 cpus=4-7  S | old rc=0 1cce7cb3 d7f009cb | new rc=0 1cce7cb3 d7f009cb | same
+qwen3-8b-q4_0 cpus=4-7  L | old rc=0 a80a3445 dd59f04c | new rc=0 a80a3445 dd59f04c | same
+qwen3-8b-q4_0 cpus=0-7 -t 8 L | old rc=0 a80a3445 dd59f04c | new rc=0 a80a3445 dd59f04c | same
+qwen3-8b-q4_0 cpus=4  S | old rc=0 1cce7cb3 d7f009cb | new rc=0 1cce7cb3 d7f009cb | same
+qwen3-8b-q4_0 cpus=0-3  S | old rc=0 1cce7cb3 d7f009cb | new rc=0 1cce7cb3 d7f009cb | same
+Q4U_CHK_DONE 50 runs, 0 differ
+#
+# Prefill of the 227-token prompt (tok/s), 3 runs in turn, every run started
+# below 65 C; q4x against old:
+ 08:44:26 up 1 day, 12:34,  0 user,  load average: 3.80, 2.25, 1.59
+qwen3-8b-q4_0 cpus=4-7  | old 20.19 20.18 20.17 | new 20.72 20.62 20.58  08:49 75769
+qwen3-8b-q4_0 cpus=4  | old 5.16 5.16 5.17 | new 5.27 5.27 5.29  08:55 69307
+qwen3-8b-q4_0 cpus=4-5 -t 2 | old 9.02 9.00 9.05 | new 9.84 9.85 9.83  09:01 72076
+qwen3-8b-q4_0 cpus=4-6 -t 3 | old 14.71 14.30 14.34 | new 14.98 15.10 15.11  09:06 73923
+qwen3-8b-q4_0 cpus=0-7 -t 8 | old 23.69 24.14 23.97 | new 24.55 24.35 24.14  09:12 77615
+qwen3-0.6b-q4_0 cpus=4-7  | old 267.67 267.11 275.92 | new 268.46 278.56 278.31  09:14 72076
+qwen3-0.6b-q4_0 cpus=4  | old 70.79 71.16 70.46 | new 71.35 71.18 71.05  09:15 66538
+qwen3-0.6b-q4_0 cpus=4-5 -t 2 | old 130.92 133.60 130.29 | new 128.99 129.55 130.46  09:15 68384
+qwen3-0.6b-q4_0 cpus=4-6 -t 3 | old 197.12 197.52 197.87 | new 198.43 198.48 201.82  09:16 70230
+qwen3-0.6b-q4_0 cpus=0-7 -t 8 | old 301.22 331.62 288.57 | new 326.90 313.82 312.59  09:16 70230
+qwen3-1.7b-q4_0 cpus=4-7  | old 96.40 94.12 94.02 | new 96.50 97.63 96.42  09:17 73923
+qwen3-1.7b-q4_0 cpus=4  | old 24.40 24.37 24.35 | new 24.77 24.75 24.76  09:19 67461
+qwen3-1.7b-q4_0 cpus=4-5 -t 2 | old 43.37 43.20 43.32 | new 45.55 46.81 45.78  09:20 70230
+qwen3-1.7b-q4_0 cpus=4-6 -t 3 | old 68.30 67.88 68.61 | new 69.87 70.22 70.48  09:21 73000
+qwen3-1.7b-q4_0 cpus=0-7 -t 8 | old 111.23 110.05 110.54 | new 113.75 114.04 111.71  09:23 74846
+ 09:23:15 up 1 day, 13:13,  0 user,  load average: 3.04, 2.24, 2.13
+# The three variants on Qwen3-8B (below 65 C, then 70 C from 10:24 on, when the
+# idle board stayed at 65-66 C):
+ 09:27:53 up 1 day, 13:18,  0 user,  load average: 4.14, 3.29, 2.59
+qwen3-8b-q4_0 cpus=4-7  | q4x 20.55 20.60 20.55 | q4y 21.13 21.05 21.07 | q4z 21.07 21.04 21.03  09:38 76692
+qwen3-8b-q4_0 cpus=4  | q4x 5.28 5.29 5.28 | q4y 5.34 5.32 5.34 | q4z 5.34 5.32 5.34  09:49 69307
+ 10:24:07 up 1 day, 14:14,  0 user,  load average: 1.27, 1.46, 1.51
+qwen3-8b-q4_0 cpus=4-5 -t 2 | q4x 9.83 9.81 9.81 | q4y 9.99 10.03 9.99 | q4z 10.00 10.01 10.33  10:30 75769
+qwen3-8b-q4_0 cpus=4-6 -t 3 | q4x 15.09 14.94 14.94 | q4y 15.32 15.50 15.41 | q4z 15.44 15.37 15.50  10:37 78538
+qwen3-8b-q4_0 cpus=0-7 -t 8 | q4x 22.92 22.76 23.03 | q4y 23.19 22.93 23.50 | q4z 22.92 23.43 23.40  10:42 79461
+ 10:42:46 up 1 day, 14:33,  0 user,  load average: 4.73, 3.42, 2.51
+# q4z changes nothing: the build keeps q4y's simpler rule.
+# Tokens per pass (--batch) with q4y, below 70 C; the defaults were 24 on one
+# and four A76 and with A55, 16 on two and three A76:
+ 10:43:00 up 1 day, 14:33,  0 user,  load average: 3.98, 3.31, 2.49
+qwen3-8b-q4_0 cpus=4  | b24 5.34 5.34 5.32 | b32 5.47 5.45 5.47  10:47 66538
+qwen3-8b-q4_0 cpus=4-5 -t 2 | b16 10.04 10.08 10.04 | b24 10.53 10.50 10.49 | b32 10.81 10.80 10.78  10:51 73000
+qwen3-8b-q4_0 cpus=4-6 -t 3 | b16 15.45 15.45 15.44 | b24 15.81 15.83 15.73 | b32 15.99 15.96 15.94  10:55 77615
+qwen3-8b-q4_0 cpus=4-7  | b24 21.22 21.16 20.94 | b32 21.47 21.10 21.42  10:58 80384
+qwen3-8b-q4_0 cpus=0-7 -t 8 | b24 22.79 23.01 23.04 | b32 22.16 20.94 22.69  11:01 77615
+qwen3-1.7b-q4_0 cpus=4  | b24 25.03 25.07 25.07 | b32 25.79 25.83 25.78  11:02 70230
+qwen3-1.7b-q4_0 cpus=4-5 -t 2 | b16 47.42 47.17 48.16 | b24 49.00 48.79 48.93 | b32 50.20 49.09 50.10  11:04 72076
+qwen3-1.7b-q4_0 cpus=4-6 -t 3 | b16 71.55 71.66 71.44 | b24 74.18 73.83 74.15 | b32 74.29 72.59 73.33  11:05 73000
+qwen3-1.7b-q4_0 cpus=4-7  | b24 98.11 97.48 98.15 | b32 100.41 99.72 100.57  11:06 75769
+qwen3-1.7b-q4_0 cpus=0-7 -t 8 | b24 115.93 114.00 117.66 | b32 111.65 111.86 112.26  11:07 75769
+qwen3-0.6b-q4_0 cpus=4  | b24 71.89 71.97 72.59 | b32 74.02 73.77 74.21  11:07 68384
+qwen3-0.6b-q4_0 cpus=4-5 -t 2 | b16 141.15 133.11 133.52 | b24 139.23 138.96 137.44 | b32 139.92 142.31 139.79  11:08 69307
+qwen3-0.6b-q4_0 cpus=4-6 -t 3 | b16 201.72 202.05 202.74 | b24 211.32 210.70 209.88 | b32 210.79 208.76 208.64  11:09 69307
+qwen3-0.6b-q4_0 cpus=4-7  | b24 283.24 281.59 277.46 | b32 278.37 281.77 280.85  11:09 70230
+qwen3-0.6b-q4_0 cpus=0-7 -t 8 | b24 320.72 313.39 318.79 | b32 314.72 307.66 292.54  11:10 69307
+ 11:10:07 up 1 day, 15:00,  0 user,  load average: 1.85, 2.54, 2.75
+# So BATCH_Q4 = 32 on the A76 alone; with A55 cores, 24 stays (3-4% faster).
+# The final build against old, below 70 C:
+ 11:18:37 up 1 day, 15:08,  0 user,  load average: 4.13, 3.98, 3.33
+qwen3-8b-q4_0 cpus=4-7  | old 20.10 20.15 20.12 | new 21.04 21.26 21.14  11:21 79461
+qwen3-8b-q4_0 cpus=4  | old 5.16 5.16 5.15 | new 5.49 5.46 5.46  11:26 71153
+qwen3-8b-q4_0 cpus=4-5 -t 2 | old 9.01 8.98 8.94 | new 10.73 10.75 10.72  11:30 76692
+qwen3-8b-q4_0 cpus=4-6 -t 3 | old 14.25 14.25 14.37 | new 15.91 15.89 15.93  11:35 79461
+qwen3-8b-q4_0 cpus=0-7 -t 8 | old 22.73 23.22 22.76 | new 23.24 22.65 22.86  11:39 79461
+qwen3-0.6b-q4_0 cpus=4-7  | old 269.43 267.45 269.79 | new 282.93 280.79 284.11  11:41 75769
+qwen3-0.6b-q4_0 cpus=4  | old 70.59 70.12 70.68 | new 73.68 73.87 73.64  11:41 71153
+qwen3-0.6b-q4_0 cpus=4-5 -t 2 | old 127.60 128.02 130.31 | new 140.36 139.93 139.91  11:42 72076
+qwen3-0.6b-q4_0 cpus=4-6 -t 3 | old 193.95 193.66 197.37 | new 199.74 203.34 207.41  11:43 73000
+qwen3-0.6b-q4_0 cpus=0-7 -t 8 | old 304.15 314.94 305.66 | new 310.44 332.01 323.85  11:43 75769
+qwen3-1.7b-q4_0 cpus=4-7  | old 94.63 94.45 94.81 | new 100.61 99.45 100.52  11:44 77615
+qwen3-1.7b-q4_0 cpus=4  | old 24.30 24.26 24.25 | new 25.63 25.73 25.72  11:46 71153
+qwen3-1.7b-q4_0 cpus=4-5 -t 2 | old 43.49 43.20 43.09 | new 49.58 49.67 49.83  11:47 73923
+qwen3-1.7b-q4_0 cpus=4-6 -t 3 | old 67.73 68.71 67.36 | new 72.37 73.22 73.24  11:47 76692
+qwen3-1.7b-q4_0 cpus=0-7 -t 8 | old 113.88 113.33 112.68 | new 117.57 114.30 117.88  11:48 76692
+ 11:48:58 up 1 day, 15:39,  0 user,  load average: 2.80, 2.37, 2.51
+# Kernel alone (aarch64/kbench_q4.s, pf = 2, one A76, min of 3 in turn),
+# cycles per row, token and block: old = the kernel of section 5 (block A by
+# SSHR of SHL, no prefetch of the next group), new = this one:
+K= 1024 M= 64 B=24: old 1.87 new 1.82
+K= 4096 M= 16 B=24: old 1.85 new 1.92
+K=12288 M= 16 B=24: old 1.85 new 1.96
+K=12288 M=256 B=24: old 1.88 new 1.83
+K= 4096 M= 16 B=32: new 1.89
+K=12288 M= 16 B=32: new 1.93
+# With 16 rows the next groups are in L2 already and their prefetches only add
+# L2 requests next to the 24 tokens' activations, which stream from L2 there;
+# with 256 rows of K = 12288 (1.8 MB) they come from L3 or DRAM as in a model.
+

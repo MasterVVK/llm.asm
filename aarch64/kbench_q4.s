@@ -11,11 +11,11 @@
 // pf = 0: the A55 kernels; 1: the A76 ones that unpack in place; 2: the batch
 // kernel matmul_q4_0_4x4b_u (each 4-row group unpacked once into Q8_0 on the
 // stack, then the Q8_0 kernel; passes of more than 8 tokens). K up to 12288
-// (Qwen3-8B down_proj), B up to 24 (the A76 pass).
+// (Qwen3-8B down_proj), B up to 32 (the Q4_0 pass on the A76).
         .include "constants.s"
         .equ MAX_K, 12288
         .equ MAX_M, 256
-        .equ MAX_B, 24
+        .equ MAX_B, 32
         .text
         .global _start
 

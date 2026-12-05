@@ -102,3 +102,41 @@ q4_k all8-L: same bits as 4xA76 L
 #   8, -t 8  21.0 / 3.86   15.6 / 3.69   21.7 / 2.72   10.1 / 2.33
 #   4xA55    5.73 / 2.38   2.55 / 1.55   5.18 / 1.72   2.44 / 1.32
 #   1xA76    4.64 / 2.64   3.77 / 1.76   5.33 / 2.18   2.06 / 1.56
+
+# Q4_0 again on 5 December, with the prefill of aarch64/results/q4-arm.txt,
+# section 6 (the build of d3c5664, 100,336 B): asm-llm and llama.cpp b12810
+# (the same Q4_0 GGUF, md5 f1de1ae4..., copied back for this series) in one
+# session; every run started below 70 C, the 4xA55 rerun below 74 C (the idle
+# board reached 71 C in the afternoon; the first 4xA55 attempt waited for 70 C
+# and was stopped):
+ 11:48:58 up 1 day, 15:39,  0 user,  load average: 2.80, 2.37, 2.51
+8b cpus=4-7 t=4 asm q4_0 pp 227:20.96 227:21.08 227:21.04 | tg 64:5.14 64:5.12 64:5.15
+8b cpus=4-7 t=4 llama q4_0 pp227:20.36(0.21) tg64:3.97(0.20)
+  11:56 81307
+8b cpus=4 t=1 asm q4_0 pp 227:5.43 227:5.44 227:5.46 | tg 64:2.62 64:2.61 64:2.64
+8b cpus=4 t=1 llama q4_0 pp227:5.33(0.00) tg64:2.19(0.00)
+  12:08 76692
+8b cpus=4-5 t=2 asm q4_0 pp 227:10.77 227:10.71 227:10.74 | tg 64:4.85 64:4.85 64:4.85
+8b cpus=4-5 t=2 llama q4_0 pp227:10.39(0.02) tg64:3.88(0.20)
+  12:17 83153
+8b cpus=4-6 t=3 asm q4_0 pp 227:16.04 227:15.92 227:15.92 | tg 64:5.24 64:5.25 64:5.25
+8b cpus=4-6 t=3 llama q4_0 pp227:15.60(0.08) tg64:3.73(0.34)
+  12:39 83153
+8b cpus=0-7 t=8 asm q4_0 pp 227:22.64 227:22.90 227:22.86 | tg 64:3.83 64:3.82 64:3.84
+8b cpus=0-7 t=8 llama q4_0 pp227:21.04(0.95) tg64:2.48(0.31)
+  13:06 83153
+Terminated
+ 13:29:09 up 1 day, 17:19,  0 user,  load average: 1.74, 1.96, 2.09
+8b cpus=0-3 t=4 asm q4_0 pp 227:5.73 227:5.71 227:5.72 | tg 64:2.37 64:2.32 64:2.34
+8b cpus=0-3 t=4 llama q4_0 pp227:5.14(0.02) tg64:1.54(0.08)
+  13:43 82230
+ 13:43:23 up 1 day, 17:33,  0 user,  load average: 6.19, 4.66, 3.40
+# Medians, prefill / decode, tok/s:
+#   cores    asm Q4_0      llama Q4_0
+#   4xA76    21.0 / 5.14   20.4 / 3.97
+#   3xA76    15.9 / 5.25   15.6 / 3.73
+#   2xA76    10.7 / 4.85   10.4 / 3.88
+#   1xA76    5.44 / 2.62   5.33 / 2.19
+#   8, -t 8  22.9 / 3.83   21.0 / 2.48
+#   4xA55    5.72 / 2.34   5.14 / 1.54
+# Prefill 2-11% faster than llama.cpp's Q4_0, decode 20-54%.
