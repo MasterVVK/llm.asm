@@ -1473,10 +1473,12 @@ gqa_attn_range:
 %define AP_PFB   96                     ; token that prefetches V rows (-1: none)
 %define AP_SCRP  104                    ; the f32 copy (64-byte aligned)
 %define AP_RB    112                    ; bytes of an f16 cache row
+%define AP_KH    120                    ; 1: f16 cache, one token: the loops widen
+                                        ; the rows themselves (no copy)
 %ifdef BARE_METAL
 %define AP_FRAME 120                    ; f32 cache only: 32 KiB stacks
 %else
-%define AP_FRAME (120 + ATT_CHUNK*512 + 64) ; 6 pushes + frame + ret = 0 mod 16
+%define AP_FRAME (136 + ATT_CHUNK*512 + 64) ; 6 pushes + frame + ret = 0 mod 16
 %endif
 
 ; score chunk c (8 floats at byte 32c) into accumulators a (head h), b (h + 1)
@@ -1488,9 +1490,27 @@ gqa_attn_range:
     vaddps  ymm%3, ymm%3, ymm10
 %endmacro
 
+; the same from an f16 K row, widened by VCVTPH2PS (exact)
+%macro AP_SC16 3
+    vcvtph2ps ymm8, [rax + 16*%1]
+    vmulps  ymm9, ymm8, [r13 + 32*%1]
+    vmulps  ymm10, ymm8, [r13 + 512 + 32*%1]
+    vaddps  ymm%2, ymm%2, ymm9
+    vaddps  ymm%3, ymm%3, ymm10
+%endmacro
+
 ; value chunk j (8 floats at byte 32j of the d-block) times weights ymm8, ymm9
 %macro AP_VC 3
     vmovups ymm10, [rax + 32*%1]
+    vmulps  ymm11, ymm10, ymm8
+    vmulps  ymm12, ymm10, ymm9
+    vaddps  ymm%2, ymm%2, ymm11
+    vaddps  ymm%3, ymm%3, ymm12
+%endmacro
+
+; the same from an f16 V row (8 values at byte 16j of the block)
+%macro AP_VC16 3
+    vcvtph2ps ymm10, [rax + 16*%1]
     vmulps  ymm11, ymm10, ymm8
     vmulps  ymm12, ymm10, ymm9
     vaddps  ymm%2, ymm%2, ymm11
@@ -1507,6 +1527,19 @@ gqa_attn_range:
     AP_VC   2, 2, 6
     AP_VC   3, 3, 7
     add     rax, 512
+    inc     r11
+    cmp     r11, r12
+%endmacro
+
+; the same over an f16 V row (rax: its block of 64 bytes)
+%macro AP_VROW16 0
+    vbroadcastss ymm8, [r14 + r11*4]
+    vbroadcastss ymm9, [r10 + r11*4]
+    AP_VC16 0, 0, 4
+    AP_VC16 1, 1, 5
+    AP_VC16 2, 2, 6
+    AP_VC16 3, 3, 7
+    add     rax, 256
     inc     r11
     cmp     r11, r12
 %endmacro
@@ -1536,12 +1569,46 @@ gqa_attn_range:
     mov     [rsp + AP_T1], rcx
 %endmacro
 
+; ymm0-ymm7 = 0
+%macro AP_ZERO8 0
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
+%endmacro
+
+; the two sums of ymm0-ymm3 (head h) and ymm4-ymm7 (h + 1) as dot_f32_avx2
+; adds them, times att_scale (ymm11), into the score rows r14, r10 at rcx
+%macro AP_SCRED 0
+    vaddps  ymm0, ymm0, ymm1            ; reduction order of dot_f32_avx2
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vaddps  ymm4, ymm4, ymm5
+    vaddps  ymm6, ymm6, ymm7
+    vaddps  ymm4, ymm4, ymm6
+    vperm2f128 ymm1, ymm0, ymm4, 0x20   ; [low half h | low half h + 1]
+    vperm2f128 ymm2, ymm0, ymm4, 0x31   ; [high half h | high half h + 1]
+    vaddps  ymm1, ymm1, ymm2
+    vhaddps ymm1, ymm1, ymm1
+    vhaddps ymm1, ymm1, ymm1
+    vmulps  ymm1, ymm1, ymm11           ; * att_scale
+    vmovss  [r14 + rcx*4], xmm1
+    vextractf128 xmm2, ymm1, 1
+    vmovss  [r10 + rcx*4], xmm2
+%endmacro
+
 ; ap_kv_setup (attn_pair_item / attn_tri_item, after their frame is set up;
 ; rax = byte offset of the kv head in the layer, [AP_RB] = bytes of its f16
 ; rows): the K and V rows of the kv head, the rows the loops read (the cache
-; itself, until ap_cvt16 copies a chunk of an f16 cache), the token that
-; prefetches V rows ahead (the first of the group; none with an f16 cache,
-; whose copies are already in L1) and the aligned f32 copy. Reads the frame
+; itself, until ap_cvt16 copies a chunk of an f16 cache), AP_KH (an f16 cache
+; and a group of one token, as in decode: the loops widen the f16 rows
+; themselves, each row once either way), the token that prefetches V rows
+; ahead (the first of the group; none when f16 rows are copied, as the
+; copies are already in L1) and the aligned f32 copy. Reads the frame
 ; through rsp + 8. Clobbers rax, rcx.
 ap_kv_setup:
     add     rax, [rel ab_kvbase]
@@ -1552,11 +1619,31 @@ ap_kv_setup:
     add     rax, [rbx + CTX_BUF_V_CACHE]
     mov     [rsp + 8 + AP_VBASE], rax   ; V rows
     mov     [rsp + 8 + AP_VCUR], rax
+%ifdef BARE_METAL                       ; f32 cache only
     mov     rax, [rsp + 8 + AP_B0]
     mov     rcx, -1
     cmp     qword [rel g_kv16], 0
     cmovne  rax, rcx
     mov     [rsp + 8 + AP_PFB], rax
+%else
+    xor     ecx, ecx
+    cmp     qword [rel g_kv16], 0
+    je      .kh
+    mov     rax, [rsp + 8 + AP_B1]
+    sub     rax, [rsp + 8 + AP_B0]
+    cmp     rax, 1
+    sete    cl
+.kh:
+    mov     [rsp + 8 + AP_KH], rcx
+    mov     rax, [rsp + 8 + AP_B0]
+    cmp     qword [rel g_kv16], 0
+    je      .pfb
+    test    ecx, ecx
+    jnz     .pfb
+    mov     rax, -1
+.pfb:
+    mov     [rsp + 8 + AP_PFB], rax
+%endif
     lea     rax, [rsp + 8 + AP_SCRP + 16 + 63]
     and     rax, -64
     mov     [rsp + 8 + AP_SCRP], rax
@@ -1573,6 +1660,10 @@ ap_cvt16:
     mov     rax, rsi
     cmp     qword [rel g_kv16], 0
     je      .ret
+%ifndef BARE_METAL
+    cmp     qword [rsp + 8 + AP_KH], 0
+    jne     .ret
+%endif
     mov     rcx, [rsp + 8 + AP_RB]
     mov     rax, [rsp + 8 + AP_T0]
     imul    rax, rcx
@@ -1659,18 +1750,15 @@ attn_pair_item:
     add     r13, rax                    ; r13 = q of head h (h + 1 at +512)
     mov     r15, [rsp + AP_KCUR]
     vbroadcastss ymm11, [rel ab_scale]
+%ifndef BARE_METAL
+    cmp     qword [rsp + AP_KH], 0
+    jne     .sc_lp16
+%endif
 .sc_lp:
     mov     rax, rcx
     shl     rax, 9
     add     rax, r15                    ; K row of position t
-    vxorps  ymm0, ymm0, ymm0
-    vxorps  ymm1, ymm1, ymm1
-    vxorps  ymm2, ymm2, ymm2
-    vxorps  ymm3, ymm3, ymm3
-    vxorps  ymm4, ymm4, ymm4
-    vxorps  ymm5, ymm5, ymm5
-    vxorps  ymm6, ymm6, ymm6
-    vxorps  ymm7, ymm7, ymm7
+    AP_ZERO8
     AP_SC   0, 0, 4
     AP_SC   1, 1, 5
     AP_SC   2, 2, 6
@@ -1687,24 +1775,38 @@ attn_pair_item:
     AP_SC   13, 1, 5
     AP_SC   14, 2, 6
     AP_SC   15, 3, 7
-    vaddps  ymm0, ymm0, ymm1            ; reduction order of dot_f32_avx2
-    vaddps  ymm2, ymm2, ymm3
-    vaddps  ymm0, ymm0, ymm2
-    vaddps  ymm4, ymm4, ymm5
-    vaddps  ymm6, ymm6, ymm7
-    vaddps  ymm4, ymm4, ymm6
-    vperm2f128 ymm1, ymm0, ymm4, 0x20   ; [low half h | low half h + 1]
-    vperm2f128 ymm2, ymm0, ymm4, 0x31   ; [high half h | high half h + 1]
-    vaddps  ymm1, ymm1, ymm2
-    vhaddps ymm1, ymm1, ymm1
-    vhaddps ymm1, ymm1, ymm1
-    vmulps  ymm1, ymm1, ymm11           ; * att_scale
-    vmovss  [r14 + rcx*4], xmm1
-    vextractf128 xmm2, ymm1, 1
-    vmovss  [r10 + rcx*4], xmm2
+    AP_SCRED
     inc     rcx
     cmp     rcx, r12
     jb      .sc_lp
+%ifndef BARE_METAL
+    jmp     .sc_next
+.sc_lp16:                               ; f16 K rows, widened as loaded
+    mov     rax, rcx
+    shl     rax, 8
+    add     rax, r15
+    AP_ZERO8
+    AP_SC16 0, 0, 4
+    AP_SC16 1, 1, 5
+    AP_SC16 2, 2, 6
+    AP_SC16 3, 3, 7
+    AP_SC16 4, 0, 4
+    AP_SC16 5, 1, 5
+    AP_SC16 6, 2, 6
+    AP_SC16 7, 3, 7
+    AP_SC16 8, 0, 4
+    AP_SC16 9, 1, 5
+    AP_SC16 10, 2, 6
+    AP_SC16 11, 3, 7
+    AP_SC16 12, 0, 4
+    AP_SC16 13, 1, 5
+    AP_SC16 14, 2, 6
+    AP_SC16 15, 3, 7
+    AP_SCRED
+    inc     rcx
+    cmp     rcx, r12
+    jb      .sc_lp16
+%endif
 .sc_next:
     mov     r8, [rsp + AP_B]
     inc     r8
@@ -1785,6 +1887,10 @@ attn_pair_item:
     vmovups ymm6, [rdx + 576]
     vmovups ymm7, [rdx + 608]
 .v_go:
+%ifndef BARE_METAL
+    cmp     qword [rsp + AP_KH], 0
+    jne     .v_go16
+%endif
     mov     rax, rcx
     shl     rax, 9
     add     rax, [rsp + AP_VCUR]
@@ -1801,6 +1907,27 @@ attn_pair_item:
 .v_lp:
     AP_VROW
     jb      .v_lp
+%ifndef BARE_METAL
+    jmp     .v_st
+.v_go16:                                ; f16 V rows, widened as loaded
+    mov     rax, rcx
+    shl     rax, 8
+    add     rax, [rsp + AP_VCUR]
+    mov     r11, r9
+    shr     r11, 1
+    add     rax, r11                    ; f16 block of the V row of position T0
+    mov     r11, rcx
+    cmp     r8, [rsp + AP_PFB]
+    jne     .v_lp16
+.v_pf16:
+    prefetcht0 [rax + ATT_VPF*256]
+    AP_VROW16
+    jb      .v_pf16
+    jmp     .v_st
+.v_lp16:
+    AP_VROW16
+    jb      .v_lp16
+%endif
 .v_st:
     vmovups [rdx], ymm0
     vmovups [rdx + 32], ymm1
@@ -1907,6 +2034,88 @@ attn_pair_item:
     cmp     r11, r12
 %endmacro
 
+; f16 rows (VCVTPH2PS, exact): a score chunk, a value chunk, a value row
+%macro AT_SC16 2
+%assign %%b %2 + 4
+%assign %%c %2 + 8
+    vcvtph2ps ymm12, [rax + 16*%1]
+    vmulps  ymm13, ymm12, [r13 + 32*%1]
+    vmulps  ymm14, ymm12, [r13 + 256 + 32*%1]
+    vmulps  ymm15, ymm12, [r13 + 512 + 32*%1]
+    vaddps  ymm%2, ymm%2, ymm13
+    vaddps  ymm%[%%b], ymm%[%%b], ymm14
+    vaddps  ymm%[%%c], ymm%[%%c], ymm15
+%endmacro
+%macro AT_VC16 1
+%assign %%b %1 + 4
+%assign %%c %1 + 8
+    vcvtph2ps ymm12, [rax + 16*%1]
+    vbroadcastss ymm13, [r14 + r11*4]
+    vbroadcastss ymm14, [r10 + r11*4]
+    vbroadcastss ymm15, [r15 + r11*4]
+    vmulps  ymm13, ymm13, ymm12
+    vmulps  ymm14, ymm14, ymm12
+    vmulps  ymm15, ymm15, ymm12
+    vaddps  ymm%1, ymm%1, ymm13
+    vaddps  ymm%[%%b], ymm%[%%b], ymm14
+    vaddps  ymm%[%%c], ymm%[%%c], ymm15
+%endmacro
+%macro AT_VROW16 0
+    AT_VC16 0
+    AT_VC16 1
+    AT_VC16 2
+    AT_VC16 3
+    add     rax, 128
+    inc     r11
+    cmp     r11, r12
+%endmacro
+
+; ymm0-ymm11 = 0
+%macro AT_ZERO12 0
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
+    vxorps  ymm8, ymm8, ymm8
+    vxorps  ymm9, ymm9, ymm9
+    vxorps  ymm10, ymm10, ymm10
+    vxorps  ymm11, ymm11, ymm11
+%endmacro
+
+; the sums of ymm0-ymm3, ymm4-ymm7, ymm8-ymm11 (heads h .. h + 2) as
+; dot_f32_avx2 adds them, times att_scale, into the score rows r14, r10, r15
+%macro AT_SCRED 0
+    vaddps  ymm0, ymm0, ymm1            ; reduction order of dot_f32_avx2
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vaddps  ymm4, ymm4, ymm5
+    vaddps  ymm6, ymm6, ymm7
+    vaddps  ymm4, ymm4, ymm6
+    vaddps  ymm8, ymm8, ymm9
+    vaddps  ymm10, ymm10, ymm11
+    vaddps  ymm8, ymm8, ymm10
+    vperm2f128 ymm1, ymm0, ymm4, 0x20   ; [low half h | low half h + 1]
+    vperm2f128 ymm2, ymm0, ymm4, 0x31   ; [high half h | high half h + 1]
+    vaddps  ymm1, ymm1, ymm2
+    vextractf128 xmm3, ymm8, 1
+    vaddps  xmm3, xmm8, xmm3            ; head h + 2
+    vhaddps ymm1, ymm1, ymm1
+    vhaddps ymm1, ymm1, ymm1
+    vhaddps xmm3, xmm3, xmm3
+    vhaddps xmm3, xmm3, xmm3
+    vbroadcastss ymm5, [rel ab_scale]
+    vmulps  ymm1, ymm1, ymm5            ; * att_scale
+    vmulss  xmm3, xmm3, xmm5
+    vmovss  [r14 + rcx*4], xmm1
+    vextractf128 xmm2, ymm1, 1
+    vmovss  [r10 + rcx*4], xmm2
+    vmovss  [r15 + rcx*4], xmm3
+%endmacro
+
 attn_tri_item:
     push    rbx
     push    rbp
@@ -1963,22 +2172,15 @@ attn_tri_item:
     shl     rax, 8
     add     r13, rax                    ; r13 = q of head h (h + 1 at +256, h + 2 at +512)
     mov     r9, [rsp + AP_KCUR]
+%ifndef BARE_METAL
+    cmp     qword [rsp + AP_KH], 0
+    jne     .sc_lp16
+%endif
 .sc_lp:
     mov     rax, rcx
     shl     rax, 8
     add     rax, r9                     ; K row of position t
-    vxorps  ymm0, ymm0, ymm0
-    vxorps  ymm1, ymm1, ymm1
-    vxorps  ymm2, ymm2, ymm2
-    vxorps  ymm3, ymm3, ymm3
-    vxorps  ymm4, ymm4, ymm4
-    vxorps  ymm5, ymm5, ymm5
-    vxorps  ymm6, ymm6, ymm6
-    vxorps  ymm7, ymm7, ymm7
-    vxorps  ymm8, ymm8, ymm8
-    vxorps  ymm9, ymm9, ymm9
-    vxorps  ymm10, ymm10, ymm10
-    vxorps  ymm11, ymm11, ymm11
+    AT_ZERO12
     AT_SC   0, 0
     AT_SC   1, 1
     AT_SC   2, 2
@@ -1987,34 +2189,30 @@ attn_tri_item:
     AT_SC   5, 1
     AT_SC   6, 2
     AT_SC   7, 3
-    vaddps  ymm0, ymm0, ymm1            ; reduction order of dot_f32_avx2
-    vaddps  ymm2, ymm2, ymm3
-    vaddps  ymm0, ymm0, ymm2
-    vaddps  ymm4, ymm4, ymm5
-    vaddps  ymm6, ymm6, ymm7
-    vaddps  ymm4, ymm4, ymm6
-    vaddps  ymm8, ymm8, ymm9
-    vaddps  ymm10, ymm10, ymm11
-    vaddps  ymm8, ymm8, ymm10
-    vperm2f128 ymm1, ymm0, ymm4, 0x20   ; [low half h | low half h + 1]
-    vperm2f128 ymm2, ymm0, ymm4, 0x31   ; [high half h | high half h + 1]
-    vaddps  ymm1, ymm1, ymm2
-    vextractf128 xmm3, ymm8, 1
-    vaddps  xmm3, xmm8, xmm3            ; head h + 2
-    vhaddps ymm1, ymm1, ymm1
-    vhaddps ymm1, ymm1, ymm1
-    vhaddps xmm3, xmm3, xmm3
-    vhaddps xmm3, xmm3, xmm3
-    vbroadcastss ymm5, [rel ab_scale]
-    vmulps  ymm1, ymm1, ymm5            ; * att_scale
-    vmulss  xmm3, xmm3, xmm5
-    vmovss  [r14 + rcx*4], xmm1
-    vextractf128 xmm2, ymm1, 1
-    vmovss  [r10 + rcx*4], xmm2
-    vmovss  [r15 + rcx*4], xmm3
+    AT_SCRED
     inc     rcx
     cmp     rcx, r12
     jb      .sc_lp
+%ifndef BARE_METAL
+    jmp     .sc_next
+.sc_lp16:                               ; f16 K rows, widened as loaded
+    mov     rax, rcx
+    shl     rax, 7
+    add     rax, r9
+    AT_ZERO12
+    AT_SC16 0, 0
+    AT_SC16 1, 1
+    AT_SC16 2, 2
+    AT_SC16 3, 3
+    AT_SC16 4, 0
+    AT_SC16 5, 1
+    AT_SC16 6, 2
+    AT_SC16 7, 3
+    AT_SCRED
+    inc     rcx
+    cmp     rcx, r12
+    jb      .sc_lp16
+%endif
 .sc_next:
     mov     r8, [rsp + AP_B]
     inc     r8
@@ -2107,6 +2305,10 @@ attn_tri_item:
     vmovups ymm10, [rdx + 576]
     vmovups ymm11, [rdx + 608]
 .v_go:
+%ifndef BARE_METAL
+    cmp     qword [rsp + AP_KH], 0
+    jne     .v_go16
+%endif
     mov     rax, rcx
     shl     rax, 8
     add     rax, [rsp + AP_VCUR]
@@ -2123,6 +2325,27 @@ attn_tri_item:
 .v_lp:
     AT_VROW
     jb      .v_lp
+%ifndef BARE_METAL
+    jmp     .v_st
+.v_go16:                                ; f16 V rows, widened as loaded
+    mov     rax, rcx
+    shl     rax, 7
+    add     rax, [rsp + AP_VCUR]
+    mov     r11, r9
+    shr     r11, 1
+    add     rax, r11                    ; f16 block of the V row of position T0
+    mov     r11, rcx
+    cmp     r8, [rsp + AP_PFB]
+    jne     .v_lp16
+.v_pf16:
+    prefetcht0 [rax + ATT_VPF*128]
+    AT_VROW16
+    jb      .v_pf16
+    jmp     .v_st
+.v_lp16:
+    AT_VROW16
+    jb      .v_lp16
+%endif
 .v_st:
     vmovups [rdx], ymm0
     vmovups [rdx + 32], ymm1

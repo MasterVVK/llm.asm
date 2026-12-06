@@ -11,7 +11,7 @@
 
         .text
         .global quantize_x_q8_0, matmul_q8_0_range, dequant_row_q8_0
-        .global dot_f32, saxpy_f32, q8_xq, q8_xs
+        .global dot_f32, dot_f16, saxpy_f32, q8_xq, q8_xs
         .global repack_q8_0_4x4, matmul_q8_0_4x4_a55, matmul_q8_0_4x4_pf1
         .global matmul_q8_0_4x4_pf2, matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
         .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1
@@ -1002,6 +1002,33 @@ dot_f32:
         ldp     q6, q7, [x0], #32
         ldp     q16, q17, [x1], #32
         ldp     q18, q19, [x1], #32
+        fmla    v0.4s, v4.4s, v16.4s
+        fmla    v1.4s, v5.4s, v17.4s
+        fmla    v2.4s, v6.4s, v18.4s
+        fmla    v3.4s, v7.4s, v19.4s
+        subs    x2, x2, #16
+        b.gt    1b
+        fadd    v0.4s, v0.4s, v1.4s
+        fadd    v2.4s, v2.4s, v3.4s
+        fadd    v0.4s, v0.4s, v2.4s
+        faddp   v0.4s, v0.4s, v0.4s
+        faddp   s0, v0.2s
+        ret
+
+// float dot_f16(const float *a x0, const f16 *b x1, uint64 n x2) -> s0  (n % 16 == 0)
+// dot_f32 of a and the exact f32 widening of b: the same products and sums.
+dot_f16:
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        movi    v2.4s, #0
+        movi    v3.4s, #0
+1:      ldp     q4, q5, [x0], #32
+        ldp     q6, q7, [x0], #32
+        ldp     q16, q18, [x1], #32
+        fcvtl2  v17.4s, v16.8h
+        fcvtl   v16.4s, v16.4h
+        fcvtl2  v19.4s, v18.8h
+        fcvtl   v18.4s, v18.4h
         fmla    v0.4s, v4.4s, v16.4s
         fmla    v1.4s, v5.4s, v17.4s
         fmla    v2.4s, v6.4s, v18.4s
