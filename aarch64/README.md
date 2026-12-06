@@ -326,7 +326,7 @@ The prefetch alone gave Qwen3-8B 2.3% on one and four A76, 9% on two and 4% on t
 
 On one A76 and on the A55, Q4_K decoded slower than Q8_0 (tables above): with few cores arithmetic is the limit, not memory, and much of it went into the headers. On an A76 the GEMV took 178 cycles per super-block and 4-row group, about 60 of them in the seven 4-register `tbl` (two cycles each) and the widening of the scales. With the headers rearranged at load time (above), the scales of a pair of sub-blocks widened with one shared first step, and one SDOT chain per sub-block instead of two, it takes 137 cycles: 59 ns instead of 77.5 with the matrix in L2, 65 instead of 77 from memory.
 
-The A55 copy is now generated: `scripts/gen_a55_gemv.py` writes `aarch64/gemv_a55.s`, whose loop takes one super-block of a 4-row group per iteration, loads everything 64 bits at a time (LDR D, LDR X, INS) and is list-scheduled for the in-order core with the issue rules and latencies measured in [A55: 64-bit loads](#a55-64-bit-loads); each register is reloaded for the next pair right after its last reader. With the matrix in L2 it takes 155 ns per super-block and group instead of 251 for the rearranged macro and 296 before. One A55 streaming from memory runs at the low DDR clock that A55 load alone keeps, and there the schedule was at first slower than the macro (314–345 ns against 283), until it also prefetched every line of the super-block two ahead with PLDL1KEEP: 192–195 ns, next to one PLDL2KEEP 8 KB ahead per pair, without which it took 288–313 ns (`results/q4-arm.txt`, section 7).
+The A55 copy is now generated: `scripts/gen_a55_kernels.py` writes `aarch64/kernels_a55.s`, whose loop takes one super-block of a 4-row group per iteration, loads everything 64 bits at a time (LDR D, LDR X, INS) and is list-scheduled for the in-order core with the issue rules and latencies measured in [A55: 64-bit loads](#a55-64-bit-loads); each register is reloaded for the next pair right after its last reader. With the matrix in L2 it takes 155 ns per super-block and group instead of 251 for the rearranged macro and 296 before. One A55 streaming from memory runs at the low DDR clock that A55 load alone keeps, and there the schedule was at first slower than the macro (314–345 ns against 283), until it also prefetched every line of the super-block two ahead with PLDL1KEEP: 192–195 ns, next to one PLDL2KEEP 8 KB ahead per pair, without which it took 288–313 ns (`results/q4-arm.txt`, section 7).
 
 The operations and the order of the float steps are those of before, so the logits are those of the previous build, bit for bit: Qwen3-0.6B and 1.7B with Q4_K on 1, 2, 3 and 4 A76, 1, 2 and 4 A55 and all 8 cores, token by token and in passes of 5 and 7 tokens, on the 20- and the 227-token prompt, and Qwen3-0.6B with Q8_0, Q4_0 and the Q4_0 embedding as controls (67 runs per build).
 
@@ -354,6 +354,29 @@ The same script writes the A55 copy of the Q4_0 GEMV, with one block pair (144 b
 | 8 cores, `-t 8` | 43.2 | 42.0 | 16.5 | 17.0 |
 
 On all 8 cores both builds stay within the noise, as with Q4_K. The L1 prefetch does not help the Q8_0 GEMV of the A55 (MM4X4D in `matmul.s`): with four PLDL1KEEP per block pair, 1088 or 544 bytes ahead, decode fell from 20 to 15 tok/s on four A55 and from 8.0 to 3.0–3.9 on one. It moves three to four times as many bytes per SIMD operation as the Q4 kernels (10.5 against 3.4 and 2.5); why it lost that much was not pinned down.
+
+### Q4_K prefill on the A55
+
+On four A55, Q4_K prefilled at half the speed of Q4_0 and Q8_0: 40.7 against 83.7 and 84.4 tok/s in the first table of [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights). Its A55 batch kernel was the A76 macro, and each of the macro's 128-bit loads takes two cycles of its own on the A55. The script that writes the A55 GEMVs, now `scripts/gen_a55_kernels.py` with the output `aarch64/kernels_a55.s`, also writes this kernel, `matmul_q4k_4x4b_a55`. An iteration takes one super-block of a 4-row group for four tokens, loads everything 64 bits at a time and is list-scheduled under the model of the GEMVs. Each pair of sub-blocks runs in four quarters: the low codes of k-groups 0–3, the high codes of 0–3, the low codes of 4–7, then the high codes of 4–7. Four registers then hold the codes and eight hold the x of a quarter, and the sums of one sub-block are converted and scaled while those of the other are summed. The x of the four tokens is prefetched one super-block ahead. The table of S_j and M_j is built as in the macro, once per group for all passes. The model gives 485 cycles per super-block, group and four tokens, for 480 SIMD operations.
+
+Alone, with 16 tokens on one A55, the kernel takes 1344 ns per super-block and 4-row group instead of 2900 at K = 1024 with the matrix in L2. It takes 1385 instead of 2966 over 3072 rows, 1428 instead of 3078 at K = 2048, 1522 instead of 3204 at K = 3072 and 1539 instead of 3485 at K = 6144. That is 605–690 cycles per super-block, group and four tokens rather than the model's 485. By the PMU, 40–110 of them are load stalls: from K = 2048 the x of 16 tokens no longer fits the 32 KB L1, and without the prefetch these stalls reached 140–235 cycles at K ≥ 3072. The table costs about 70 cycles per super-block and group, shared by the four passes. In the remaining lost cycles, two instructions that could have issued together did not. Pairing is not the cause: every SIMD operation pairs with LDR D, LDR X, LDR S, INS or ADD in either order (1.015 cycles per pair, measured separately). Scheduled for load latencies of 12 cycles instead of 4, the kernel was 5% slower (`results/q4-arm.txt`, section 8).
+
+The operations and the order of the float steps are those of the macro, so the logits are those of the previous build, bit for bit. The kernel alone was compared 1512 times: 7 shapes, passes of 1 to 32 tokens. The engine was compared in 48 runs per build: Qwen3-0.6B and 1.7B with Q4_K on 1, 2, 3 and 4 A55 and all 8 cores, in passes of 5, 7, 13, 16 and 32 tokens and token by token, on both prompts, with one and four A76 as controls. Another 30 runs covered Q8_0, Q4_0 and the Q4_0 embedding.
+
+Prefill of the 227-token prompt, tokens per second, medians of 3 runs of both builds in turn (5 on all 8 cores, 6 on the A76), each run started below 65 °C, default DDR governor:
+
+| Cores | Qwen3-0.6B Q4_K: before | after | Qwen3-1.7B Q4_K: before | after |
+|---|---:|---:|---:|---:|
+| 1×A55 | 10.7 | **19.9** | 3.35 | **6.76** |
+| 2×A55 | 21.1 | **38.9** | 6.67 | **13.2** |
+| 4×A55 | 41.4 | **73.6** | 13.2 | **26.1** |
+| 8 cores, `-t 8` | 200 | **246** | 66.7 | **86.0** |
+| 4×A76 | 204 | 202 | 68.1 | 68.3 |
+| 1×A76 | 53.8 | 52.9 | 18.4 | 18.1 |
+
+On four A55, Q4_K now prefills 2.1 times as fast as llama.cpp's Q4_K: 73.6 against 35.9 tok/s for Qwen3-0.6B, and 26.1 against 12.4 for Qwen3-1.7B with its Q4_K_M. It is now 12% slower than Q4_0 there (83.7) rather than half as fast. On all 8 cores, where the A55 take part of every matrix, prefill gains 23% and 29%. Decode does not change.
+
+The A76 kernels are the same instructions as before, yet on one A76 the new build prefills Qwen3-0.6B 1.7% slower, in each of 22 runs per build (Qwen3-1.7B: 1.8%). This comes from where they now sit: removing the A55 copy of the macro moved them 3316 bytes down. A build padded by those 3316 bytes, so that they sit at their old addresses, prefilled at 53.8 again (6 runs). Restoring only their position modulo 64 bytes made two of four runs fast, and the length of the binary's path, which moves the stack, changed nothing. The PMU puts the difference in the A76's backend stall cycles: 4.30–4.32 billion against 4.09–4.21 for the same 18.7 billion instructions. Branch mispredictions do not rise, and instruction-cache refills are as many as in the padded build. The padding is not kept, as nothing explains why the old addresses are better.
 
 ## Qwen3-8B
 
@@ -418,7 +441,7 @@ aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.g
 taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # kernel cycles on an A76; use cpu0 and 0 for an A55
 (cd aarch64 && as -o ../build/kbench_q4.o kbench_q4.s && ld -static -o ../build/kbench_q4 ../build/kbench_q4.o ../build/aarch64/matmul.o ../build/aarch64/matmulq4.o)
 taskset -c 4 python3 aarch64/kbench.py build/kbench_q4 1   # the same for the Q4_0 kernels
-python3 scripts/gen_a55_gemv.py      # rewrites aarch64/gemv_a55.s, the A55 GEMVs for Q4_K and Q4_0
+python3 scripts/gen_a55_kernels.py   # rewrites aarch64/kernels_a55.s: the A55 GEMVs for Q4_K and Q4_0, its Q4_K prefill kernel
 python3 scripts/export_weights.py --model-dir <Qwen3 checkpoint> --out models/qwen3-0.6b-q4_k.asmbin --quant q4_k --imatrix <upstream scripts/imatrix/qwen3-0.6b.npz>
 ```
 
