@@ -144,3 +144,147 @@ cpus=0-3 long8_prompt | f32 41.64/11.31 42.49/10.97 42.44/11.12 | kv16 f16 44.27
 # 14 ns per K or V row on one A76: 77.8 instead of 67.1 ms per token after
 # 1732 tokens, 28 layers x 8 kv heads x 2 x ~1760 rows) costs more than the
 # halved reads save.
+#
+# 4. Decode that widens the f16 rows in registers (later on 5 December 2026;
+# 104,416 B, md5 fb349783...). A decoded token reads every K and V row once,
+# so writing a copy and reading it back was pure overhead there. Decode now
+# runs ap_scores_h_pf and ap_values_h_pf (LFM2: ap3_scores4_h_pf,
+# ap3_values_h_pf and dot_f16 for the positions after the last tile of four),
+# which load the f16 rows, widen them with fcvtl in registers and prefetch
+# them as the f32 kernels prefetch theirs (AP_KV16 = 2); prefill keeps the
+# copies (AP_KV16 = 1), now of at most 32 rows (AP_SCR 16 KB instead of 64).
+#
+# Bits: this build against the pushed one (383da34, 101,216 B, md5
+# 5ac47dc2...), --kv f32 and --kv f16, logits after the prompt and prompt +
+# 16 generated IDs; S = "Explain what a hash table is.", L = the 227-token
+# prompt (232 tokens for LFM2):
+qwen3-0.6b-q8_0.asmbin S cpus=4-7  | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin S cpus=4  | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin S cpus=4-5 -t 2 | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin S cpus=0-3  | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin S cpus=0-7 -t 8 | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin S cpus=4-7 --batch 1 | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin S cpus=4-7 --batch 7 | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin S cpus=0-3 --batch 1 | f32 rc=0 9565ffce cfb4d0f8 rc=0 9565ffce cfb4d0f8 same | f16 rc=0 a47b32c3 cfb4d0f8 rc=0 a47b32c3 cfb4d0f8 same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7  | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q8_0.asmbin L cpus=4  | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q8_0.asmbin L cpus=4-5 -t 2 | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q8_0.asmbin L cpus=0-3  | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q8_0.asmbin L cpus=0-7 -t 8 | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7 --batch 1 | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7 --batch 7 | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q8_0.asmbin L cpus=0-3 --batch 1 | f32 rc=0 04e94def 0fef5c0d rc=0 04e94def 0fef5c0d same | f16 rc=0 069586ce 0fef5c0d rc=0 069586ce 0fef5c0d same
+qwen3-0.6b-q4_0.asmbin S cpus=4-7  | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin S cpus=4  | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin S cpus=4-5 -t 2 | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin S cpus=0-3  | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin S cpus=0-7 -t 8 | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin S cpus=4-7 --batch 1 | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin S cpus=4-7 --batch 7 | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin S cpus=0-3 --batch 1 | f32 rc=0 fadd382d 4c767825 rc=0 fadd382d 4c767825 same | f16 rc=0 d1ef5fd7 a910e2a0 rc=0 d1ef5fd7 a910e2a0 same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7  | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_0.asmbin L cpus=4  | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_0.asmbin L cpus=4-5 -t 2 | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_0.asmbin L cpus=0-3  | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_0.asmbin L cpus=0-7 -t 8 | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7 --batch 1 | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7 --batch 7 | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_0.asmbin L cpus=0-3 --batch 1 | f32 rc=0 d0665ca7 ba2474c7 rc=0 d0665ca7 ba2474c7 same | f16 rc=0 2ea75aff ba2474c7 rc=0 2ea75aff ba2474c7 same
+qwen3-0.6b-q4_k.asmbin S cpus=4-7  | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin S cpus=4  | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin S cpus=4-5 -t 2 | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin S cpus=0-3  | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin S cpus=0-7 -t 8 | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin S cpus=4-7 --batch 1 | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin S cpus=4-7 --batch 7 | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin S cpus=0-3 --batch 1 | f32 rc=0 e37dfb5e cfb4d0f8 rc=0 e37dfb5e cfb4d0f8 same | f16 rc=0 e922feb2 cfb4d0f8 rc=0 e922feb2 cfb4d0f8 same
+qwen3-0.6b-q4_k.asmbin L cpus=4-7  | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+qwen3-0.6b-q4_k.asmbin L cpus=4  | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+qwen3-0.6b-q4_k.asmbin L cpus=4-5 -t 2 | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+qwen3-0.6b-q4_k.asmbin L cpus=0-3  | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+qwen3-0.6b-q4_k.asmbin L cpus=0-7 -t 8 | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+qwen3-0.6b-q4_k.asmbin L cpus=4-7 --batch 1 | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+qwen3-0.6b-q4_k.asmbin L cpus=4-7 --batch 7 | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+qwen3-0.6b-q4_k.asmbin L cpus=0-3 --batch 1 | f32 rc=0 548fdff8 202502da rc=0 548fdff8 202502da same | f16 rc=0 450de234 b25b14ff rc=0 450de234 b25b14ff same
+lfm2-q8.bin S cpus=4-7  | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin S cpus=4  | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin S cpus=4-5 -t 2 | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin S cpus=0-3  | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin S cpus=0-7 -t 8 | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin S cpus=4-7 --batch 1 | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin S cpus=4-7 --batch 7 | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin S cpus=0-3 --batch 1 | f32 rc=0 eb90beb1 2deaf570 rc=0 eb90beb1 2deaf570 same | f16 rc=0 d3f5e0b2 2deaf570 rc=0 d3f5e0b2 2deaf570 same
+lfm2-q8.bin L cpus=4-7  | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+lfm2-q8.bin L cpus=4  | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+lfm2-q8.bin L cpus=4-5 -t 2 | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+lfm2-q8.bin L cpus=0-3  | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+lfm2-q8.bin L cpus=0-7 -t 8 | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+lfm2-q8.bin L cpus=4-7 --batch 1 | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+lfm2-q8.bin L cpus=4-7 --batch 7 | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+lfm2-q8.bin L cpus=0-3 --batch 1 | f32 rc=0 fa978e6a b038d472 rc=0 fa978e6a b038d472 same | f16 rc=0 f32772a2 9e4dea6f rc=0 f32772a2 9e4dea6f same
+qwen3-1.7b-q8_0.asmbin S cpus=4-7  | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin S cpus=4  | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin S cpus=4-5 -t 2 | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin S cpus=0-3  | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin S cpus=0-7 -t 8 | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin S cpus=4-7 --batch 1 | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin S cpus=4-7 --batch 7 | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin S cpus=0-3 --batch 1 | f32 rc=0 c8879fb6 cd0eb48a rc=0 c8879fb6 cd0eb48a same | f16 rc=0 e26583d9 cd0eb48a rc=0 e26583d9 cd0eb48a same
+qwen3-1.7b-q8_0.asmbin L cpus=4-7  | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+qwen3-1.7b-q8_0.asmbin L cpus=4  | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+qwen3-1.7b-q8_0.asmbin L cpus=4-5 -t 2 | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+qwen3-1.7b-q8_0.asmbin L cpus=0-3  | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+qwen3-1.7b-q8_0.asmbin L cpus=0-7 -t 8 | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+qwen3-1.7b-q8_0.asmbin L cpus=4-7 --batch 1 | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+qwen3-1.7b-q8_0.asmbin L cpus=4-7 --batch 7 | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+qwen3-1.7b-q8_0.asmbin L cpus=0-3 --batch 1 | f32 rc=0 d6bf5491 23696961 rc=0 d6bf5491 23696961 same | f16 rc=0 a275673e 23696961 rc=0 a275673e 23696961 same
+KVH_CHK_DONE 320 runs, 0 differ
+#
+# Speed: decode with f16 rows, the pushed build (copies) against this one,
+# and this one with f32 rows; prefill / decode tok/s after 1732 and 872
+# tokens (Qwen3-0.6B Q8_0) and 1800 (LFM2-700M), 64 generated, -c 2048, in
+# turn, 3 runs, every run started below 74 C (the idle board stayed at
+# 70-72 C that evening; four A76 reach the 85 C limit within a run; fin =
+# this build):
+qwen3-0.6b-q8_0.asmbin cpus=4-7 long8_prompt | f16 pushed 187.11/24.73 175.22/22.64 174.84/22.55 | f16 fin 180.99/23.42 174.58/22.72 173.90/22.13 | f32 fin 170.86/18.11 168.93/17.97 169.23/18.01  22:42 83153
+qwen3-0.6b-q8_0.asmbin cpus=4 long8_prompt | f16 pushed 46.83/12.80 46.82/12.87 47.04/12.71 | f16 fin 46.92/14.08 46.72/14.06 46.96/14.08 | f32 fin 44.46/14.71 44.68/14.66 44.69/14.63  22:55 81307
+qwen3-0.6b-q8_0.asmbin cpus=0-3 long8_prompt | f16 pushed 44.15/10.96 43.14/10.82 43.95/10.91 | f16 fin 44.18/13.86 43.82/13.76 43.11/13.90 | f32 fin 42.46/11.09 41.79/11.05 42.22/11.29  23:09 79461
+qwen3-0.6b-q8_0.asmbin cpus=4-7 long4_prompt | f16 pushed 233.59/27.43 233.51/27.16 235.43/27.37 | f16 fin 233.97/27.40 236.03/27.66 236.03/27.53 | f32 fin 230.76/23.63 232.43/24.04 230.54/23.75  23:15 83153
+qwen3-0.6b-q8_0.asmbin cpus=4 long4_prompt | f16 pushed 59.68/17.55 59.64/17.62 59.38/17.39 | f16 fin 59.58/17.98 59.82/18.73 59.71/18.15 | f32 fin 57.59/19.22 57.57/19.02 57.53/19.15  23:21 80384
+qwen3-0.6b-q8_0.asmbin cpus=0-3 long4_prompt | f16 pushed 60.43/14.31 59.95/14.18 59.61/14.39 | f16 fin 59.55/16.66 59.96/16.86 60.07/16.70 | f32 fin 58.48/14.74 58.68/14.68 58.76/14.76  23:28 79461
+lfm2-q8.bin cpus=4-7 long8_prompt | f16 pushed 196.88/24.05 195.14/24.11 197.01/24.97 | f16 fin 187.68/23.78 198.85/24.92 198.44/24.95 | f32 fin 194.80/23.52 195.53/24.32 195.26/23.37  23:37 83153
+lfm2-q8.bin cpus=4 long8_prompt | f16 pushed 52.41/20.14 52.52/20.37 52.59/20.21 | f16 fin 52.73/20.34 52.58/20.27 52.41/20.69 | f32 fin 52.11/20.35 52.11/21.09 52.13/20.99  23:50 82230
+lfm2-q8.bin cpus=0-3 long8_prompt | f16 pushed 56.54/15.46 57.99/15.50 57.71/15.36 | f16 fin 57.82/16.05 58.08/16.11 57.73/16.13 | f32 fin 57.24/15.16 57.31/15.27 57.78/15.24  00:02 81307
+# Decode medians, copies -> registers (f32 rows): Qwen3-0.6B after 1732
+# tokens 22.6 -> 22.7 (18.0) on four A76, 12.8 -> 14.1 (14.7) on one A76,
+# 10.9 -> 13.9 (11.1) on four A55; after 872 tokens 27.4 -> 27.5 (23.8),
+# 17.6 -> 18.2 (19.2), 14.3 -> 16.7 (14.7); LFM2-700M after 1800 tokens
+# 24.1 -> 24.9 (23.5), 20.2 -> 20.3 (21.0), 15.5 -> 16.1 (15.2).
+# The first build of this change (the A55 without the K prefetch), earlier
+# that evening, runs started below 65 C:
+qwen3-0.6b-q8_0.asmbin cpus=4 long8_prompt | f16 old 47.11/12.79 47.33/12.87 47.11/12.84 | f16 this 47.32/14.15 47.29/14.30 47.27/14.27 | f32 44.82/14.70 44.91/14.70 44.79/14.76  19:08 71153
+qwen3-0.6b-q8_0.asmbin cpus=4 long4_prompt | f16 old 60.41/17.38 60.14/17.70 59.93/17.68 | f16 this 60.06/18.55 59.82/18.81 59.98/18.81 | f32 57.79/19.21 57.71/19.03 57.83/19.08  19:14 70230
+qwen3-0.6b-q8_0.asmbin cpus=4-7 long8_prompt | f16 old 187.62/26.14 188.58/26.09 182.58/25.93 | f16 this 187.09/25.80 187.56/25.80 187.70/25.78 | f32 181.88/20.25 183.01/20.13 183.20/19.93  19:22 76692
+qwen3-0.6b-q8_0.asmbin cpus=4-7 long4_prompt | f16 old 240.09/30.38 240.13/30.42 238.91/30.46 | f16 this 239.38/30.66 239.74/30.60 239.32/30.26 | f32 235.50/26.12 237.26/25.87 237.18/26.20  19:27 75769
+qwen3-0.6b-q8_0.asmbin cpus=0-3 long8_prompt | f16 old 43.31/11.02 43.23/10.92 44.36/11.00 | f16 this 43.14/13.68 43.42/13.52 43.66/13.49 | f32 41.85/11.39 42.78/11.54 41.66/11.50  19:38 70230
+qwen3-0.6b-q8_0.asmbin cpus=0-3 long4_prompt | f16 old 59.74/14.22 60.86/14.60 60.31/14.29 | f16 this 60.89/16.76 60.56/16.47 60.80/16.48 | f32 58.84/14.94 59.42/14.79 59.21/15.07  19:44 70230
+#
+# Why one A76 stays behind f32 rows: there one core does all the arithmetic
+# of attention, and the widening costs. A micro-benchmark (independent
+# instructions, 10^8 iterations of four times the group, cpu4 at 2.304 GHz),
+# cycles per group: 8 fmla 4.1 (two per cycle), 8 fcvtl 16.3 and 8 fcvtl2
+# 16.3 (one every two cycles), 4 fcvtl + 8 fmla 9.7, 4 fcvtl + 4 fcvtl2 + 16
+# fmla (a step of ap_scores_h_pf) 20.3 against 8.2 for its 16 fmla alone,
+# 8 shll 8.1. Timing-only builds without the conversions (wrong values) on
+# one A76 after 1732 tokens, prefill / decode, against this code (b3):
+cpus=4 long8 f16: | b3 46.96/14.30 47.05/14.29 | nocvtk 47.27/15.89 47.31/15.72 | nocvtv 47.02/16.02 47.27/15.70 | nopf 47.23/14.12 47.18/14.17  20:11
+# Prefetch and chunks on one A76 after 1732 tokens (k1536 / k6144: the K rows
+# 1.5 / 6 KB ahead instead of 3; v32: the V rows 32 positions ahead instead
+# of 16; c32: chunks of 32 positions instead of 16):
+cpus=4 long8 f16: | b3 47.24/14.19 47.31/14.20 | k1536 47.05/14.20 47.25/14.18 | k6144 47.27/14.24 47.08/14.17 | v32 47.18/14.23 47.33/14.26 | c32 47.08/14.23 47.08/14.28  20:03
+# and on four A76 (old: the pushed build; kv64: K 6 KB and V 32 rows ahead):
+cpus=4-7 long8_prompt f16: | old 188.81/26.11 188.07/26.10 187.71/26.28 | b3 188.15/25.96 187.82/25.94 187.58/26.08 | k6144 187.86/25.72 188.75/26.02 188.03/25.93 | v32 188.16/25.84 187.30/25.99 187.73/26.01 | kv64 188.19/25.79 188.16/25.74 188.60/25.83  20:27 77615
+cpus=4-7 long4_prompt f16: | old 239.53/30.41 238.67/30.30 238.89/30.42 | b3 238.79/30.57 238.97/30.49 239.09/30.35 | k6144 239.19/30.47 239.26/30.39 238.63/30.29 | v32 238.44/30.30 239.43/30.13 238.44/30.14 | kv64 238.78/30.28 238.63/30.08 238.74/29.95  21:12 80384
+# The A55 without (b3) and with (b4, taken) the K prefetch, f16:
+qwen3-0.6b-q8_0.asmbin cpus=0-3 long8_prompt.txt | b3 44.09/13.36 43.27/13.49 43.27/13.46 | b4 43.89/13.73 44.33/13.69 44.23/13.76  21:26
+lfm2-q8.bin cpus=0-3 long8_prompt.txt | b3 58.09/16.08 58.20/15.94 57.48/16.10 | b4 56.98/16.10 58.33/15.91 58.12/16.06  21:40

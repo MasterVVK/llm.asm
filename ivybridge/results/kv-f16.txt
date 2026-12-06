@@ -163,3 +163,120 @@ t=8 4000 | f32 113.19/20.76 112.67/20.48 | f16 115.77/26.39 118.60/26.28  12:14 
 t=16 4000 | f32 182.54/20.10 183.51/20.65 | f16 196.25/27.21 199.32/28.02  12:16 19.64
 t=8 8000 | f32 78.83/13.25 78.96/13.30 | f16 84.24/18.38 83.51/18.77  12:23 10.39
 t=16 8000 | f32 125.31/13.17 127.67/13.16 | f16 133.46/18.31 139.02/18.19  12:27 18.29
+#
+# 6. Decode that widens the f16 rows in its loops (later on 5 December 2026;
+# build/asm-llm 61,504 B, md5 dd7a5848...). A group of one token, as in
+# decode, reads every K and V row once either way, so attn_pair_item and
+# attn_tri_item load the f16 rows there with VCVTPH2PS (AP_KH, set by
+# ap_kv_setup) instead of first writing an f32 copy of the chunk and reading
+# it back; prefill, where the tokens of a group share the copy, keeps it. The
+# bootable OS keeps f32 rows only and is the same binary as before (68,632 B,
+# md5 54c86591...).
+#
+# Bits: this build against the pushed one (383da34, 59,296 B, md5
+# f22ca4c7...), --kv f32 and --kv f16, four models, both prompts, four thread
+# and pass settings (S = "Explain what a hash table is.", L = the 227-token
+# prompt):
+f32 qwen3-0.6b-q8_0.asmbin S -t 16 | old rc=0 0d1abb0d cfb4d0f8 | new rc=0 0d1abb0d cfb4d0f8 | same
+f16 qwen3-0.6b-q8_0.asmbin S -t 16 | old rc=0 a6b098f6 cfb4d0f8 | new rc=0 a6b098f6 cfb4d0f8 | same
+f32 qwen3-0.6b-q8_0.asmbin S -t 1 | old rc=0 0d1abb0d cfb4d0f8 | new rc=0 0d1abb0d cfb4d0f8 | same
+f16 qwen3-0.6b-q8_0.asmbin S -t 1 | old rc=0 a6b098f6 cfb4d0f8 | new rc=0 a6b098f6 cfb4d0f8 | same
+f32 qwen3-0.6b-q8_0.asmbin S -t 4 --batch 1 | old rc=0 0d1abb0d cfb4d0f8 | new rc=0 0d1abb0d cfb4d0f8 | same
+f16 qwen3-0.6b-q8_0.asmbin S -t 4 --batch 1 | old rc=0 a6b098f6 cfb4d0f8 | new rc=0 a6b098f6 cfb4d0f8 | same
+f32 qwen3-0.6b-q8_0.asmbin S -t 3 --batch 7 | old rc=0 0d1abb0d cfb4d0f8 | new rc=0 0d1abb0d cfb4d0f8 | same
+f16 qwen3-0.6b-q8_0.asmbin S -t 3 --batch 7 | old rc=0 a6b098f6 cfb4d0f8 | new rc=0 a6b098f6 cfb4d0f8 | same
+f32 qwen3-0.6b-q8_0.asmbin L -t 16 | old rc=0 43b6537e 0fef5c0d | new rc=0 43b6537e 0fef5c0d | same
+f16 qwen3-0.6b-q8_0.asmbin L -t 16 | old rc=0 f9c41a9b 0fef5c0d | new rc=0 f9c41a9b 0fef5c0d | same
+f32 qwen3-0.6b-q8_0.asmbin L -t 1 | old rc=0 43b6537e 0fef5c0d | new rc=0 43b6537e 0fef5c0d | same
+f16 qwen3-0.6b-q8_0.asmbin L -t 1 | old rc=0 f9c41a9b 0fef5c0d | new rc=0 f9c41a9b 0fef5c0d | same
+f32 qwen3-0.6b-q8_0.asmbin L -t 4 --batch 1 | old rc=0 43b6537e 0fef5c0d | new rc=0 43b6537e 0fef5c0d | same
+f16 qwen3-0.6b-q8_0.asmbin L -t 4 --batch 1 | old rc=0 f9c41a9b 0fef5c0d | new rc=0 f9c41a9b 0fef5c0d | same
+f32 qwen3-0.6b-q8_0.asmbin L -t 3 --batch 7 | old rc=0 43b6537e 0fef5c0d | new rc=0 43b6537e 0fef5c0d | same
+f16 qwen3-0.6b-q8_0.asmbin L -t 3 --batch 7 | old rc=0 f9c41a9b 0fef5c0d | new rc=0 f9c41a9b 0fef5c0d | same
+f32 lfm2-q8.bin S -t 16 | old rc=0 c2715e6e 2deaf570 | new rc=0 c2715e6e 2deaf570 | same
+f16 lfm2-q8.bin S -t 16 | old rc=0 6ea3b4e3 2deaf570 | new rc=0 6ea3b4e3 2deaf570 | same
+f32 lfm2-q8.bin S -t 1 | old rc=0 c2715e6e 2deaf570 | new rc=0 c2715e6e 2deaf570 | same
+f16 lfm2-q8.bin S -t 1 | old rc=0 6ea3b4e3 2deaf570 | new rc=0 6ea3b4e3 2deaf570 | same
+f32 lfm2-q8.bin S -t 4 --batch 1 | old rc=0 c2715e6e 2deaf570 | new rc=0 c2715e6e 2deaf570 | same
+f16 lfm2-q8.bin S -t 4 --batch 1 | old rc=0 6ea3b4e3 2deaf570 | new rc=0 6ea3b4e3 2deaf570 | same
+f32 lfm2-q8.bin S -t 3 --batch 7 | old rc=0 c2715e6e 2deaf570 | new rc=0 c2715e6e 2deaf570 | same
+f16 lfm2-q8.bin S -t 3 --batch 7 | old rc=0 6ea3b4e3 2deaf570 | new rc=0 6ea3b4e3 2deaf570 | same
+f32 lfm2-q8.bin L -t 16 | old rc=0 a2eb625b b038d472 | new rc=0 a2eb625b b038d472 | same
+f16 lfm2-q8.bin L -t 16 | old rc=0 1a1557c7 7b37b4e4 | new rc=0 1a1557c7 7b37b4e4 | same
+f32 lfm2-q8.bin L -t 1 | old rc=0 a2eb625b b038d472 | new rc=0 a2eb625b b038d472 | same
+f16 lfm2-q8.bin L -t 1 | old rc=0 1a1557c7 7b37b4e4 | new rc=0 1a1557c7 7b37b4e4 | same
+f32 lfm2-q8.bin L -t 4 --batch 1 | old rc=0 a2eb625b b038d472 | new rc=0 a2eb625b b038d472 | same
+f16 lfm2-q8.bin L -t 4 --batch 1 | old rc=0 1a1557c7 7b37b4e4 | new rc=0 1a1557c7 7b37b4e4 | same
+f32 lfm2-q8.bin L -t 3 --batch 7 | old rc=0 a2eb625b b038d472 | new rc=0 a2eb625b b038d472 | same
+f16 lfm2-q8.bin L -t 3 --batch 7 | old rc=0 1a1557c7 7b37b4e4 | new rc=0 1a1557c7 7b37b4e4 | same
+f32 qwen3-4b-q8_0.asmbin S -t 16 | old rc=0 a6eed176 bb529875 | new rc=0 a6eed176 bb529875 | same
+f16 qwen3-4b-q8_0.asmbin S -t 16 | old rc=0 3857bd92 7ad96727 | new rc=0 3857bd92 7ad96727 | same
+f32 qwen3-4b-q8_0.asmbin S -t 1 | old rc=0 a6eed176 bb529875 | new rc=0 a6eed176 bb529875 | same
+f16 qwen3-4b-q8_0.asmbin S -t 1 | old rc=0 3857bd92 7ad96727 | new rc=0 3857bd92 7ad96727 | same
+f32 qwen3-4b-q8_0.asmbin S -t 4 --batch 1 | old rc=0 a6eed176 bb529875 | new rc=0 a6eed176 bb529875 | same
+f16 qwen3-4b-q8_0.asmbin S -t 4 --batch 1 | old rc=0 3857bd92 7ad96727 | new rc=0 3857bd92 7ad96727 | same
+f32 qwen3-4b-q8_0.asmbin S -t 3 --batch 7 | old rc=0 a6eed176 bb529875 | new rc=0 a6eed176 bb529875 | same
+f16 qwen3-4b-q8_0.asmbin S -t 3 --batch 7 | old rc=0 3857bd92 7ad96727 | new rc=0 3857bd92 7ad96727 | same
+f32 qwen3-4b-q8_0.asmbin L -t 16 | old rc=0 c0d36416 3f21933b | new rc=0 c0d36416 3f21933b | same
+f16 qwen3-4b-q8_0.asmbin L -t 16 | old rc=0 c1e368ea 031c1b55 | new rc=0 c1e368ea 031c1b55 | same
+f32 qwen3-4b-q8_0.asmbin L -t 1 | old rc=0 c0d36416 3f21933b | new rc=0 c0d36416 3f21933b | same
+f16 qwen3-4b-q8_0.asmbin L -t 1 | old rc=0 c1e368ea 031c1b55 | new rc=0 c1e368ea 031c1b55 | same
+f32 qwen3-4b-q8_0.asmbin L -t 4 --batch 1 | old rc=0 c0d36416 3f21933b | new rc=0 c0d36416 3f21933b | same
+f16 qwen3-4b-q8_0.asmbin L -t 4 --batch 1 | old rc=0 c1e368ea 031c1b55 | new rc=0 c1e368ea 031c1b55 | same
+f32 qwen3-4b-q8_0.asmbin L -t 3 --batch 7 | old rc=0 c0d36416 3f21933b | new rc=0 c0d36416 3f21933b | same
+f16 qwen3-4b-q8_0.asmbin L -t 3 --batch 7 | old rc=0 c1e368ea 031c1b55 | new rc=0 c1e368ea 031c1b55 | same
+f32 qwen3-0.6b-q4_0.asmbin S -t 16 | old rc=0 b19347da 4c767825 | new rc=0 b19347da 4c767825 | same
+f16 qwen3-0.6b-q4_0.asmbin S -t 16 | old rc=0 85800a4d a910e2a0 | new rc=0 85800a4d a910e2a0 | same
+f32 qwen3-0.6b-q4_0.asmbin S -t 1 | old rc=0 b19347da 4c767825 | new rc=0 b19347da 4c767825 | same
+f16 qwen3-0.6b-q4_0.asmbin S -t 1 | old rc=0 85800a4d a910e2a0 | new rc=0 85800a4d a910e2a0 | same
+f32 qwen3-0.6b-q4_0.asmbin S -t 4 --batch 1 | old rc=0 b19347da 4c767825 | new rc=0 b19347da 4c767825 | same
+f16 qwen3-0.6b-q4_0.asmbin S -t 4 --batch 1 | old rc=0 85800a4d a910e2a0 | new rc=0 85800a4d a910e2a0 | same
+f32 qwen3-0.6b-q4_0.asmbin S -t 3 --batch 7 | old rc=0 b19347da 4c767825 | new rc=0 b19347da 4c767825 | same
+f16 qwen3-0.6b-q4_0.asmbin S -t 3 --batch 7 | old rc=0 85800a4d a910e2a0 | new rc=0 85800a4d a910e2a0 | same
+f32 qwen3-0.6b-q4_0.asmbin L -t 16 | old rc=0 a80f117d ba2474c7 | new rc=0 a80f117d ba2474c7 | same
+f16 qwen3-0.6b-q4_0.asmbin L -t 16 | old rc=0 102dcad7 ba2474c7 | new rc=0 102dcad7 ba2474c7 | same
+f32 qwen3-0.6b-q4_0.asmbin L -t 1 | old rc=0 a80f117d ba2474c7 | new rc=0 a80f117d ba2474c7 | same
+f16 qwen3-0.6b-q4_0.asmbin L -t 1 | old rc=0 102dcad7 ba2474c7 | new rc=0 102dcad7 ba2474c7 | same
+f32 qwen3-0.6b-q4_0.asmbin L -t 4 --batch 1 | old rc=0 a80f117d ba2474c7 | new rc=0 a80f117d ba2474c7 | same
+f16 qwen3-0.6b-q4_0.asmbin L -t 4 --batch 1 | old rc=0 102dcad7 ba2474c7 | new rc=0 102dcad7 ba2474c7 | same
+f32 qwen3-0.6b-q4_0.asmbin L -t 3 --batch 7 | old rc=0 a80f117d ba2474c7 | new rc=0 a80f117d ba2474c7 | same
+f16 qwen3-0.6b-q4_0.asmbin L -t 3 --batch 7 | old rc=0 102dcad7 ba2474c7 | new rc=0 102dcad7 ba2474c7 | same
+KVX_CHK_DONE 128 runs, 0 differ
+#
+# Speed with f16 rows: the pushed build (copies) against this one (loops),
+# and this one with f32 rows; Qwen3-0.6B Q8_0, prefill / decode tok/s after
+# 1732 and 872 tokens (long8 / long4), 64 generated, -c 2048, in turn, 3 runs;
+# other users' jobs loaded the host (load average 3-22):
+t=1 long8_prompt | f16 old 23.22/7.44 23.53/7.40 23.36/7.70 | f16 new 23.47/7.96 23.58/7.07 23.07/7.86 | f32 22.88/6.69 23.41/6.72 23.35/6.69  20:46 5.13
+t=1 long4_prompt | f16 old 26.84/8.08 26.76/7.94 26.87/7.99 | f16 new 26.80/9.11 26.25/8.27 26.99/9.52 | f32 26.13/7.67 26.27/7.29 26.58/7.94  20:52 6.11
+t=4 long8_prompt | f16 old 86.79/23.07 86.46/23.54 86.99/24.76 | f16 new 85.71/24.91 88.90/28.24 86.66/24.05 | f32 84.37/20.67 84.48/21.53 85.29/21.79  20:55 10.07
+t=4 long4_prompt | f16 old 98.78/28.61 99.85/26.54 98.57/27.64 | f16 new 100.53/31.30 97.52/28.29 98.24/28.77 | f32 95.93/24.49 95.37/25.19 101.18/23.75  20:57 9.61
+t=8 long8_prompt | f16 old 161.98/36.61 162.41/36.99 160.18/37.77 | f16 new 162.27/38.55 160.23/38.57 159.82/38.28 | f32 158.29/30.93 157.61/29.11 154.43/31.52  20:59 12.95
+t=8 long4_prompt | f16 old 181.15/43.59 185.91/41.66 178.88/41.93 | f16 new 184.18/42.35 182.65/43.78 183.23/42.58 | f32 181.24/38.33 171.81/38.19 172.79/38.12  21:00 13.95
+t=16 long8_prompt | f16 old 251.36/35.24 239.32/36.38 242.35/38.01 | f16 new 258.36/39.54 249.09/38.04 229.05/38.50 | f32 228.99/29.44 238.68/31.47 229.72/30.24  21:01 22.20
+t=16 long4_prompt | f16 old 260.40/42.54 280.36/44.32 295.50/43.39 | f16 new 275.08/42.15 289.22/40.36 300.19/45.36 | f32 259.20/39.00 280.70/40.64 285.83/40.07  21:02 19.67
+# The same, 5 runs in turn (f16 only):
+t=4 long8_prompt | f16 old 83.84/23.11 84.66/23.73 84.60/21.85 84.81/23.81 85.18/23.08 | f16 new 82.89/24.78 84.72/25.70 85.91/25.77 86.22/25.29 85.67/25.27  21:22 8.48
+t=4 long4_prompt | f16 old 97.80/27.57 94.40/26.40 97.05/26.86 94.70/26.66 95.96/28.37 | f16 new 98.44/27.71 94.96/27.01 96.97/29.70 95.88/28.32 95.34/29.28  21:24 7.64
+t=1 long8_prompt | f16 old 22.94/7.68 23.55/7.39 23.23/6.67 23.43/7.47 23.44/7.39 | f16 new 23.18/8.25 22.97/7.04 23.52/6.88 23.15/7.84 23.25/7.95  21:38 3.95
+t=1 long4_prompt | f16 old 27.03/8.86 26.47/8.79 26.43/7.60 26.35/8.36 26.50/8.99 | f16 new 26.80/9.35 26.23/8.83 26.97/9.25 26.67/7.70 26.46/7.92  21:44 2.63
+# After 4000 and 8000 tokens of the documentation text (--tokens), -c 8272
+# with the 40960 export, 2 runs in turn:
+t=8 4000 | f16 old 119.12/27.31 119.52/26.83 | f16 new 113.62/28.62 117.11/29.47  21:05 15.12
+t=16 4000 | f16 old 190.96/25.88 191.04/27.71 | f16 new 187.86/31.43 191.47/28.53  21:06 19.16
+t=8 8000 | f16 old 82.97/18.50 81.69/18.78 | f16 new 82.37/19.86 83.49/21.33  21:13 10.66
+t=16 8000 | f16 old 137.59/18.07 135.75/18.76 | f16 new 136.46/21.21 138.83/21.26  21:17 17.57
+# Decode medians (of the 5 runs on 1 and 4 threads), copies -> loops: after
+# 872 tokens 8.8 -> 8.8 (1 thread), 26.9 -> 28.3 (4), 41.9 -> 42.6 (8),
+# 43.4 -> 42.2 (16); after 1732 tokens 7.4 -> 7.8, 23.1 -> 25.3, 37.0 ->
+# 38.6, 36.4 -> 38.5; means after 4000 tokens 27.1 -> 29.0 (8) and 26.8 ->
+# 30.0 (16), after 8000 18.6 -> 20.6 and 18.4 -> 21.2. Prefill does not
+# change (it keeps the copies).
+# f32 against f16 rows with this build, the same session, after 4000 and
+# 8000 tokens (-c 8272, 2 runs in turn):
+t=8 4000 | f32 114.55/21.13 115.40/19.04 | f16 119.12/30.06 120.99/28.24  22:37 13.94
+t=16 4000 | f32 184.46/21.06 188.25/21.29 | f16 204.50/31.38 201.12/30.36  22:39 18.43
+t=8 8000 | f32 79.42/13.93 79.72/14.00 | f16 83.79/20.74 83.68/21.14  22:46 9.93
+t=16 8000 | f32 127.69/13.08 125.64/13.17 | f16 136.21/21.30 135.90/20.93  22:50 17.45
+# Decode means: after 4000 tokens 20.1 -> 29.2 (8 threads) and 21.2 -> 30.9
+# (16), after 8000 14.0 -> 20.9 and 13.1 -> 21.1: f16 rows 45-61% faster.

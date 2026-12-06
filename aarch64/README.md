@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 99 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 102 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
 
 ## What differs from the x86-64 code
 
@@ -234,23 +234,20 @@ Two things were tried and not taken. With 2 MiB pages for the arena, which holds
 
 ## f16 K and V cache
 
-`--kv f16` works here as on x86-64 ([f16 K and V cache](../ivybridge/README.md#f16-k-and-v-cache)): the K and V rows are kept in f16, rounded to the nearest (`fcvtn`) when written, which halves the cache and the bytes attention reads per token. The attention items widen each chunk of rows into an f32 copy above their stack frame (`fcvtl`, exact; up to 128 rows or 64 KB, the decode chunk of an A55) and run the unchanged f32 kernels on it. The copy prefetches the f16 rows 2 KB ahead, and the decode kernels that prefetched along the f32 rows give way to their plain versions: those prefetches would run past the copy into stack pages nothing has touched ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)). `gqa_attn_head`, which LFM2 decode uses on A76 and A55 together, widens one row at a time. Every path still gives the bits of the others: on 4×A76, one and two A76, 4×A55 and all 8 cores, token by token on 4×A76 and 4×A55 and in passes of 7 tokens, for Qwen3-0.6B Q8_0, Q4_0 and Q4_K, Qwen3-1.7B Q8_0 and LFM2-700M on both prompts (80 runs). Without the option the logits are those of the previous build (80 runs, `results/kv-f16.txt`). The divergence from f32 rows is that measured on x86-64: a mean KL divergence of 1.2·10⁻³ for Qwen3-0.6B, as for llama.cpp's own f16 rows, and the same closeness to the FP32 model.
+`--kv f16` works here as on x86-64 ([f16 K and V cache](../ivybridge/README.md#f16-k-and-v-cache)): the K and V rows are kept in f16, rounded to the nearest (`fcvtn`) when written, which halves the cache and the bytes attention reads per token. In prefill the attention items widen each chunk of 32 rows (16 on an A55) into an f32 copy above their stack frame (`fcvtl`, exact; 16 KB), which every token of the group then reads with the unchanged f32 kernels; the copy prefetches the f16 rows 2 KB ahead. Decode, where the one token reads every row once, makes no copy: its kernels load the f16 rows, widen them in registers and prefetch them as the f32 kernels prefetch theirs (`ap_scores_h_pf` and `ap_values_h_pf`; for LFM2 `ap3_scores4_h_pf`, `ap3_values_h_pf` and `dot_f16`). `gqa_attn_head`, which LFM2 decode uses on A76 and A55 together, widens one row at a time. Every path still gives the bits of the others: on 4×A76, one and two A76, 4×A55 and all 8 cores, token by token on 4×A76 and 4×A55 and in passes of 7 tokens, for Qwen3-0.6B Q8_0, Q4_0 and Q4_K, Qwen3-1.7B Q8_0 and LFM2-700M on both prompts, the f16 logits are those of the first version, which copied every chunk, and without the option nothing changes (320 runs, `results/kv-f16.txt`). The divergence from f32 rows is that measured on x86-64: a mean KL divergence of 1.2·10⁻³ for Qwen3-0.6B, as for llama.cpp's own f16 rows, and the same closeness to the FP32 model.
 
-Speed, Qwen3-0.6B Q8_0, prefill / decode of 64 tokens after the 227-token prompt and that prompt 4 and 8 times over, `-c 2048`, the two modes in turn, medians of 3 runs, every run started below 74 °C (the idle board stayed at 71 °C that afternoon):
+Speed, Qwen3-0.6B Q8_0, prefill / decode of 64 tokens after the 227-token prompt 4 and 8 times over (872 and 1732 tokens), `-c 2048`, the modes and builds in turn, medians of 3 runs started below 74 °C (the idle board stayed at 70–72 °C that evening); the last column is the decode of the first version, which copied every chunk in decode too:
 
-| Cores | Context | f32 | f16 |
-|---|---:|---:|---:|
-| 4×A76 | 227 | 296 / 32.8 | 299 / **34.6** |
-| 4×A76 | 872 | 231 / 24.0 | 236 / **27.2** |
-| 4×A76 | 1732 | 171 / 18.2 | 176 / **22.5** |
-| 1×A76 | 227 | 73.7 / **24.8** | 74.6 / 24.2 |
-| 1×A76 | 872 | 57.8 / **19.4** | 59.8 / 17.6 |
-| 1×A76 | 1732 | 44.8 / **14.9** | 47.0 / 12.9 |
-| 4×A55 | 227 | 83.7 / **19.0** | 84.3 / 18.7 |
-| 4×A55 | 872 | 58.6 / **14.6** | 60.5 / 14.1 |
-| 4×A55 | 1732 | 42.5 / **11.4** | 43.7 / 10.8 |
+| Cores | Context | f32 | f16 | f16, first version |
+|---|---:|---:|---:|---:|
+| 4×A76 | 872 | 231 / 23.8 | 236 / **27.5** | 27.4 |
+| 4×A76 | 1732 | 169 / 18.0 | 175 / **22.7** | 22.6 |
+| 1×A76 | 872 | 57.6 / **19.2** | 59.7 / 18.2 | 17.6 |
+| 1×A76 | 1732 | 44.7 / **14.7** | 46.9 / 14.1 | 12.8 |
+| 4×A55 | 872 | 58.7 / 14.7 | 60.0 / **16.7** | 14.3 |
+| 4×A55 | 1732 | 42.2 / 11.1 | 43.8 / **13.9** | 10.9 |
 
-Prefill gains 1–5% everywhere and four A76 decode 5–23% faster, as the four of them are at the memory limit. One A76 and the A55 are not: one core computes the whole attention there, and the widening costs more than the halved reads save. On one A76 it adds about 14 ns per K or V row, so decode after 1732 tokens is 14% slower, on four A55 5%. Prefetching the next chunk's rows during the widening, so that DRAM works while the kernels compute, changed nothing there: the rows were not late. LFM2-700M, with six attention layers and small rows, gains 0–5% on four A76 and stays within −3…+1% on one A76 and four A55 after 1800 tokens. So f16 rows pay on the A76 together and save memory everywhere, but cost decode speed on a single core.
+Prefill gains 1–5%; it keeps the copies. Decode with f16 rows is 16–26% faster than with f32 rows on four A76, which are at the memory limit, and now 13–25% faster on four A55 too; one A76 stays 4–5% behind. Widening in registers made decode 3–10% faster than the copies on one A76 and 17–27% on four A55, where one core does all the arithmetic of attention and the copy was written and read back on top of the widening; four A76 wait for memory either way and did not change. What one A76 still pays is the widening itself: in a micro-benchmark it issues one `fcvtl` every two cycles and two `fmla` per cycle, so a step of the score kernel takes 20 cycles instead of the 8 of its multiply-adds, and timing-only builds without the conversions of K, or without those of V, decoded about 11% faster there. Neither the prefetch distance (1.5–6 KB for K, 16 or 32 rows for V) nor chunks of 32 positions made a difference on one or four A76. LFM2-700M, with six attention layers and small rows, decodes after 1800 tokens at 24.9 tok/s with f16 rows on four A76 (f32 rows 23.5, the copies 24.1), at 16.1 on four A55 (15.2, 15.5) and at 20.3 on one A76 (21.0, 20.2). So f16 rows save memory everywhere and decode faster on the A76 together and on the A55; on a single A76 they cost a few percent.
 
 ## A76 and A55 together
 
