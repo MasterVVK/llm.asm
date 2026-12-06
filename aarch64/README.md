@@ -278,7 +278,7 @@ The port also runs the 4-bit `.asmbin` v4 files, Q4_0 and Q4_K, with the export,
 
 - Q4_0: per pair of blocks the 16 bytes of fp16 scales, then 8 vectors of 16 bytes, each a 4-byte group of 4 rows for both blocks of the pair (block A in the low nibbles, B in the high ones). The repack XORs the bytes with 0x88, which turns each code c into the 4-bit two's complement of c − 8. Then `shl #4` gives 16·(c − 8) of block A and `and #0xf0` (GEMV) or `sshr #4` (prefill) that of block B as signed bytes, one operation per 16 bytes; llama.cpp's `q4_0_4x4` kernels use the same trick. `scvtf #4` converts the 16-fold `sdot` sums exactly, so a Q4_0 file gives the bits of its Q8_0 copy here too. The A55 copy of the prefill kernel loads in 64-bit halves like the Q8_0 one: 4.0 cycles per row, token and block instead of 7.7 with 128-bit loads (Q8_0: 3.8; `aarch64/kbench_q4.s`).
 - Q4_0 prefill on the A76 (`matmul_q4_0_4x4b_u`): a pass of more than 8 tokens unpacks each 4-row group once into the Q8_0 repack of a Q8_0 copy on the stack (block A as 16·(c − 8) by `shl #4`, block B by `sshr #4`, the scales as they are) and runs the Q8_0 prefill kernel on that copy for all tokens of the pass, with `scvtf #4` for block A. The bits stay those of the Q8_0 copy, and the unpacking is paid once per pass instead of once per four tokens: 1.85–1.87 cycles per row, token and block on one A76 against 2.1–2.2 in place, with 24 tokens and K from 1024 to 12288 (`aarch64/kbench_q4.s`, pf = 2). The Q8_0 kernel does not prefetch along the copy: with that prefetch it took up to 2.5 times as long there depending on where the copy ended in its page, as its prefetches past the end walked the page tables of stack pages nothing had touched yet. Instead, while it computes a group, it prefetches the next group of the matrix into L2, one line per block pair, so that group's unpacking reads L2 rather than waiting for DRAM. With Q4_0 weights the A76 alone run passes of 32 tokens. Passes of up to 8 tokens and the A55 keep the in-place kernels.
-- Q4_K: per super-block the 16-byte headers of the 4 rows, then the codes as for Q4_0 but unsigned (`and #15` / `ushr #4`). Seven `tbl` over the 64 header bytes and `ushl` with per-byte shifts unpack the 6-bit scales and minima of the 32 sub-blocks. The prefill kernel does this once per 4-row group for all its passes of four tokens (prefill +12% on four A76).
+- Q4_K: per super-block 64 bytes of headers for the 4 rows, then the codes as for Q4_0 but unsigned (`and #15` / `ushr #4`). The file stores per row and super-block the fp16 d and dmin and the 6-bit scales and minima of the 8 sub-blocks, packed as upstream packs them; the repack rearranges these headers once, in the same 64 bytes: byte 4j + r of the first vector holds sc | (m >> 4) << 6 of sub-block j < 4 and row r, the second the same for j ≥ 4, the third the low four bits of m for j and j + 4, the fourth the fp16 d and dmin of the four rows. The kernels get the bytes of sc and m with six operations per super-block (`and #0x3F`, `ushr #2`, `bit`, `sri #4`) instead of seven `tbl` over four registers and `ushl` with per-byte shifts ([Q4_K decode](#q4_k-decode)). The prefill kernel does this once per 4-row group for all its passes of four tokens (prefill +12% on four A76).
 - Checks: on 4×A76, 1×A76, 2×A76, 4×A55 and all 8 cores with 6 or 8 threads, in passes of 16 or 24 tokens and token by token, on a 20-token and a 227-token prompt, Q8_0 is unchanged, Q4_0 gives the bits of its Q8_0 copy, and Q4_K gives the same bits on every core set and pass size. Against PyTorch in fp32 on the same dequantized weights, the cosine similarity of the prefill logits is 0.99938 for Q4_0 and 0.99946 for Q4_K (0.99939 for Q8_0); against the x86-64 build 0.9992 and 0.9996 (Q8_0: 0.9996).
 
 Qwen3-0.6B on the CM3588, tokens per second, prefill of the 227-token prompt / decode of 64 tokens, default DDR governor, each run started below 65 °C, medians of 3 runs with the models in turn; llama.cpp b12810, `llama-bench -r 3`. Its Q4 files have the same tensor types as the `.asmbin` ones: every projection Q4, a Q8_0 embedding (`llama-quantize --pure --token-embedding-type q8_0 --output-tensor-type q8_0` from the BF16 GGUF; `results/q4-arm.txt`):
@@ -289,7 +289,7 @@ Qwen3-0.6B on the CM3588, tokens per second, prefill of the 227-token prompt / d
 | 1×A76 | 73.8 / 25.8 | 64.6 / **29.9** | 52.8 / 21.5 | 58.6 / 23.0 | 68.3 / 27.2 | 37.2 / 22.2 |
 | 4×A55 | 84.4 / 21.2 | 83.7 / **25.0** | 40.7 / 18.9 | 52.4 / 15.8 | 63.8 / 18.8 | 35.9 / 17.2 |
 
-Decode with Q4_0 is 44% faster than with Q8_0 on four A76, where memory is the limit, 16% on one A76 and 18% on four A55, and 12%, 10% and 33% faster than llama.cpp's Q4_0. Prefill with Q4_0 loses 19% against Q8_0 on four A76 and 12% on one (the unpacking), and is level on four A55; against llama.cpp it is 3% faster, 5% slower and 31% faster. Q4_K decodes 6% faster than llama.cpp's Q4_K on four A76 and 10% on four A55, 3% slower on one A76, and prefills 13–50% faster; with one core arithmetic is the limit, and there Q4_K decodes slower than Q8_0. llama.cpp's default mixes, whose tied embedding and output take Q4_0 or Q6_K, decode as fast as these on four A76 and 20–26% slower on one A76 and on the A55 (Q4_0 21.7 and 14.9 tok/s, Q4_K_M 16.8 and 12.8).
+Decode with Q4_0 is 44% faster than with Q8_0 on four A76, where memory is the limit, 16% on one A76 and 18% on four A55, and 12%, 10% and 33% faster than llama.cpp's Q4_0. Prefill with Q4_0 loses 19% against Q8_0 on four A76 and 12% on one (the unpacking), and is level on four A55; against llama.cpp it is 3% faster, 5% slower and 31% faster. Q4_K decodes 6% faster than llama.cpp's Q4_K on four A76 and 10% on four A55, 3% slower on one A76, and prefills 13–50% faster; with one core arithmetic is the limit, and there Q4_K decoded slower than Q8_0 (no longer: [Q4_K decode](#q4_k-decode)). llama.cpp's default mixes, whose tied embedding and output take Q4_0 or Q6_K, decode as fast as these on four A76 and 20–26% slower on one A76 and on the A55 (Q4_0 21.7 and 14.9 tok/s, Q4_K_M 16.8 and 12.8).
 
 Qwen3-1.7B, the same measurement (llama.cpp: its default Q4_0 and Q4_K_M, requantized from the official Q8_0 GGUF, for speed only):
 
@@ -321,6 +321,39 @@ Two A76 ran passes of 16 tokens, which share the unpacking among fewer tokens, a
 | 8 cores, `-t 8` | 306 → 324 | 113 → 118 | 22.8 → 22.9 |
 
 The prefetch alone gave Qwen3-8B 2.3% on one and four A76, 9% on two and 4% on three; block A at 16·(c − 8) another 1–3%; the passes of 32 tokens the rest. The kernel alone (`kbench_q4.s`) now takes 1.82 cycles per row, token and block against 1.87 with K = 1024 and 1.83 against 1.88 over 256 rows of K = 12288, whose next groups come from L3 or DRAM as in a model; over 16 rows of K = 4096 or 12288 it is slower, 1.92–1.96 against 1.85, as the next groups are in L2 already and their prefetches only add L2 requests. Logits and tokens are those of the previous build in 50 runs (Qwen3-0.6B Q4_0 and its Q4_0-embedding copy, Qwen3-1.7B Q4_0, Q8_0 and Q4_K as controls on every core set and in passes of 8, 9 and the default; Qwen3-8B Q4_0 on 4×A76, all 8 cores, one A76 and 4×A55).
+
+### Q4_K decode
+
+On one A76 and on the A55, Q4_K decoded slower than Q8_0 (tables above): with few cores arithmetic is the limit, not memory, and much of it went into the headers. On an A76 the GEMV took 178 cycles per super-block and 4-row group, about 60 of them in the seven 4-register `tbl` (two cycles each) and the widening of the scales. With the headers rearranged at load time (above), the scales of a pair of sub-blocks widened with one shared first step, and one SDOT chain per sub-block instead of two, it takes 137 cycles: 59 ns instead of 77.5 with the matrix in L2, 65 instead of 77 from memory.
+
+The A55 copy is now generated: `scripts/gen_a55_gemv.py` writes `aarch64/gemv_a55.s`, whose loop takes one super-block of a 4-row group per iteration, loads everything 64 bits at a time (LDR D, LDR X, INS) and is list-scheduled for the in-order core with the issue rules and latencies measured in [A55: 64-bit loads](#a55-64-bit-loads); each register is reloaded for the next pair right after its last reader. With the matrix in L2 it takes 155 ns per super-block and group instead of 251 for the rearranged macro and 296 before. One A55 streaming from memory runs at the low DDR clock that A55 load alone keeps, and there the schedule was at first slower than the macro (314–345 ns against 283), until it also prefetched every line of the super-block two ahead with PLDL1KEEP: 192–195 ns, next to one PLDL2KEEP 8 KB ahead per pair, without which it took 288–313 ns (`results/q4-arm.txt`, section 7).
+
+The operations and the order of the float steps are those of before, so the logits are those of the previous build, bit for bit: Qwen3-0.6B and 1.7B with Q4_K on 1, 2, 3 and 4 A76, 1, 2 and 4 A55 and all 8 cores, token by token and in passes of 5 and 7 tokens, on the 20- and the 227-token prompt, and Qwen3-0.6B with Q8_0, Q4_0 and the Q4_0 embedding as controls (67 runs per build).
+
+Decode of 64 tokens, tokens per second, medians of 3 runs of both builds in turn (12 on all 8 cores, in two series), each run started below 65 °C, default DDR governor:
+
+| Cores | Qwen3-0.6B Q4_K: before | after | Qwen3-1.7B Q4_K: before | after |
+|---|---:|---:|---:|---:|
+| 1×A76 | 21.6 | **25.1** | 7.58 | **9.01** |
+| 2×A76 | 36.6 | **40.6** | 13.8 | **15.9** |
+| 4×A76 | 48.0 | **49.8** | 20.2 | 20.5 |
+| 1×A55 | 4.98 | **7.72** | 1.77 | **3.13** |
+| 2×A55 | 10.2 | **15.0** | 3.72 | **5.96** |
+| 4×A55 | 19.2 | **27.7** | 6.86 | **11.1** |
+| 8 cores, `-t 8` | 43.4 | 44.2 | 16.8 | 16.4 |
+
+Q4_K now decodes faster than llama.cpp's Q4_K on the three core sets of the comparison tables above: 25.1 against 22.2 tok/s on one A76, 49.8 against 44.8 on four and 27.7 against 17.2 on four A55 (Qwen3-0.6B, pure Q4_K with a Q8_0 embedding), and Qwen3-1.7B at 9.0 and 11.1 against 6.4 and 5.2 for its Q4_K_M. On four A55 that is also faster than Q8_0 of this port (21.2), and on one A76 level with it (25.8). Prefill gains 1–5%. All 8 cores are bound by memory in decode, and there the medians moved by +2% and −3%, inside the spread of single runs (38.6–45.1 and 15.7–17.2 tok/s).
+
+The same script writes the A55 copy of the Q4_0 GEMV, with one block pair (144 bytes) per iteration, since K is only a multiple of 64 there, and two PLDL1KEEP and one PLDL2KEEP per pair; the 144-byte step lets two prefetches per pair reach every line. With the matrix in L2 it takes 128 ns per 256 weights of a 4-row group instead of 182 for the macro with 128-bit loads, from memory on one A55 180 instead of 208. The logits are those of the previous build (48 runs: Qwen3-0.6B, its copy with a Q4_0 embedding and Qwen3-1.7B on 1, 2 and 4 A55, all 8 cores, one and four A76, token by token and in passes, both prompts). Decode, tokens per second, medians of 3 runs in turn:
+
+| Cores | Qwen3-0.6B Q4_0: before | after | Qwen3-1.7B Q4_0: before | after |
+|---|---:|---:|---:|---:|
+| 1×A55 | 7.12 | **8.15** | 2.66 | **3.61** |
+| 2×A55 | 13.8 | **15.2** | 5.43 | **6.23** |
+| 4×A55 | 24.8 | **27.1** | 9.88 | **11.2** |
+| 8 cores, `-t 8` | 43.2 | 42.0 | 16.5 | 17.0 |
+
+On all 8 cores both builds stay within the noise, as with Q4_K. The L1 prefetch does not help the Q8_0 GEMV of the A55 (MM4X4D in `matmul.s`): with four PLDL1KEEP per block pair, 1088 or 544 bytes ahead, decode fell from 20 to 15 tok/s on four A55 and from 8.0 to 3.0–3.9 on one. It moves three to four times as many bytes per SIMD operation as the Q4 kernels (10.5 against 3.4 and 2.5); why it lost that much was not pinned down.
 
 ## Qwen3-8B
 
@@ -385,6 +418,7 @@ aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.g
 taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # kernel cycles on an A76; use cpu0 and 0 for an A55
 (cd aarch64 && as -o ../build/kbench_q4.o kbench_q4.s && ld -static -o ../build/kbench_q4 ../build/kbench_q4.o ../build/aarch64/matmul.o ../build/aarch64/matmulq4.o)
 taskset -c 4 python3 aarch64/kbench.py build/kbench_q4 1   # the same for the Q4_0 kernels
+python3 scripts/gen_a55_gemv.py      # rewrites aarch64/gemv_a55.s, the A55 GEMVs for Q4_K and Q4_0
 python3 scripts/export_weights.py --model-dir <Qwen3 checkpoint> --out models/qwen3-0.6b-q4_k.asmbin --quant q4_k --imatrix <upstream scripts/imatrix/qwen3-0.6b.npz>
 ```
 
