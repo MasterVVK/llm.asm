@@ -537,9 +537,18 @@ repack_q8_0_4x4:
 // ahead, +2-4% on four with 3 KB); no prefetch on the A55
 // (results/prefill-prefetch.txt). The fp16 scales of a block pair
 // precede its quants: the loop prologue loads those of pair 0, the second
-// block those of the next pair just before its first k-groups.
+// block those of the next pair just before its first k-groups. With tbl the
+// kernel converts the scales of a 4-row group to fp32 once per call into an
+// 8 KiB table on the stack, for all its passes of 4 tokens, and loads a
+// pair's from there (LDP) instead of an FCVTL per block and pass: 1.62-1.74
+// cycles instead of 1.66-1.77 with 16 tokens, 1.75-1.93 instead of 1.80-1.96
+// on the Q4_0 copy. Only the copy of matmul_q4_0_4x4b_u* (pfx), which is in
+// L1 or L2, takes it: in place, Qwen3-1.7B Q8_0 and LFM2-700M prefilled 2%
+// slower with it on four A76, probably as the walk that builds the table
+// waits for a group still in DRAM (results/q8-scale-table.txt).
 //   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
-//   acc of even / odd blocks   v28 w scales   v29 fp16 w scales   v30-31 x scales
+//   acc of even / odd blocks   v28 w scales   v29 fp16 w scales (tbl: v28 / v29
+//   the fp32 w scales of blocks A / B)   v30-31 x scales
 // BLK4 (the A76 copies): one block of the 4 x 4 tile, software-pipelined as
 // first written for the in-order A55: while the SDOTs of k-groups 0-3 run,
 // the k-groups 4-7 of this block load; while those of 4-7 run, k-groups 0-3
@@ -556,7 +565,7 @@ repack_q8_0_4x4:
         scvtf   \r\().4s, \r\().4s
         .endif
         .endm
-        .macro  BLK4 a0, a1, a2, a3, cvt, skip=0, fb=0
+        .macro  BLK4 a0, a1, a2, a3, cvt, skip=0, fb=0, ws=v28, tbl=0
         movi    v16.4s, #0
         movi    v17.4s, #0
         movi    v18.4s, #0
@@ -585,7 +594,11 @@ repack_q8_0_4x4:
         sdot    v16.4s, v4.16b, v9.4b[0]
         sdot    v17.4s, v4.16b, v11.4b[0]
         .if \skip
+        .if \tbl
+        add     x11, x11, #16           // past the next pair's fp16 scales
+        .else
         ldr     q29, [x11], #16         // scales of the next pair
+        .endif
         .endif
         ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64
         sdot    v18.4s, v4.16b, v13.4b[0]
@@ -611,16 +624,16 @@ repack_q8_0_4x4:
         ldr     s31, [x26], #4          // takes a SIMD slot on the A76)
         CVTI    v16, \fb
         CVTI    v17, \fb
-        fmul    v30.4s, v28.4s, v30.s[0]
-        fmul    v31.4s, v28.4s, v31.s[0]
+        fmul    v30.4s, \ws\().4s, v30.s[0]
+        fmul    v31.4s, \ws\().4s, v31.s[0]
         CVTI    v18, \fb
         CVTI    v19, \fb
         fmla    \a0\().4s, v16.4s, v30.4s
         fmla    \a1\().4s, v17.4s, v31.4s
         ldr     s30, [x27], #4
         ldr     s31, [x28], #4
-        fmul    v30.4s, v28.4s, v30.s[0]
-        fmul    v31.4s, v28.4s, v31.s[0]
+        fmul    v30.4s, \ws\().4s, v30.s[0]
+        fmul    v31.4s, \ws\().4s, v31.s[0]
         fmla    \a2\().4s, v18.4s, v30.4s
         fmla    \a3\().4s, v19.4s, v31.4s
         .endm
@@ -745,7 +758,7 @@ repack_q8_0_4x4:
         fmla    \a3\().4s, v19.4s, v7.4s
         .endm
 
-        .macro MM4X4B name, pfn, pfop, pfdist, d64=0, pfx=0, fba=0
+        .macro MM4X4B name, pfn, pfop, pfdist, d64=0, pfx=0, fba=0, tbl=0
 \name:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -753,6 +766,9 @@ repack_q8_0_4x4:
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
+        .if \tbl
+        sub     sp, sp, #(Q8_MAX_K / 64 * 32)   // fp32 w scales of a group
+        .endif
         cmp     x4, x3
         b.ls    9f
         add     x6, x2, x2, lsr #4      // row_stride
@@ -771,6 +787,18 @@ repack_q8_0_4x4:
         ADR_L   x15, q8b_xs
         mov     x21, x1                 // out of token A
         mov     x22, x19                // tokens left
+        .if \tbl                        // the group's w scales to fp32 once,
+        mov     x2, x10                 // for all its passes of 4 tokens
+        mov     x3, sp
+        mov     x0, x9
+70:     ldr     q28, [x2]               // fp16 scales: rows 0-3 of A, of B
+        add     x2, x2, #272
+        fcvtl   v29.4s, v28.4h
+        fcvtl2  v28.4s, v28.8h
+        stp     q29, q28, [x3], #32
+        subs    x0, x0, #1
+        b.ne    70b
+        .endif
 2:      mov     x7, #XQ_STRIDE          // slots of tokens B, C, D: A + 1, 2, 3,
         mov     x8, #XS_STRIDE          // or A itself past the last token
         cmp     x22, #2
@@ -829,13 +857,24 @@ repack_q8_0_4x4:
         BLKD    v24, v25, v26, v27, 144, 8, 288, 1
         b.ne    3b
         .else
+        .if \tbl
+        add     x11, x11, #16           // past the fp16 scales of pair 0
+        mov     x0, sp                  // their fp32 table
+        .else
         ldr     q29, [x11], #16         // fp16 scales of pair 0
+        .endif
         ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64   // k-groups 0-3 of block 0
         ldr     q8, [x13], #16
         ldr     q10, [x23], #16
         ldr     q12, [x24], #16
         ldr     q14, [x25], #16
-3:      BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h", 0, \fba
+3:
+        .if \tbl
+        ldp     q28, q29, [x0], #32     // fp32 w scales of the pair: A, B
+        BLK4    v20, v21, v22, v23, "", 0, \fba
+        .else
+        BLK4    v20, v21, v22, v23, "fcvtl v28.4s, v29.4h", 0, \fba
+        .endif
         .if \pfn
         prfm    #\pfop, [x11, #\pfdist]
         prfm    #\pfop, [x11, #(\pfdist + 64)]
@@ -846,8 +885,12 @@ repack_q8_0_4x4:
         cmp     x12, x5
         csel    x12, x12, x5, lo        // then its last line again
         .endif
+        .if \tbl
+        BLK4    v24, v25, v26, v27, "", 1, 0, v29, 1
+        .else
         fcvtl2  v28.4s, v29.8h          // before v29 takes the next pair's scales
         BLK4    v24, v25, v26, v27, "", 1
+        .endif
         .if \pfn
         prfm    #\pfop, [x11, #\pfdist]
         prfm    #\pfop, [x11, #(\pfdist + 64)]
@@ -882,7 +925,11 @@ repack_q8_0_4x4:
         add     x10, x10, x6
         subs    x4, x4, #1
         b.ne    1b
-9:      ldp     x27, x28, [sp, #80]
+9:
+        .if \tbl
+        add     sp, sp, #(Q8_MAX_K / 64 * 32)
+        .endif
+        ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -906,8 +953,9 @@ repack_q8_0_4x4:
         // as prefetches past its end walked the page tables for stack pages
         // nobody had touched yet; instead one L2 prefetch per block pair
         // along the caller's next Q4_0 group (pfx: from x12 up to its last
-        // line x5); block A codes 16 times the int8 values (fba: SCVTF #4)
-        MM4X4B matmul_q8_0_4x4b_pfx, 0, 0, 0, 0, 1, 4
+        // line x5); block A codes 16 times the int8 values (fba: SCVTF #4);
+        // the fp32 scale table (tbl), built from the copy
+        MM4X4B matmul_q8_0_4x4b_pfx, 0, 0, 0, 0, 1, 4, 1
 
 // void quantize_x_batch(const float *X x0, uint64 K x1, uint64 B x2, uint64 stride x3)
 quantize_x_batch:
