@@ -1,0 +1,172 @@
+# Q4_0 and Q4_K batch kernels of the x86-64 build with the codes of a row
+# unpacked once per pass (7 December 2026), on the 32-vCPU KVM guest (2x Xeon
+# E5-2696 v2), other users' jobs running (the load is given per line).
+# matmul_q4_0_batch_range and matmul_q4k_batch_range (shared/matmul_q4.inc)
+# take one row and two tokens at a time; for every pair they unpacked the
+# row's 4-bit codes again: per 64-weight group 2 loads, 2 vpsrlw and 4 vpand.
+# Now Q4_UNPACK writes the codes of a row once, as 64 bytes per group (low
+# nibbles = block A, high nibbles = block B), into K bytes 64-byte aligned on
+# the stack, and every pair loads them (4 vmovdqa per group). The products
+# and their order do not change. Stack: Q4_0 16.5 KiB, Q4_K 21.1 KiB per call
+# (Linux workers 64 KiB, the bootable OS's APs 32 KiB).
+#
+# 1. Upper bound: the Q4_K kernel with the unpacking replaced by loading the
+# packed bytes twice (wrong codes, the loads of the unpacked layout), Qwen3-0.6B
+# Q4_K, prefill of the 227-token prompt (tok/s), in turn:
+t=4 | base 111.51 115.45 111.17 | bound 122.39 117.66 121.46 | load 2.33
+t=8 | base 217.04 217.25 214.11 | bound 232.89 239.16 230.48 | load 3.50
+t=16 | base 361.84 376.44 356.46 | bound 377.98 407.21 401.71 | load 3.50
+#
+# 2. Bits, logits after the prompt + IDs of the prompt and 16 generated tokens,
+# the pushed build (base, dd7a5848..., 61,504 B) against the Q4_K change alone
+# (4373df93..., 61,536 B):
+qwen3-0.6b-q4_k.asmbin S -t 1 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 4 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 16 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 32 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 1 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 2 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 3 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 5 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 16 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin L -t 1 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 4 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 16 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 32 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 1 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 2 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 3 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 5 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 16 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-1.7b-q4_k.asmbin S -t 1 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 4 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 16 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 32 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 8 --batch 1 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 8 --batch 2 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 8 --batch 3 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 8 --batch 5 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin S -t 8 --batch 16 | rc=0 84b20755 dce5ff83 | rc=0 84b20755 dce5ff83 | same
+qwen3-1.7b-q4_k.asmbin L -t 1 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 4 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 16 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 32 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 8 --batch 1 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 8 --batch 2 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 8 --batch 3 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 8 --batch 5 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-1.7b-q4_k.asmbin L -t 8 --batch 16 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-4b-q4_k.asmbin L -t 16 | rc=0 87be5ce6 5c08c7a4 | rc=0 87be5ce6 5c08c7a4 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 | rc=0 43b6537e 0fef5c0d | rc=0 43b6537e 0fef5c0d | same
+qwen3-0.6b-q4_0.asmbin L -t 16 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+X86_CHK_DONE 39 pairs, 0 differ
+# and against the final build (both kernels, 4a7b86e9..., 61,632 B):
+qwen3-0.6b-q4_0.asmbin S -t 1 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 4 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 16 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 32 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 1 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 2 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 3 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 5 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 16 | rc=0 b19347da 4c767825 | rc=0 b19347da 4c767825 | same
+qwen3-0.6b-q4_0.asmbin L -t 1 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 4 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 16 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 32 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 1 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 2 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 3 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 5 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 16 | rc=0 a80f117d ba2474c7 | rc=0 a80f117d ba2474c7 | same
+qwen3-0.6b-q4_k.asmbin S -t 1 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 4 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 16 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 32 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 1 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 2 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 3 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 5 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 16 | rc=0 5429397a cfb4d0f8 | rc=0 5429397a cfb4d0f8 | same
+qwen3-0.6b-q4_k.asmbin L -t 1 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 4 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 16 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 32 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 1 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 2 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 3 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 5 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 16 | rc=0 44320bc3 b25b14ff | rc=0 44320bc3 b25b14ff | same
+qwen3-1.7b-q4_0.asmbin L -t 16 | rc=0 36042949 93f6d1d4 | rc=0 36042949 93f6d1d4 | same
+qwen3-0.6b-q4_0-emb4.asmbin L -t 16 | rc=0 bd867e0c ba2474c7 | rc=0 bd867e0c ba2474c7 | same
+qwen3-4b-q4_0.asmbin L -t 16 | rc=0 491a8ab6 0cd8e178 | rc=0 491a8ab6 0cd8e178 | same
+qwen3-1.7b-q4_k.asmbin L -t 16 | rc=0 4f0e41bf d09d236f | rc=0 4f0e41bf d09d236f | same
+qwen3-0.6b-q8_0.asmbin L -t 16 | rc=0 43b6537e 0fef5c0d | rc=0 43b6537e 0fef5c0d | same
+X86_CHK_DONE 41 pairs, 0 differ
+# Q4_0 file and its Q8_0 copy with the final build, -t 16, L prompt: both
+# a80f117d ba2474c7.
+# Bootable OS under KVM (docker without network, qemu_check.py: /bench twice
+# and a two-turn chat), base (54c86591..., 68,632 B) and new (325d9f99...,
+# 68,760 B) builds, token hashes of the four steps and their prefill (tok/s):
+#   os-base 8 vCPUs q4/qwen3-0.6b-q4_0.asmbin: P25:5eeb5aed G64:60890aed P25:5eeb5aed G64:60890aed P23:8cb72d13 G29:2f16aa37 P35:b2004360 G9:48427baf [198.26] [191.12] [209.57] [207.62]
+#   os-new 8 vCPUs q4/qwen3-0.6b-q4_0.asmbin: P25:5eeb5aed G64:60890aed P25:5eeb5aed G64:60890aed P23:8cb72d13 G29:2f16aa37 P35:b2004360 G9:48427baf [200.36] [208.93] [220.08] [193.28]
+#   os-base 8 vCPUs q4/qwen3-0.6b-q4_k.asmbin: P25:5eeb5aed G54:07b4cdcb P25:5eeb5aed G54:07b4cdcb P23:8cb72d13 G22:a26ecfa3 P35:b2004360 G9:48427baf [205.39] [209.48] [211.50] [218.62]
+#   os-new 8 vCPUs q4/qwen3-0.6b-q4_k.asmbin: P25:5eeb5aed G54:07b4cdcb P25:5eeb5aed G54:07b4cdcb P23:8cb72d13 G22:a26ecfa3 P35:b2004360 G9:48427baf [202.75] [210.19] [222.59] [229.29]
+#   os-base 8 vCPUs q4/qwen3-1.7b-q4_k.asmbin: P25:5eeb5aed G46:de3d5287 P25:5eeb5aed G46:de3d5287 P23:8cb72d13 G29:f5a2ad0a P35:b2004360 G11:7082ef60 [68.31] [72.08] [72.98] [69.53]
+#   os-new 8 vCPUs q4/qwen3-1.7b-q4_k.asmbin: P25:5eeb5aed G46:de3d5287 P25:5eeb5aed G46:de3d5287 P23:8cb72d13 G29:f5a2ad0a P35:b2004360 G11:7082ef60 [74.47] [77.83] [74.83] [73.27]
+#   os-new 16 vCPUs q4/qwen3-0.6b-q4_k.asmbin: P25:5eeb5aed G54:07b4cdcb P25:5eeb5aed G54:07b4cdcb P23:8cb72d13 G22:a26ecfa3 P35:b2004360 G9:48427baf [328.05] [366.91] [365.27] [351.14]
+#   os-new 16 vCPUs q4/qwen3-0.6b-q4_0.asmbin: P25:5eeb5aed G64:60890aed P25:5eeb5aed G64:60890aed P23:8cb72d13 G29:2f16aa37 P35:b2004360 G9:48427baf [307.45] [372.59] [349.13] [334.27]
+#
+# 3. Speed, prefill of the 227-token prompt (tok/s), base and new in turn.
+# The Q4_K change alone (5 runs; 3 for 1.7B):
+0.6b q4_k t=4 | base 109.21 108.80 112.37 113.59 113.16 | new 124.89 123.98 121.26 129.93 122.26 | load 9.94
+0.6b q4_k t=8 | base 220.26 218.87 212.80 212.70 217.23 | new 228.29 238.16 223.32 229.70 230.62 | load 9.45
+0.6b q4_k t=16 | base 383.40 383.01 338.46 350.49 367.93 | new 392.89 397.43 404.00 397.78 405.18 | load 10.68
+0.6b q4_k t=32 | base 306.99 343.93 346.91 333.94 333.81 | new 367.75 367.08 332.88 357.30 356.59 | load 12.71
+1.7b q4_k t=8 | base 76.82 79.34 77.47 | new 84.63 86.66 83.88 | load 11.67
+1.7b q4_k t=16 | base 141.13 143.96 143.51 | new 151.63 150.39 151.66 | load 12.70
+# The final build, Qwen3-0.6B Q4_0 then Q4_K (5 runs):
+0.6b q4_0 t=4 | base 114.47 112.46 113.25 112.90 111.59 | new 113.75 118.38 114.72 111.30 118.84 | load 9.42
+0.6b q4_0 t=8 | base 214.15 217.07 209.58 215.44 212.99 | new 215.98 224.20 220.80 216.73 223.98 | load 10.07
+0.6b q4_0 t=16 | base 360.79 337.42 353.32 336.87 337.52 | new 378.04 361.60 369.75 334.23 365.89 | load 10.70
+0.6b q4_0 t=32 | base 323.39 313.62 337.73 333.82 336.08 | new 321.22 352.81 349.38 306.92 333.44 | load 11.29
+0.6b q4_k t=4 | base 114.22 111.55 110.13 115.24 116.37 | new 124.95 123.64 124.73 124.57 122.77 | load 10.56
+0.6b q4_k t=8 | base 220.38 220.73 215.66 219.63 214.75 | new 235.16 238.49 236.90 237.95 237.18 | load 10.07
+0.6b q4_k t=16 | base 369.23 369.27 370.90 379.55 353.19 | new 402.03 401.93 408.17 399.98 419.09 | load 10.70
+0.6b q4_k t=32 | base 350.33 333.22 336.74 347.60 340.69 | new 371.70 362.14 350.73 366.26 324.66 | load 10.33
+# Q4_0 again (7 runs), and Qwen3-1.7B / 4B (3 runs):
+0.6b q4_0 t=4 | base 118.93 111.11 109.66 111.74 116.45 111.39 113.15 | new 115.89 120.22 118.10 118.80 119.79 118.90 117.07 | load 7.34
+0.6b q4_0 t=8 | base 211.31 219.57 214.05 216.27 209.04 216.90 218.86 | new 213.26 218.87 212.25 220.53 223.87 226.19 221.45 | load 7.86
+0.6b q4_0 t=16 | base 352.17 370.76 363.88 366.03 356.25 364.55 298.89 | new 359.13 400.68 367.39 342.84 379.17 376.53 349.86 | load 7.91
+== qwen3-1.7b-q4_0
+t=8 | base 76.50 73.86 76.89 | new 77.77 77.56 80.37 | load 8.59
+t=16 | base 132.90 134.85 131.60 | new 143.69 138.14 143.54 | load 10.27
+== qwen3-1.7b-q4_k
+t=8 | base 76.69 79.51 78.27 | new 86.48 84.18 85.34 | load 9.36
+t=16 | base 143.35 141.15 138.75 | new 158.50 159.07 158.09 | load 10.53
+== qwen3-4b-q4_0
+t=8 | base 29.51 28.47 30.26 | new 29.81 30.40 30.15 | load 10.33
+t=16 | base 55.32 56.34 54.82 | new 57.16 55.57 57.29 | load 11.63
+== qwen3-4b-q4_k
+t=8 | base 30.51 30.42 30.95 | new 32.53 32.79 33.06 | load 10.47
+t=16 | base 56.25 57.05 56.36 | new 58.23 60.45 61.74 | load 12.72
+# One session with llama.cpp b12810 (the release binary, llama-bench -p 227
+# -n 0 -r 3, in a container without network; its Q4_K_M files of section 6 of
+# q4-x86.txt), Q4_K, base / new / llama.cpp in turn:
+ 11:00:38 up 86 days,  1:34, 38 users,  load average: 3.54, 6.64, 6.04
+0.6b q4_k t=4 | base 113.83 111.53 112.54 | new 124.50 121.40 121.17 | llama Q4_K_M pp227:107.52(0.99) | load 3.81
+0.6b q4_k t=8 | base 214.91 218.67 224.16 | new 229.91 234.88 226.19 | llama Q4_K_M pp227:202.99(2.18) | load 4.58
+0.6b q4_k t=16 | base 332.55 386.11 380.95 | new 410.83 403.36 399.08 | llama Q4_K_M pp227:361.08(7.82) | load 6.57
+0.6b q4_k t=32 | base 352.81 355.16 337.54 | new 364.23 340.36 361.87 | llama Q4_K_M pp227:261.77(50.01) | load 10.71
+1.7b q4_k t=8 | base 77.96 78.84 78.13 | new 83.94 84.63 83.74 | llama Q4_K_M pp227:72.87(0.52) | load 9.87
+1.7b q4_k t=16 | base 144.41 136.04 138.43 | new 159.96 152.12 155.36 | llama Q4_K_M pp227:135.24(4.13) | load 11.69
+4b q4_k t=8 | base 30.17 31.03 30.96 | new 33.28 32.85 33.07 | llama Q4_K_M pp227:29.17(0.15) | load 9.92
+4b q4_k t=16 | base 56.30 57.44 57.91 | new 60.97 61.95 60.12 | llama Q4_K_M pp227:54.08(0.32) | load 13.96
+ 11:04:23 up 86 days,  1:38, 38 users,  load average: 13.96, 9.88, 7.44
+# Medians: Qwen3-0.6B 112.5 -> 121.4 (t=4), 218.7 -> 229.9 (8), 381.0 -> 403.4
+# (16), 352.8 -> 361.9 (32); 1.7B 78.1 -> 83.9 (8), 138.4 -> 155.4 (16); 4B 31.0
+# -> 33.1 (8), 57.4 -> 61.0 (16). llama.cpp's Q4_K_M: 107.5, 203.0, 361.1,
+# 261.8 (sd 50), 72.9, 135.2, 29.2, 54.1: Q4_K now prefills 12-15% faster.
+# Q4_0: +1-8% (0.6B +6% at t=4, +2% at 8, +1% at 16; 1.7B +2% / +8%; 4B +2% /
+# +3%), less than Q4_K as its kernel also subtracts the x sums of every block
+# (two more loads per block and token).

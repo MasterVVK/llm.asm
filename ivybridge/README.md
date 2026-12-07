@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,504 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,632 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,632 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,760 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -317,6 +317,20 @@ Qwen3-1.7B and 4B (llama.cpp: its default Q4_0 and Q4_K_M, requantized from the 
 | 4B, 16 | 48.0 / 8.5 | 48.3 / **13.7** | 48.5 / 13.5 | 25.7 / 7.3 | 24.4 / 10.7 | 50.5 / 10.9 |
 
 Decode reads half the bytes: with Q4_0 it is 15–48% faster than with Q8_0 for Qwen3-0.6B, the more threads the more (memory bandwidth is the limit), and 41–62% for 1.7B and 4B at 8–16 threads; against llama.cpp it is 14–61% faster than its Q4_0 and 2–31% (Q4_K) faster than its Q4_K_M. Prefill is compute-bound and stays at the Q8_0 speed with either Q4 type, 1.6–2.1 times llama.cpp's Q4_0; llama.cpp's Q4_K_M, whose dot product sums whole super-blocks in integers with one activation scale per 256 values (this port keeps one per 32), is level with it or up to 8% faster. llama.cpp's mixes with a Q8_0 embedding like the `.asmbin` files measured within 6% of its default ones. These tables predate the int16 sums in the kernels, which made prefill 3–12% faster; the [Qwen3-8B](#qwen3-8b) series has them.
+
+Since 7 December the batch kernels of both types unpack the codes of a row once for all the token pairs of a pass: `vpsrlw` and `vpand` into K bytes on the stack, which every pair then loads, instead of three operations per 16 bytes for every pair (`shared/matmul_q4.inc`). The outputs keep their bits: in 41 runs per build on 1–32 threads and in passes of 1–16 tokens, a Q4_0 file still equals its Q8_0 copy, and the bootable OS under KVM gives the same tokens on 8 and 16 vCPUs. Q4_K prefill of the 227-token prompt, tokens per second, medians of 3 runs of both builds and of llama.cpp's `llama-bench -r 3` in turn, one session with a load of 4–14 from other jobs (`results/q4-unpack-x86.txt`):
+
+| Model, threads | Before | After | llama.cpp Q4_K_M |
+|---|---:|---:|---:|
+| 0.6B, 4 | 112.5 | **121.4** | 107.5 |
+| 0.6B, 8 | 218.7 | **229.9** | 203.0 |
+| 0.6B, 16 | 381.0 | **403.4** | 361.1 |
+| 1.7B, 8 | 78.1 | **83.9** | 72.9 |
+| 1.7B, 16 | 138.4 | **155.4** | 135.2 |
+| 4B, 8 | 31.0 | **33.1** | 29.2 |
+| 4B, 16 | 57.4 | **61.0** | 54.1 |
+
+Q4_K now prefills 12–15% faster than llama.cpp's Q4_K_M. Q4_0 gains less, 1–8%, as its kernel also subtracts the x sums of every block.
 
 ## Tokenizer
 
