@@ -104,6 +104,7 @@ kernel_main:
     mov     dword [rel opt_shutdown], 0
     mov     dword [rel opt_print_toks], 0
     mov     qword [rel opt_batch], DEFAULT_BATCH
+    mov     qword [rel opt_merge], BATCH_MERGE
     mov     qword [rel g_chat_pos], 0
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
@@ -516,9 +517,14 @@ run_inference:
     cmp     rbx, r12
     jae     .prefill_done
     mov     rsi, r12
-    sub     rsi, rbx
-    cmp     rsi, [rel opt_batch]
-    jbe     .prefill_b_ok
+    sub     rsi, rbx                    ; tokens left
+    mov     rax, [rel opt_batch]
+    add     rax, [rel opt_merge]
+    mov     ecx, MAX_BATCH
+    cmp     rax, rcx
+    cmova   rax, rcx
+    cmp     rsi, rax                    ; all of them if they fit in
+    jbe     .prefill_b_ok               ; opt_batch + opt_merge
     mov     rsi, [rel opt_batch]
 .prefill_b_ok:
     mov     r15, rsi                    ; tokens in this pass
@@ -1346,6 +1352,7 @@ parse_cmdline:
     mov     eax, MAX_BATCH
 .st_batch:
     mov     [rel opt_batch], rax
+    mov     qword [rel opt_merge], 0    ; passes of exactly this size
     jmp     .tok_lp
 
 .done:
@@ -1453,6 +1460,7 @@ g_chat_pos:       resq 1
 
 opt_max_tok:      resq 1
 opt_batch:        resq 1
+opt_merge:        resq 1
 opt_ctx_len:      resq 1
 opt_req_threads:  resq 1
 opt_rng:          resq 1

@@ -194,10 +194,18 @@
 %endif
 
 ; Batched prefill buffers (MAX_BATCH tokens per pass, all inside the arena)
-%define MAX_BATCH           16
+%ifndef MAX_BATCH
+%define MAX_BATCH           24
+%endif
 %define Q8_MAX_K            16384       ; largest K of a matmul (activation buffers,
                                         ; the Q4_K header table of matmul_q4k_batch_range)
 %define DEFAULT_BATCH       16          ; best measured on Ivy Bridge with the 1x2 tile kernel
+; Unless --batch (batch= in the OS) is given, a last pass of up to BATCH_MERGE
+; tokens joins the one before: 34 tokens run as 16 + 18 instead of
+; 16 + 16 + 2, where the 2-token pass reads all the weights for two tokens
+%ifndef BATCH_MERGE
+%define BATCH_MERGE         8
+%endif
 %define CTX_BUF_BX          376         ; [MAX_BATCH][dim]
 %define CTX_BUF_BXB         384         ; [MAX_BATCH][dim]
 %define CTX_BUF_BQKV        392         ; [MAX_BATCH][q_dim + 2 * kv_dim]

@@ -57,6 +57,7 @@ _start:
     mov     qword [rel opt_threads], 0  ; 0 = by the affinity mask
     mov     qword [rel opt_ctx_len], 2048
     mov     qword [rel opt_batch], DEFAULT_BATCH
+    mov     qword [rel opt_merge], BATCH_MERGE
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
     mov     dword [rel opt_chat], 0
@@ -200,6 +201,7 @@ _start:
     mov     eax, MAX_BATCH
 .batch_ok:
     mov     [rel opt_batch], rax
+    mov     qword [rel opt_merge], 0    ; passes of exactly this size
     jmp     .arg_next
 
 .chk_kv:                                ; --kv f16 | f32 (g_kv16, before model_init)
@@ -697,9 +699,14 @@ run_tokens:
     cmp     rbx, r12
     jae     .prefill_done
     mov     rsi, r12
-    sub     rsi, rbx
-    cmp     rsi, [rel opt_batch]
-    jbe     .prefill_b_ok
+    sub     rsi, rbx                    ; tokens left
+    mov     rax, [rel opt_batch]
+    add     rax, [rel opt_merge]
+    mov     ecx, MAX_BATCH
+    cmp     rax, rcx
+    cmova   rax, rcx
+    cmp     rsi, rax                    ; all of them if they fit in
+    jbe     .prefill_b_ok               ; opt_batch + opt_merge
     mov     rsi, [rel opt_batch]
 .prefill_b_ok:
     mov     r15, rsi                    ; tokens in this pass
@@ -1156,7 +1163,8 @@ msg_usage:
     db "  --tokens <csv>       Pass exact comma-separated token IDs", 10
     db "  --tokenize           Print the prompt token IDs to stdout and exit", 10
     db "  --temp <float>       Temperature (0.0 = greedy, default: 0.0)", 10
-    db "  --batch <n>          Prompt tokens per weight pass (default: 16, 1 = per token)", 10
+    db "  --batch <n>          Prompt tokens per weight pass, at most 24 (default: 16,", 10
+    db "                       a last pass of up to 24; 1 = per token)", 10
     db "  --hugepages          Copy weights to 2 MiB transparent huge pages", 10
     db "  --topp <float>       Top-p threshold when temp > 0 (default: 0.95)", 10
     db "  --seed <uint>        PRNG seed for sampling (default: 42)", 10
@@ -1167,6 +1175,7 @@ section .bss
 alignb 8
 opt_model:        resq 1
 opt_batch:        resq 1
+opt_merge:        resq 1
 opt_prompt:       resq 1
 opt_max_tok:      resq 1
 opt_threads:      resq 1
