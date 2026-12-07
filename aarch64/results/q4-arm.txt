@@ -688,3 +688,246 @@ qwen3-0.6b-q4_k cpu=4 V4 | 53.90 53.78 53.84 54.02 53.85 53.76
 #   this    9.75 / 9.77 G  18.715 G  287 / 276 K  39 / 40 K  6.0 / 6.0 M  4.30 / 4.32 G
 #   V4      9.54 / 9.58 G  18.715 G  326 / 324 K  41 / 39 K  6.6 / 6.6 M  4.09 / 4.13 G
 # The padding is not kept.
+
+# 9. Q4_K prefill on the A76 with the unpacking once per pass (7 December
+# 2026, matmul_q4k_4x4b_u1 / u2 / u3 / u, after matmul_q4_0_4x4b_u* of
+# sections 5-6): for passes of more than 4 tokens (8 in the first two builds
+# below, see the end of this section) each 4-row group is unpacked once per
+# pass into a copy on the stack, 160 bytes per sub-block of 32 weights: its 8
+# k-group vectors as bytes 0..15 (AND #15 / USHR #4 of the repack's vectors),
+# then S_j and M_j of the 4 rows (Q4K_SM2, the values of the in-place kernel's
+# table). BLK4K then computes 4 tokens at a time from the copy,
+# software-pipelined as BLK4, with the steps and the order of the in-place
+# kernel (SCVTF of the SDOT sums; S_j * x scale; FMLA; FMLS of M_j * x sum):
+# 52 SIMD operations per sub-block and 4 tokens instead of 60. While it
+# computes a group, one PRFM PLDL2KEEP per sub-block along the next group of
+# the tensor (up to its last line, then that line again: 8 of the 9 lines of a
+# source super-block per 4 tokens); the unpacking prefetches its source pfdist
+# ahead, as the in-place kernels do. Shorter passes keep the in-place kernel,
+# and the A55 theirs. The copy takes up to 80 KiB (K = 16384) of the 256 KiB
+# worker stack. tp_init: passes of 32 tokens (BATCH_Q4) on A76 cores alone
+# with Q4_K gate/up weights too.
+#
+# Kernel alone (the C harness of section 7 with the batched kernels; random
+# Q4_K rows; cycles per row, token and 32-weight block on one A76 (cpu4), PMU
+# CPU_CYCLES per super-block, 4-row group and 4 tokens / 128; in place b_pf1
+# against unpack once b_u1, 3 rounds in turn):
+K=1024 M=64 B=24 | b_pf1 2.372 b_u1 1.922 b_pf1 2.373 b_u1 1.923 b_pf1 2.370 b_u1 1.925
+K=3072 M=64 B=24 | b_pf1 2.445 b_u1 1.924 b_pf1 2.434 b_u1 1.921 b_pf1 2.438 b_u1 1.921
+K=4096 M=16 B=24 | b_pf1 2.455 b_u1 1.939 b_pf1 2.466 b_u1 1.943 b_pf1 2.454 b_u1 1.947
+K=6144 M=64 B=24 | b_pf1 2.463 b_u1 1.950 b_pf1 2.494 b_u1 1.951 b_pf1 2.465 b_u1 1.951
+K=12288 M=64 B=24 | b_pf1 2.521 b_u1 1.975 b_pf1 2.503 b_u1 1.969 b_pf1 2.509 b_u1 1.969
+K=12288 M=256 B=24 | b_pf1 2.545 b_u1 1.973 b_pf1 2.570 b_u1 1.979 b_pf1 2.565 b_u1 1.980
+K=4096 M=64 B=32 | b_pf1 2.438 b_u1 1.900 b_pf1 2.459 b_u1 1.907 b_pf1 2.450 b_u1 1.912
+K=4096 M=64 B=16 | b_pf1 2.480 b_u1 2.032 b_pf1 2.481 b_u1 2.034 b_pf1 2.492 b_u1 2.027
+K=4096 M=64 B=12 | b_pf1 2.505 b_u1 2.112 b_pf1 2.514 b_u1 2.114 b_pf1 2.513 b_u1 2.116
+K=4096 M=16 B=9 | b_pf1 2.464 b_u1 2.060 b_pf1 2.455 b_u1 2.061 b_pf1 2.471 b_u1 2.059
+K=3072 M=16 B=8 | b_pf1 2.504 b_u1 2.501 b_pf1 2.500 b_u1 2.513 b_pf1 2.491 b_u1 2.503   (both in place)
+# 16 rows of K = 6144 and 12288 were slower at first: 2.29-2.31 and
+# 2.38-2.40. There the matrix sat in heap pages with nothing touched past it
+# (larger ones were mmap'ed below the source, which was written), and the
+# last group's prefetches of "its next group" went into pages without
+# page-table entries: every prefetch of that last line again walked the page
+# tables. With 64 KiB written after the matrix: 1.92-1.93 and 1.96-1.97
+# (K=12288 M=16 B=24 | b_pf1 2.526 b_u1 1.966 b_pf1 2.484 b_u1 1.961 b_pf1
+# 2.502 b_u1 1.966; without them again 2.38-2.40). In the engine the next
+# tensor lies there, written by the repack.
+# Bits: b_u1 / b_u2 / b_u3 / b_u against b_pf1 / b_pf2 / b_pf3 / b_pf of the
+# same build, K (rows) 256 (4), 512 (8), 1024 (4), 1024 (64), 3072 (128), 4096
+# (12), 6144 (16), 12288 (32), 16384 (8), passes of 1, 2, 4, 5, 8-13, 15-17,
+# 23-25, 31 and 32 tokens, 2 seeds: CHK checks=1296 bad=0.
+#
+# Engine, the pushed build (6a782fde..., 104,656 B) against this one with the
+# pass sizes of before (7760c54a..., 111,984 B), logits after the prompt and
+# IDs of the prompt + 16 generated tokens:
+qwen3-0.6b-q4_k S cpus=4-7  | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4  | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-5 -t 2 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-6 -t 3 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=0-7 -t 8 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-7 --batch 9 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-7 --batch 8 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-7 --batch 32 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4 --batch 13 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-7 --batch 12 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=0-3  | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k L cpus=4-7  | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4  | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-5 -t 2 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-6 -t 3 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=0-7 -t 8 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-7 --batch 9 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-7 --batch 8 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-7 --batch 32 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4 --batch 13 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-7 --batch 12 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=0-3  | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-1.7b-q4_k S cpus=4-7  | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4  | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-5 -t 2 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-6 -t 3 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=0-7 -t 8 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-7 --batch 9 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-7 --batch 8 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-7 --batch 32 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4 --batch 13 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-7 --batch 12 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=0-3  | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k L cpus=4-7  | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4  | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-5 -t 2 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-6 -t 3 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=0-7 -t 8 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-7 --batch 9 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-7 --batch 8 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-7 --batch 32 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4 --batch 13 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-7 --batch 12 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=0-3  | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-0.6b-q8_0 L cpus=4-7  | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0 L cpus=0-7 -t 8 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q4_0 L cpus=4-7  | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0 L cpus=0-7 -t 8 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+Q4KU_CHK_DONE 48 pairs, 0 differ
+# Prefill of the 227-token prompt (tok/s), the pushed build and this one with
+# the pass sizes of before (24 tokens on one and four A76 and on all 8 cores,
+# 16 on two and three A76), in turn, 3 runs each (5 on all 8 cores), every
+# run started below 65 C, default DDR governor:
+ 05:02:56 up 3 days,  8:53,  0 user,  load average: 3.80, 2.95, 2.01
+qwen3-0.6b-q4_k cpus=4-7  | pushed 205.40 204.11 202.94 | new 265.67 262.05 266.69 | 05:06 72076
+qwen3-0.6b-q4_k cpus=4  | pushed 52.83 52.88 53.14 | new 68.73 69.06 69.11 | 05:07 67461
+qwen3-0.6b-q4_k cpus=4-5 -t 2 | pushed 99.07 99.10 99.33 | new 127.60 127.59 126.46 | 05:07 68384
+qwen3-0.6b-q4_k cpus=4-6 -t 3 | pushed 144.23 150.36 146.23 | new 193.66 191.48 193.03 | 05:08 70230
+qwen3-0.6b-q4_k cpus=0-7 -t 8 | pushed 233.05 232.65 223.51 247.30 243.48 | new 297.58 307.20 294.89 291.24 293.22 | 05:09 73000
+qwen3-0.6b-q4_k cpus=0-3  | pushed 75.03 75.38 74.45 | new 74.70 75.07 75.16 | 05:10 65615
+qwen3-1.7b-q4_k cpus=4-7  | pushed 68.60 67.98 67.59 | new 92.46 93.00 91.88 | 05:11 73923
+qwen3-1.7b-q4_k cpus=4  | pushed 18.07 18.15 18.23 | new 23.41 23.39 23.40 | 05:13 67461
+qwen3-1.7b-q4_k cpus=4-5 -t 2 | pushed 34.78 34.76 34.89 | new 43.51 43.33 43.49 | 05:14 70230
+qwen3-1.7b-q4_k cpus=4-6 -t 3 | pushed 51.14 49.97 49.88 | new 67.58 67.81 66.83 | 05:15 71153
+qwen3-1.7b-q4_k cpus=0-7 -t 8 | pushed 87.99 87.44 88.64 83.18 87.60 | new 109.46 109.55 110.27 108.11 104.44 | 05:17 74846
+qwen3-1.7b-q4_k cpus=0-3  | pushed 26.06 25.80 26.05 | new 26.07 25.23 26.07 | 05:19 67461
+ 05:19:50 up 3 days,  9:10,  0 user,  load average: 4.72, 3.38, 2.52
+# The same build with its default pass size against --batch 32, in turn:
+ 05:19:57 up 3 days,  9:10,  0 user,  load average: 4.50, 3.36, 2.52
+qwen3-0.6b-q4_k cpus=4-7  | default 263.72 262.86 263.33 | batch32 267.13 267.21 257.53 | 05:20 73923
+qwen3-0.6b-q4_k cpus=4  | default 68.66 69.02 68.77 | batch32 69.39 69.33 69.52 | 05:21 66538
+qwen3-0.6b-q4_k cpus=4-5 -t 2 | default 127.55 126.72 126.15 | batch32 133.59 135.24 133.95 | 05:22 68384
+qwen3-0.6b-q4_k cpus=4-6 -t 3 | default 192.03 192.98 193.72 | batch32 191.62 197.27 191.70 | 05:22 69307
+qwen3-1.7b-q4_k cpus=4-7  | default 92.45 92.35 92.38 | batch32 91.10 92.50 92.72 | 05:23 73000
+qwen3-1.7b-q4_k cpus=4  | default 23.47 23.42 23.43 | batch32 23.76 23.78 23.78 | 05:25 67461
+qwen3-1.7b-q4_k cpus=4-5 -t 2 | default 43.69 43.46 43.43 | batch32 46.49 46.44 46.49 | 05:26 70230
+qwen3-1.7b-q4_k cpus=4-6 -t 3 | default 67.43 67.14 67.57 | batch32 68.09 67.93 67.94 | 05:27 72076
+ 05:27:57 up 3 days,  9:18,  0 user,  load average: 2.43, 2.41, 2.36
+# so with Q4_K gate/up weights the A76 alone now take 32 tokens per pass, as
+# with Q4_0 (two A76: +6-7%; one, three and four: 0 to +1.5%).
+#
+# This build (a7599cbc..., 111,984 B): the 48 runs above again, all the same:
+Q4KU_CHK_DONE 48 pairs, 0 differ
+# Pushed build against this one, in turn, same method; Q4_0 and Q8_0 prefill
+# and Q4_K decode (64 tokens) as controls:
+ 05:34:48 up 3 days,  9:25,  0 user,  load average: 4.38, 3.34, 2.75
+pf qwen3-0.6b-q4_k cpus=4-7  | pushed 207.06 198.85 201.81 | new 266.42 261.74 267.12 | 05:39 73000
+pf qwen3-0.6b-q4_k cpus=4  | pushed 52.99 52.81 52.82 | new 69.40 69.27 69.51 | 05:39 67461
+pf qwen3-0.6b-q4_k cpus=4-5 -t 2 | pushed 98.93 98.94 98.90 | new 134.05 133.86 133.23 | 05:40 69307
+pf qwen3-0.6b-q4_k cpus=4-6 -t 3 | pushed 148.64 151.11 150.94 | new 191.63 191.98 192.08 | 05:41 70230
+pf qwen3-0.6b-q4_k cpus=0-7 -t 8 | pushed 246.86 238.58 247.75 244.14 226.93 | new 308.80 282.30 295.55 293.47 300.62 | 05:42 71153
+pf qwen3-0.6b-q4_k cpus=0-3  | pushed 74.80 74.36 75.29 | new 74.37 74.58 74.07 | 05:43 64692
+pf qwen3-1.7b-q4_k cpus=4-7  | pushed 67.88 68.70 67.97 | new 91.56 91.39 91.29 | 05:44 72076
+pf qwen3-1.7b-q4_k cpus=4  | pushed 18.15 18.14 18.13 | new 23.85 23.93 23.88 | 05:45 66538
+pf qwen3-1.7b-q4_k cpus=4-5 -t 2 | pushed 34.63 34.57 34.59 | new 46.63 46.68 46.54 | 05:46 70230
+pf qwen3-1.7b-q4_k cpus=4-6 -t 3 | pushed 49.84 50.50 51.30 | new 68.15 67.79 68.10 | 05:48 72076
+pf qwen3-1.7b-q4_k cpus=0-7 -t 8 | pushed 87.52 88.15 88.04 87.66 87.32 | new 109.13 108.83 106.35 109.54 107.06 | 05:50 74846
+pf qwen3-1.7b-q4_k cpus=0-3  | pushed 26.08 25.93 26.04 | new 26.09 26.02 26.05 | 05:52 68384
+pf qwen3-0.6b-q4_0 cpus=4-7  | pushed 280.69 271.59 282.78 | new 282.65 281.90 283.45 | 05:53 72076
+pf qwen3-0.6b-q4_0 cpus=4  | pushed 73.68 73.98 74.06 | new 73.90 73.86 73.81 | 05:54 66538
+pf qwen3-0.6b-q8_0 cpus=4-7  | pushed 298.15 298.24 298.60 | new 298.85 298.49 298.54 | 05:55 72076
+pf qwen3-0.6b-q8_0 cpus=4  | pushed 73.22 73.59 74.11 | new 73.70 74.27 74.80 | 05:55 67461
+dc qwen3-0.6b-q4_k cpus=4-7  | pushed 50.57 50.50 51.33 | new 51.77 50.70 51.03 | 05:56 72076
+dc qwen3-0.6b-q4_k cpus=4  | pushed 25.02 24.97 24.78 | new 24.59 25.05 24.64 | 05:57 68384
+ 05:57:17 up 3 days,  9:47,  0 user,  load average: 1.66, 1.97, 2.23
+# Decode of 64 tokens on one A76, the same two builds, 8 runs each in turn
+# (the median of 3 above, 24.97 against 24.64, was within the spread):
+dc qwen3-0.6b-q4_k cpus=4 | pushed 24.87 24.82 24.75 24.81 25.05 24.79 24.40 24.95 | new 24.94 24.94 24.74 24.62 24.70 24.81 24.97 24.77 | 05:59 68384
+dc qwen3-0.6b-q8_0 cpus=4 | pushed 25.21 25.68 26.11 26.25 26.60 25.63 26.42 25.87 | new 26.23 26.58 26.26 26.61 26.66 26.79 26.49 26.68 | 06:01 69307
+dc qwen3-1.7b-q4_k cpus=4 | pushed 8.99 8.99 9.00 8.99 8.94 8.99 8.99 8.99 | new 8.98 8.99 8.98 8.99 8.89 8.97 9.00 8.99 | 06:06 69307
+#
+# Short passes: the u kernel with the threshold 0 (unpacking for every pass)
+# against the in-place kernel, one A76, cycles as above (per 4-token tile, so
+# passes of 1-3 tokens count the unused token slots too):
+K=1024 M=64 B=1 | b_pf1 2.691 b_u1 2.714 b_pf1 2.701 b_u1 2.712 b_pf1 2.709 b_u1 2.711
+K=1024 M=64 B=2 | b_pf1 2.716 b_u1 2.723 b_pf1 2.712 b_u1 2.711 b_pf1 2.716 b_u1 2.720
+K=1024 M=64 B=3 | b_pf1 2.698 b_u1 2.726 b_pf1 2.680 b_u1 2.725 b_pf1 2.695 b_u1 2.724
+K=1024 M=64 B=4 | b_pf1 2.691 b_u1 2.718 b_pf1 2.696 b_u1 2.714 b_pf1 2.688 b_u1 2.722
+K=1024 M=64 B=5 | b_pf1 2.473 b_u1 2.230 b_pf1 2.477 b_u1 2.230 b_pf1 2.478 b_u1 2.227
+K=1024 M=64 B=6 | b_pf1 2.482 b_u1 2.225 b_pf1 2.474 b_u1 2.230 b_pf1 2.477 b_u1 2.224
+K=1024 M=64 B=7 | b_pf1 2.481 b_u1 2.226 b_pf1 2.478 b_u1 2.227 b_pf1 2.485 b_u1 2.229
+K=1024 M=64 B=8 | b_pf1 2.490 b_u1 2.230 b_pf1 2.478 b_u1 2.228 b_pf1 2.484 b_u1 2.232
+K=1024 M=64 B=9 | b_pf1 2.411 b_u1 2.067 b_pf1 2.404 b_u1 2.071 b_pf1 2.413 b_u1 2.070
+K=3072 M=64 B=1 | b_pf1 2.789 b_u1 2.711 b_pf1 2.795 b_u1 2.708 b_pf1 2.804 b_u1 2.711
+K=3072 M=64 B=2 | b_pf1 2.773 b_u1 2.702 b_pf1 2.780 b_u1 2.693 b_pf1 2.773 b_u1 2.701
+K=3072 M=64 B=3 | b_pf1 2.752 b_u1 2.691 b_pf1 2.755 b_u1 2.689 b_pf1 2.756 b_u1 2.691
+K=3072 M=64 B=4 | b_pf1 2.741 b_u1 2.695 b_pf1 2.748 b_u1 2.689 b_pf1 2.744 b_u1 2.693
+K=3072 M=64 B=5 | b_pf1 2.535 b_u1 2.214 b_pf1 2.518 b_u1 2.212 b_pf1 2.523 b_u1 2.212
+K=3072 M=64 B=6 | b_pf1 2.538 b_u1 2.216 b_pf1 2.530 b_u1 2.212 b_pf1 2.524 b_u1 2.216
+K=3072 M=64 B=7 | b_pf1 2.520 b_u1 2.212 b_pf1 2.522 b_u1 2.213 b_pf1 2.519 b_u1 2.210
+K=3072 M=64 B=8 | b_pf1 2.528 b_u1 2.212 b_pf1 2.524 b_u1 2.214 b_pf1 2.522 b_u1 2.212
+K=3072 M=64 B=9 | b_pf1 2.449 b_u1 2.055 b_pf1 2.443 b_u1 2.054 b_pf1 2.441 b_u1 2.053
+KSHORT checks=256 bad=0
+# (K 256-12288, passes of 1-8 tokens, outputs against the in-place kernel.)
+# So the u kernels take passes of more than 4 tokens (Q4_0: more than 8,
+# where the in-place kernel is cheaper). Final build (2abc5704..., 111,984 B,
+# the build above with that threshold; passes of 9 tokens and more run the
+# same code, so the speeds above stand): kernel CHK checks=1296 bad=0 again,
+# and the engine in short passes against the pushed build:
+qwen3-0.6b-q4_k S cpus=4-7 --batch 4 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-7 --batch 5 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-7 --batch 7 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4 --batch 6 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4 --batch 8 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-5 -t 2 --batch 5 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-6 -t 3 --batch 7 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=0-7 -t 8 --batch 6 | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k S cpus=4-7  | rc=0 e37dfb5e cfb4d0f8 | rc=0 e37dfb5e cfb4d0f8 | same
+qwen3-0.6b-q4_k L cpus=4-7 --batch 4 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-7 --batch 5 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-7 --batch 7 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4 --batch 6 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4 --batch 8 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-5 -t 2 --batch 5 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-6 -t 3 --batch 7 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=0-7 -t 8 --batch 6 | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-0.6b-q4_k L cpus=4-7  | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+qwen3-1.7b-q4_k S cpus=4-7 --batch 4 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-7 --batch 5 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-7 --batch 7 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4 --batch 6 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4 --batch 8 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-5 -t 2 --batch 5 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-6 -t 3 --batch 7 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=0-7 -t 8 --batch 6 | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k S cpus=4-7  | rc=0 7df61ea8 dce5ff83 | rc=0 7df61ea8 dce5ff83 | same
+qwen3-1.7b-q4_k L cpus=4-7 --batch 4 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-7 --batch 5 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-7 --batch 7 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4 --batch 6 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4 --batch 8 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-5 -t 2 --batch 5 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-6 -t 3 --batch 7 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=0-7 -t 8 --batch 6 | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-1.7b-q4_k L cpus=4-7  | rc=0 99d4f6e8 d09d236f | rc=0 99d4f6e8 d09d236f | same
+qwen3-0.6b-q8_0 L cpus=4-7 --batch 6 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q4_0 L cpus=4-7 --batch 6 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+Q4KU_CHK3_DONE 38 pairs, 0 differ
+# Prefill of the 227-token prompt in passes of 8 and 5 tokens (--batch), the
+# pushed build (in place) against the final one (unpacking), in turn, same
+# method:
+ 06:13:15 up 3 days, 10:03,  0 user,  load average: 4.31, 3.33, 2.58
+pf qwen3-0.6b-q4_k cpus=4-7 --batch 8 | pushed 192.37 190.96 191.34 | new 226.45 226.68 226.61 | 06:18 73000
+pf qwen3-0.6b-q4_k cpus=4-7 --batch 5 | pushed 126.35 126.72 126.49 | new 148.58 149.58 149.47 | 06:19 73923
+pf qwen3-0.6b-q4_k cpus=4 --batch 8 | pushed 44.37 44.15 44.28 | new 56.47 56.61 56.73 | 06:20 67461
+pf qwen3-0.6b-q4_k cpus=4 --batch 5 | pushed 29.11 29.43 29.21 | new 37.92 37.72 37.86 | 06:21 66538
+pf qwen3-1.7b-q4_k cpus=4-7 --batch 8 | pushed 65.48 67.06 65.07 | new 79.78 79.77 79.61 | 06:23 74846
+pf qwen3-1.7b-q4_k cpus=4-7 --batch 5 | pushed 41.22 41.91 41.44 | new 51.46 51.40 51.45 | 06:25 74846
+pf qwen3-1.7b-q4_k cpus=4 --batch 8 | pushed 15.21 15.54 15.41 | new 19.71 19.56 19.60 | 06:27 68384
+pf qwen3-1.7b-q4_k cpus=4 --batch 5 | pushed 9.81 9.86 9.81 | new 12.61 12.68 12.63 | 06:30 68384
+ 06:30:26 up 3 days, 10:20,  0 user,  load average: 2.18, 2.00, 2.05
