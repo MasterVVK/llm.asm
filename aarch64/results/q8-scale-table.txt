@@ -1,0 +1,162 @@
+# fp32 weight-scale table in the A76 batched Q8_0 kernel (7 December 2026).
+# CM3588 (RK3588), default DDR governor. MM4X4B (aarch64/matmul.s) converted
+# the fp16 scales of each block pair with FCVTL / FCVTL2 in every pass of 4
+# tokens, although they are the same for all passes over a 4-row group. With
+# tbl the kernel converts them once per call into an 8 KiB table on the stack
+# and loads a pair's fp32 scales with one LDP; the products and their order do
+# not change, so neither do the outputs.
+#
+# 1. Upper bound: BLK4 without any conversion (v28 = 1.0, outputs wrong),
+# aarch64/kbench.s with NEWK on one A76, cycles per row, token and block, 3
+# runs (current kernel | without FCVTL):
+#   K=1024 M=16 B=8    1.72 | 1.66      K=1024 M=16 B=16   1.73 | 1.67
+#   K=3072 M=8  B=16   1.77 | 1.71      K=1024 M=128 B=16  1.65 | 1.60
+#
+# 2. The table (kbench.s / kbench_q4.s against the previous matmul.s, one A76,
+# 3 runs in turn; pf = 1: matmul_q8_0_4x4b_pf in place, pf = 2:
+# matmul_q4_0_4x4b_u, whose Q8_0 kernel runs on the copy of the group):
+kbench_q4 K=1024 M=64 B=24: old 1.823 1.825 1.834 | new 1.767 1.780 1.779 | identical=True
+kbench_q4 K=3072 M=64 B=32: old 1.802 1.802 1.801 | new 1.750 1.751 1.751 | identical=True
+kbench_q4 K=4096 M=16 B=24: old 1.924 1.922 1.924 | new 1.890 1.885 1.885 | identical=True
+kbench_q4 K=12288 M=16 B=24: old 1.960 1.958 1.958 | new 1.937 1.934 1.930 | identical=True
+kbench_q4 K=12288 M=256 B=24: old 1.834 1.824 1.823 | new 1.788 1.809 1.801 | identical=True
+kbench K=1024 M=16 B=16: old 1.729 1.734 1.729 | new 1.689 1.691 1.691 | identical=True
+kbench K=3072 M=8 B=16: old 1.773 1.772 1.774 | new 1.740 1.740 1.746 | identical=True
+kbench K=1024 M=128 B=16: old 1.657 1.652 1.652 | new 1.616 1.616 1.617 | identical=True
+kbench K=4096 M=64 B=16: old 1.654 1.655 1.652 | new 1.631 1.628 1.629 | identical=True
+#
+# 3. Engine with the table in every A76 copy (in place and on the Q4_0 copy;
+# d8fd4f9f..., 112,224 B) against the pushed build (2abc5704..., 111,984 B).
+# Logits after the prompt + IDs of the prompt and 16 generated tokens:
+qwen3-0.6b-q8_0.asmbin S cpus=4-7  | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=4  | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=4-5 -t 2 | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=4-6 -t 3 | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=0-7 -t 8 | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=4-7 --batch 9 | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=4-7 --batch 5 | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=4 --batch 32 | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin S cpus=0-3  | rc=0 9565ffce cfb4d0f8 | rc=0 9565ffce cfb4d0f8 | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7  | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=4  | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-5 -t 2 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-6 -t 3 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=0-7 -t 8 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7 --batch 9 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7 --batch 5 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=4 --batch 32 | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q8_0.asmbin L cpus=0-3  | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-7  | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4  | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-5 -t 2 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-6 -t 3 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=0-7 -t 8 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-7 --batch 9 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-7 --batch 5 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4 --batch 32 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=0-3  | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7  | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4  | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-5 -t 2 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-6 -t 3 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=0-7 -t 8 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7 --batch 9 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7 --batch 5 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4 --batch 32 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=0-3  | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0-emb4.asmbin L cpus=4-7  | rc=0 5a1d9aba ba2474c7 | rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4.asmbin L cpus=4  | rc=0 5a1d9aba ba2474c7 | rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4.asmbin L cpus=0-7 -t 8 | rc=0 5a1d9aba ba2474c7 | rc=0 5a1d9aba ba2474c7 | same
+qwen3-1.7b-q8_0.asmbin L cpus=4-7  | rc=0 d6bf5491 23696961 | rc=0 d6bf5491 23696961 | same
+qwen3-1.7b-q8_0.asmbin L cpus=4  | rc=0 d6bf5491 23696961 | rc=0 d6bf5491 23696961 | same
+qwen3-1.7b-q8_0.asmbin L cpus=0-7 -t 8 | rc=0 d6bf5491 23696961 | rc=0 d6bf5491 23696961 | same
+qwen3-1.7b-q4_0.asmbin L cpus=4-7  | rc=0 8b30b4e4 48b74ab6 | rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0.asmbin L cpus=4  | rc=0 8b30b4e4 48b74ab6 | rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0.asmbin L cpus=0-7 -t 8 | rc=0 8b30b4e4 48b74ab6 | rc=0 8b30b4e4 48b74ab6 | same
+lfm2-q8.bin L cpus=4-7  | rc=0 fa978e6a b038d472 | rc=0 fa978e6a b038d472 | same
+lfm2-q8.bin L cpus=4  | rc=0 fa978e6a b038d472 | rc=0 fa978e6a b038d472 | same
+lfm2-q8.bin L cpus=0-7 -t 8 | rc=0 fa978e6a b038d472 | rc=0 fa978e6a b038d472 | same
+lfm2-q8.bin S cpus=4-7  | rc=0 eb90beb1 2deaf570 | rc=0 eb90beb1 2deaf570 | same
+qwen3-0.6b-q4_k.asmbin L cpus=4-7  | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+FCV_CHK_DONE 50 pairs, 0 differ
+# Prefill of the 227-token prompt (tok/s), in turn, every run started below
+# 65 C, 3 runs each (5 on all 8 cores):
+ 07:28:56 up 3 days, 11:19,  0 user,  load average: 1.37, 1.66, 1.59
+pf qwen3-0.6b-q8_0.asmbin cpus=4-7  | pushed 300.51 281.74 299.67 | new 297.84 289.26 289.64 | 07:29 65615
+pf qwen3-0.6b-q8_0.asmbin cpus=4  | pushed 74.55 74.61 73.82 | new 75.28 74.80 74.96 | 07:29 61000
+pf qwen3-0.6b-q8_0.asmbin cpus=4-5 -t 2 | pushed 157.23 156.97 157.43 | new 157.49 157.63 156.53 | 07:29 65615
+pf qwen3-0.6b-q8_0.asmbin cpus=0-7 -t 8 | pushed 253.43 325.63 328.82 273.54 321.47 | new 309.17 321.43 326.85 332.73 323.33 | 07:30 68384
+pf qwen3-0.6b-q4_0.asmbin cpus=4-7  | pushed 289.34 282.52 287.96 | new 281.99 294.96 290.69 | 07:31 67461
+pf qwen3-0.6b-q4_0.asmbin cpus=4  | pushed 74.78 74.10 74.54 | new 76.52 76.18 76.29 | 07:31 63769
+pf qwen3-0.6b-q4_0.asmbin cpus=4-5 -t 2 | pushed 142.16 142.33 141.82 | new 145.77 144.27 146.86 | 07:32 66538
+pf qwen3-0.6b-q4_0.asmbin cpus=0-7 -t 8 | pushed 301.83 335.73 316.33 316.67 297.87 | new 312.94 330.89 298.09 307.33 314.07 | 07:33 67461
+pf qwen3-1.7b-q8_0.asmbin cpus=4-7  | pushed 103.62 106.31 106.34 | new 104.04 103.98 103.87 | 07:33 73000
+pf qwen3-1.7b-q8_0.asmbin cpus=4  | pushed 25.49 25.40 25.38 | new 25.81 25.63 25.72 | 07:36 67461
+pf qwen3-1.7b-q8_0.asmbin cpus=4-5 -t 2 | pushed 55.05 55.14 55.01 | new 55.24 55.21 55.14 | 07:37 71153
+pf qwen3-1.7b-q8_0.asmbin cpus=0-7 -t 8 | pushed 114.25 118.20 113.84 115.29 119.16 | new 117.57 121.20 121.64 115.87 115.61 | 07:40 74846
+pf qwen3-1.7b-q4_0.asmbin cpus=4-7  | pushed 100.67 100.79 100.87 | new 102.97 103.04 103.39 | 07:41 73923
+pf qwen3-1.7b-q4_0.asmbin cpus=4  | pushed 25.88 25.79 25.78 | new 26.53 26.40 26.55 | 07:43 68384
+pf qwen3-1.7b-q4_0.asmbin cpus=4-5 -t 2 | pushed 49.81 49.85 50.01 | new 51.17 50.71 51.17 | 07:44 70230
+pf qwen3-1.7b-q4_0.asmbin cpus=0-7 -t 8 | pushed 113.82 115.64 115.36 115.20 113.21 | new 116.76 117.21 114.37 117.87 118.38 | 07:47 75769
+pf lfm2-q8.bin cpus=4-7  | pushed 236.62 236.45 236.99 | new 231.68 231.89 232.07 | 07:48 73923
+pf lfm2-q8.bin cpus=4  | pushed 57.00 57.00 56.98 | new 58.19 58.47 58.19 | 07:49 68384
+pf lfm2-q8.bin cpus=4-5 -t 2 | pushed 121.78 121.98 121.73 | new 121.29 121.15 121.27 | 07:50 70230
+pf lfm2-q8.bin cpus=0-7 -t 8 | pushed 254.95 268.34 265.62 258.70 267.88 | new 273.10 258.64 257.36 273.32 268.37 | 07:51 74846
+ 07:51:23 up 3 days, 11:41,  0 user,  load average: 1.57, 1.88, 1.93
+# The Q4_0 copy gains 1-3% on every core set. In place, Q8_0 gains up to 2%
+# on one A76 but loses 2% on four (Qwen3-1.7B 106.3 -> 104.0, LFM2-700M
+# 236.6 -> 231.9). Probably the walk that builds the table, one line per block
+# pair before the first pass over the group, waits for a group that still
+# comes from DRAM, and with four A76 streaming that costs more than the
+# conversions it saves (not measured separately). So only
+# matmul_q8_0_4x4b_pfx, the kernel of the Q4_0 copy (in L1 or L2, just
+# written), takes the table.
+#
+# 4. That build (a8f2ca56..., 112,032 B) against the pushed one:
+qwen3-0.6b-q4_0.asmbin S cpus=4-7  | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4  | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-5 -t 2 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-6 -t 3 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=0-7 -t 8 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4-7 --batch 9 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=4 --batch 32 | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin S cpus=0-3  | rc=0 fadd382d 4c767825 | rc=0 fadd382d 4c767825 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7  | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4  | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-5 -t 2 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-6 -t 3 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=0-7 -t 8 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4-7 --batch 9 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=4 --batch 32 | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-0.6b-q4_0.asmbin L cpus=0-3  | rc=0 d0665ca7 ba2474c7 | rc=0 d0665ca7 ba2474c7 | same
+qwen3-1.7b-q4_0.asmbin L cpus=4-7  | rc=0 8b30b4e4 48b74ab6 | rc=0 8b30b4e4 48b74ab6 | same
+qwen3-1.7b-q4_0.asmbin L cpus=4  | rc=0 8b30b4e4 48b74ab6 | rc=0 8b30b4e4 48b74ab6 | same
+qwen3-0.6b-q4_0-emb4.asmbin L cpus=4-7  | rc=0 5a1d9aba ba2474c7 | rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q4_0-emb4.asmbin L cpus=4  | rc=0 5a1d9aba ba2474c7 | rc=0 5a1d9aba ba2474c7 | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7  | rc=0 04e94def 0fef5c0d | rc=0 04e94def 0fef5c0d | same
+qwen3-1.7b-q8_0.asmbin L cpus=4-7  | rc=0 d6bf5491 23696961 | rc=0 d6bf5491 23696961 | same
+lfm2-q8.bin L cpus=4-7  | rc=0 fa978e6a b038d472 | rc=0 fa978e6a b038d472 | same
+qwen3-0.6b-q4_k.asmbin L cpus=4-7  | rc=0 548fdff8 202502da | rc=0 548fdff8 202502da | same
+FCV2_CHK_DONE 24 pairs, 0 differ
+# Prefill of the 227-token prompt, in turn, as in 3:
+ 10:06:19 up 3 days, 13:56,  0 user,  load average: 3.64, 4.65, 3.58
+pf qwen3-0.6b-q4_0.asmbin cpus=4-7  | pushed 280.80 283.04 280.12 | new 293.23 276.80 291.69 | 10:11 72076
+pf qwen3-0.6b-q4_0.asmbin cpus=4  | pushed 73.87 74.05 74.48 | new 76.10 76.30 75.73 | 10:12 67461
+pf qwen3-0.6b-q4_0.asmbin cpus=4-5 -t 2 | pushed 140.34 139.78 141.04 | new 143.85 145.02 143.18 | 10:13 69307
+pf qwen3-0.6b-q4_0.asmbin cpus=4-6 -t 3 | pushed 203.16 199.54 199.35 | new 214.23 213.48 216.69 | 10:13 70230
+pf qwen3-0.6b-q4_0.asmbin cpus=0-7 -t 8 | pushed 297.64 323.24 322.17 325.81 309.37 | new 312.38 329.49 331.13 318.76 321.32 | 10:14 73000
+pf qwen3-1.7b-q4_0.asmbin cpus=4-7  | pushed 100.45 101.20 100.70 | new 103.15 102.90 103.32 | 10:15 73923
+pf qwen3-1.7b-q4_0.asmbin cpus=4  | pushed 25.75 25.74 25.75 | new 26.33 26.40 26.41 | 10:17 68384
+pf qwen3-1.7b-q4_0.asmbin cpus=4-5 -t 2 | pushed 49.99 50.08 49.98 | new 51.17 51.20 50.90 | 10:18 71153
+pf qwen3-1.7b-q4_0.asmbin cpus=4-6 -t 3 | pushed 73.45 73.28 73.39 | new 74.62 74.47 74.75 | 10:20 72076
+pf qwen3-1.7b-q4_0.asmbin cpus=0-7 -t 8 | pushed 114.77 114.71 116.38 114.81 115.54 | new 121.48 117.67 118.97 118.58 115.05 | 10:22 74846
+pf qwen3-0.6b-q8_0.asmbin cpus=4-7  | pushed 298.08 298.29 298.21 | new 297.40 298.23 298.43 | 10:23 73000
+pf qwen3-0.6b-q8_0.asmbin cpus=4  | pushed 74.27 73.82 74.40 | new 73.57 73.71 73.82 | 10:24 67461
+pf qwen3-1.7b-q8_0.asmbin cpus=4-7  | pushed 106.13 106.21 106.24 | new 106.11 106.17 105.86 | 10:25 74846
+pf qwen3-1.7b-q8_0.asmbin cpus=4  | pushed 25.39 25.55 25.57 | new 25.43 25.46 25.42 | 10:27 68384
+pf lfm2-q8.bin cpus=4-7  | pushed 237.02 237.02 237.01 | new 236.38 235.69 237.02 | 10:28 73000
+pf lfm2-q8.bin cpus=4  | pushed 56.99 57.02 57.07 | new 57.25 56.91 57.30 | 10:29 68384
+ 10:29:31 up 3 days, 14:19,  0 user,  load average: 1.59, 1.81, 2.23
+# Q4_0 prefill +2-4% on one to four A76 (Qwen3-0.6B on three: +7%) and +3%
+# for Qwen3-1.7B on all 8 cores (0.6B there: within the spread); Q8_0 and
+# LFM2-700M, whose kernels did not change, within 0.8%.

@@ -322,6 +322,8 @@ Two A76 ran passes of 16 tokens, which share the unpacking among fewer tokens, a
 
 The prefetch alone gave Qwen3-8B 2.3% on one and four A76, 9% on two and 4% on three; block A at 16·(c − 8) another 1–3%; the passes of 32 tokens the rest. The kernel alone (`kbench_q4.s`) now takes 1.82 cycles per row, token and block against 1.87 with K = 1024 and 1.83 against 1.88 over 256 rows of K = 12288, whose next groups come from L3 or DRAM as in a model; over 16 rows of K = 4096 or 12288 it is slower, 1.92–1.96 against 1.85, as the next groups are in L2 already and their prefetches only add L2 requests. Logits and tokens are those of the previous build in 50 runs (Qwen3-0.6B Q4_0 and its Q4_0-embedding copy, Qwen3-1.7B Q4_0, Q8_0 and Q4_K as controls on every core set and in passes of 8, 9 and the default; Qwen3-8B Q4_0 on 4×A76, all 8 cores, one A76 and 4×A55).
 
+The Q8_0 kernel that computes the copy converted the fp16 scales of each block pair with `fcvtl` in every pass of four tokens, although they are the same for all passes over a group. It now converts them once per call into an fp32 table on the stack: on one A76 it takes 1.75–1.93 cycles per row, token and block instead of 1.80–1.96 (`kbench_q4.s`), and Q4_0 prefill is 2–4% faster on one to four A76 (Qwen3-0.6B on three: 7%), with the same bits in 74 runs (`results/q8-scale-table.txt`). The same table on the Q8_0 weights in place made Qwen3-1.7B and LFM2-700M prefill 2% slower on four A76, probably because building it walks a group that still comes from DRAM, so Q8_0 keeps the conversion per pass.
+
 ### Q4_K decode
 
 On one A76 and on the A55, Q4_K decoded slower than Q8_0 (tables above): with few cores arithmetic is the limit, not memory, and much of it went into the headers. On an A76 the GEMV took 178 cycles per super-block and 4-row group, about 60 of them in the seven 4-register `tbl` (two cycles each) and the widening of the scales. With the headers rearranged at load time (above), the scales of a pair of sub-blocks widened with one shared first step, and one SDOT chain per sub-block instead of two, it takes 137 cycles: 59 ns instead of 77.5 with the matrix in L2, 65 instead of 77 from memory.
@@ -426,6 +428,19 @@ Decode reads 4.6 GB per token: with Q4_0 at 5.15 tok/s on four A76 that is about
 | 4×A55 | **5.72** / **2.34** | 5.14 / 1.54 |
 
 Prefill is 2–11% faster than llama.cpp's, decode 20–54%.
+
+Q4_K again in one session on 7 December, after [Q4_K decode](#q4_k-decode), [Q4_K prefill on the A55](#q4_k-prefill-on-the-a55) and [Q4_K prefill on the A76](#q4_k-prefill-on-the-a76), and on three core sets the build of the first table in turn with this one. Prefill / decode, medians of 3 runs, every run started below 65 °C (`results/qwen3-8b.txt`, section 3):
+
+| Cores | This port | Build of the first table | llama.cpp Q4_K_M |
+|---|---:|---:|---:|
+| 4×A76 | **19.1** / **5.31** | 14.5 / 5.23 | 9.36 / 3.52 |
+| 3×A76 | **14.5** / **5.07** | — | 7.17 / 3.49 |
+| 2×A76 | **9.88** / **3.89** | — | 4.83 / 2.96 |
+| 1×A76 | **5.00** / **2.14** | 3.80 / 1.76 | 2.07 / 1.57 |
+| 8 cores, `-t 8` | **22.1** / **3.97** | — | 10.8 / 2.43 |
+| 4×A55 | **5.39** / **2.60** | 2.57 / 1.55 | 2.45 / 1.31 |
+
+With Q4_K this port now prefills Qwen3-8B 2.0–2.4 times as fast as llama.cpp's Q4_K_M and decodes 31–98% faster. Against the build of the first table, prefill gained 31–32% on the A76 and 2.1 times on four A55; decode gained 22% on one A76 and 68% on four A55. The logits after both prompts are still those of 4 December, bit for bit, on 1, 2, 3 and 4 A76, four A55 and all 8 cores, also in passes of 32 tokens on one A76 and of 5 tokens on four. The tokens are those of the x86-64 build.
 
 ## LFM2-700M
 
