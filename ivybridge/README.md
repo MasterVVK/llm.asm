@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,752 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,824 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,784 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,824 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -80,7 +80,7 @@ Prefill of short prompts, tokens per second, medians of 9 runs of each build in 
 | 0.6B Q4_K, 16 | 34 | 305.5 | **318.7** | 203.1 |
 | 4B Q4_K, 16 | 34 | 55.2 | **59.5** | 35.2 |
 
-In two earlier sessions the 34-token prompt at 16 threads went from 254 to 289 and from 259 to 286 tok/s. The 227-token prompt, where one pass of 14 changes (13 × 16 + 19 instead of 14 × 16 + 3), stayed within the noise (−1…+3%).
+In two earlier sessions the 34-token prompt at 16 threads went from 254 to 289 and from 259 to 286 tok/s. The 227-token prompt, where one pass of 14 changes (13 × 16 + 19 instead of 14 × 16 + 3), stayed within the noise (−1…+3%). Passes of 24 tokens by default, with up to 32 in a pass, gained 0–7% for Qwen3-0.6B at 16–24 threads, but a build with only the larger buffers moved as much, and 4 threads, the larger models and LFM2-700M did not gain, so passes stay at 16 (`results/short-last-pass.txt`, section 6).
 
 ## Larger Qwen3 models
 
@@ -239,35 +239,25 @@ After 872 tokens one, eight and sixteen threads stayed within the noise (8.8 →
 
 ## Upstream's AVX1 build
 
-Since commit `55c63c0` (29 November 2026) upstream builds for CPUs without AVX2, FMA and F16C (`make inference AVX1=1`). Its build of `cb3d23c` (3 December) runs the same Qwen3-0.6B export and, on the 34-token benchmark prompt, generates the same 64 greedy tokens as this port at 1 and 8 threads. The two engines ran on the same host one after the other, medians of 3 runs, this port before the thread pool change below (at 8–24 threads it measures the same); llama.cpp b12810 `llama-bench` right after (`results/upstream-avx1.txt`). Prefill, tokens per second:
+Since commit `55c63c0` (29 November 2026) upstream builds for CPUs without AVX2, FMA and F16C (`make inference AVX1=1`). Its build of `4329d9d` (7 December) runs the same Qwen3-0.6B export and generates the same 64 greedy tokens as this port on the 34-token benchmark prompt. The two engines ran on the same host one after the other, medians of 3 runs, with llama.cpp b12810 `llama-bench` right after; other jobs loaded the host (`results/upstream-avx1.txt`). Prefill / decode of 64 tokens, tokens per second (llama.cpp: `tg64` at depth 0 and 1732):
 
 | Threads | Prompt | This port | Upstream AVX1 | llama.cpp |
 |---:|---:|---:|---:|---:|
-| 1 | 34 | **28.1** | 19.4 | 21.2 |
-| 1 | 227 | **29.0** | 20.1 | 21.1 |
-| 4 | 34 | **99.3** | 61.3 | 74.0 |
-| 4 | 227 | **106.4** | 63.4 | 77.8 |
-| 4 | 1732 | **82.9** | 46.9 | 60.5 |
-| 8 | 34 | **187.5** | 97.3 | 143.9 |
-| 8 | 227 | **198.2** | 98.8 | 148.6 |
-| 8 | 1732 | **159.6** | 74.1 | 113.7 |
-| 16 | 34 | **255.4** | 107.9 | 243.2 |
-| 16 | 227 | **333.3** | 110.1 | 219.8 |
-| 16 | 1732 | **272.0** | 84.2 | 192.3 |
+| 1 | 34 | **26.4** | 20.0 | 20.6 |
+| 1 | 227 | **28.7** | 20.5 | 21.3 |
+| 4 | 34 | **98.7** / 32.6 | 71.5 / 33.8 | 74.4 / 25.2 |
+| 4 | 227 | **104.7** | 73.0 | 77.8 |
+| 4 | 1732 | **82.4** / **20.7** | 58.6 / 19.9 | 56.6 / 7.4 |
+| 8 | 34 | **179** / 51.0 | 130 / 51.2 | 145 / 38.5 |
+| 8 | 227 | **199** | 136 | 132 |
+| 8 | 1732 | **136** / **28.1** | 84.0 / 27.3 | 104 / 12.3 |
+| 16 | 34 | **287** / 54.6 | 181 / 54.5 | 205 / 38.6 |
+| 16 | 227 | **340** | 214 | 252 |
+| 16 | 1732 | **228** / **29.6** | 121 / 28.4 | 159 / 19.9 |
 
-Decode, tokens per second, after the 34-token prompt and after 1732 tokens (llama.cpp: `tg64` at depth 0 and 1732):
+On one thread both engines decoded at 5 to 11 tok/s from run to run while other guests loaded the host, so that row shows prefill only. On 3 December (`cb3d23c`) upstream's build prefilled the 227-token prompt at 110 tok/s on 16 threads and decoded at 35.9 tok/s after the 34-token prompt, against 333 and 53.3 for this port. Since then its pool claims rows in chunks of about M / (4 × threads) instead of one slice per thread, and its batched prefill reads every K and V row once for two query heads. It now decodes as fast as this port after a short prompt, where both read the weights as fast as the memory of this guest allows, and 3–4% slower after 1732 tokens; this port prefills 1.3–1.9 times as fast. The comparison of 3 December is in the results file.
 
-| Threads | Context | This port | Upstream AVX1 | llama.cpp |
-|---:|---:|---:|---:|---:|
-| 1 | 34 | **11.2** | 10.7 | 7.7 |
-| 4 | 34 | **34.0** | 28.9 | 25.5 |
-| 8 | 34 | **50.8** | 36.6 | 38.3 |
-| 16 | 34 | **53.3** | 35.9 | 40.0 |
-| 4 | 1732 | **21.7** | 17.2 | 10.8 |
-| 8 | 1732 | **31.7** | 24.4 | 19.4 |
-| 16 | 1732 | **33.0** | 23.0 | 21.0 |
-
-Upstream's build needs no F16C, so it also runs on Sandy Bridge (Xeon E5 v1), which this port does not. Without `-t` it picks 31 threads on this guest (the CPUs it may use, minus one) and gave 92 / 28.4 tok/s (prefill / decode) on the 34-token prompt; this port, with its then default of 32 threads, gave 114 / 12.1 in the same series, and 248 / 40.8 after the change below.
+Upstream's build needs no F16C, so it also runs on Sandy Bridge (Xeon E5 v1), which this port does not; it still refuses Q4_0 and Q4_K files. Without `-t` it picks 31 threads on this guest (the CPUs it may use, minus one) and gave 117 / 30.1 tok/s (prefill / decode) on the 34-token prompt; this port picks 16 ([Default thread count](#default-thread-count)) and gave 299 / 54.4.
 
 ## More threads than free cores
 
@@ -284,6 +274,23 @@ Qwen3-0.6B on the 32-vCPU guest, prefill / decode in tokens per second, medians 
 | 32 | 98 / 6.3 | **302 / 38.3** | 41 / 11.8 | **248 / 40.8** |
 | 48 | 40 / 3.8 | **278 / 34.1** | 30 / 3.8 | **198 / 36.2** |
 | 2 × 24, two instances at once | 50–59 / 5.5–6.2 | **140–154 / 19.9–21.3** | – | – |
+
+A decode matrix job was cut into items of 16 rows (64 for the LM head). A thread starts each item without its first rows prefetched, and with Qwen3-0.6B such an item is only 17 KB of Q8_0 or 9 KB of Q4_0 weights. Now an item has the largest power of two of rows up to M / (4 × threads), at least 16 and at most 256: about four items per thread, which still balance threads slowed down by other work (upstream's pool now sizes its chunks the same way). Decode of 64 tokens, tokens per second, medians of 7 runs in turn (`results/decode-items.txt`):
+
+| Model, threads | Items of 16 rows | About four per thread |
+|---|---:|---:|
+| 0.6B Q8_0, 4 | 32.4 | **33.7** |
+| 0.6B Q8_0, 8 | 49.7 | 50.4 |
+| 0.6B Q8_0, 16 | 53.2 | 54.0 |
+| 0.6B Q8_0, 24 | 50.5 | **51.9** |
+| 0.6B Q4_0, 4 | 38.4 | **42.8** |
+| 0.6B Q4_0, 16 | 74.3 | **76.6** |
+| 0.6B Q4_K, 8 | 63.0 | **66.3** |
+| 1.7B Q4_0, 8 | 28.4 | 28.6 |
+| 4B Q8_0, 16 | 9.14 | 9.17 |
+| LFM2-700M, 8 | 43.7 | 43.5 |
+
+The larger models, whose rows are two to three times longer, and LFM2-700M stay within the noise. Items of 64 rows for every matrix measured about the same; items of 128 rows or about two per thread lost part of the gain at 16 threads. Each row is still computed by one thread with the same code: the logits and 64 generated tokens are those of the previous build in 64 pairs of runs on 2–32 threads (Qwen3-0.6B Q8_0, Q4_0 and Q4_K, 1.7B, 4B, LFM2-700M, f16 K and V rows). The bootable OS gives every core one slice of a decode matrix and does not change.
 
 ## Default thread count
 

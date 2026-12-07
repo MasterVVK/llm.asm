@@ -1,0 +1,253 @@
+# Decode items of the x86-64 thread pool sized by the thread count
+# (7 December 2026), on the 32-vCPU KVM guest (2x Xeon E5-2696 v2), other
+# users' jobs running (the load is given per line).
+# A decode matrix job (tp_matmul_q8_0: the fused Q/K/V, o, the fused gate/up
+# and down projections, the LM head) was cut into items of 16 rows, 64 for the
+# LM head, claimed with LOCK XADD. Now an item has the largest power of two of
+# rows up to M / (4 * threads), at least 16 and at most 256: about four items
+# per thread (upstream's pool, its #153, sizes its chunks the same way). A
+# thread starts each item without its first rows prefetched; with Qwen3-0.6B
+# an item of 16 rows is 17 KB of Q8_0 or 9 KB of Q4_0 weights. Prefill items,
+# the bootable OS (one slice per core) and one thread do not change.
+# Builds: head = the pushed build (9184c74b..., 61,752 B), dcA4 = this change
+# (5c538e61..., 61,784 B), dc5 / dc6 / dc7 = items of 32 / 64 / 128 rows for
+# every matrix with fewer than 8192 rows (dc7 also for the LM head), dc58 =
+# 32 rows and 256 for the LM head, dcA2 = about two items per thread.
+#
+# 1. Bits: logits after the prompt (md5), IDs of the prompt and of 64
+# generated tokens (md5) and their count, head against dcA4 (prompts S = 34
+# tokens, L = 227):
+qwen3-0.6b-q8_0.asmbin S -t 2 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 3 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 4 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 7 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 24 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 32 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 8 --batch 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 2 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 3 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 4 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 7 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 24 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 32 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 8 --batch 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 2 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 3 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 4 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 7 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 16 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 24 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 32 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 1 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 2 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 3 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 4 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 7 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 16 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 24 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 32 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 1 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 2 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 3 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 4 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 7 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 16 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 24 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 32 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 1 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 2 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 3 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 4 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 7 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 16 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 24 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 32 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 1 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-1.7b-q8_0.asmbin S -t 16 | rc=0 8bcdc8eb 94384056 64 | rc=0 8bcdc8eb 94384056 64 | same
+qwen3-1.7b-q8_0.asmbin L -t 16 | rc=0 100dbd96 b41530fd 64 | rc=0 100dbd96 b41530fd 64 | same
+qwen3-1.7b-q4_k.asmbin S -t 5 | rc=0 cb3fda57 7312033b 64 | rc=0 cb3fda57 7312033b 64 | same
+qwen3-1.7b-q4_k.asmbin L -t 5 | rc=0 4f0e41bf c4fb3baa 64 | rc=0 4f0e41bf c4fb3baa 64 | same
+qwen3-4b-q4_k.asmbin S -t 16 | rc=0 85715cf9 44e74f66 64 | rc=0 85715cf9 44e74f66 64 | same
+qwen3-4b-q4_k.asmbin L -t 16 | rc=0 87be5ce6 9366c5fa 64 | rc=0 87be5ce6 9366c5fa 64 | same
+qwen3-4b-q8_0.asmbin S -t 6 | rc=0 044ad07d c95e7b17 64 | rc=0 044ad07d c95e7b17 64 | same
+qwen3-4b-q8_0.asmbin L -t 6 | rc=0 c0d36416 c38f3011 64 | rc=0 c0d36416 c38f3011 64 | same
+lfm2-q8.bin S -t 16 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 16 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+lfm2-q8.bin S -t 3 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 3 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 --kv f16 | rc=0 33a1adcb 26e34d90 64 | rc=0 33a1adcb 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 --kv f16 | rc=0 f9c41a9b 6393f6e8 64 | rc=0 f9c41a9b 6393f6e8 64 | same
+qwen3-0.6b-q4_0-emb4.asmbin S -t 12 | rc=0 ba7e8a19 a692ede1 64 | rc=0 ba7e8a19 a692ede1 64 | same
+qwen3-0.6b-q4_0-emb4.asmbin L -t 12 | rc=0 bd867e0c 8dd5d294 64 | rc=0 bd867e0c 8dd5d294 64 | same
+# 64 pairs, 0 differ
+#
+# 2. Decode of 64 tokens after the prompt, tokens per second, head, dc6 and
+# dcA4 in turn, 7 runs each (medians first):
+qwen3-0.6b-q8_0.asmbin S t=4 | head 32.36 | dc6 33.65 | dcA4 33.66 | load 6.42
+   head 31.93 33.83 32.14 30.32 33.68 33.85 32.36
+   dc6 33.26 32.48 34.81 33.39 33.96 33.65 34.80
+   dcA4 32.69 32.38 35.04 34.54 33.48 33.66 34.51
+qwen3-0.6b-q8_0.asmbin S t=8 | head 49.71 | dc6 50.41 | dcA4 50.36 | load 7.67
+   head 51.32 51.12 50.51 49.23 48.99 49.38 49.71
+   dc6 50.91 49.30 49.90 51.16 50.81 50.41 48.81
+   dcA4 50.15 49.93 50.85 50.36 49.51 50.47 50.86
+qwen3-0.6b-q8_0.asmbin S t=16 | head 53.19 | dc6 54.06 | dcA4 53.99 | load 11.25
+   head 53.35 52.29 51.46 51.23 53.19 54.32 53.73
+   dc6 54.05 54.06 55.24 54.18 52.55 54.03 54.31
+   dcA4 53.95 54.59 55.07 54.39 52.32 52.73 53.99
+qwen3-0.6b-q8_0.asmbin S t=24 | head 50.50 | dc6 50.41 | dcA4 51.94 | load 17.76
+   head 51.67 50.40 50.50 51.66 50.89 49.55 49.81
+   dc6 51.05 49.72 50.41 52.75 50.10 53.30 49.26
+   dcA4 52.48 53.74 50.53 52.49 51.94 50.04 51.11
+qwen3-0.6b-q4_0.asmbin S t=4 | head 38.37 | dc6 42.14 | dcA4 42.76 | load 11.31
+   head 36.57 38.92 37.37 38.37 37.76 43.78 40.36
+   dc6 40.50 41.72 42.14 42.13 42.42 43.06 42.97
+   dcA4 42.37 43.03 42.07 43.25 43.24 42.76 39.80
+qwen3-0.6b-q4_0.asmbin S t=16 | head 74.26 | dc6 76.13 | dcA4 76.61 | load 13.55
+   head 75.34 72.48 74.26 73.22 74.78 76.19 71.35
+   dc6 76.51 73.70 73.63 77.05 76.13 75.35 76.58
+   dcA4 77.11 75.96 76.61 72.82 75.05 78.08 77.24
+qwen3-0.6b-q4_k.asmbin S t=8 | head 62.97 | dc6 64.91 | dcA4 66.25 | load 12.92
+   head 59.66 63.36 62.21 63.47 62.97 62.69 63.62
+   dc6 66.74 64.91 63.89 63.49 63.28 67.21 66.44
+   dcA4 66.24 67.01 67.81 66.25 67.34 64.12 65.03
+qwen3-0.6b-q8_0.asmbin L t=8 | head 46.88 | dc6 47.53 | dcA4 47.06 | load 10.74
+   head 46.91 46.68 47.32 46.06 45.21 46.88 46.99
+   dc6 47.68 46.34 47.30 47.53 47.58 48.24 47.40
+   dcA4 46.45 46.48 47.06 47.51 48.27 47.34 45.32
+qwen3-1.7b-q4_0.asmbin S t=8 | head 28.42 | dc6 28.79 | dcA4 28.59 | load 10.15
+   head 27.93 28.45 28.25 28.80 28.44 28.42 28.31
+   dc6 28.60 28.88 28.79 28.92 29.20 28.52 28.67
+   dcA4 28.59 28.67 28.41 28.26 28.30 28.73 29.04
+qwen3-4b-q8_0.asmbin S t=16 | head 9.14 | dc6 9.13 | dcA4 9.17 | load 18.96
+   head 9.08 9.14 9.14 9.15 9.05 9.20 9.19
+   dc6 9.22 9.14 9.13 9.05 9.07 9.21 9.08
+   dcA4 9.27 9.17 8.97 9.28 9.19 9.12 9.03
+lfm2-q8.bin S t=8 | head 43.73 | dc6 43.83 | dcA4 43.52 | load 15.16
+   head 44.16 43.73 44.24 42.97 42.96 43.81 42.91
+   dc6 43.14 44.20 43.01 43.83 42.96 44.17 44.32
+   dcA4 44.17 43.25 43.42 42.00 43.65 43.94 43.52
+#
+# 3. The same with five builds, 5 runs each:
+qwen3-0.6b-q8_0.asmbin S t=4 | head 33.53 | dc6 34.26 | dc7 34.55 | dcA4 34.00 | dcA2 34.85 | load 6.50
+   head 30.55 35.80 32.20 33.64 33.53
+   dc6 33.86 35.01 34.26 34.28 34.18
+   dc7 35.07 34.41 34.76 34.55 34.08
+   dcA4 34.00 33.51 34.50 33.77 35.24
+   dcA2 35.17 34.14 35.27 33.66 34.85
+qwen3-0.6b-q8_0.asmbin S t=8 | head 50.28 | dc6 50.80 | dc7 50.82 | dcA4 51.29 | dcA2 49.55 | load 8.24
+   head 50.28 51.54 49.97 50.99 48.47
+   dc6 50.80 50.90 50.88 49.72 49.76
+   dc7 50.56 49.99 50.82 51.14 50.89
+   dcA4 50.36 51.29 50.77 51.61 51.41
+   dcA2 49.91 49.23 49.72 48.38 49.55
+qwen3-0.6b-q8_0.asmbin S t=16 | head 52.93 | dc6 53.87 | dc7 52.73 | dcA4 54.91 | dcA2 54.01 | load 12.64
+   head 52.93 52.17 52.65 53.26 53.76
+   dc6 54.15 53.73 53.87 54.51 53.48
+   dc7 52.73 52.91 53.43 51.49 50.19
+   dcA4 55.05 54.91 54.01 53.89 54.91
+   dcA2 52.56 52.36 54.01 54.33 54.68
+qwen3-0.6b-q8_0.asmbin S t=24 | head 50.56 | dc6 52.36 | dc7 51.11 | dcA4 51.92 | dcA2 51.10 | load 20.88
+   head 50.56 52.58 50.14 49.78 51.25
+   dc6 52.36 53.09 52.32 51.61 52.55
+   dc7 51.27 50.39 51.16 51.11 50.87
+   dcA4 52.30 50.94 47.27 52.85 51.92
+   dcA2 51.91 50.59 49.31 51.10 52.10
+qwen3-0.6b-q8_0.asmbin L t=16 | head 49.35 | dc6 49.93 | dc7 49.27 | dcA4 50.37 | dcA2 49.81 | load 19.90
+   head 49.35 49.27 50.12 50.04 49.09
+   dc6 50.73 50.07 49.93 49.33 49.20
+   dc7 49.27 49.19 49.43 50.16 47.22
+   dcA4 49.58 50.64 50.37 50.83 49.55
+   dcA2 50.59 51.07 49.81 49.15 49.30
+qwen3-0.6b-q4_0.asmbin S t=4 | head 38.83 | dc6 42.00 | dc7 43.01 | dcA4 41.50 | dcA2 42.79 | load 12.14
+   head 38.83 38.37 38.93 37.57 40.18
+   dc6 42.00 41.52 41.85 43.78 42.44
+   dc7 42.64 41.65 44.15 43.17 43.01
+   dcA4 40.47 43.72 42.88 41.50 40.42
+   dcA2 43.51 41.11 42.79 46.15 41.96
+qwen3-0.6b-q4_0.asmbin S t=16 | head 75.49 | dc6 77.11 | dc7 73.46 | dcA4 76.82 | dcA2 75.19 | load 14.36
+   head 75.12 75.71 75.49 75.23 76.54
+   dc6 77.69 76.93 77.54 77.11 76.61
+   dc7 73.53 71.49 73.46 72.70 74.46
+   dcA4 77.69 75.20 76.82 75.90 77.43
+   dcA2 75.29 73.66 75.16 75.77 75.19
+qwen3-1.7b-q8_0.asmbin S t=8 | head 19.20 | dc6 19.13 | dc7 18.87 | dcA4 19.02 | dcA2 18.80 | load 11.58
+   head 19.41 19.29 19.20 19.02 18.96
+   dc6 19.44 19.18 18.41 19.13 19.05
+   dc7 19.08 19.19 18.66 18.87 18.59
+   dcA4 19.15 19.16 17.35 19.02 18.80
+   dcA2 18.97 18.73 18.88 18.80 18.73
+qwen3-1.7b-q8_0.asmbin S t=16 | head 20.70 | dc6 20.53 | dc7 20.63 | dcA4 20.66 | dcA2 20.26 | load 18.38
+   head 20.70 20.73 20.76 20.66 20.70
+   dc6 20.14 20.53 20.85 20.53 20.56
+   dc7 20.23 20.63 20.54 20.86 20.68
+   dcA4 20.53 20.66 20.81 20.40 20.88
+   dcA2 20.51 20.29 20.26 20.20 19.87
+qwen3-4b-q4_k.asmbin S t=8 | head 12.24 | dc6 12.42 | dc7 12.08 | dcA4 12.42 | dcA2 12.22 | load 10.66
+   head 12.55 12.07 12.58 12.24 12.21
+   dc6 12.42 12.52 12.54 12.37 12.23
+   dc7 11.92 12.08 12.19 12.21 12.04
+   dcA4 12.46 12.45 12.35 12.42 12.27
+   dcA2 12.33 12.23 12.22 12.12 11.90
+lfm2-q8.bin S t=4 | head 30.38 | dc6 31.87 | dc7 31.43 | dcA4 31.88 | dcA2 30.24 | load 7.29
+   head 30.38 31.58 28.91 31.57 29.02
+   dc6 29.69 32.15 32.09 31.87 30.11
+   dc7 31.75 31.28 31.43 31.53 30.34
+   dcA4 32.19 31.91 31.78 31.88 29.95
+   dcA2 29.07 31.47 30.53 30.24 28.56
+lfm2-q8.bin S t=16 | head 47.79 | dc6 48.66 | dc7 47.26 | dcA4 48.36 | dcA2 47.92 | load 12.73
+   head 47.79 47.79 47.10 47.75 49.17
+   dc6 48.66 47.50 48.82 48.28 48.67
+   dc7 47.72 45.85 47.26 47.03 47.86
+   dcA4 47.77 48.51 48.83 48.36 48.27
+   dcA2 47.87 48.44 48.59 47.26 47.92
+#
+# 4. The first series, items of 16 (head), 32 (dc5), 64 (dc6) rows and 32 +
+# 256 for the LM head (dc58), 5 runs each:
+qwen3-0.6b-q8_0.asmbin S t=16 | head 53.85 | dc5 53.81 | dc6 54.44 | dc58 54.42 | load 8.44
+   head 54.29 53.27 54.00 53.69 53.85
+   dc5 53.98 53.44 54.12 53.35 53.81
+   dc6 54.22 54.78 54.36 54.95 54.44
+   dc58 53.83 54.42 54.68 54.16 54.74
+qwen3-0.6b-q8_0.asmbin S t=8 | head 49.98 | dc5 50.94 | dc6 51.16 | dc58 50.71 | load 8.91
+   head 49.83 48.92 50.57 50.31 49.98
+   dc5 50.94 51.34 50.04 51.18 50.60
+   dc6 50.35 51.22 51.26 50.25 51.16
+   dc58 50.69 50.30 50.71 51.58 51.46
+qwen3-0.6b-q8_0.asmbin S t=24 | head 51.05 | dc5 51.76 | dc6 52.52 | dc58 51.38 | load 16.66
+   head 51.76 51.05 51.42 48.32 48.85
+   dc5 45.74 50.25 51.76 52.46 52.17
+   dc6 49.89 53.44 52.89 52.45 52.52
+   dc58 50.36 51.99 50.83 51.38 53.29
+qwen3-0.6b-q8_0.asmbin S t=4 | head 33.93 | dc5 34.03 | dc6 35.59 | dc58 34.22 | load 10.97
+   head 32.61 33.93 32.09 34.21 34.17
+   dc5 34.03 31.96 35.73 33.88 35.91
+   dc6 35.59 35.37 35.77 35.50 35.60
+   dc58 34.22 34.30 33.43 33.80 39.00
+qwen3-0.6b-q8_0.asmbin L t=16 | head 49.74 | dc5 50.95 | dc6 50.80 | dc58 50.61 | load 15.07
+   head 49.59 49.74 50.30 50.13 49.21
+   dc5 51.02 50.48 51.25 50.53 50.95
+   dc6 50.89 50.41 50.60 50.94 50.80
+   dc58 50.61 50.36 48.58 50.93 50.62
+qwen3-0.6b-q4_0.asmbin S t=16 | head 74.91 | dc5 76.06 | dc6 75.72 | dc58 75.98 | load 14.86
+   head 75.97 75.23 74.15 72.98 74.91
+   dc5 76.73 76.86 75.38 73.23 76.06
+   dc6 76.68 76.63 74.52 74.05 75.72
+   dc58 75.98 76.81 74.57 77.28 74.66
+qwen3-1.7b-q8_0.asmbin S t=16 | head 20.97 | dc5 21.04 | dc6 20.96 | dc58 20.85 | load 17.03
+   head 20.95 20.97 20.70 21.27 20.98
+   dc5 21.12 20.82 21.00 21.04 21.14
+   dc6 20.96 20.93 20.96 20.74 21.39
+   dc58 21.01 20.84 20.85 21.01 20.85
+qwen3-4b-q4_k.asmbin S t=16 | head 15.04 | dc5 15.18 | dc6 15.16 | dc58 15.21 | load 18.64
+   head 15.13 15.04 14.80 15.15 14.92
+   dc5 15.22 14.91 15.18 15.22 15.07
+   dc6 15.18 15.18 15.16 15.03 14.97
+   dc58 15.21 15.24 15.21 15.11 14.91
+lfm2-q8.bin S t=16 | head 48.21 | dc5 48.73 | dc6 48.78 | dc58 48.63 | load 18.70
+   head 48.21 48.22 47.82 48.00 48.34
+   dc5 48.73 49.11 48.46 49.32 48.40
+   dc6 45.62 48.97 48.88 48.08 48.78
+   dc58 48.09 47.58 48.63 48.95 48.99
