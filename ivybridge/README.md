@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,632 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,760 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,752 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,824 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -39,7 +39,7 @@ Bare-metal OS in a diskless Proxmox VM on the same host (`results/proxmox-os-vm2
 
 ## Batched prefill
 
-The prompt is processed in passes of up to 16 tokens (`--batch n`, default 16; `--batch 1` = one token at a time). The pass kernel is a 1 row × 2 token register tile: both tokens share |w| of each 32-byte block, and each token forms x·sign(w), so `vpmaddubsw(|w|, x·sign(w))` gives exactly the int16 sums of the single-token kernel. The float part runs in 256-bit registers, one token in each 128-bit half, with the same IEEE operations as the single-token kernel. The KV cache and the logits are bit-identical to token-by-token prefill at any batch size and thread count. Threads claim 16-row chunks through an atomic counter instead of fixed slices, which helps when vCPUs share physical cores.
+The prompt is processed in passes of 16 tokens (`--batch n`, default 16, at most 24; `--batch 1` = one token at a time), and unless `--batch` is given a last pass of up to 8 tokens joins the one before ([A short last pass](#a-short-last-pass)). The pass kernel is a 1 row × 2 token register tile: both tokens share |w| of each 32-byte block, and each token forms x·sign(w), so `vpmaddubsw(|w|, x·sign(w))` gives exactly the int16 sums of the single-token kernel. The float part runs in 256-bit registers, one token in each 128-bit half, with the same IEEE operations as the single-token kernel. The KV cache and the logits are bit-identical to token-by-token prefill at any batch size and thread count. Threads claim 16-row chunks through an atomic counter instead of fixed slices, which helps when vCPUs share physical cores.
 
 Kernel alone, data in L1 (`ivybridge/kbench.asm`): 6.0–6.4 cycles per row, token and 32-value block, down from 8.4–8.9.
 
@@ -58,9 +58,29 @@ Prefill, Qwen3-0.6B, tokens per second (5 runs; llama.cpp b12810, `llama-bench -
 
 Against the previous version in alternating runs (medians of 5), running these steps inside the matrix passes adds 5–22% on the 34-token prompt at 4–16 threads (16 threads: 205 → 249 tok/s) and 0.5–5% on the 227-token one (301 → 316 at 16 threads); one thread and Qwen3-1.7B / 4B stay within ±1.3%. The per-token steps in the pool added 5–16% at 8–16 threads before that, and batched attention 3–8% on the 227-token prompt. The first batched version (one row and one token at a time, fixed slices, 8 tokens per pass) reached 20 / 70 / 125–130 / 141–183 tok/s on the 227-token prompt at 1 / 4 / 8 / 16 threads.
 
-On the short prompt at 16 threads the port is now level with llama.cpp (249 vs 248 ± 19 tok/s).
+On the short prompt at 16 threads the port was then level with llama.cpp (249 vs 248 ± 19 tok/s); it is ahead since a short last pass joins the one before ([A short last pass](#a-short-last-pass)).
 
-The bootable OS runs the same passes (`batch=n` on the kernel command line, default 16; `batch=1` = token by token): its pool claims the items of a pass through the same atomic counter. In a KVM guest with 8 vCPUs on the same host, prefill of the 20–35-token prompts of `/bench` and of a two-turn chat went from 68–70 to 180–197 tok/s for Qwen3-0.6B and from 51 to 142–152 tok/s for LFM2-700M. The prompt and generated IDs are the same as token by token, also in the second turn, which continues the KV cache (`results/os-batched-prefill.txt`, `ivybridge/qemu_check.py`).
+The bootable OS runs the same passes (`batch=n` on the kernel command line, default 16 with a short last pass joined as under Linux; `batch=1` = token by token): its pool claims the items of a pass through the same atomic counter. In a KVM guest with 8 vCPUs on the same host, prefill of the 20–35-token prompts of `/bench` and of a two-turn chat went from 68–70 to 180–197 tok/s for Qwen3-0.6B and from 51 to 142–152 tok/s for LFM2-700M. The prompt and generated IDs are the same as token by token, also in the second turn, which continues the KV cache (`results/os-batched-prefill.txt`, `ivybridge/qemu_check.py`).
+
+### A short last pass
+
+A prompt ran in passes of 16 tokens and one more pass with the rest: the 34-token prompt as 16 + 16 + 2, a 20-token one as 16 + 4. Every pass reads all the weights, so the 2-token pass read as many bytes as two decode steps and computed for two tokens. Now, unless `--batch` (`batch=` in the OS) is given, a last pass of up to 8 tokens (`BATCH_MERGE`) joins the one before, as on AArch64: 16 + 18, and one pass of 20. A pass holds up to 24 tokens instead of 16 (`MAX_BATCH`: the buffers of a pass and the two activation slot sets, 0.6 MB more .bss); the kernels already took any number of tokens, and the attention job groups of 8. A build with the larger buffers and nothing joined ran as fast as the old one, so the gain is the joined pass. The logits and IDs do not change (96 pairs of runs against the pushed build: Qwen3-0.6B Q8_0, Q4_0 and Q4_K, 1.7B, 4B and LFM2-700M, 1–32 threads, passes of 1, 7, 16 and 24 tokens, prompts of 20, 34 and 227 tokens; the OS under KVM with 8 and 16 vCPUs; `results/short-last-pass.txt`).
+
+Prefill of short prompts, tokens per second, medians of 9 runs of each build in turn; llama.cpp b12810 in the same session (`llama-bench -p 20,34`, mean of 3 repetitions; Q4_K_M for Q4_K):
+
+| Model, threads | Prompt | Before | After | llama.cpp |
+|---|---:|---:|---:|---:|
+| 0.6B Q8_0, 4 | 34 | 99.8 | 101.0 | 76.9 |
+| 0.6B Q8_0, 8 | 34 | 180.2 | **192.0** | 144.7 |
+| 0.6B Q8_0, 16 | 34 | 263.9 | **276.6** | 220.5 |
+| 0.6B Q8_0, 24 | 34 | 290.3 | **324.7** | 228.7 |
+| 0.6B Q8_0, 16 | 20 | 231.1 | **260.2** | 189.0 |
+| 1.7B Q8_0, 16 | 34 | 105.3 | **110.9** | 79.2 |
+| 0.6B Q4_0, 16 | 34 | 289.5 | **307.1** | 237.5 |
+| 0.6B Q4_K, 16 | 34 | 305.5 | **318.7** | 203.1 |
+| 4B Q4_K, 16 | 34 | 55.2 | **59.5** | 35.2 |
+
+In two earlier sessions the 34-token prompt at 16 threads went from 254 to 289 and from 259 to 286 tok/s. The 227-token prompt, where one pass of 14 changes (13 × 16 + 19 instead of 14 × 16 + 3), stayed within the noise (−1…+3%).
 
 ## Larger Qwen3 models
 
@@ -348,7 +368,7 @@ In a KVM guest that itself runs in the KVM guest of the main results, QEMU took 
 
 ## Limitations
 
-- Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and level with it on the 34-token prompt at 16 threads.
+- Prefill (see above) is faster than llama.cpp at 1–16 threads on a 227-token prompt (+32% at 16 threads) and on the 34-token prompt (277 vs 221 tok/s at 16 threads in one session, [A short last pass](#a-short-last-pass)).
 - Dense Qwen3 models (0.6B, 1.7B, 4B and 8B tested; Q8_0, Q4_0 or Q4_K weights; a separate LM head is Q8_0) and one specific [LiquidAI/LFM2-700M checkpoint](LFM2.md), which has its own model format, context limit and measurements. The architectures are hard-coded, a Qwen3 prompt holds up to 8192 tokens and the context is capped by `max_seq_len` of the export (4096 by default, see [Long contexts](#long-contexts)), and there is no GPU support or network API.
 - Under Linux the default thread count follows the affinity mask ([Default thread count](#default-thread-count)). It was chosen on the 32-vCPU test guest; another machine may do better with another `-t`. More threads than free cores no longer stall the pool ([More threads than free cores](#more-threads-than-free-cores)).
 - F16C is required for the FP16 block scales, so Sandy Bridge (Xeon E5 v1) is not supported; [upstream's AVX1 build](#upstreams-avx1-build) runs there.
