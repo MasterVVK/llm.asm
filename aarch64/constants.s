@@ -106,7 +106,7 @@
 // --- Limits ---
         .equ MAX_THREADS,       64
         .equ MAX_LAYERS,        64              // size of the per-layer KV offset table
-        .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* keeps a 68 KiB group on it
+        .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* / q4k_4x4b_u* keep a 68 / 80 KiB group on it
         .equ MAX_PROMPT_TOKENS, 8192
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
@@ -115,10 +115,11 @@
         // A76, 2-6% faster there than 16, which stays best on the A55 and on
         // two or three A76; and a last pass of up to BATCH_MERGE tokens joins
         // the one before (34 tokens at 16: 16 + 18 instead of 16 + 16 + 2).
-        // With Q4_0 gate/up weights the A76 alone take BATCH_Q4: their kernel
-        // unpacks a group once per pass (matmul_q4_0_4x4b_u*), so more tokens
-        // share it (Qwen3 0.6B-8B: +1-8% against 24 or 16, but 3-4% slower
-        // with the A55 cores too, which keep BATCH_MIX).
+        // With Q4_0 or Q4_K gate/up weights the A76 alone take BATCH_Q4: their
+        // kernels unpack a group once per pass (matmul_q4_0_4x4b_u*,
+        // matmul_q4k_4x4b_u*), so more tokens share it (Qwen3 0.6B-8B: +1-8%
+        // against 24 or 16, but 3-4% slower with the A55 cores too, which
+        // keep BATCH_MIX).
         .ifndef DEFAULT_BATCH
         .equ DEFAULT_BATCH,     16
         .endif
@@ -129,7 +130,7 @@
         .equ BATCH_MERGE,       8
         .endif
         .ifndef BATCH_Q4
-        .equ BATCH_Q4,          32              // Q4_0 on A76 cores alone
+        .equ BATCH_Q4,          32              // Q4_0 or Q4_K on A76 cores alone
         .endif
         .ifndef BATCH_MIX
         .equ BATCH_MIX,         24              // A76 and A55 together

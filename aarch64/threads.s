@@ -176,16 +176,16 @@ tp_init:
         ADR_L   x1, tp_big_count        // tokens per prefill pass (constants.s):
         ldr     x2, [x1]                // BATCH_A76 on one or four A76, BATCH_MIX
         mov     x3, #DEFAULT_BATCH      // on A76 and A55 together, BATCH_Q4 on
-        cbz     x2, 12f                 // A76 alone with Q4_0 gate/up weights,
-        cmp     x20, x2                 // else DEFAULT_BATCH (the model is
-        mov     x4, #BATCH_MIX          // loaded before tp_init)
+        cbz     x2, 12f                 // A76 alone with Q4_0 or Q4_K gate/up
+        cmp     x20, x2                 // weights, else DEFAULT_BATCH (the
+        mov     x4, #BATCH_MIX          // model is loaded before tp_init)
         csel    x3, x4, x3, hi          // some threads on A55
         b.hi    12f
         ADR_L   x1, g_wt
         ldr     w1, [x1, #16]           // weight type of gate (projection 4)
-        cmp     w1, #1
+        cmp     w1, #0                  // Q4_0 or Q4_K
         mov     x3, #BATCH_Q4
-        b.eq    12f
+        b.ne    12f
         mov     x3, #DEFAULT_BATCH
         cmp     x20, #2
         b.eq    12f
@@ -811,8 +811,8 @@ batch_kernels:                          // the same for the batched prefill GEMM
         .quad   matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
         .quad   matmul_q4_0_4x4b_a55, matmul_q4_0_4x4b_u1, matmul_q4_0_4x4b_u2
         .quad   matmul_q4_0_4x4b_u3, matmul_q4_0_4x4b_u
-        .quad   matmul_q4k_4x4b_a55, matmul_q4k_4x4b_pf1, matmul_q4k_4x4b_pf2
-        .quad   matmul_q4k_4x4b_pf3, matmul_q4k_4x4b_pf
+        .quad   matmul_q4k_4x4b_a55, matmul_q4k_4x4b_u1, matmul_q4k_4x4b_u2
+        .quad   matmul_q4k_4x4b_u3, matmul_q4k_4x4b_u
 
         .bss
         .balign 64
