@@ -248,23 +248,50 @@ align 16
 %endmacro
 
 ; One 64-weight group (32 packed bytes at [rax + %1]): %2/%3 accumulator and
-; lane of the low-nibble block, %4/%5 of the high-nibble block.
+; lane of the low-nibble block, %4/%5 of the high-nibble block. Its codes come
+; unpacked from the row's buffer (64 bytes per group at 2 * the packed offset:
+; r15 = buffer - 2 * row start).
 %macro Q4P_GROUP 5
-    vmovdqu    xmm10, [rax + %1]
-    vmovdqu    xmm11, [rax + %1 + 16]
+    vmovdqa    xmm10, [r15 + rax*2 + 2*%1]
+    vmovdqa    xmm11, [r15 + rax*2 + 2*%1 + 16]
+    vmovdqa    xmm8, [r15 + rax*2 + 2*%1 + 32]
+    vmovdqa    xmm9, [r15 + rax*2 + 2*%1 + 48]
+    Q4P_BLK    xmm10, xmm11, 2*%1, %1, %2, %3
+    Q4P_BLK    xmm8, xmm9, 2*%1 + 32, %1 + 16, %4, %5
+%endmacro
+
+; Q4_UNPACK: the packed codes of a row (rbx, K/2 bytes) into the buffer r10 as
+; 64 bytes per 64-weight group, low nibbles (block A) then high nibbles
+; (block B), once for all its token pairs. Clobbers rbx, r10, r15, xmm8-11.
+%macro Q4_UNPACK 0
+    mov     r15, [rsp + 40]
+    shr     r15, 5                      ; 64-weight groups
+%%g:
+    vmovdqu    xmm10, [rbx]
+    vmovdqu    xmm11, [rbx + 16]
     vpsrlw     xmm8, xmm10, 4
     vpsrlw     xmm9, xmm11, 4
     vpand      xmm10, xmm10, xmm14
     vpand      xmm11, xmm11, xmm14
     vpand      xmm8, xmm8, xmm14
     vpand      xmm9, xmm9, xmm14
-    Q4P_BLK    xmm10, xmm11, 2*%1, %1, %2, %3
-    Q4P_BLK    xmm8, xmm9, 2*%1 + 32, %1 + 16, %4, %5
+    vmovdqa    [r10], xmm10
+    vmovdqa    [r10 + 16], xmm11
+    vmovdqa    [r10 + 32], xmm8
+    vmovdqa    [r10 + 48], xmm9
+    add     rbx, 32
+    add     r10, 64
+    dec     r15
+    jnz     %%g
 %endmacro
 
 ; void matmul_q4_0_batch_range(const void *W, const void *set, float *out,
 ;                              uint64 K, uint64 r0, uint64 r1)
-; Same contract as matmul_q8_0_batch_range.
+; Same contract as matmul_q8_0_batch_range. The codes of a row are unpacked
+; once (Q4_UNPACK, K bytes 64-byte aligned on the stack) for all its token
+; pairs, which load them instead of unpacking 16 bytes with 3 operations
+; each (results/q4-unpack-x86.txt).
+%define Q4_BUF 72                       ; stack offset of the unpacked codes
 matmul_q4_0_batch_range:
     push    rbx
     push    rbp
@@ -272,8 +299,11 @@ matmul_q4_0_batch_range:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 56                     ; [rsp] out row, [+8] row, [+16] xq A, [+24] xs A,
-    mov     [rsp + 32], rsi             ; [+32] slot set, [+40] K/2, [+48] K/2 & -64
+    sub     rsp, Q4_BUF + Q8_MAX_K + 64 ; [rsp] out row, [+8] row, [+16] xq A, [+24] xs A,
+    mov     [rsp + 32], rsi             ; [+32] slot set, [+40] K/2, [+48] K/2 & -64,
+    lea     rax, [rsp + Q4_BUF + 63]    ; [+56] codes, [+64] end of the row's codes
+    and     rax, -64
+    mov     [rsp + 56], rax
     mov     rsi, r9
     sub     rsi, r8                     ; rows
     jle     .p_exit
@@ -296,6 +326,12 @@ matmul_q4_0_batch_range:
     mov     rcx, [rel g_mm_m4]          ; token stride in out (bytes)
 
 .p_row:
+    mov     rbx, [rsp + 8]              ; the row's codes, unpacked once
+    mov     r10, [rsp + 56]
+    Q4_UNPACK
+    mov     rax, [rsp + 8]
+    add     rax, [rsp + 40]
+    mov     [rsp + 64], rax
     mov     rdx, [rsp]
     mov     r11, [rsp + 32]             ; int8 slot of token 0
     lea     rbp, [r11 + Q8B_XS]         ; its scales
@@ -322,6 +358,9 @@ matmul_q4_0_batch_range:
     lea     rbx, [r11 + Q8B_XC]
     sub     rbx, rax                    ; x sums of token A at [rbx + rax + h']
     lea     r10, [rbx + r12]            ; ... of token B
+    mov     r15, [rsp + 56]
+    sub     r15, rax
+    sub     r15, rax                    ; unpacked codes at [r15 + rax*2 + 2h]
     cmp     rax, r9
     jae     .p_tail
 align 16
@@ -341,9 +380,7 @@ align 16
     cmp     rax, r9
     jb      .p_blk4
 .p_tail:
-    mov     r15, [rsp + 8]
-    add     r15, [rsp + 40]
-    cmp     rax, r15
+    cmp     rax, [rsp + 64]
     jae     .p_red
     vmovd      xmm7, dword [r8]         ; the two scales of the last group
     vcvtph2ps  xmm7, xmm7
@@ -376,7 +413,7 @@ align 16
     jnz     .p_row
 .p_exit:
     vzeroupper
-    add     rsp, 56
+    add     rsp, Q4_BUF + Q8_MAX_K + 64
     pop     r15
     pop     r14
     pop     r13
@@ -552,15 +589,13 @@ align 16
     vaddps     %4, %4, ymm4
 %endmacro
 
+; One 64-weight group from the row's unpacked codes (rbx, 64 bytes per group:
+; the low nibbles = block A, then the high nibbles = block B).
 %macro Q4KP_GROUP 7
-    vmovdqu    xmm10, [rax + %1]
-    vmovdqu    xmm11, [rax + %1 + 16]
-    vpsrlw     xmm8, xmm10, 4
-    vpsrlw     xmm9, xmm11, 4
-    vpand      xmm10, xmm10, xmm14
-    vpand      xmm11, xmm11, xmm14
-    vpand      xmm8, xmm8, xmm14
-    vpand      xmm9, xmm9, xmm14
+    vmovdqa    xmm10, [rbx + 2*%1]
+    vmovdqa    xmm11, [rbx + 2*%1 + 16]
+    vmovdqa    xmm8, [rbx + 2*%1 + 32]
+    vmovdqa    xmm9, [rbx + 2*%1 + 48]
     Q4KP_BLK   xmm10, xmm11, 2*%1, %2, %3, %4
     Q4KP_BLK   xmm8, xmm9, 2*%1 + 32, %5, %6, %7
 %endmacro
@@ -574,7 +609,11 @@ align 16
 ; super-block 80 bytes: d * sc_j (8 floats), m_j (8 floats), dmin (x4); the
 ; pairs then take the products of matmul_q4k_range from it in the same order,
 ; so the outputs keep its bits (Qwen3-0.6B prefill +8-13%, results/q4-x86.txt).
+; The codes of the row are unpacked once as well (vpsrlw / vpand into K bytes,
+; 64-byte aligned on the stack), so each token pair loads them instead of
+; unpacking 16 bytes with 3 operations again (results/q4-unpack-x86.txt).
 %define Q4K_TAB 64                      ; stack offset of the table
+%define Q4K_BUF (Q4K_TAB + (Q8_MAX_K / 256) * 80)   ; and of the unpacked codes
 matmul_q4k_batch_range:
     push    rbx
     push    rbp
@@ -582,8 +621,11 @@ matmul_q4k_batch_range:
     push    r13
     push    r14
     push    r15
-    sub     rsp, Q4K_TAB + (Q8_MAX_K / 256) * 80   ; [rsp] out row, [+8] row, [+16] xq A,
-    mov     [rsp + 32], rsi             ; [+24] xs A, [+32] slot set, [+40] K/2, [+48] K/256
+    sub     rsp, Q4K_BUF + Q8_MAX_K + 64   ; [rsp] out row, [+8] row, [+16] xq A, [+24] xs A,
+    mov     [rsp + 32], rsi             ; [+32] slot set, [+40] K/2, [+48] K/256, [+56] codes
+    lea     rax, [rsp + Q4K_BUF + 63]
+    and     rax, -64
+    mov     [rsp + 56], rax
     mov     rsi, r9
     sub     rsi, r8                     ; rows
     jle     .p_exit
@@ -626,6 +668,9 @@ matmul_q4k_batch_range:
     add     r10, 80
     dec     r15
     jnz     .p_dec
+    mov     rbx, [rsp + 8]              ; the row's codes, unpacked once
+    mov     r10, [rsp + 56]
+    Q4_UNPACK
     mov     rdx, [rsp]
     mov     r11, [rsp + 32]
     lea     rbp, [r11 + Q8B_XS]
@@ -648,6 +693,7 @@ matmul_q4k_batch_range:
     mov     r9, rax
     add     r9, [rsp + 40]              ; end of the packed codes
     lea     r8, [rsp + Q4K_TAB]         ; decoded headers
+    mov     rbx, [rsp + 56]             ; unpacked codes
 align 16
 .p_sb:
     Q8_PREFETCH [rax + r14]
@@ -677,6 +723,7 @@ align 16
     Q4KP_GROUP 64, ymm0, ymm13, 0x00, ymm1, ymm13, 0x55
     Q4KP_GROUP 96, ymm2, ymm13, 0xAA, ymm3, ymm13, 0xFF
     add     rax, 128
+    add     rbx, 256
     add     r11, 256
     add     r8, 80
     add     rbp, 32
@@ -706,7 +753,7 @@ align 16
     jnz     .p_row
 .p_exit:
     vzeroupper
-    add     rsp, Q4K_TAB + (Q8_MAX_K / 256) * 80
+    add     rsp, Q4K_BUF + Q8_MAX_K + 64
     pop     r15
     pop     r14
     pop     r13
