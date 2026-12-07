@@ -560,11 +560,24 @@ tp_matmul_q8_0:
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
     mov     dword [rel tp_mode], 0
+    ; Rows per item: the largest power of two up to M / (4 * threads), at
+    ; least 16 and at most 256. A thread starts each item without its first
+    ; rows prefetched, so items of 16 rows (9 KB of Q4_0, 17 KB of Q8_0 for
+    ; Qwen3-0.6B) lost up to 10% of decode to these waits; about four items
+    ; per thread still balance threads slowed by other work.
     mov     r9, rcx
-    mov     ecx, 4                      ; 16-row items
-    cmp     r9, 8192
+    mov     rax, rcx
+    mov     r10, [rel tp_n_threads]
+    shl     r10, 2
+    xor     edx, edx
+    div     r10
+    mov     ecx, 4
+    cmp     rax, 16
+    jb      .chunk_ok
+    bsr     rcx, rax
+    cmp     ecx, 8
     jbe     .chunk_ok
-    mov     ecx, 6                      ; 64-row items for the LM head (fewer atomics)
+    mov     ecx, 8
 .chunk_ok:
     mov     [rel tp_chunk_shift], ecx
     mov     eax, 1
