@@ -8,6 +8,8 @@ SHARED    := ../../../../../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I$(PARENT) -I$(SHARED)
 NASMFLAGS += $(SASS_DEFINES)
+AVX1 ?= 0
+NASMFLAGS += -DAVX1=$(AVX1)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \

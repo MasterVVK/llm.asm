@@ -6,7 +6,8 @@ LD        := ld
 SHARED    := ../../../../shared
 GPU_SASS  := ../../../kernels/sm86/dense
 BUILD     := build
-NASMFLAGS := -Werror -f elf64 -I. -I$(GPU_SASS) -I$(SHARED)
+AVX1 ?= 0
+NASMFLAGS := -Werror -f elf64 -DAVX1=$(AVX1) -I. -I$(GPU_SASS) -I$(SHARED)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \

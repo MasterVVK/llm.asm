@@ -74,6 +74,7 @@ When booted with an Intel `e1000`/`e1000e` NIC (`8086:100E`, `10D3`, `100F`, `10
 ```sh
 cd 00-engine
 make                   # Builds all core static binaries into 00-engine/bin/
+make linux AVX1=1      # Linux binaries for CPUs without AVX2/FMA/F16C (Sandy/Ivy Bridge); make clean first
 make verify-static     # Proves 0 dynamic libraries / 0 libc / non-executable RW stack
 make test-cpu          # Runs HTTP server, CLI, and scheduler CPU test suites
 

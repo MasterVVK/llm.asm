@@ -3,6 +3,7 @@ bits 64
 default rel
 %include "constants.inc"
 %include "gguf_consts.inc"
+%include "isa.inc"
 extern g_ctx, gg_tokenizer_init, gpu_dma_copy
 global gg_emb, gg_fn, gg_out, gg_tied_embeddings, gg_add_bos
 global gg_parse, gg_upload, gg_tokens, gg_merges, gg_types, gg_bos
@@ -120,6 +121,11 @@ gg_matrix_formats:
     codec 256, 210, 256, 210, pack_q6k_row ; Q6_K
 abs_mask: dd 0x7fffffff
 q8_limit: dd 127.0
+%if AVX1
+align 16
+f16_sign_mask: times 4 dd 0x00008000    ; CVTPH2PS4 constants (shared/isa.inc)
+f16_magic: times 4 dd 0x77800000
+%endif
 widths: db 1,1,2,2,4,4,4,1,0,0,8,8,8
 section .text
 ; r12 is the read cursor. All cursor advances check the mapped end.
@@ -1029,7 +1035,12 @@ gg_upload:
     rep movsd
     jmp .norm_done
 .half:
+%if AVX1
+    vmovq xmm0, [rsi]
+    CVTPH2PS4 xmm0, xmm1
+%else
     vcvtph2ps xmm0, [rsi]
+%endif
     vmovups [rdi], xmm0
     add rsi, 8
     add rdi, 16
@@ -1097,7 +1108,15 @@ pack_q8_row:
     %assign j 0
     %rep 4
         %if %1 == 2
-            vcvtph2ps ymm %+ j, [rsi+j*16]
+            %if AVX1
+                vmovq xmm %+ j, [rsi+j*16]
+                CVTPH2PS4 xmm %+ j, xmm5
+                vmovq xmm6, [rsi+j*16+8]
+                CVTPH2PS4 xmm6, xmm5
+                vinsertf128 ymm %+ j, ymm %+ j, xmm6, 1
+            %else
+                vcvtph2ps ymm %+ j, [rsi+j*16]
+            %endif
         %else
             vmovups ymm %+ j, [rsi+j*32]
         %endif
@@ -1117,6 +1136,35 @@ pack_q8_row:
     vpermilps xmm5, xmm4, 0xb1
     vmaxss xmm4, xmm4, xmm5
     vdivss xmm4, xmm4, [q8_limit]
+%if AVX1
+    ; vcvtps2ph of the non-negative scale without F16C, rounding to nearest
+    ; even like the instruction (F. Giesen's float_to_half_fast3_rtne)
+    vmovd eax, xmm4
+    cmp eax, 0x38800000                 ; below 2^-14: FP16 subnormal or zero
+    jb %%sub
+    cmp eax, 0x47800000                 ; 65536 and up: infinity
+    jae %%inf
+    bt eax, 13                          ; an odd FP16 mantissa takes ties up
+    adc eax, 0xc8000fff                 ; rebias the exponent and round
+    shr eax, 13
+    jmp %%half
+%%sub:
+    mov eax, 0x3f000000                 ; adding 0.5 rounds off the bits below
+    vmovd xmm5, eax                     ; the FP16 subnormal step
+    vaddss xmm5, xmm5, xmm4
+    vmovd eax, xmm5
+    sub eax, 0x3f000000
+    jmp %%half
+%%inf:
+    mov eax, 0x7c00
+%%half:
+    mov [r8], ax
+    test ax, ax
+    jz %%zero
+    vmovd xmm4, eax
+    CVTPH2PS4 xmm4, xmm5
+    VBROADCASTSS_R ymm4, xmm4
+%else
     vcvtps2ph xmm5, xmm4, 0
     vmovd eax, xmm5
     mov [r8], ax
@@ -1124,11 +1172,16 @@ pack_q8_row:
     jz %%zero
     vcvtph2ps xmm4, xmm5
     vbroadcastss ymm4, xmm4
+%endif
     %assign j 0
     %rep 4
         vdivps ymm5, ymm %+ j, ymm4
         vcvtps2dq ymm5, ymm5
+%if AVX1
+        vextractf128 xmm6, ymm5, 1
+%else
         vextracti128 xmm6, ymm5, 1
+%endif
         vpackssdw xmm5, xmm5, xmm6
         vpacksswb xmm5, xmm5, xmm5
         vmovq [rdi+j*8], xmm5
@@ -1136,7 +1189,11 @@ pack_q8_row:
     %endrep
     jmp %%next
 %%zero:
+%if AVX1
+    vxorps ymm5, ymm5, ymm5
+%else
     vpxor ymm5, ymm5, ymm5
+%endif
     vmovdqu [rdi], ymm5
 %%next:
     add rsi, 32*%1

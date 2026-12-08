@@ -7,6 +7,9 @@ SHARED    := ../../../../shared
 BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I. -I../../../runtime/http-server -I$(SHARED)
 NASMFLAGS += $(SASS_DEFINES)
+# AVX1=1: host code for CPUs without AVX2, FMA and F16C (Sandy/Ivy Bridge), see shared/isa.inc
+AVX1 ?= 0
+NASMFLAGS += -DAVX1=$(AVX1)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \

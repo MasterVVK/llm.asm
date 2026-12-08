@@ -3,7 +3,8 @@ LD ?= ld
 BUILD := build
 BASE := ../../kernels/sm86/dense
 SHARED := ../../../shared
-ASMFLAGS := -Werror -f elf64 -I$(SHARED)/ -I$(BASE)/
+AVX1 ?= 0
+ASMFLAGS := -Werror -f elf64 -DAVX1=$(AVX1) -I$(SHARED)/ -I$(BASE)/
 
 .PHONY: all test
 all: $(BUILD)/llm-asm
