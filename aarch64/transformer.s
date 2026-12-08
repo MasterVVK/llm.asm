@@ -843,7 +843,31 @@ transformer_forward:
         mov     x4, x21
         SET_KTAB 0
         bl      tp_matmul
-        // QK-norm per head
+        // Qwen3 pairs: the attention items take QK-norm, RoPE and the K/V
+        // rows of their heads with them (ap_decode_prep) instead of this
+        // thread running them alone
+        ldr     x0, [sp, #F_PAIR]
+        cmp     x0, #1
+        b.ne    85f
+        ADR_L   x9, g_kv_off
+        ldr     x2, [x9, x24, lsl #3]   // layer_kv_base
+        ADR_L   x9, tp_kv_base
+        str     x2, [x9]
+        ldr     x0, [sp, #F_Q_NORM]
+        ADR_L   x9, ap_qnorm
+        str     x0, [x9]
+        ldr     x0, [sp, #F_K_NORM]
+        ADR_L   x9, ap_knorm
+        str     x0, [x9]
+        ADR_L   x9, ap_stamp
+        ldr     w0, [x9]
+        add     w0, w0, #1
+        str     w0, [x9]
+        ADR_L   x9, ap_prep
+        mov     x0, #1
+        str     x0, [x9]
+        b       .Ldec_pairs
+85:     // QK-norm per head
         ldr     x25, [x19, #CTX_BUF_Q]
         ldr     x26, [x19, #CTX_N_HEADS]
 1:      mov     x0, x25
@@ -940,10 +964,13 @@ transformer_forward:
         cbz     x0, 73f
         cmp     x0, #2
         b.eq    74f
+.Ldec_pairs:
         ADR_L   x0, attn_pair_dec
         ldr     x1, [x19, #CTX_N_HEADS]
         lsr     x1, x1, #1
         bl      tp_for
+        ADR_L   x9, ap_prep
+        str     xzr, [x9]
         b       .Lo_proj
 74:     ADR_L   x0, attn_tri_dec
         ldr     x1, [x19, #CTX_N_KV_HEADS]
@@ -1820,6 +1847,127 @@ gqa_attn_head:
         add     sp, sp, #528
         ret
 
+// ap_decode_prep(pair x0) — decode with ap_prep = 1: the per-head steps the
+// single-token path ran on one thread before the attention. QK-norm and RoPE
+// of query heads h = 2 pair and h + 1; the first pair of a kv head also
+// QK-norm and RoPE of its k head and the K and V rows at tp_pos into the
+// caches, then kv_ready of the head = ap_stamp (a release store); the other
+// pairs of the kv head (more than two query heads per kv head) wait for it
+// (acquire loads). Items are claimed in order and only wait for a lower one.
+// The same calls on the same values as before, so the bits stay the same.
+ap_decode_prep:
+        stp     x29, x30, [sp, #-64]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x19, g_ctx
+        lsl     x20, x0, #1             // h
+        ldr     x22, [x19, #CTX_HEAD_DIM]
+        lsl     x23, x22, #2            // bytes of a head
+        ldr     x21, [x19, #CTX_BUF_Q]
+        madd    x21, x20, x23, x21      // q of head h
+        mov     x24, #2
+1:      mov     x0, x21
+        mov     x1, x21
+        ADR_L   x2, ap_qnorm
+        ldr     x2, [x2]
+        mov     x3, x22
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        mov     x0, x21
+        ldr     x1, [x19, #CTX_BUF_COS]
+        ldr     x2, [x19, #CTX_BUF_SIN]
+        mov     x3, #1
+        mov     x4, x22
+        bl      rope_apply
+        add     x21, x21, x23
+        subs    x24, x24, #1
+        b.ne    1b
+        ADR_L   x9, tp_gqa
+        ldr     w9, [x9]
+        udiv    x21, x20, x9            // kv head
+        msub    x10, x21, x9, x20       // h mod gqa
+        ADR_L   x24, kv_ready
+        add     x24, x24, x21, lsl #2   // its flag
+        cbnz    x10, 5f
+        ldr     x20, [x19, #CTX_BUF_K]
+        madd    x20, x21, x23, x20      // k of the kv head
+        mov     x0, x20
+        mov     x1, x20
+        ADR_L   x2, ap_knorm
+        ldr     x2, [x2]
+        mov     x3, x22
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        mov     x0, x20
+        ldr     x1, [x19, #CTX_BUF_COS]
+        ldr     x2, [x19, #CTX_BUF_SIN]
+        mov     x3, #1
+        mov     x4, x22
+        bl      rope_apply
+        ldr     x0, [x19, #CTX_MAX_SEQ] // rows (kv head * max_seq + tp_pos)
+        ADR_L   x9, tp_pos              // * row bytes past tp_kv_base
+        ldr     x9, [x9]
+        madd    x0, x21, x0, x9
+        ADR_L   x9, g_kv16
+        ldr     x9, [x9]
+        lsr     x8, x23, x9             // bytes of a cache row
+        ADR_L   x10, tp_kv_base
+        ldr     x10, [x10]
+        madd    x5, x0, x8, x10
+        ldr     x6, [x19, #CTX_BUF_K_CACHE]
+        add     x6, x6, x5
+        ldr     x7, [x19, #CTX_BUF_V_CACHE]
+        add     x7, x7, x5
+        ldr     x11, [x19, #CTX_BUF_V]
+        madd    x11, x21, x23, x11      // v of the kv head
+        mov     x13, #0
+        cbnz    x9, 3f
+2:      add     x14, x20, x13
+        ldp     q0, q1, [x14]
+        add     x14, x11, x13
+        ldp     q2, q3, [x14]
+        add     x14, x6, x13
+        stp     q0, q1, [x14]
+        add     x14, x7, x13
+        stp     q2, q3, [x14]
+        add     x13, x13, #32
+        cmp     x13, x23
+        b.lo    2b
+        b       4f
+3:      add     x14, x20, x13           // f16 cache: FCVTN, round to nearest even
+        ldp     q0, q1, [x14]
+        add     x14, x11, x13
+        ldp     q2, q3, [x14]
+        fcvtn   v0.4h, v0.4s
+        fcvtn2  v0.8h, v1.4s
+        fcvtn   v2.4h, v2.4s
+        fcvtn2  v2.8h, v3.4s
+        add     x14, x6, x13, lsr #1
+        str     q0, [x14]
+        add     x14, x7, x13, lsr #1
+        str     q2, [x14]
+        add     x13, x13, #32
+        cmp     x13, x23
+        b.lo    3b
+4:      ADR_L   x9, ap_stamp
+        ldr     w9, [x9]
+        stlr    w9, [x24]               // after the rows
+        b       6f
+5:      ADR_L   x9, ap_stamp
+        ldr     w9, [x9]
+7:      ldar    w10, [x24]
+        cmp     w10, w9
+        b.eq    6f
+        yield
+        b       7b
+6:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
 // void attn_pair_dec(uint64 pair x0, uint64 variant x1) — decode attention
 // of query heads h = 2 * pair and h + 1 for the token at tp_pos by the code
 // of attn_pair_item below, a group of one token: q from buf_q, scores in
@@ -1836,6 +1984,15 @@ gqa_attn_head:
 // the prefetch one pass over the rows was no faster there than two
 // (results/decode-depth.txt).
 attn_pair_dec:
+        ADR_L   x9, ap_prep
+        ldr     x9, [x9]
+        cbz     x9, .Lapd_frame
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x1, [sp, #16]
+        bl      ap_decode_prep
+        ldp     x0, x1, [sp, #16]
+        ldp     x29, x30, [sp], #32
+.Lapd_frame:
         sub     sp, sp, #(AP_SCR >> 12), lsl #12
         stp     x29, x30, [sp, #-AP_SZ]!
         stp     x19, x20, [sp, #16]
@@ -3324,6 +3481,13 @@ fb_w:     .skip 8                       // repacked weights of the matmul items
 fb_o:     .skip 8                       // output of mm_item
 fb_rows:  .skip 8                       // rows per mm_item chunk
 fb_m:     .skip 8                       // rows of the matrix
+        .balign 8
+ap_prep:  .skip 8                       // 1 = attn_pair_dec runs ap_decode_prep first
+ap_qnorm: .skip 8                       // QK-norm weights of the layer (decode)
+ap_knorm: .skip 8
+ap_stamp: .skip 4                       // decode layers run through attn_pair_dec
+        .balign 4
+kv_ready: .skip 4 * 128                 // per kv head: ap_stamp once its K/V rows are in
 fb_k:     .skip 8                       // K of the matrix
 fb_taps:  .skip 8                       // LFM2 convolution kernel of conv_item
 fb_hist:  .skip 8                       // its history planes
