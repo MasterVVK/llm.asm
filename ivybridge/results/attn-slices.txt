@@ -1,0 +1,127 @@
+# Attention scores in tiles and in slices of 512 positions (8-9 December 2026)
+# on the 32-vCPU KVM guest (2x Xeon E5-2696 v2), other users' jobs running (the
+# load average is given per line; at times another inference server used
+# about 3.4 cores).
+# Builds: hbase = the pushed build (37aa135e..., 64,056 B; OS 71,000 B);
+# att1 = scores in tiles of 4 positions only (2f0896a8..., 68,184 B);
+# spk1 = + slices of 256 positions, decode split into slice items as well;
+# spk2 = spk1 with decode items ordered slice-major; spk3 = decode walks every
+# slice in one item, prefill slices as items only when they alone give two
+# items per thread; spk3s7/spk3s9/spk3s10 = spk3 with slices of 128/512/1024;
+# spk5 (= the final code, c4eb2dd2..., 68,280 B; OS 58c36a97..., 75,288 B) =
+# slices of 512 positions, a single token walks all its slices in one pass
+# with the scores position by position (AP_SC1).
+#
+# 1. Microbenchmark (C harness + the kernels, one thread, K rows of 31-64
+# positions in L1, TSC per position of both heads):
+#    scores, old kernel (4 accumulators per score, q loaded again for every
+#    position): 53.5-56.6
+#    tiles of 4 positions, one accumulator per score: 33.6-36.4 (one position
+#    alone gives the bits of a tile, 16 of 16 positions)
+#    the old order kept, the 4 partial sums of a position stored between 4
+#    passes over 8 positions (bit-identical to the old kernel): 47.4-54.0
+#    sums over V, the old kernel (kept): 31.4-33.7 (41.3 with 64 positions)
+# 2. In the engine, one thread, 872-token prompt, TSC per (token, position,
+#    head pair): old scores 73.3 / 76.9, softmax 15.2 / 15.3, V 52.8 / 55.3;
+#    tiles: scores 54.4-63.8, softmax 15.0-15.2, V 51.2-54.3 (the attention
+#    jobs 4.8-5.0 s -> 4.1-4.5 s of a 29-31 s prefill). Chunks of 16, 24 or 64
+#    positions instead of 32: no better.
+# 3. Groups of tokens per item (att1, ATT_GRP, prefill on 16 threads, tok/s):
+#    1732 tokens: hbase 273.0, att1 280.5, groups of 16 225.3, of 24 228.6;
+#    872: 322.0, 322.4, 293.8, 288.4 (8 items per layer for 16 threads);
+#    another series: 1732: 275.3 / 274.2 / groups of 4 275.4 / of 2 262.8.
+# 4. Decode with slices as items too (spk1, spk2), 64 tokens after the
+#    227-token prompt, 4 threads: hbase 36.02 / spk1 34.26 (9 runs); hbase
+#    35.08 / spk1 33.97 / spk2 33.91 (7 runs): items of slice > 0 waited for
+#    the pair's q, and a merge job followed every layer. Tiles of four K rows
+#    in decode (att1): after 1732 tokens on 4 threads 22.9 -> 20.8 tok/s.
+# 5. Prefill with slices of 128 / 256 / 512 / 1024 (spk3 variants), 16 threads:
+#    1732 tokens: hbase 278.2, 128: 296.2, 256: 297.9, 512: 299.2;
+#    872: 321.8, 333.0, 343.3, 347.6;
+#    qwen3-0.6b-q8_0 t=16 prompt 1732 tok | hbase 279.62 | spk3 298.81 | spk3s9 302.83 | spk3s10 300.09 | load 19.36
+#    qwen3-0.6b-q8_0 t=16 prompt 872 tok | hbase 324.56 | spk3 340.12 | spk3s9 340.38 | spk3s10 336.33 | load 20.33
+#    qwen3-0.6b-q8_0 t=8 prompt 1732 tok | hbase 168.83 | spk3 181.99 | spk3s9 181.33 | spk3s10 178.96 | load 13.96
+#    qwen3-0.6b-q8_0 t=8 prompt 872 tok | hbase 199.29 | spk3 203.88 | spk3s9 204.15 | spk3s10 203.63 | load 12.96
+#
+# 6. Final checks (chk13: spk5 = B, att1 = A): logits after the prompt with
+#    batched prefill == with --batch 1 (every prompt token through the decode
+#    path), the IDs of 64 generated tokens, and B against A:
+qwen3-0.6b-q8_0.asmbin S -t 16 | B batched == B --batch 1: True | B vs A: max|dlogit| 6.14e-01, argmax same, KL 2.6e-03, generated tokens equal for 64 of 64
+qwen3-0.6b-q8_0.asmbin L -t 4 | B batched == B --batch 1: True | B vs A: max|dlogit| 7.50e-01, argmax same, KL 5.5e-03, generated tokens equal for 4 of 64
+qwen3-0.6b-q8_0.asmbin L -t 16 --kv f16 | B batched == B --batch 1: True | B vs A: max|dlogit| 6.51e-01, argmax same, KL 2.8e-03, generated tokens equal for 64 of 64
+qwen3-4b-q4_k.asmbin L -t 8 | B batched == B --batch 1: True | B vs A: max|dlogit| 4.41e-01, argmax same, KL 1.4e-03, generated tokens equal for 21 of 64
+qwen3-0.6b-q8_0.asmbin L4 -t 16 | B batched == B --batch 1: True | B vs A: max|dlogit| 5.82e-01, argmax same, KL 1.9e-03, generated tokens equal for 40 of 64
+qwen3-0.6b-q8_0.asmbin L8 -t 16 | B batched == B --batch 1: True | B vs A: max|dlogit| 9.92e-01, argmax same, KL 1.2e-02, generated tokens equal for 64 of 64
+qwen3-0.6b-q8_0.asmbin L4 -t 4 --kv f16 | B batched == B --batch 1: True | B vs A: max|dlogit| 5.49e-01, argmax same, KL 3.4e-03, generated tokens equal for 19 of 64
+qwen3-0.6b-q8_0.asmbin L4 -t 3 | B batched == B --batch 1: True | B vs A: max|dlogit| 5.82e-01, argmax same, KL 1.9e-03, generated tokens equal for 40 of 64
+qwen3-0.6b-q4_k.asmbin L4 -t 8 | B batched == B --batch 1: True | B vs A: max|dlogit| 5.93e-01, argmax same, KL 1.5e-03, generated tokens equal for 64 of 64
+qwen3-1.7b-q8_0.asmbin L4 -t 16 | B batched == B --batch 1: True | B vs A: max|dlogit| 9.46e-01, argmax DIFF, KL 7.8e-02, generated tokens equal for 0 of 64
+qwen3-4b-q4_k.asmbin L4 -t 16 | B batched == B --batch 1: True | B vs A: max|dlogit| 5.75e-01, argmax same, KL 1.7e-04, generated tokens equal for 64 of 64
+qwen3-4b-q8_0.asmbin L4 -t 6 --kv f16 | B batched == B --batch 1: True | B vs A: max|dlogit| 4.10e-01, argmax same, KL 1.0e-04, generated tokens equal for 11 of 64
+lfm2-q8.bin L4 -t 16 | B batched == B --batch 1: True | B vs A: max|dlogit| 0.00e+00, argmax same, KL 0.0e+00, generated tokens equal for 64 of 64
+B, Qwen3-0.6B L4, threads 1 3 4 16 32: logits and tokens equal: True
+CHK13_DONE 13 configs, 0 with a mismatch inside B or a failed run
+#
+# 6b. The final build against hbase directly, logits after the prompt, 16 threads:
+#    qwen3-0.6b-q8_0.asmbin S | max|dlogit| hbase vs final 0.478 | top 785 / 785 same
+#    qwen3-0.6b-q8_0.asmbin L | max|dlogit| hbase vs final 0.697 | top 14374 / 14374 same
+#    qwen3-0.6b-q8_0.asmbin L4 | max|dlogit| hbase vs final 0.550 | top 14374 / 14374 same
+#    qwen3-0.6b-q8_0.asmbin L8 | max|dlogit| hbase vs final 0.513 | top 14374 / 14374 same
+#    qwen3-1.7b-q8_0.asmbin L4 | max|dlogit| hbase vs final 0.920 | top 14374 / 14374 same
+#    qwen3-4b-q4_k.asmbin L4 | max|dlogit| hbase vs final 0.475 | top 2610 / 2610 same
+#
+# 7. NumPy reference of the .asmbin (scripts/verify_ref.py, Qwen3-0.6B Q8_0),
+#    hbase against the final build (spk6 = spk5 with the OS symbol exported;
+#    the Linux binary is the same):
+== hbase prompt=bench34
+  mean_abs_diff    : 0.0873140
+  cosine_similarity: 0.999722763
+  top10_match      : False (asm=[785, 334, 31615, 43, 641], ref=[785, 334, 31615, 43, 641])
+  greedy_match     : True (64/64 tokens)
+== spk6 prompt=bench34
+  mean_abs_diff    : 0.0695418
+  cosine_similarity: 0.999842171
+  top10_match      : True (asm=[785, 334, 31615, 43, 641], ref=[785, 334, 31615, 43, 641])
+  greedy_match     : True (64/64 tokens)
+== hbase prompt=long
+  mean_abs_diff    : 0.1099276
+  cosine_similarity: 0.999203596
+  top10_match      : False (asm=[14374, 785, 8420, 10061, 1249], ref=[14374, 785, 10061, 1249, 8420])
+  greedy_match     : False (4/32 tokens)
+== spk6 prompt=long
+  mean_abs_diff    : 0.0789789
+  cosine_similarity: 0.999571546
+  top10_match      : False (asm=[14374, 785, 8420, 10061, 1249], ref=[14374, 785, 10061, 1249, 8420])
+  greedy_match     : False (24/32 tokens)
+== hbase prompt=long4
+  mean_abs_diff    : 0.0882880
+  cosine_similarity: 0.999428464
+  top10_match      : False (asm=[14374, 334, 95456, 565, 10061], ref=[14374, 95456, 334, 785, 10061])
+  greedy_match     : True (16/16 tokens)
+== spk6 prompt=long4
+  mean_abs_diff    : 0.0893188
+  cosine_similarity: 0.999399915
+  top10_match      : False (asm=[14374, 95456, 334, 8420, 10061], ref=[14374, 95456, 334, 785, 10061])
+  greedy_match     : True (16/16 tokens)
+#
+# 8. Bootable OS under KVM (qemu_check.py, four chat steps): 8 vCPUs with
+#    qwen3-0.6b-q8_0, qwen3-0.6b-q4_k and lfm2-q8, 16 vCPUs with q4_k and
+#    q4_0: every step answered in all 8 runs; the Qwen3 token IDs differ from
+#    the previous build, LFM2-700M gives the same IDs.
+#
+# 9. Final series, 64 tokens of decode after the prompt (S = 34 tokens, L =
+#    227, L4 = 872, L8 = 1732), then prefill, medians of 5 runs in turn:
+ 22:03:24 up 87 days, 12:37, 38 users,  load average: 6.02, 10.38, 12.14
+qwen3-0.6b-q8_0.asmbin L8 t=4 | hbase 22.92 | att1 20.76 | spk5 23.00 | load 7.13
+qwen3-0.6b-q8_0.asmbin L4 t=4 | hbase 29.16 | att1 27.16 | spk5 29.42 | load 9.12
+qwen3-0.6b-q8_0.asmbin L8 t=16 | hbase 33.04 | att1 32.30 | spk5 33.55 | load 19.68
+qwen3-0.6b-q8_0.asmbin L t=4 | hbase 36.98 | att1 34.70 | spk5 36.08 | load 12.56
+qwen3-0.6b-q8_0.asmbin S t=16 | hbase 56.70 | att1 56.15 | spk5 56.31 | load 14.60
+
+ 22:14:50 up 87 days, 12:49, 38 users,  load average: 13.59, 12.15, 11.44
+qwen3-0.6b-q8_0 t=16 prompt 227 tok | hbase 350.77 | att1 361.36 | spk5 362.22 | load 14.81
+qwen3-0.6b-q8_0 t=16 prompt 872 tok | hbase 325.62 | att1 328.33 | spk5 335.27 | load 17.35
+qwen3-0.6b-q8_0 t=16 prompt 1732 tok | hbase 272.83 | att1 277.53 | spk5 293.79 | load 21.39
+qwen3-0.6b-q8_0 t=8 prompt 227 tok | hbase 218.50 | att1 220.76 | spk5 221.51 | load 19.77
+qwen3-0.6b-q8_0 t=8 prompt 872 tok | hbase 198.10 | att1 200.50 | spk5 202.06 | load 14.70
+qwen3-0.6b-q8_0 t=8 prompt 1732 tok | hbase 170.88 | att1 174.00 | spk5 177.18 | load 12.42
