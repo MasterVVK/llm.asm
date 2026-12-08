@@ -892,6 +892,29 @@ transformer_forward:
     SET_WTYPE 0
     call    tp_matmul_q8_0
 
+    mov     rax, [rsp + 16]             ; l
+    lea     rcx, [rel g_kv_off]
+    mov     rax, [rcx + rax*8]          ; layer_kv_base_bytes
+    mov     [rsp + 120], rax
+%if FAST_Q8
+    ; Qwen3 (head_dim 128, an even number of query heads per kv head): the
+    ; attention items take QK-norm, RoPE and the K/V rows of their heads with
+    ; them (ap_decode_prep) instead of this thread running 3c-3e alone
+    mov     eax, [rsp + 116]            ; gqa_ratio
+    test    eax, 1
+    jnz     .serial_prep
+    cmp     qword [rbx + CTX_HEAD_DIM], 128
+    jne     .serial_prep
+    mov     rax, [rsp + 32]
+    mov     [rel ab_qnorm], rax
+    mov     rax, [rsp + 40]
+    mov     [rel ab_knorm], rax
+    inc     dword [rel ab_stamp]
+    mov     qword [rel ab_prep], 1
+    jmp     .att_setup
+.serial_prep:
+%endif
+
     ; --- 3c. Qwen3 QK-Norm (RMSNorm per head over head_dim, in-place) ---
     mov     r12, [rbx + CTX_BUF_Q]
     mov     r13, [rbx + CTX_N_HEADS]
@@ -937,10 +960,7 @@ transformer_forward:
     call    rope_apply_avx2
 
     ; --- 3e. Store K, V at contiguous cache[l, kv_h, pos, head_dim] ---
-    mov     rax, [rsp + 16]             ; l
-    lea     rcx, [rel g_kv_off]
-    mov     rax, [rcx + rax*8]          ; layer_kv_base_bytes
-    mov     [rsp + 120], rax
+    mov     rax, [rsp + 120]            ; layer_kv_base_bytes
 
 %if FAST_Q8
     ; Head-major contiguous KV layout: cache[l, kv_h, pos, head_dim]
@@ -995,6 +1015,7 @@ transformer_forward:
     dec     r12
     jnz     .kv_head_lp
 
+.att_setup:
     ; --- 3f. Attention. Qwen3 (head_dim 128, an even number of query heads
     ; per kv head): pool items of two query heads (attn_pair_item); LFM2
     ; (head_dim 64, three query heads per kv head): of the three
@@ -1037,6 +1058,7 @@ transformer_forward:
     shr     rsi, 1                      ; head pairs
 .att_items:
     call    tp_for
+    mov     qword [rel ab_prep], 0
     jmp     .att_done
 .att_heads:
     mov     rdi, [rsp + 120]            ; layer_kv_base
@@ -1692,7 +1714,127 @@ ap_cvt16:
 .ret:
     ret
 
+; ap_decode_prep (decode with ab_prep = 1; rdi = item = head pair, h = 2 rdi):
+; the per-head steps the single-token path ran on one thread before the
+; attention. QK-norm and RoPE of query heads h and h + 1; for the first pair of
+; a kv head also QK-norm and RoPE of its k head and the copy of its K and V
+; rows into the caches at pos0, then kv_ready of the head = ab_stamp. Later
+; pairs of the kv head (more than two query heads per kv head) wait for that.
+; The same calls on the same values as before, so the bits stay the same.
+ap_decode_prep:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    lea     rbx, [rel g_ctx]
+    lea     r12, [rdi + rdi]            ; h
+    mov     r14, [rbx + CTX_HEAD_DIM]
+    shl     r14, 2                      ; bytes of a head
+    mov     r13, r12
+    imul    r13, r14
+    add     r13, [rbx + CTX_BUF_Q]      ; q of head h
+    mov     r15d, 2
+.q:
+    mov     rdi, r13
+    mov     rsi, r13
+    mov     rdx, [rel ab_qnorm]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    mov     rdi, r13
+    mov     rsi, [rbx + CTX_BUF_COS]
+    mov     rdx, [rbx + CTX_BUF_SIN]
+    mov     ecx, 1
+    mov     r8, [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+    add     r13, r14
+    dec     r15d
+    jnz     .q
+    mov     rax, r12
+    xor     edx, edx
+    div     qword [rel ab_gqa]          ; rax = kv head, rdx = h mod gqa
+    mov     r12, rax
+    lea     r15, [rel kv_ready]
+    test    rdx, rdx
+    jnz     .wait
+    mov     r13, r12
+    imul    r13, r14
+    add     r13, [rbx + CTX_BUF_K]      ; k of the kv head
+    mov     rdi, r13
+    mov     rsi, r13
+    mov     rdx, [rel ab_knorm]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    mov     rdi, r13
+    mov     rsi, [rbx + CTX_BUF_COS]
+    mov     rdx, [rbx + CTX_BUF_SIN]
+    mov     ecx, 1
+    mov     r8, [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+    mov     rax, r12                    ; (kv head * max_seq + pos0) * row bytes
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    add     rax, [rel ab_pos0]
+    imul    rax, r14
+    mov     rcx, [rel g_kv16]
+    shr     rax, cl                     ; f16 rows: half the bytes
+    add     rax, [rel ab_kvbase]
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     rdx, [rbx + CTX_BUF_V_CACHE]
+    add     rdx, rax
+    mov     r8, r12
+    imul    r8, r14
+    add     r8, [rbx + CTX_BUF_V]       ; v of the kv head
+    xor     r9d, r9d
+    xor     r10d, r10d
+    test    rcx, rcx
+    jnz     .st16
+.st:
+    vmovups ymm0, [r13 + r9]
+    vmovups ymm1, [r8 + r9]
+    vmovups [rdi + r9], ymm0
+    vmovups [rdx + r9], ymm1
+    add     r9, 32
+    cmp     r9, r14
+    jb      .st
+    jmp     .publish
+.st16:                                  ; f16 cache: VCVTPS2PH, round to nearest even
+    vmovups ymm0, [r13 + r9]
+    vmovups ymm1, [r8 + r9]
+    vcvtps2ph [rdi + r10], ymm0, 0
+    vcvtps2ph [rdx + r10], ymm1, 0
+    add     r9, 32
+    add     r10, 16
+    cmp     r9, r14
+    jb      .st16
+.publish:
+    mov     eax, [rel ab_stamp]
+    mov     [r15 + r12*4], eax          ; after the rows: x86 keeps the order of stores
+    jmp     .done
+.wait:
+    mov     eax, [rel ab_stamp]
+.spin:
+    cmp     [r15 + r12*4], eax
+    je      .done
+    pause
+    jmp     .spin
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 attn_pair_item:
+    cmp     qword [rel ab_prep], 0
+    je      .no_prep
+    push    rdi
+    call    ap_decode_prep
+    pop     rdi
+.no_prep:
     push    rbx
     push    rbp
     push    r12
@@ -3224,4 +3366,8 @@ ab_obase:  resq 1
 ab_quant:  resq 1                       ; 1 = outputs quantized into q8b_x
 alignb 64
 qkv_done:  resd 128                     ; halves done per head of qkv_item
+kv_ready:  resd 128                     ; decode: ab_stamp once a kv head's K/V rows are in
+ab_stamp:  resd 1                       ; decode layers run through attn_pair_item so far
+alignb 8
+ab_prep:   resq 1                       ; 1 = attn_pair_item runs ap_decode_prep first
 %endif
