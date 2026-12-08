@@ -1,0 +1,74 @@
+# Per-head decode steps inside the attention items on the CM3588 (8 December
+# 2026): RK3588, cpu0-3 A55, cpu4-7 A76, default DDR governor, every speed run
+# started below 65 C; the lab's servers idle (the scripts wait otherwise).
+# Before the attention job of a layer, decode ran QK-norm and RoPE of every
+# head and the copy of the new K and V rows into the caches on the main
+# thread. Now, when the layer uses attn_pair_dec (head_dim 128, an even number
+# of query heads per kv head), each item first runs these steps for its own
+# heads (ap_decode_prep in transformer.s): QK-norm and RoPE of query heads
+# h = 2 pair and h + 1; the first pair of a kv head also those of the k head
+# and the K/V rows at tp_pos, then kv_ready[kv head] = ap_stamp with a release
+# store (STLR); the other pairs of the kv head (Qwen3-4B, 8B) wait with
+# acquire loads (LDAR). Items are claimed in order and only wait for a lower
+# one. As on x86-64 (ivybridge/results/decode-heads.txt).
+# Builds: old = the current build (a8f2ca56..., 112,032 B), new = this change
+# (6826232a..., 112,672 B).
+#
+# 1. Bits: logits after the prompt (--batch 1: every prompt token through the
+# single-token path) + IDs of the prompt and 32 generated tokens, old | new
+# (rc, md5 of the logits, md5 of the token lines), S = "Explain what a hash
+# table is.", L = the 227-token prompt:
+qwen3-0.6b-q8_0.asmbin S cpus=4-7 --batch 1 | rc=0 9565ffce ab346b6a | rc=0 9565ffce ab346b6a | same
+qwen3-0.6b-q8_0.asmbin S cpus=4 --batch 1 | rc=0 9565ffce ab346b6a | rc=0 9565ffce ab346b6a | same
+qwen3-0.6b-q8_0.asmbin S cpus=0-7 -t 8 --batch 1 | rc=0 9565ffce ab346b6a | rc=0 9565ffce ab346b6a | same
+qwen3-0.6b-q8_0.asmbin S cpus=0-3 --batch 1 | rc=0 9565ffce ab346b6a | rc=0 9565ffce ab346b6a | same
+qwen3-0.6b-q8_0.asmbin S cpus=4-7 --batch 1 --kv f16 | rc=0 a47b32c3 ab346b6a | rc=0 a47b32c3 ab346b6a | same
+qwen3-0.6b-q8_0.asmbin S cpus=4-7  | rc=0 9565ffce ab346b6a | rc=0 9565ffce ab346b6a | same
+qwen3-0.6b-q4_k.asmbin S cpus=4-7 --batch 1 | rc=0 e37dfb5e d9d471bb | rc=0 e37dfb5e d9d471bb | same
+qwen3-0.6b-q4_0.asmbin S cpus=0-7 -t 8 | rc=0 fadd382d 7afa670e | rc=0 fadd382d 7afa670e | same
+qwen3-1.7b-q8_0.asmbin S cpus=4-7 --batch 1 | rc=0 c8879fb6 8b6742a9 | rc=0 c8879fb6 8b6742a9 | same
+lfm2-q8.bin S cpus=4-7 --batch 1 | rc=0 eb90beb1 660d757d | rc=0 eb90beb1 660d757d | same
+q4b/qwen3-4b-q4_k.asmbin S cpus=4-7 --batch 1 | rc=0 031de6ac ecf4870c | rc=0 031de6ac ecf4870c | same
+q4b/qwen3-4b-q4_k.asmbin S cpus=0-7 -t 8 --batch 1 --kv f16 | rc=0 1962826f ecf4870c | rc=0 1962826f ecf4870c | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7 --batch 1 | rc=0 04e94def 8ee1f9e0 | rc=0 04e94def 8ee1f9e0 | same
+qwen3-0.6b-q8_0.asmbin L cpus=4 --batch 1 | rc=0 04e94def 8ee1f9e0 | rc=0 04e94def 8ee1f9e0 | same
+qwen3-0.6b-q8_0.asmbin L cpus=0-7 -t 8 --batch 1 | rc=0 04e94def 8ee1f9e0 | rc=0 04e94def 8ee1f9e0 | same
+qwen3-0.6b-q8_0.asmbin L cpus=0-3 --batch 1 | rc=0 04e94def 8ee1f9e0 | rc=0 04e94def 8ee1f9e0 | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7 --batch 1 --kv f16 | rc=0 069586ce 8ee1f9e0 | rc=0 069586ce 8ee1f9e0 | same
+qwen3-0.6b-q8_0.asmbin L cpus=4-7  | rc=0 04e94def 8ee1f9e0 | rc=0 04e94def 8ee1f9e0 | same
+qwen3-0.6b-q4_k.asmbin L cpus=4-7 --batch 1 | rc=0 548fdff8 7d201456 | rc=0 548fdff8 7d201456 | same
+qwen3-0.6b-q4_0.asmbin L cpus=0-7 -t 8 | rc=0 d0665ca7 5892bf1e | rc=0 d0665ca7 5892bf1e | same
+qwen3-1.7b-q8_0.asmbin L cpus=4-7 --batch 1 | rc=0 d6bf5491 d8971119 | rc=0 d6bf5491 d8971119 | same
+lfm2-q8.bin L cpus=4-7 --batch 1 | rc=0 fa978e6a 9a5f5215 | rc=0 fa978e6a 9a5f5215 | same
+q4b/qwen3-4b-q4_k.asmbin L cpus=4-7 --batch 1 | rc=0 3ed96f37 353f763a | rc=0 3ed96f37 353f763a | same
+q4b/qwen3-4b-q4_k.asmbin L cpus=0-7 -t 8 --batch 1 --kv f16 | rc=0 611b9301 353f763a | rc=0 611b9301 353f763a | same
+=> 24 pairs, 0 differ
+#
+# 2. Decode of 64 tokens after the 34-token prompt, tok/s, old and new in
+# turn, 7 runs each, medians:
+ 18:10:05 up 4 days, 22:00,  0 user,  load average: 8.42, 5.31, 3.08
+qwen3-0.6b-q8_0.asmbin cpus=4-7  | old 36.35 | new 36.61
+   old 35.80 36.35 36.46 35.80 36.39 36.49 36.22
+   new 36.53 36.70 36.61 36.82 36.67 36.55 36.30
+qwen3-0.6b-q8_0.asmbin cpus=4  | old 27.20 | new 27.32
+   old 27.11 27.49 27.41 26.97 27.29 27.13 27.20
+   new 27.05 27.37 27.38 27.40 27.16 27.32 26.54
+qwen3-0.6b-q8_0.asmbin cpus=0-3  | old 20.85 | new 21.24
+   old 20.85 21.23 20.90 20.80 21.03 20.74 20.81
+   new 21.47 20.94 21.24 21.47 21.29 21.23 20.90
+qwen3-0.6b-q8_0.asmbin cpus=0-7 -t 8 | old 29.28 | new 29.60
+   old 30.11 29.28 29.47 28.77 29.70 28.60 28.39
+   new 29.45 29.62 29.60 29.09 29.99 28.62 29.60
+qwen3-0.6b-q4_k.asmbin cpus=4-7  | old 51.58 | new 52.05
+   old 51.66 51.58 50.49 51.74 52.03 51.55 51.29
+   new 51.82 51.79 52.65 52.05 51.94 52.05 52.39
+qwen3-1.7b-q8_0.asmbin cpus=4-7  | old 13.07 | new 13.07
+   old 13.07 13.04 13.06 13.07 13.07 13.03 13.11
+   new 13.05 12.16 13.07 13.08 13.07 13.04 13.07
+q4b/qwen3-4b-q4_k.asmbin cpus=4-7  | old 9.71 | new 9.74
+   old 9.67 9.71 9.72 9.71 9.73 9.71 9.71
+   new 9.75 9.75 9.73 9.74 9.77 9.74 9.69
+lfm2-q8.bin cpus=4-7  | old 30.06 | new 30.13
+   old 30.22 30.02 29.93 30.17 30.06 30.21 29.74
+   new 30.13 30.26 30.07 30.03 30.07 30.27 30.13
+ 18:48:07 up 4 days, 22:38,  0 user,  load average: 2.41, 2.26, 2.24
