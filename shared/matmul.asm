@@ -16,8 +16,8 @@
 ;                        (vpsignb + vpmaddubsw + vpmaddwd + vcvtdq2ps, then
 ;                        separate vmulps + vaddps), |x| precomputed once per
 ;                        matmul, 1-row sequential 4-block (128B) unrolled with
-;                        next-row software prefetch. Auto-detects v1 (fp32)
-;                        and v2 (fp16) scales.
+;                        software prefetch about 1.5 rows ahead (GEMV_PF).
+;                        Auto-detects v1 (fp32) and v2 (fp16) scales.
 ;   FAST_Q8=0 is not ported (assembly stops with %error).
 ;
 ; Q4_0 and Q4_K weights (.asmbin v4, upstream's format, see matmul_q4.inc):
@@ -288,6 +288,34 @@ quantize_core:
 .qdone:
     ret
 
+; Software prefetch of the decode GEMVs (Q8_0, Q4_0, Q4_K). A row holds its
+; codes (r15 = Kb bytes) and then its scales, which the kernel reads from the
+; row's first block on. Upstream's stream ran Kb bytes ahead of the codes
+; being read, so it asked for a row's scales only when that row began, and
+; a Q4 row of K = 1024 (576 bytes) was all the distance it had. Now the
+; stream runs rdi = max(2048, stride + Kb / 2) bytes ahead, so the scales of
+; the next row are on their way while the current one runs, and it stops at
+; the last row of the item (rsi rows left, this one included): past it lie
+; rows that another thread will read, and with 16 threads asking for them
+; early cost 1-2% of decode. GEMV_PF_SETUP after the first row's address
+; (rax; r14 = stride, r15 = Kb; clobbers rcx), GEMV_PF_ROW at each row:
+; rcx = the base of its stream.
+%macro GEMV_PF_SETUP 0
+    mov     rdi, r15
+    shr     rdi, 1
+    add     rdi, r14
+    mov     ecx, 2048
+    cmp     rdi, rcx
+    cmovb   rdi, rcx
+%endmacro
+%macro GEMV_PF_ROW 0
+    lea     rcx, [rsi - 1]
+    imul    rcx, r14                    ; bytes of the item after this row
+    cmp     rcx, rdi
+    cmova   rcx, rdi
+    add     rcx, rax
+%endmacro
+
 ; Macro: one 32-byte Q8_0 block of the current row, AVX1 (128-bit integer).
 ;   %1 = byte offset of the block inside the 128-byte group (0/32/64/96)
 ;   %2 = f32x4 accumulator, %3 = vpermilps immediate picking the block scale
@@ -315,12 +343,11 @@ quantize_core:
     vaddps     %2, %2, xmm6
 %endmacro
 
-; 1 row x 4 blocks (128 bytes = 2 cache lines). Prefetching [r8 + rbx]
-; (= [w + K + rbx]) streams monotonically across the current row's scales
-; and the next row, as upstream does.
+; 1 row x 4 blocks (128 bytes = 2 cache lines), and the two lines of the
+; prefetch stream that far ahead (GEMV_PF_SETUP).
 %macro INT8_1ROW_4BLK 0
-    Q8_PREFETCH [r8 + rbx]
-    Q8_PREFETCH [r8 + rbx + 64]
+    Q8_PREFETCH [rcx + rbx]
+    Q8_PREFETCH [rcx + rbx + 64]
     INT8_BLK_AVX1 0,  xmm0, 0x00
     INT8_BLK_AVX1 32, xmm1, 0x55
     INT8_BLK_AVX1 64, xmm2, 0xAA
@@ -380,10 +407,12 @@ matmul_q8_0_range:
     mov     rax, r8
     imul    rax, r14
     add     rax, rdi                    ; rax = w_cur = W + r0 * row_stride
+    GEMV_PF_SETUP
 
 align 16
 .row_f32:
     lea     r12, [rax + r14]            ; r12 = w_next
+    GEMV_PF_ROW
     lea     r8,  [rax + r15]            ; r8  = s_cur (fp32)
     vxorps  xmm0, xmm0, xmm0
     vxorps  xmm1, xmm1, xmm1
@@ -431,10 +460,12 @@ align 16
     mov     rax, r8
     imul    rax, r14
     add     rax, rdi                    ; rax = w_cur = W + r0 * row_stride
+    GEMV_PF_SETUP
 
 align 16
 .row_f16:
     lea     r12, [rax + r14]            ; r12 = w_next
+    GEMV_PF_ROW
     lea     r8,  [rax + r15]            ; r8  = s_cur (fp16)
     vxorps  xmm0, xmm0, xmm0
     vxorps  xmm1, xmm1, xmm1

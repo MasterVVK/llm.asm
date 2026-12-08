@@ -175,9 +175,11 @@ matmul_q4_0_range:
     mov     rax, r8
     imul    rax, r14
     add     rax, rdi                    ; row r0
+    GEMV_PF_SETUP
 align 16
 .row:
     lea     r12, [rax + r14]            ; next row
+    GEMV_PF_ROW
     lea     r8, [rax + r15]             ; fp16 scales of the row
     vxorps  xmm0, xmm0, xmm0
     vxorps  xmm1, xmm1, xmm1
@@ -189,7 +191,7 @@ align 16
     jz      .tail
 align 16
 .blk4:
-    Q8_PREFETCH [r8 + rbx]              ; the scales, then the next row (one line per step)
+    Q8_PREFETCH [rcx + rbx]             ; a line of the stream ahead (GEMV_PF_SETUP)
     vmovq      xmm12, qword [r8 + r9]
     vcvtph2ps  xmm12, xmm12
     vmulps     xmm12, xmm12, [rbp + r9*2]
@@ -524,9 +526,11 @@ matmul_q4k_range:
     mov     rax, r8
     imul    rax, r14
     add     rax, rdi
+    GEMV_PF_SETUP
 align 16
 .row:
     lea     r12, [rax + r14]
+    GEMV_PF_ROW
     lea     r8, [rax + r15]             ; super-block headers of the row
     vxorps  xmm0, xmm0, xmm0
     vxorps  xmm1, xmm1, xmm1
@@ -536,8 +540,8 @@ align 16
     xor     r9d, r9d                    ; header offset; x scales and sums at 2 * r9
 align 16
 .sb:
-    Q8_PREFETCH [r8 + rbx]
-    Q8_PREFETCH [r8 + rbx + 64]
+    Q8_PREFETCH [rcx + rbx]             ; two lines of the stream ahead
+    Q8_PREFETCH [rcx + rbx + 64]
     Q4K_DECODE [r8 + r9]
     vpermilps  xmm9, xmm11, 0x00        ; d
     vpermilps  xmm11, xmm11, 0x55       ; dmin
