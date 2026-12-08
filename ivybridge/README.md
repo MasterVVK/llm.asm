@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,784 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,824 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,912 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,952 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -291,6 +291,27 @@ A decode matrix job was cut into items of 16 rows (64 for the LM head). A thread
 | LFM2-700M, 8 | 43.7 | 43.5 |
 
 The larger models, whose rows are two to three times longer, and LFM2-700M stay within the noise. Items of 64 rows for every matrix measured about the same; items of 128 rows or about two per thread lost part of the gain at 16 threads. Each row is still computed by one thread with the same code: the logits and 64 generated tokens are those of the previous build in 64 pairs of runs on 2–32 threads (Qwen3-0.6B Q8_0, Q4_0 and Q4_K, 1.7B, 4B, LFM2-700M, f16 K and V rows). The bootable OS gives every core one slice of a decode matrix and does not change.
+
+### Decode prefetch
+
+A row of a decode matrix holds its codes and then its scales, which the kernels read from the row's first block on. Upstream's software prefetch ran as many bytes ahead as a row has codes (K for Q8_0, K/2 for Q4): it reached a row's scales only when that row began, so every row started with a wait for memory, and a Q4 row of K = 1024 (576 bytes) gave it 512 bytes of distance. Now the stream runs one and a half rows ahead, at least 2 KB, so the scales of the next row are on their way while the current one runs, and it stops at the last row of the item: the rows past it belong to other threads, and with 16 threads asking for them early cost 1–2% of decode. One thread streaming Q8_0 rows of K = 1024 from memory reads 6.8 GB/s instead of 6.3. Decode of 64 tokens after the 34-token prompt, tokens per second, medians of 7 runs in turn, with other jobs on the host (load 5–26; `results/decode-prefetch.txt`):
+
+| Model, threads | Before | After |
+|---|---:|---:|
+| 0.6B Q8_0, 1 | 10.3 | 10.8 |
+| 0.6B Q8_0, 4 | 32.0 | **34.6** |
+| 0.6B Q8_0, 8 | 48.9 | 50.1 |
+| 0.6B Q8_0, 16 | 51.5 | 51.2 |
+| 0.6B Q4_0, 4 | 40.0 | **44.2** |
+| 0.6B Q4_0, 8 | 65.1 | **69.1** |
+| 0.6B Q4_0, 16 | 73.6 | 74.9 |
+| 0.6B Q4_K, 8 | 63.0 | **65.8** |
+| 1.7B Q4_0, 8 | 26.9 | 27.8 |
+| 4B Q4_K, 8 | 11.6 | **12.1** |
+| 4B Q8_0, 16 | 8.46 | 8.46 |
+| LFM2-700M, 4 | 29.1 | 30.0 |
+
+With one to eight threads, where each thread's own requests to memory are the limit, decode gains 2–11%; with 16, where the memory bus is, it stays within the noise, as do Qwen3-1.7B Q8_0 and LFM2-700M at eight threads (18.1 → 18.2, 41.5 → 41.3). In three earlier series in turn (this stream and variants of it), four threads gained 4–6% with Q8_0 and 7–10% with Q4_0. Only the prefetch changed, so the logits and tokens are those of the previous build: 52 pairs of runs on 1–32 threads (Qwen3-0.6B Q8_0, Q4_0 and Q4_K, both prompts, token by token and in passes; 1.7B, 4B, LFM2-700M, f16 K and V rows, a Q4_0 embedding), and the bootable OS under KVM gives the IDs of the previous build on 8 and 16 vCPUs.
 
 ## Default thread count
 
