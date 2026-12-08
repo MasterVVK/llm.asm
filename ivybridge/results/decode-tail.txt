@@ -1,0 +1,384 @@
+# A finer last round of the decode GEMV jobs (8 December 2026), on the
+# 32-vCPU KVM guest (2x Xeon E5-2696 v2), other users' jobs running (the load
+# is given per line).
+# tp_matmul_q8_0 cuts a decode matrix into items of the largest power of two
+# of rows up to M / (4 * threads), 16 to 256 (results/decode-items.txt). Now
+# the last round, threads * that many rows, is cut into items of a quarter of
+# it, at least 16 rows (tp_head_items, tp_tail_shift in shared/threads.asm).
+# Prefill jobs, attention and the bootable OS (one slice per core) do not
+# change.
+# Builds: pipe1 = the pushed build (1f03ca84..., 63,416 B), tails = this change
+# as first written (b8eeb37c..., 63,544 B), tails2 = the final build, whose
+# new fields are a byte, a byte and a word so that the job parameters stay in
+# the cache line of tp_gen (1ef5994c..., 63,544 B; section 5); tl11, tl12,
+# tl22 = variants whose last 1, 1, 2 rounds are cut into halves, quarters,
+# quarters (tl12 is this change with another branch layout). Bootable OS
+# 64795157... unchanged.
+#
+# 1. Where decode time goes: a profiling build (not kept) reads the TSC
+# around tp_matmul_q8_0 (the LM head, M > 65536, apart), tp_for (the
+# attention job of decode) and, in the layer loop, around silu_mul_avx2 and
+# the steps from the end of the Q/K/V job to the attention job (QK-norm,
+# RoPE, the K/V store); per token of 64 generated after the 34-token prompt,
+# Qwen3-0.6B Q8_0, ms (GB/s of the jobs' weight bytes), TSC 2.5 GHz:
+# t=16 total 17.96 | layer matmuls 12.28 (38.1 GB/s, 112 jobs) | LM head 3.73
+#      (44.3 GB/s) | attention 0.73 | rest 1.22
+# t=16 total 18.21 | layer matmuls 12.44 (37.6) | LM head 3.81 (43.4) |
+#      attention 0.93 | rest 1.03, of which SiLU 0.24, QK-norm..K/V 0.62
+# t=4  total 27.66 | layer matmuls 19.54 (24.0) | LM head 5.98 (27.7) |
+#      attention 1.10 | rest 1.05
+# t=4  total 27.58 | layer matmuls 19.44 (24.1) | LM head 5.97 (27.7) |
+#      attention 1.27 | rest 0.91, of which SiLU 0.22, QK-norm..K/V 0.59
+# With every page of the K and V caches touched at startup (no first-touch
+# faults during decode): QK-norm..K/V 0.35-0.39, of which QK-norm 0.06-0.07,
+# RoPE 0.02-0.03, the K/V store 0.30 (16 rows of 512 bytes a layer, each on
+# its own page 1 MB from the next, so a TLB miss each after the weights
+# streamed through); with MADV_HUGEPAGE on the caches as well, the store
+# 0.15 and the whole token 17.5-17.7 ms against 17.8-18.1.
+# The guest reads at most (T threads summing their contiguous parts of 1 GB,
+# 4 KiB pages; 2 MiB pages within 1%):
+#   T=1 8.7 GB/s, 2 12.6, 4 26.1, 8 38.8, 12 37.6, 16 41.2, 24 42.4, 32 42.4
+# First-touch faults: 16,102 for 1 generated token, 20,059 for 65 (62 per
+# token); one costs 3.1-3.9 us on one thread of this guest, 0.38 us of wall
+# time with 16 threads faulting at once.
+#
+# 2. Not used:
+# - the K and V caches touched at startup (+0.4 s, all of the cache
+#   committed), decode against pipe1, medians of 7: t=16 55.33 -> 55.92,
+#   t=4 36.27 -> 36.49, Q4_0 t=16 78.12 -> 79.57, t=1 11.15 -> 11.27;
+# - idle threads prefetching (prefetcht2) the 1, 2 or 4 MB after the current
+#   matrix, 8 KB chunks claimed with LOCK XADD, while no new job is out:
+# 2a. pipe1 against ipf1 / ipf2 / ipf4:
+# load average: 2.53, 2.32, 2.19
+qwen3-0.6b-q8_0.asmbin S t=16 | pipe1 55.77 | ipf1 56.11 | ipf2 55.46 | ipf4 55.65 | load 9.65
+   pipe1 55.84 55.77 55.81 55.58 55.54 55.96 53.23
+   ipf1 55.73 56.01 56.11 56.19 56.90 56.25 55.60
+   ipf2 54.02 54.96 56.58 55.59 55.46 55.10 55.83
+   ipf4 56.34 55.57 55.15 55.90 55.54 55.65 56.48
+qwen3-0.6b-q8_0.asmbin S t=8 | pipe1 52.79 | ipf1 53.92 | ipf2 53.70 | ipf4 54.22 | load 11.11
+   pipe1 52.79 53.03 53.03 52.57 52.94 51.18 52.56
+   ipf1 53.51 53.92 53.00 53.28 54.03 54.16 54.62
+   ipf2 53.29 53.65 53.97 53.70 54.27 53.23 53.89
+   ipf4 54.97 53.31 53.50 54.22 54.17 54.22 54.29
+qwen3-0.6b-q8_0.asmbin S t=4 | pipe1 36.45 | ipf1 36.84 | ipf2 36.78 | ipf4 37.18 | load 8.11
+   pipe1 36.50 36.30 36.45 36.94 35.82 39.90 36.13
+   ipf1 36.13 36.84 40.52 37.72 34.78 37.31 36.07
+   ipf2 36.35 36.08 37.54 36.78 34.85 37.44 37.44
+   ipf4 36.43 36.72 37.15 37.18 37.29 39.46 37.35
+qwen3-0.6b-q4_0.asmbin S t=16 | pipe1 78.01 | ipf1 77.61 | ipf2 76.81 | ipf4 76.31 | load 10.83
+   pipe1 78.67 77.22 78.77 78.01 78.97 75.18 77.60
+   ipf1 77.61 78.91 75.48 76.51 77.76 78.04 75.41
+   ipf2 74.81 77.07 77.75 76.81 76.47 76.65 77.22
+   ipf4 76.47 76.06 77.07 77.61 74.16 76.31 75.77
+qwen3-0.6b-q4_0.asmbin S t=4 | pipe1 45.61 | ipf1 46.56 | ipf2 47.01 | ipf4 46.74 | load 8.38
+   pipe1 46.31 45.57 45.39 45.61 46.70 47.88 45.50
+   ipf1 46.56 45.92 44.81 46.65 47.39 50.08 46.31
+   ipf2 47.14 46.09 46.07 46.61 47.57 47.01 47.81
+   ipf4 48.05 46.30 47.51 45.95 46.09 46.74 48.34
+qwen3-1.7b-q8_0.asmbin S t=16 | pipe1 21.14 | ipf1 20.79 | ipf2 21.00 | ipf4 20.78 | load 17.93
+   pipe1 21.09 21.17 21.18 20.92 21.54 21.14 21.00
+   ipf1 20.53 20.95 20.40 20.74 21.15 20.79 20.96
+   ipf2 20.99 21.00 20.90 21.36 21.03 21.32 20.91
+   ipf4 20.57 20.92 20.78 20.92 20.35 21.01 20.45
+# load average: 17.93, 10.17, 5.51
+#
+# 3. Decode of 64 tokens after the 34-token prompt (S) or the 227-token one
+# (L), tok/s, the builds in turn, medians and every run:
+# 3a. pipe1, tl11, tl12, tl22:
+# load average: 7.75, 8.58, 5.34
+qwen3-0.6b-q8_0.asmbin S t=16 | pipe1 55.31 | tl11 55.51 | tl12 55.98 | tl22 55.33 | load 13.46
+   pipe1 55.70 55.29 54.93 55.31 56.17 55.67 55.20
+   tl11 52.85 56.01 54.67 55.80 55.59 55.51 55.40
+   tl12 55.53 55.88 55.98 56.33 56.17 56.08 54.89
+   tl22 55.55 55.33 56.37 54.57 54.77 56.02 55.02
+qwen3-0.6b-q8_0.asmbin S t=8 | pipe1 52.25 | tl11 53.43 | tl12 53.09 | tl22 53.32 | load 11.63
+   pipe1 52.22 52.30 51.32 52.60 52.25 52.69 51.86
+   tl11 52.71 52.27 53.43 48.72 53.78 53.81 53.50
+   tl12 54.28 53.99 53.32 53.07 52.63 52.95 53.09
+   tl22 53.89 53.28 53.32 53.44 52.73 52.82 54.06
+qwen3-0.6b-q8_0.asmbin S t=4 | pipe1 35.79 | tl11 37.86 | tl12 37.96 | tl22 36.68 | load 7.85
+   pipe1 35.61 36.35 35.79 36.06 36.09 35.10 34.33
+   tl11 37.86 38.47 38.88 37.32 37.22 39.69 36.08
+   tl12 37.78 38.12 35.95 35.74 38.17 38.09 37.96
+   tl22 37.77 37.74 36.23 36.93 36.68 36.57 35.24
+qwen3-0.6b-q4_0.asmbin S t=16 | pipe1 78.89 | tl11 78.56 | tl12 78.41 | tl22 78.38 | load 11.62
+   pipe1 78.89 78.27 77.91 78.05 79.21 79.68 78.96
+   tl11 77.98 79.65 79.40 79.48 77.14 78.56 78.44
+   tl12 79.81 77.47 78.04 78.70 78.41 78.14 78.91
+   tl22 78.65 77.93 78.39 80.08 78.38 75.79 78.06
+qwen3-0.6b-q4_k.asmbin S t=8 | pipe1 69.97 | tl11 70.59 | tl12 70.96 | tl22 69.87 | load 10.57
+   pipe1 68.33 70.16 70.10 69.97 71.11 67.97 69.00
+   tl11 70.09 70.59 69.63 72.95 70.96 69.39 71.29
+   tl12 71.63 71.34 69.84 69.86 70.80 71.58 70.96
+   tl22 70.60 67.59 71.04 69.87 69.90 65.93 68.85
+qwen3-1.7b-q8_0.asmbin S t=16 | pipe1 21.13 | tl11 21.53 | tl12 21.42 | tl22 21.40 | load 18.77
+   pipe1 20.77 21.18 21.13 21.19 21.02 21.13 21.20
+   tl11 21.36 21.69 21.02 21.60 21.38 21.53 21.61
+   tl12 21.50 21.29 21.73 21.42 21.27 21.40 21.56
+   tl22 21.33 21.46 21.13 20.93 21.88 21.40 21.55
+# load average: 18.77, 12.80, 7.87
+# 3b. pipe1, tl11, tl12:
+# load average: 10.44, 11.42, 7.63
+qwen3-0.6b-q8_0.asmbin S t=2 | pipe1 20.86 | tl11 20.06 | tl12 20.18 | load 6.09
+   pipe1 18.89 21.63 19.57 19.64 21.30 21.42 20.86
+   tl11 19.81 21.91 20.07 22.42 19.87 20.06 19.81
+   tl12 20.18 19.96 20.23 21.76 20.25 19.78 19.89
+qwen3-0.6b-q8_0.asmbin S t=4 | pipe1 35.71 | tl11 37.23 | tl12 37.17 | load 6.17
+   pipe1 34.86 35.71 36.84 35.44 36.19 36.47 34.73
+   tl11 36.50 37.50 37.69 36.87 37.23 37.94 36.92
+   tl12 36.77 38.73 36.73 38.06 37.17 38.59 37.00
+qwen3-0.6b-q8_0.asmbin S t=6 | pipe1 48.34 | tl11 48.37 | tl12 49.04 | load 6.61
+   pipe1 48.65 48.02 48.34 48.92 47.58 47.97 48.51
+   tl11 49.67 49.18 48.37 48.17 45.92 47.27 49.88
+   tl12 49.95 49.08 49.31 49.04 48.94 48.59 48.69
+qwen3-0.6b-q8_0.asmbin S t=8 | pipe1 52.59 | tl11 53.47 | tl12 53.87 | load 8.63
+   pipe1 50.67 52.31 52.79 52.59 53.36 52.77 52.29
+   tl11 52.90 53.64 53.14 53.69 53.47 53.87 52.71
+   tl12 53.88 53.87 54.58 53.87 53.64 54.18 53.04
+qwen3-0.6b-q8_0.asmbin S t=12 | pipe1 54.63 | tl11 55.17 | tl12 56.32 | load 10.76
+   pipe1 54.63 54.39 55.37 55.31 55.47 54.17 54.41
+   tl11 55.17 55.70 55.15 57.04 54.19 55.58 53.49
+   tl12 55.73 56.56 55.82 56.51 52.37 56.68 56.32
+qwen3-0.6b-q8_0.asmbin S t=16 | pipe1 55.18 | tl11 55.60 | tl12 55.26 | load 14.29
+   pipe1 53.71 54.06 55.29 55.11 55.18 55.18 55.71
+   tl11 55.96 55.58 55.42 55.79 55.67 55.60 53.35
+   tl12 55.26 55.31 53.28 53.81 53.45 55.91 56.23
+qwen3-0.6b-q8_0.asmbin S t=24 | pipe1 52.07 | tl11 53.01 | tl12 53.15 | load 19.81
+   pipe1 53.26 52.67 52.07 50.77 51.39 53.22 51.71
+   tl11 51.06 52.56 54.48 53.01 52.10 54.59 53.57
+   tl12 53.69 53.20 51.78 52.24 53.40 53.15 51.83
+qwen3-1.7b-q8_0.asmbin S t=4 | pipe1 13.15 | tl11 13.27 | tl12 13.53 | load 7.87
+   pipe1 13.17 13.15 13.40 13.30 12.82 12.94 13.02
+   tl11 13.52 13.52 13.66 13.16 13.27 13.14 13.22
+   tl12 13.53 13.89 13.36 13.06 13.80 13.80 13.49
+qwen3-1.7b-q8_0.asmbin S t=8 | pipe1 19.33 | tl11 19.87 | tl12 20.11 | load 10.31
+   pipe1 19.10 19.54 19.33 19.54 19.55 19.30 19.24
+   tl11 19.66 19.95 19.99 20.04 19.70 19.81 19.87
+   tl12 20.10 20.14 20.26 20.24 20.11 19.58 19.94
+qwen3-4b-q4_k.asmbin S t=8 | pipe1 12.99 | tl11 13.33 | tl12 13.37 | load 10.60
+   pipe1 13.06 12.99 12.84 12.88 13.15 13.18 12.76
+   tl11 13.23 13.41 13.33 13.37 13.33 13.42 13.12
+   tl12 13.38 13.39 13.26 13.37 13.32 13.59 13.32
+qwen3-0.6b-q4_0.asmbin S t=4 | pipe1 46.33 | tl11 45.73 | tl12 46.88 | load 7.94
+   pipe1 43.44 46.72 47.13 45.02 44.15 46.54 46.33
+   tl11 45.73 47.31 45.68 46.92 44.99 46.28 45.51
+   tl12 44.80 46.61 46.88 47.04 45.26 46.94 48.13
+qwen3-0.6b-q4_0.asmbin S t=16 | pipe1 77.63 | tl11 78.26 | tl12 78.81 | load 10.53
+   pipe1 78.48 79.63 74.98 76.81 76.60 78.54 77.63
+   tl11 78.24 79.35 78.53 74.86 71.20 78.26 79.08
+   tl12 75.38 79.64 78.81 78.16 79.06 75.18 80.05
+lfm2-q8.bin S t=8 | pipe1 46.47 | tl11 46.64 | tl12 46.75 | load 9.55
+   pipe1 44.70 46.47 46.47 45.16 46.84 46.72 46.21
+   tl11 47.20 45.74 46.55 47.24 47.00 46.64 46.05
+   tl12 47.14 46.75 46.75 46.51 46.71 47.06 47.35
+qwen3-0.6b-q8_0.asmbin L t=8 | pipe1 47.57 | tl11 50.01 | tl12 50.29 | load 9.63
+   pipe1 49.04 49.33 45.82 47.22 47.21 48.42 47.57
+   tl11 48.82 49.49 50.05 50.01 50.14 49.97 50.36
+   tl12 50.39 50.68 48.22 50.32 50.29 50.28 49.00
+# load average: 9.63, 10.06, 8.91
+# 3c. pipe1, tl12, 9 runs:
+# load average: 4.91, 8.71, 8.50
+qwen3-0.6b-q8_0.asmbin S t=2 | pipe1 19.61 | tl12 20.03 | load 3.65
+   pipe1 20.11 21.94 19.61 19.90 19.54 19.01 18.97 21.89 19.49
+   tl12 21.92 20.80 19.77 22.24 20.04 19.97 20.03 19.92 19.40
+qwen3-0.6b-q8_0.asmbin S t=3 | pipe1 29.10 | tl12 29.41 | load 3.94
+   pipe1 28.03 30.38 30.76 29.20 28.94 29.10 29.23 28.19 26.87
+   tl12 29.41 29.33 31.04 29.87 27.38 31.22 27.57 29.83 27.83
+qwen3-0.6b-q8_0.asmbin S t=4 | pipe1 35.66 | tl12 37.44 | load 4.78
+   pipe1 35.66 37.85 36.49 32.26 36.09 35.64 36.16 34.36 35.41
+   tl12 37.44 38.25 38.52 37.68 37.41 37.41 36.60 38.27 34.67
+qwen3-0.6b-q8_0.asmbin S t=16 | pipe1 54.48 | tl12 54.65 | load 9.65
+   pipe1 54.89 53.48 55.12 55.32 53.62 54.97 54.48 52.59 54.39
+   tl12 55.98 55.22 51.38 55.53 55.84 53.28 52.99 54.65 53.65
+qwen3-1.7b-q8_0.asmbin S t=16 | pipe1 21.08 | tl12 21.32 | load 16.23
+   pipe1 20.85 20.99 21.08 21.14 21.12 21.12 20.87 21.38 20.72
+   tl12 21.36 21.45 21.31 21.34 20.93 21.32 21.29 21.51 21.06
+qwen3-0.6b-q4_k.asmbin S t=4 | pipe1 42.93 | tl12 43.14 | load 13.15
+   pipe1 43.17 42.93 42.48 42.85 42.28 42.96 42.94 42.03 44.29
+   tl12 43.01 41.37 42.17 41.28 45.59 43.14 44.37 45.63 43.64
+qwen3-0.6b-q4_0.asmbin S t=2 | pipe1 25.22 | tl12 25.28 | load 7.82
+   pipe1 24.36 24.54 25.47 23.60 25.22 24.56 25.55 25.94 26.19
+   tl12 24.50 25.49 25.76 24.66 25.28 24.16 26.87 24.52 26.09
+# load average: 7.82, 8.97, 8.59
+# 3d. pipe1 against tails (the README table):
+# load average: 4.77, 7.99, 8.28
+qwen3-0.6b-q8_0.asmbin S t=2 | pipe1 20.92 | tails 19.96 | load 4.59
+   pipe1 22.44 21.39 19.22 19.52 20.92 21.79 19.72
+   tails 21.88 19.88 19.86 19.96 19.83 21.22 21.81
+qwen3-0.6b-q8_0.asmbin S t=4 | pipe1 36.24 | tails 37.30 | load 5.69
+   pipe1 36.24 35.83 36.86 36.42 35.74 35.73 40.07
+   tails 36.70 40.14 37.30 37.00 38.17 38.03 36.16
+qwen3-0.6b-q8_0.asmbin S t=8 | pipe1 51.74 | tails 52.76 | load 7.30
+   pipe1 51.74 51.64 52.73 50.25 52.15 51.09 52.49
+   tails 51.06 52.76 52.76 53.15 49.71 52.31 53.55
+qwen3-0.6b-q8_0.asmbin S t=12 | pipe1 54.64 | tails 55.69 | load 9.75
+   pipe1 54.40 55.04 55.04 53.96 54.19 54.64 55.30
+   tails 56.48 54.07 55.69 54.93 56.47 54.01 56.81
+qwen3-0.6b-q8_0.asmbin S t=16 | pipe1 54.70 | tails 55.30 | load 12.02
+   pipe1 53.42 54.81 55.16 54.29 53.30 55.30 54.70
+   tails 56.19 53.55 55.30 56.36 55.99 53.22 54.81
+qwen3-0.6b-q8_0.asmbin S t=24 | pipe1 52.54 | tails 52.13 | load 15.49
+   pipe1 50.94 53.48 54.23 51.88 52.54 47.00 53.17
+   tails 52.45 52.47 50.16 53.56 52.13 49.36 47.93
+qwen3-1.7b-q8_0.asmbin S t=8 | pipe1 19.50 | tails 20.08 | load 13.03
+   pipe1 19.53 19.23 19.26 19.54 19.25 19.50 19.50
+   tails 20.11 19.92 19.96 20.08 20.14 20.22 19.93
+qwen3-4b-q4_k.asmbin S t=8 | pipe1 13.00 | tails 13.16 | load 9.98
+   pipe1 12.84 13.05 12.99 13.13 13.00 12.84 13.07
+   tails 13.35 13.16 13.12 13.32 13.40 13.11 12.99
+qwen3-0.6b-q4_0.asmbin S t=16 | pipe1 76.13 | tails 77.98 | load 11.07
+   pipe1 75.47 74.82 78.99 74.66 78.42 76.13 77.04
+   tails 76.79 78.63 77.98 78.17 79.14 77.70 77.93
+lfm2-q8.bin S t=4 | pipe1 31.77 | tails 33.11 | load 8.79
+   pipe1 32.29 31.59 29.72 29.22 32.52 31.84 31.77
+   tails 31.95 33.11 33.79 32.01 33.93 32.85 33.40
+# load average: 8.79, 9.61, 8.96
+# Two threads alternate between about 19.5 and 21.5 tok/s from run to run in
+# both builds, so their median moves by up to 4% between series either way;
+# over the 23 runs per build of 3b-3d it is 19.90 (pipe1) and 20.03 (tl12,
+# tails).
+#
+# 4. Bits: logits after the prompt (md5), IDs of the prompt and of 64
+# generated tokens (md5) and their count, pipe1 against tails:
+qwen3-0.6b-q8_0.asmbin S -t 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 3 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 4 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 32 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 8 --batch 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 3 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 4 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 32 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 8 --batch 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 1 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 3 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 4 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 16 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 32 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 1 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 1 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 3 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 4 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 16 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 32 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 1 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 1 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 3 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 4 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 16 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 32 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 1 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 1 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 3 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 4 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 16 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 32 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 1 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-1.7b-q8_0.asmbin S -t 16 | rc=0 8bcdc8eb 94384056 64 | rc=0 8bcdc8eb 94384056 64 | same
+qwen3-1.7b-q8_0.asmbin L -t 16 | rc=0 100dbd96 b41530fd 64 | rc=0 100dbd96 b41530fd 64 | same
+qwen3-1.7b-q4_k.asmbin S -t 5 | rc=0 cb3fda57 7312033b 64 | rc=0 cb3fda57 7312033b 64 | same
+qwen3-1.7b-q4_k.asmbin L -t 5 | rc=0 4f0e41bf c4fb3baa 64 | rc=0 4f0e41bf c4fb3baa 64 | same
+qwen3-4b-q4_k.asmbin S -t 16 | rc=0 85715cf9 44e74f66 64 | rc=0 85715cf9 44e74f66 64 | same
+qwen3-4b-q4_k.asmbin L -t 16 | rc=0 87be5ce6 9366c5fa 64 | rc=0 87be5ce6 9366c5fa 64 | same
+qwen3-4b-q8_0.asmbin S -t 6 | rc=0 044ad07d c95e7b17 64 | rc=0 044ad07d c95e7b17 64 | same
+qwen3-4b-q8_0.asmbin L -t 6 | rc=0 c0d36416 c38f3011 64 | rc=0 c0d36416 c38f3011 64 | same
+lfm2-q8.bin S -t 16 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 16 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+lfm2-q8.bin S -t 3 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 3 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 --kv f16 | rc=0 33a1adcb 26e34d90 64 | rc=0 33a1adcb 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 --kv f16 | rc=0 f9c41a9b 6393f6e8 64 | rc=0 f9c41a9b 6393f6e8 64 | same
+qwen3-0.6b-q4_0-emb4.asmbin S -t 12 | rc=0 ba7e8a19 a692ede1 64 | rc=0 ba7e8a19 a692ede1 64 | same
+qwen3-0.6b-q4_0-emb4.asmbin L -t 12 | rc=0 bd867e0c 8dd5d294 64 | rc=0 bd867e0c 8dd5d294 64 | same
+X86_CHK4_DONE 52 pairs, 0 differ
+#
+# 5. The final build (tails2): decode, the builds in turn, medians and every
+# run (first pipe1, tails, tails2; then tails2 first):
+# load average: 2.20, 6.70, 8.09
+qwen3-0.6b-q8_0.asmbin S t=4 | pipe1 35.87 | tails 36.99 | tails2 37.35 | load 3.93
+   pipe1 35.10 35.87 36.26 36.57 35.87 35.70 35.30
+   tails 38.02 37.75 39.25 36.04 34.15 36.99 36.81
+   tails2 39.56 40.27 37.35 36.99 36.36 36.68 37.71
+qwen3-0.6b-q8_0.asmbin S t=8 | pipe1 51.83 | tails 53.55 | tails2 53.89 | load 5.78
+   pipe1 52.51 51.75 52.42 51.83 52.39 51.20 51.13
+   tails 52.80 52.92 51.25 53.55 53.84 53.61 53.94
+   tails2 53.89 54.00 53.98 51.30 53.89 53.92 53.08
+qwen3-0.6b-q8_0.asmbin S t=16 | pipe1 55.70 | tails 55.86 | tails2 54.32 | load 10.78
+   pipe1 55.70 54.79 55.93 56.09 55.77 54.95 55.57
+   tails 55.97 56.07 56.15 55.86 55.57 55.38 53.10
+   tails2 53.41 54.17 54.94 54.87 53.00 55.66 54.32
+qwen3-0.6b-q4_0.asmbin S t=16 | pipe1 78.23 | tails 78.68 | tails2 78.30 | load 12.74
+   pipe1 77.32 79.01 77.20 76.14 78.23 78.70 78.64
+   tails 76.66 78.68 79.19 79.30 76.45 79.57 78.59
+   tails2 79.17 77.09 79.21 78.90 78.30 75.27 77.57
+qwen3-0.6b-q8_0.asmbin L t=16 | pipe1 51.25 | tails 51.59 | tails2 51.49 | load 14.87
+   pipe1 50.75 51.25 51.17 51.87 51.58 49.74 51.42
+   tails 52.55 50.78 51.84 51.59 52.25 49.75 50.74
+   tails2 50.81 51.49 51.35 51.73 51.57 49.94 52.31
+# load average: 14.87, 9.56, 8.89
+qwen3-0.6b-q8_0.asmbin S t=16 | tails2 54.54 | pipe1 53.79 | tails 55.30 | load 12.90
+   tails2 54.54 54.60 55.51 55.33 54.18 54.76 54.13 54.43 53.83 54.36 55.57
+   pipe1 53.79 51.19 53.62 53.62 52.75 54.05 54.90 55.58 54.40 52.54 54.96
+   tails 56.15 55.02 55.46 55.09 55.30 55.73 55.35 54.84 55.34 53.98 53.78
+qwen3-0.6b-q8_0.asmbin S t=12 | tails2 55.70 | pipe1 54.68 | tails 55.34 | load 13.63
+   tails2 55.50 55.21 55.83 56.36 56.65 56.04 55.70 56.02 55.16 55.47 54.16
+   pipe1 54.81 55.80 54.13 53.64 54.60 54.68 54.14 54.49 56.02 55.16 54.77
+   tails 52.29 54.96 56.18 55.04 55.07 54.48 56.85 56.65 56.40 55.82 55.34
+# The 16-thread median of the first series (54.32, -2.5%) came with tails2
+# last in every round; with it first, 54.54 against 53.79.
+# Bits, pipe1 against tails2:
+qwen3-0.6b-q8_0.asmbin S -t 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 3 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 4 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 32 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 8 --batch 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 3 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 4 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 32 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 8 --batch 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 1 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 3 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 4 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 16 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 32 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 1 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 1 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 3 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 4 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 16 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 32 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 1 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 1 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 3 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 4 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 16 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 32 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 8 --batch 1 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 1 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 3 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 4 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 16 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 32 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 8 --batch 1 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-1.7b-q8_0.asmbin S -t 16 | rc=0 8bcdc8eb 94384056 64 | rc=0 8bcdc8eb 94384056 64 | same
+qwen3-1.7b-q8_0.asmbin L -t 16 | rc=0 100dbd96 b41530fd 64 | rc=0 100dbd96 b41530fd 64 | same
+qwen3-1.7b-q4_k.asmbin S -t 5 | rc=0 cb3fda57 7312033b 64 | rc=0 cb3fda57 7312033b 64 | same
+qwen3-1.7b-q4_k.asmbin L -t 5 | rc=0 4f0e41bf c4fb3baa 64 | rc=0 4f0e41bf c4fb3baa 64 | same
+qwen3-4b-q4_k.asmbin S -t 16 | rc=0 85715cf9 44e74f66 64 | rc=0 85715cf9 44e74f66 64 | same
+qwen3-4b-q4_k.asmbin L -t 16 | rc=0 87be5ce6 9366c5fa 64 | rc=0 87be5ce6 9366c5fa 64 | same
+qwen3-4b-q8_0.asmbin S -t 6 | rc=0 044ad07d c95e7b17 64 | rc=0 044ad07d c95e7b17 64 | same
+qwen3-4b-q8_0.asmbin L -t 6 | rc=0 c0d36416 c38f3011 64 | rc=0 c0d36416 c38f3011 64 | same
+lfm2-q8.bin S -t 16 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 16 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+lfm2-q8.bin S -t 3 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 3 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 --kv f16 | rc=0 33a1adcb 26e34d90 64 | rc=0 33a1adcb 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 --kv f16 | rc=0 f9c41a9b 6393f6e8 64 | rc=0 f9c41a9b 6393f6e8 64 | same
+qwen3-0.6b-q4_0-emb4.asmbin S -t 12 | rc=0 ba7e8a19 a692ede1 64 | rc=0 ba7e8a19 a692ede1 64 | same
+qwen3-0.6b-q4_0-emb4.asmbin L -t 12 | rc=0 bd867e0c 8dd5d294 64 | rc=0 bd867e0c 8dd5d294 64 | same
+X86_CHK4_DONE 52 pairs, 0 differ

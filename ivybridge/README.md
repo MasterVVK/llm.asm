@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 63,416 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 70,488 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 63,544 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 70,488 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -336,6 +336,23 @@ A row of a decode matrix holds its codes and then its scales, which the kernels 
 | LFM2-700M, 4 | 29.1 | 30.0 |
 
 With one to eight threads, where each thread's own requests to memory are the limit, decode gains 2–11%; with 16, where the memory bus is, it stays within the noise, as do Qwen3-1.7B Q8_0 and LFM2-700M at eight threads (18.1 → 18.2, 41.5 → 41.3). In three earlier series in turn (this stream and variants of it), four threads gained 4–6% with Q8_0 and 7–10% with Q4_0. Only the prefetch changed, so the logits and tokens are those of the previous build: 52 pairs of runs on 1–32 threads (Qwen3-0.6B Q8_0, Q4_0 and Q4_K, both prompts, token by token and in passes; 1.7B, 4B, LFM2-700M, f16 K and V rows, a Q4_0 embedding), and the bootable OS under KVM gives the IDs of the previous build on 8 and 16 vCPUs.
+
+### A finer last round
+
+A profile of decode on 16 threads, with the TSC read around the pool's jobs, showed the matrix jobs of the layers reading the weights at 38 GB/s and the LM head, one long job, at 44 GB/s; this guest reads at most 42 GB/s, with 16–32 threads. A job of a layer lasts about four items per thread, and while its last items run, the threads that have none left wait, half an item each on average; with four threads an item has 256 rows, 278 KB of Q8_0 and about 45 µs. Now the last round of a job, one item per thread, is cut into items of a quarter of the size, at least 16 rows (`tp_head_items`, `tp_tail_shift` in `shared/threads.asm`). Decode of 64 tokens after the 34-token prompt, tokens per second, medians of 7 runs in turn (`results/decode-tail.txt`):
+
+| Model, threads | Before | After |
+|---|---:|---:|
+| 0.6B Q8_0, 4 | 36.2 | **37.3** |
+| 0.6B Q8_0, 8 | 51.7 | **52.8** |
+| 0.6B Q8_0, 12 | 54.6 | **55.7** |
+| 0.6B Q8_0, 16 | 54.7 | 55.3 |
+| 1.7B Q8_0, 8 | 19.5 | **20.1** |
+| 4B Q4_K, 8 | 13.0 | 13.2 |
+| 0.6B Q4_0, 16 | 76.1 | **78.0** |
+| LFM2-700M, 4 | 31.8 | **33.1** |
+
+Decode gains 1–4% at 4–16 threads; in two earlier series four threads gained 4–5%. Two threads alternate between about 19.5 and 21.5 tok/s from run to run, so their median moves by up to 4% between series either way; over 23 runs per build it is 19.9 before and 20.0 after. The rows of an item are computed by the same code, so the logits and tokens are those of the previous build in 52 pairs of runs; the bootable OS gives each core one slice and does not change. Two other changes measured between −2% and +3% and are not used: idle threads prefetching the next matrix into L3, and huge pages or pages touched in advance for the K and V cache, whose first-touch faults (about 62 per token, 3–4 µs each on this guest) and TLB misses cost 1–2% of decode.
 
 ## Default thread count
 
