@@ -969,10 +969,48 @@ gpu_qmd_to_v5:
     ret
 %endif
 
+; rm_driver_major() -> eax = major version of the kernel driver (580 for
+; 580.178.04), 0 if unknown. NV_ESC_CHECK_VERSION_STR with
+; NV_RM_API_VERSION_CMD_QUERY copies the RM version string without a check.
+rm_driver_major:
+    push    rbx
+    sub     rsp, 80                     ; nv_ioctl_rm_api_version_t (72 B)
+    mov     dword [rsp], NV_RM_API_VERSION_CMD_QUERY
+    mov     dword [rsp + 4], 0
+    mov     byte [rsp + 8], 0
+    lea     rbx, [rel g_gpu]
+    mov     edi, [rbx + GPU_FD_CTL]
+    mov     rsi, IOCTL_NV_CHECK_VERSION_STR
+    mov     rdx, rsp
+    call    do_ioctl
+    mov     rdx, rax
+    xor     eax, eax
+    test    rdx, rdx
+    jnz     .done                       ; the ioctl failed: unknown
+    xor     edx, edx                    ; digits up to the first non-digit
+.digit:
+    movzx   ecx, byte [rsp + 8 + rdx]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .done
+    imul    eax, eax, 10
+    add     eax, ecx
+    inc     edx
+    cmp     edx, 8
+    jb      .digit
+.done:
+    add     rsp, 80
+    pop     rbx
+    ret
+
 ; alloc_gpfifo_channel(edi = hObjError, rsi = gpfifo_off, rdx = userd_off) -> eax = hChannel (0 on fail)
 ; Tries R610+ 376-byte NV_CHANNEL_ALLOC_PARAMS first; if RM rejects with
 ; NV_ERR_INVALID_ARGUMENT (0x1f) or NV_ERR_INVALID_PARAM_STRUCT (0x20),
-; retries with R595 368-byte layout and caches GPU_CHAN_R595 = 1.
+; retries with R595 368-byte layout and caches GPU_CHAN_R595 = 1. R595 and
+; older drivers (R580 has the same 368-byte struct) get that layout without
+; the probe: R580 accepts the 376-byte struct without an error and reads
+; hUserdMemory and every later field from the wrong offset, so the GPU polls
+; another USERD for GP_PUT and never fetches.
 alloc_gpfifo_channel:
     push    rbx
     push    r12
@@ -986,6 +1024,14 @@ alloc_gpfifo_channel:
 
     cmp     dword [rbx + GPU_CHAN_R595], 0
     jne     .try_r595
+    call    rm_driver_major
+    test    eax, eax
+    jz      .probe                      ; unknown version: probe as before
+    cmp     eax, 595
+    ja      .probe
+    mov     dword [rbx + GPU_CHAN_R595], 1
+    jmp     .try_r595
+.probe:
 
     lea     rdi, [rel g_tmp_params]
     mov     rcx, NVCHAN_SIZE

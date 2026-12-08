@@ -66,7 +66,7 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 ## 3. Architecture Notes by Upcoming Target
 
 ### NVIDIA Ada Lovelace (`SM89` — RTX 4090 / 4080 / 4070 / L40S) — Linux-Static Verified!
-- **Linux-Static NVRM Path (unified binary):** Already supported out of the box with zero compile-time flags (`make TARGET=nvidia-ad10x` or default `make`). `kernels/sm86/dense/nvrm.asm` auto-detects `ADA_COMPUTE_A` (`0xC9C0`, QMD DW51 `SASS_VERSION=0x89`) vs `AMPERE_COMPUTE_B` (`0xC7C0`, `SASS_VERSION=0x86`) and both R610 (376 B) and R595 (368 B) `NV_CHANNEL_ALLOC_PARAMS` at runtime. See [`PORTING_SM89.md`](PORTING_SM89.md) for live L40S verification and benchmarks.
+- **Linux-Static NVRM Path (unified binary):** Already supported out of the box with zero compile-time flags (`make TARGET=nvidia-ad10x` or default `make`). `kernels/sm86/dense/nvrm.asm` auto-detects `ADA_COMPUTE_A` (`0xC9C0`, QMD DW51 `SASS_VERSION=0x89`) vs `AMPERE_COMPUTE_B` (`0xC7C0`, `SASS_VERSION=0x86`) and R610 (376 B) vs R580/R595 (368 B) `NV_CHANNEL_ALLOC_PARAMS` at runtime. See [`PORTING_SM89.md`](PORTING_SM89.md) for live L40S verification and benchmarks.
 - **Exact `sm86 -> sm89` hardware delta (verified on L40S `10de:26b9`):**
   - Compute class changes `0xC7C0` (`AMPERE_COMPUTE_B`) → `0xC9C0` (`ADA_COMPUTE_A`).
   - Copy class stays `0xC7B5` (`AMPERE_DMA_COPY_B`) — `0xC8B5` (`HOPPER_DMA_COPY_A`) is Hopper-only and rejected on Ada with `NV_ERR_NOT_SUPPORTED` (`0x56`).

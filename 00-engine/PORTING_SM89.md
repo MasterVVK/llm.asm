@@ -22,13 +22,14 @@ Testing on live L40S (`AD102`) hardware confirmed that Ada Lovelace is closer to
 ### Driver ABI Delta: R610 (`610.x`) vs R595 (`595.x`)
 - All UVM ioctl structs are identical between R595 and R610.
 - `NV_CHANNEL_ALLOC_PARAMS` grew from **368 B** (R595: `hUserdMemory@32`, `userdOffset@64`, `engineType@128`) to **376 B** (R610: `hHandleVASpace@32` shifts those fields to `36 / 72 / 136`).
-- `kernels/sm86/dense/nvrm.asm` tries the R610 376 B layout first and automatically falls back to the R595 368 B layout on `NV_ERR_INVALID_ARGUMENT` (`0x1f`) / `NV_ERR_INVALID_PARAM_STRUCT` (`0x20`), caching the detected ABI in `g_gpu`.
+- R580 (`580.x`) has the R595 368 B struct, but it accepts a 376 B one without an error and reads `hUserdMemory` and the later fields at the R595 offsets, so the channel never fetches its GPFIFO (seen with `580.178.04` on an RTX 3090).
+- `kernels/sm86/dense/nvrm.asm` first asks the driver for its version (`NV_ESC_CHECK_VERSION_STR` with `NV_RM_API_VERSION_CMD_QUERY`) and takes the R595 368 B layout for 595 and older. For newer or unknown versions it tries the R610 376 B layout first and automatically falls back to the R595 368 B layout on `NV_ERR_INVALID_ARGUMENT` (`0x1f`) / `NV_ERR_INVALID_PARAM_STRUCT` (`0x20`), caching the detected ABI in `g_gpu`.
 
 ---
 
 ## 2. Runtime Auto-Detection Design (`nvrm.asm`)
 
-1. **Driver ABI (`alloc_gpfifo_channel`):** Tries R610 376 B `NV_CHANNEL_ALLOC_PARAMS`; on `0x1f`/`0x20`, retries with R595 368 B and caches `GPU_CHAN_R595 = 1`.
+1. **Driver ABI (`alloc_gpfifo_channel`):** Driver version 595 or older (R580, R595): R595 368 B, cached as `GPU_CHAN_R595 = 1`. Otherwise tries R610 376 B `NV_CHANNEL_ALLOC_PARAMS`; on `0x1f`/`0x20`, retries with R595 368 B and caches `GPU_CHAN_R595 = 1`.
 2. **Compute Class & SASS Version (`gpu_init`):** Tries `rm_alloc(ADA_COMPUTE_A = 0xC9C0)` first (sets `GPU_COMPUTE_CLASS = 0xC9C0`, `GPU_SASS_VERSION = 0x89`); on failure falls back to `rm_alloc(AMPERE_COMPUTE_B = 0xC7C0)` (sets `GPU_COMPUTE_CLASS = 0xC7C0`, `GPU_SASS_VERSION = 0x86`).
 3. **Dynamic QMD & Pushbuffer Setup:** `gpu_init` emits `SET_OBJECT([g_gpu + GPU_COMPUTE_CLASS])`, and `gpu_fill_qmd_base` + `patch_qmd_kernel` (in both `dense/gpu_model.asm` and `multi-arch/gpu_model.asm`) stamp `[g_gpu + GPU_SASS_VERSION]` into QMD DW51 `[31:24]`.
 

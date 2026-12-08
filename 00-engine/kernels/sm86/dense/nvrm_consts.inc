@@ -37,6 +37,8 @@
 ; --- NVRM ioctl command numbers (verified against open-gpu-kernel-modules 610.43.02) ---
 %define IOCTL_NV_CARD_INFO          0xd20046c8  ; _IOWR('F', 200, nv_ioctl_card_info_t[64])
 %define IOCTL_NV_REGISTER_FD        0xc00446c9  ; _IOWR('F', 201, nv_ioctl_register_fd_t)
+%define IOCTL_NV_CHECK_VERSION_STR  0xc04846d2  ; _IOWR('F', 210, nv_ioctl_rm_api_version_t[72])
+%define NV_RM_API_VERSION_CMD_QUERY 0x32       ; '2': copy the RM version string, no check
 %define IOCTL_NV_RM_FREE            0xc0104629  ; _IOWR('F', 0x29, NVOS00_PARAMETERS)
 %define IOCTL_NV_RM_CONTROL         0xc020462a  ; _IOWR('F', 0x2a, NVOS54_PARAMETERS)
 %define IOCTL_NV_RM_ALLOC           0xc020462b  ; _IOWR('F', 0x2b, NVOS21_PARAMETERS)
