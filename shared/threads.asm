@@ -343,7 +343,8 @@ tp_tsc_per_us:
 ; tp_run_chunks(rdi = this thread's total in tp_done_arr): claim items of the
 ; published job with LOCK XADD until the count is reached, then add the number
 ; run to the total; if the main thread sleeps, wake it. GEMV jobs:
-; 2^tp_chunk_shift rows per item; attention (tp_mode 0, tp_K 0): one head;
+; 2^tp_chunk_shift rows per item, 2^tp_tail_shift in the last round (items
+; from tp_head_items on); attention (tp_mode 0, tp_K 0): one head;
 ; tp_for jobs (tp_mode 1): item i runs tp_fn(i). All claims of one call
 ; belong to one job: it cannot end before this call adds its items.
 ; ----------------------------------------------------------------------------
@@ -364,9 +365,20 @@ tp_run_chunks:
     mov     r12d, eax                   ; item index
     cmp     qword [rel tp_K], 0
     je      .rc_noGEMV
-    mov     ecx, [rel tp_chunk_shift]
+    movzx   ecx, byte [rel tp_chunk_shift]
+    movzx   eax, word [rel tp_head_items]
+    mov     r8, r12
+    sub     r8, rax
+    jae     .rc_tail
     mov     r8, r12
     shl     r8, cl                      ; r0
+    jmp     .rc_rows
+.rc_tail:                               ; an item of the last round
+    shl     rax, cl                     ; the rows before it
+    movzx   ecx, byte [rel tp_tail_shift]
+    shl     r8, cl
+    add     r8, rax
+.rc_rows:
     mov     r9d, 1
     shl     r9, cl
     add     r9, r8                      ; r1 = min(r0 + rows, M)
@@ -564,7 +576,13 @@ tp_matmul_q8_0:
     ; least 16 and at most 256. A thread starts each item without its first
     ; rows prefetched, so items of 16 rows (9 KB of Q4_0, 17 KB of Q8_0 for
     ; Qwen3-0.6B) lost up to 10% of decode to these waits; about four items
-    ; per thread still balance threads slowed by other work.
+    ; per thread still balance threads slowed by other work. The last round,
+    ; one item per thread, is cut into items of a quarter of that (at least
+    ; 16 rows): while the last items of a job run, the threads that have
+    ; none left wait, about half an item each, and a job lasts only about
+    ; four items per thread (Qwen3-0.6B on 4 threads: items of 256 rows,
+    ; about 45 us each). The new fields keep the job parameters in the cache
+    ; line of tp_gen.
     mov     r9, rcx
     mov     rax, rcx
     mov     r10, [rel tp_n_threads]
@@ -579,11 +597,35 @@ tp_matmul_q8_0:
     jbe     .chunk_ok
     mov     ecx, 8
 .chunk_ok:
-    mov     [rel tp_chunk_shift], ecx
-    mov     eax, 1
-    shl     rax, cl
-    lea     r9, [r9 + rax - 1]
-    shr     r9, cl                      ; items = ceil(M / rows)
+    mov     [rel tp_chunk_shift], cl
+    lea     edx, [rcx - 2]              ; rows of the last round: a quarter,
+    cmp     edx, 4                      ; at least 16
+    jge     .tail_ok
+    mov     edx, 4
+.tail_ok:
+    mov     [rel tp_tail_shift], dl
+    mov     rax, [rel tp_n_threads]
+    shl     rax, cl                     ; rows of one round
+    mov     r10, r9
+    sub     r10, rax                    ; the rows before the last round,
+    jg      .head_ok                    ; in whole items
+    xor     r10d, r10d
+.head_ok:
+    shr     r10, cl
+    mov     eax, 0xFFFF                 ; a word (Qwen3's LM head: 9496); the
+    cmp     r10, rax                    ; rows past 2^16 items would go to
+    cmova   r10, rax                    ; the last round
+    mov     [rel tp_head_items], r10w
+    mov     r11, r10                    ; those items
+    shl     r10, cl
+    mov     rax, r9
+    sub     rax, r10                    ; rows of the last round
+    mov     ecx, edx
+    mov     edx, 1
+    shl     rdx, cl
+    lea     rax, [rax + rdx - 1]
+    shr     rax, cl
+    lea     r9, [r11 + rax]             ; items = whole items + those of the round
     jmp     tp_dispatch
 
 .single_thread:
@@ -668,7 +710,9 @@ alignb 64
 tp_gen:         resd 1                  ; job generation, futex word of sleeping workers
 tp_stop:        resd 1
 tp_mode:        resd 1                  ; 0 = GEMV / attention heads, 1 = tp_fn(i) items
-tp_chunk_shift: resd 1                  ; log2(rows per GEMV item)
+tp_chunk_shift: resb 1                  ; log2(rows per GEMV item)
+tp_tail_shift:  resb 1                  ; log2(rows per item of the last round)
+tp_head_items:  resw 1                  ; items before the last round
 tp_W:           resq 1
 tp_x:           resq 1
 tp_out:         resq 1
