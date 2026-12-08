@@ -1,0 +1,110 @@
+# Per-head decode steps inside the attention items (8 December 2026), on the
+# 32-vCPU KVM guest (2x Xeon E5-2696 v2), other users' jobs running (the load
+# is given per line).
+# Between the Q/K/V job and the attention job, decode ran QK-norm and RoPE of
+# every head and the copy of the new K and V rows into the caches on the main
+# thread: QK-norm..K/V 0.59-0.62 ms of an 18 ms token on 16 threads, mostly
+# the K/V store (first-touch faults of the caches and TLB misses;
+# results/decode-tail.txt, section 1). Now, for Qwen3 (head_dim 128, an even
+# number of query heads per kv head), each attention item (attn_pair_item,
+# two query heads) first runs these steps for its own heads (ap_decode_prep in
+# shared/transformer.asm): QK-norm and RoPE of its two query heads; the first
+# item of a kv head also QK-norm and RoPE of the k head and the copy of the K
+# and V rows at pos0, then kv_ready[kv head] = ab_stamp (a count of such
+# layers); the other items of the kv head (four or more query heads per kv
+# head: Qwen3-4B, 8B) wait until kv_ready holds this layer's stamp. Items are
+# claimed in order and only wait for a lower item, so the wait cannot
+# deadlock. LFM2 (attn_tri_item) and other layouts keep the old order.
+# Builds: fbase = the pushed build (1ef5994c..., 63,544 B), prep1 = this change
+# (37aa135e..., 64,056 B). Bootable OS 64795157... -> 1ed3f75e... (71,000 B).
+#
+# 1. Bits: logits after the prompt (with --batch 1 every prompt token goes
+# through the single-token path) + IDs of the prompt and 64 generated tokens,
+# fbase | prep1 (rc, md5 of the logits, md5 of the token lines, generated):
+qwen3-0.6b-q8_0.asmbin S -t 1 --batch 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 1 --batch 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 4 --batch 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 4 --batch 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 --batch 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 --batch 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 32 --batch 1 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 32 --batch 1 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 3 | rc=0 620061e9 26e34d90 64 | rc=0 620061e9 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 3 | rc=0 43b6537e 5fbbe727 64 | rc=0 43b6537e 5fbbe727 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 16 --batch 1 --kv f16 | rc=0 33a1adcb 26e34d90 64 | rc=0 33a1adcb 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 16 --batch 1 --kv f16 | rc=0 f9c41a9b 6393f6e8 64 | rc=0 f9c41a9b 6393f6e8 64 | same
+qwen3-0.6b-q8_0.asmbin S -t 7 --kv f16 | rc=0 33a1adcb 26e34d90 64 | rc=0 33a1adcb 26e34d90 64 | same
+qwen3-0.6b-q8_0.asmbin L -t 7 --kv f16 | rc=0 f9c41a9b 6393f6e8 64 | rc=0 f9c41a9b 6393f6e8 64 | same
+qwen3-0.6b-q4_0.asmbin S -t 8 --batch 1 | rc=0 d432cc36 9d01a516 64 | rc=0 d432cc36 9d01a516 64 | same
+qwen3-0.6b-q4_0.asmbin L -t 8 --batch 1 | rc=0 a80f117d 495b7e10 64 | rc=0 a80f117d 495b7e10 64 | same
+qwen3-0.6b-q4_k.asmbin S -t 16 --batch 1 | rc=0 0fff70b0 97bbc6b4 64 | rc=0 0fff70b0 97bbc6b4 64 | same
+qwen3-0.6b-q4_k.asmbin L -t 16 --batch 1 | rc=0 44320bc3 a6ba2be1 64 | rc=0 44320bc3 a6ba2be1 64 | same
+qwen3-1.7b-q8_0.asmbin S -t 16 --batch 1 | rc=0 8bcdc8eb 94384056 64 | rc=0 8bcdc8eb 94384056 64 | same
+qwen3-1.7b-q8_0.asmbin L -t 16 --batch 1 | rc=0 100dbd96 b41530fd 64 | rc=0 100dbd96 b41530fd 64 | same
+qwen3-1.7b-q8_0.asmbin S -t 5 | rc=0 8bcdc8eb 94384056 64 | rc=0 8bcdc8eb 94384056 64 | same
+qwen3-1.7b-q8_0.asmbin L -t 5 | rc=0 100dbd96 b41530fd 64 | rc=0 100dbd96 b41530fd 64 | same
+qwen3-4b-q8_0.asmbin S -t 16 --batch 1 | rc=0 044ad07d c95e7b17 64 | rc=0 044ad07d c95e7b17 64 | same
+qwen3-4b-q8_0.asmbin L -t 16 --batch 1 | rc=0 c0d36416 c38f3011 64 | rc=0 c0d36416 c38f3011 64 | same
+qwen3-4b-q8_0.asmbin S -t 6 --batch 1 | rc=0 044ad07d c95e7b17 64 | rc=0 044ad07d c95e7b17 64 | same
+qwen3-4b-q8_0.asmbin L -t 6 --batch 1 | rc=0 c0d36416 c38f3011 64 | rc=0 c0d36416 c38f3011 64 | same
+qwen3-4b-q8_0.asmbin S -t 2 --batch 1 --kv f16 | rc=0 e50494f9 874b5f8c 64 | rc=0 e50494f9 874b5f8c 64 | same
+qwen3-4b-q8_0.asmbin L -t 2 --batch 1 --kv f16 | rc=0 c1e368ea 83df39c0 64 | rc=0 c1e368ea 83df39c0 64 | same
+qwen3-4b-q4_k.asmbin S -t 16 | rc=0 85715cf9 44e74f66 64 | rc=0 85715cf9 44e74f66 64 | same
+qwen3-4b-q4_k.asmbin L -t 16 | rc=0 87be5ce6 9366c5fa 64 | rc=0 87be5ce6 9366c5fa 64 | same
+lfm2-q8.bin S -t 16 --batch 1 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 16 --batch 1 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+lfm2-q8.bin S -t 3 | rc=0 9fe3393f eb61e461 64 | rc=0 9fe3393f eb61e461 64 | same
+lfm2-q8.bin L -t 3 | rc=0 a2eb625b 6e424239 64 | rc=0 a2eb625b 6e424239 64 | same
+=> 36 pairs, 0 differ
+# Bootable OS under KVM (llmasm-qemu-x86, qemu_check.py: four chat steps,
+# token IDs hashed), os-base = 64795157..., os-new = 1ed3f75e...:
+#   8 vCPUs, qwen3-0.6b-q8_0, q4/qwen3-0.6b-q4_k, lfm2-q8: the same prompt and
+#   generated token hashes for both builds (9 lines each), all steps answered;
+#   16 vCPUs, os-new, q4/qwen3-0.6b-q4_k: the hashes of the previous series.
+#
+# 2. Decode of 64 tokens after the 34-token (S) or 227-token (L) prompt,
+# tok/s, 7 runs in turn, medians:
+ 17:40:23 up 87 days,  8:14, 38 users,  load average: 9.52, 9.93, 8.13
+qwen3-0.6b-q8_0.asmbin S t=16 | fbase 55.29 | prep1 56.89 | load 12.49
+   fbase 55.05 54.03 55.29 55.15 56.06 55.49 55.41
+   prep1 56.38 56.24 57.05 57.12 56.77 57.20 56.89
+qwen3-0.6b-q8_0.asmbin S t=8 | fbase 53.83 | prep1 54.56 | load 12.01
+   fbase 51.62 54.23 53.83 53.67 52.79 54.00 54.27
+   prep1 53.99 55.11 55.42 54.55 55.26 54.56 54.56
+qwen3-0.6b-q8_0.asmbin S t=4 | fbase 36.79 | prep1 38.27 | load 10.75
+   fbase 36.79 38.58 37.42 36.82 34.76 35.20 35.90
+   prep1 38.27 39.55 40.62 37.34 38.10 39.22 37.67
+qwen3-0.6b-q8_0.asmbin S t=24 | fbase 50.17 | prep1 50.55 | load 16.43
+   fbase 52.97 50.17 51.09 50.43 50.00 47.74 49.60
+   prep1 52.36 49.30 49.96 52.72 50.55 50.68 49.14
+qwen3-0.6b-q8_0.asmbin L t=16 | fbase 50.81 | prep1 52.90 | load 17.04
+   fbase 51.18 48.80 50.81 51.31 50.23 49.83 50.87
+   prep1 51.04 52.90 52.65 53.33 52.46 53.24 52.96
+qwen3-0.6b-q4_0.asmbin S t=16 | fbase 77.53 | prep1 81.57 | load 17.76
+   fbase 79.06 76.46 76.66 77.38 77.53 77.55 79.78
+   prep1 81.70 79.85 77.97 81.57 80.19 82.18 81.71
+qwen3-0.6b-q4_k.asmbin S t=8 | fbase 70.62 | prep1 72.27 | load 15.75
+   fbase 69.50 70.83 70.62 69.63 70.64 67.26 70.85
+   prep1 68.62 71.36 73.47 73.94 70.92 72.27 73.47
+qwen3-1.7b-q8_0.asmbin S t=16 | fbase 21.33 | prep1 21.57 | load 19.10
+   fbase 21.09 21.34 21.17 21.44 21.33 21.27 21.37
+   prep1 21.62 21.45 21.26 21.57 21.31 21.61 21.89
+qwen3-4b-q8_0.asmbin S t=16 | fbase 9.40 | prep1 9.49 | load 19.65
+   fbase 9.53 9.39 9.40 9.48 9.24 9.11 9.45
+   prep1 9.56 9.33 9.55 9.49 9.31 9.47 9.52
+qwen3-4b-q4_k.asmbin S t=8 | fbase 13.46 | prep1 13.52 | load 13.04
+   fbase 13.46 13.46 13.51 13.51 13.53 13.38 13.22
+   prep1 13.62 13.52 13.36 13.56 13.51 13.16 13.56
+lfm2-q8.bin S t=16 | fbase 49.50 | prep1 49.25 | load 14.73
+   fbase 49.50 48.94 49.87 49.50 49.49 48.36 49.59
+   prep1 49.35 49.25 48.45 47.46 48.28 49.42 50.00
+ 17:46:58 up 87 days,  8:21, 38 users,  load average: 14.73, 14.72, 11.14
+#
+# 3. Not tried: SiLU inside the gate/up items. silu_mul_avx2 takes 0.22-0.24
+# ms of a token on the main thread (decode-tail.txt, section 1), but an item
+# would then hold a range of gate rows and the same range of up rows, and each
+# range starts without prefetched rows (items of 16 rows lost up to 10% of
+# decode, results/decode-items.txt); with items of 32 + 32 rows on 16 threads
+# the loss in the gate/up job could take most of the 1% gain.

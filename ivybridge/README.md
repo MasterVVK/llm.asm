@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 63,544 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 70,488 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 64,056 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 71,000 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -353,6 +353,24 @@ A profile of decode on 16 threads, with the TSC read around the pool's jobs, sho
 | LFM2-700M, 4 | 31.8 | **33.1** |
 
 Decode gains 1–4% at 4–16 threads; in two earlier series four threads gained 4–5%. Two threads alternate between about 19.5 and 21.5 tok/s from run to run, so their median moves by up to 4% between series either way; over 23 runs per build it is 19.9 before and 20.0 after. The rows of an item are computed by the same code, so the logits and tokens are those of the previous build in 52 pairs of runs; the bootable OS gives each core one slice and does not change. Two other changes measured between −2% and +3% and are not used: idle threads prefetching the next matrix into L3, and huge pages or pages touched in advance for the K and V cache, whose first-touch faults (about 62 per token, 3–4 µs each on this guest) and TLB misses cost 1–2% of decode.
+
+### Per-head steps in the attention items
+
+Between the Q/K/V job and the attention job, decode ran QK-norm and RoPE of every head and the copy of the new K and V rows into the caches on the main thread alone: about 0.6 ms of an 18 ms token on 16 threads (`results/decode-tail.txt`, section 1), mostly the K/V store with its first-touch page faults and TLB misses. Now each item of the attention job (two query heads, `attn_pair_item`) first runs these steps for its own heads (`ap_decode_prep` in `shared/transformer.asm`). The first item of a kv head also normalizes and rotates the k head and stores the K and V rows; the other items of that kv head (four query heads per kv head, as in Qwen3-4B and 8B) wait for a flag the first one sets after its stores. LFM2 and other head layouts keep the old order. Decode of 64 tokens after the 34-token prompt, tokens per second, medians of 7 runs in turn (`results/decode-heads.txt`):
+
+| Model, threads | Before | After |
+|---|---:|---:|
+| 0.6B Q8_0, 4 | 36.8 | **38.3** |
+| 0.6B Q8_0, 8 | 53.8 | **54.6** |
+| 0.6B Q8_0, 16 | 55.3 | **56.9** |
+| 0.6B Q8_0, 16, after the 227-token prompt | 50.8 | **52.9** |
+| 0.6B Q4_0, 16 | 77.5 | **81.6** |
+| 0.6B Q4_K, 8 | 70.6 | **72.3** |
+| 1.7B Q8_0, 16 | 21.3 | 21.6 |
+| 4B Q8_0, 16 | 9.40 | 9.49 |
+| 4B Q4_K, 8 | 13.46 | 13.52 |
+
+Decode of the 0.6B model gains 1–5%; the larger models gain up to 1%, as these steps are a smaller part of their token. The same functions run on the same values, so the logits after a prompt read one token at a time (`--batch 1`) and the tokens are those of the previous build in 36 pairs of runs (1–32 threads, f32 and f16 caches, Qwen3 0.6B to 4B, LFM2); the bootable OS gives the same tokens on 8 and 16 vCPUs.
 
 ## Default thread count
 
