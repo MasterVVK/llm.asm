@@ -4,7 +4,7 @@
 
 A port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (upstream commit `48feccb`) to x86-64 CPUs without AVX2 and FMA. It needs only AVX and F16C, so it runs on Intel Ivy Bridge (2012) and newer, including the Xeon E5 v2 servers that are still common in homelabs and Proxmox clusters. Upstream then required AVX2 + FMA (Haswell or newer) and on these machines stopped with `Illegal instruction` (Linux) or `[FATAL] CPU lacks AVX2+FMA` (bare-metal OS); since 29 November 2026 it has its own AVX1 build, see [Upstream's AVX1 build](#upstreams-avx1-build).
 
-Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 61,912 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 68,952 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
+Both upstream programs are ported: the Linux inference engine (`build/asm-llm`, 63,416 bytes) and the bootable bare-metal OS (`build/asm-llm-os.elf`, 70,488 bytes). Both also run 4-bit Q4_0 and Q4_K weights, which upstream has only for AVX2 ([Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights)).
 
 ## What changed
 
@@ -41,7 +41,7 @@ Bare-metal OS in a diskless Proxmox VM on the same host (`results/proxmox-os-vm2
 
 The prompt is processed in passes of 16 tokens (`--batch n`, default 16, at most 24; `--batch 1` = one token at a time), and unless `--batch` is given a last pass of up to 8 tokens joins the one before ([A short last pass](#a-short-last-pass)). The pass kernel is a 1 row × 2 token register tile: both tokens share |w| of each 32-byte block, and each token forms x·sign(w), so `vpmaddubsw(|w|, x·sign(w))` gives exactly the int16 sums of the single-token kernel. The float part runs in 256-bit registers, one token in each 128-bit half, with the same IEEE operations as the single-token kernel. The KV cache and the logits are bit-identical to token-by-token prefill at any batch size and thread count. Threads claim 16-row chunks through an atomic counter instead of fixed slices, which helps when vCPUs share physical cores.
 
-Kernel alone, data in L1 (`ivybridge/kbench.asm`): 6.0–6.4 cycles per row, token and 32-value block, down from 8.4–8.9.
+Kernel alone, data in L1 (`ivybridge/kbench.asm`): 6.0–6.4 cycles per row, token and 32-value block, down from 8.4–8.9, and 5.3–5.7 since the kernels are software-pipelined ([Pipelined pass kernels](#pipelined-pass-kernels)).
 
 Attention of a pass is one pool job per layer instead of one per token: a chunk is the two query heads of one kv head for a group of up to 8 tokens of the pass, so every K and V load serves both heads and every token of the group ([Long contexts](#long-contexts)). The scores keep the four accumulators and the reduction order of the single-token dot product, and the sums over V the order of the positions; each 32-value output block of both heads stays in registers over a chunk of positions instead of a load and a store of the output per position. The logits stay bit-identical.
 
@@ -81,6 +81,30 @@ Prefill of short prompts, tokens per second, medians of 9 runs of each build in 
 | 4B Q4_K, 16 | 34 | 55.2 | **59.5** | 35.2 |
 
 In two earlier sessions the 34-token prompt at 16 threads went from 254 to 289 and from 259 to 286 tok/s. The 227-token prompt, where one pass of 14 changes (13 × 16 + 19 instead of 14 × 16 + 3), stayed within the noise (−1…+3%). Passes of 24 tokens by default, with up to 32 in a pass, gained 0–7% for Qwen3-0.6B at 16–24 threads, but a build with only the larger buffers moved as much, and 4 threads, the larger models and LFM2-700M did not gain, so passes stay at 16 (`results/short-last-pass.txt`, section 6).
+
+### Pipelined pass kernels
+
+The pass kernels took 6.0–6.4 cycles per row, token and block, while port 0 of the core, which runs `vpmaddubsw`, `vpmaddwd` and float multiplies at one per cycle (measured: four of one kind and four of another take eight cycles), needs 4.5 of them for Q8_0 and 3.5 for Q4. Each block's float steps (convert, scale, add) waited at the end of a chain of about 30 cycles: load, sign, two integer multiplies, convert, multiply, add. The operations waiting on it filled the scheduler. Now the kernels are software-pipelined over groups of four blocks: an iteration forms the int32 sums of its group and finishes the group before it, whose sums are ready by then (`PIPE_INT`, `PIPE_FLT` in `shared/matmul.asm`). Q4_K runs half a super-block per stage and still takes the minima of a super-block off before the floats of its blocks. The operations and the order of the additions into each accumulator are those of before, so the logits keep their bits. The Q8_0 kernel alone (`ivybridge/kbench.asm`) takes 5.3–5.7 cycles instead of 6.2–6.8. The same pipelining in the decode GEMVs, which wait for memory, measured within the noise and is not used.
+
+Prefill of the 227-token prompt, tokens per second, medians of 5 runs in turn (`results/prefill-pipeline.txt`):
+
+| Model, threads | Before | After |
+|---|---:|---:|
+| 0.6B Q8_0, 1 | 28.1 | **32.2** |
+| 0.6B Q8_0, 4 | 103 | **116** |
+| 0.6B Q8_0, 8 | 186 | **212** |
+| 0.6B Q8_0, 16 | 323 | **361** |
+| 0.6B Q8_0, 16, 34-token prompt | 280 | **300** |
+| 1.7B Q8_0, 8 | 67.6 | **75.6** |
+| 4B Q8_0, 16 | 48.5 | **54.0** |
+| 0.6B Q4_0, 4 | 115 | **126** |
+| 0.6B Q4_0, 16 | 364 | 382 |
+| 0.6B Q4_K, 4 | 120 | **132** |
+| 0.6B Q4_K, 16 | 368 | **396** |
+| 4B Q4_K, 16 | 58.3 | **62.2** |
+| LFM2-700M, 8 | 147 | **167** |
+
+Prefill gains 11–14% with Q8_0 weights, 7% on the 34-token prompt, where attention and the per-token steps weigh more, and 5–10% with Q4, whose kernels have fewer multiplies per block. Decode does not change. The logits and tokens are those of the previous build in 52 pairs of runs on 1–32 threads (Qwen3-0.6B Q8_0, Q4_0 and Q4_K, both prompts, token by token and in passes; 1.7B, 4B, LFM2-700M, f16 K and V rows, a Q4_0 embedding), and the bootable OS under KVM gives the same IDs on 8 and 16 vCPUs.
 
 ## Larger Qwen3 models
 
@@ -255,7 +279,7 @@ Since commit `55c63c0` (29 November 2026) upstream builds for CPUs without AVX2,
 | 16 | 227 | **340** | 214 | 252 |
 | 16 | 1732 | **228** / **29.6** | 121 / 28.4 | 159 / 19.9 |
 
-On one thread both engines decoded at 5 to 11 tok/s from run to run while other guests loaded the host, so that row shows prefill only. On 3 December (`cb3d23c`) upstream's build prefilled the 227-token prompt at 110 tok/s on 16 threads and decoded at 35.9 tok/s after the 34-token prompt, against 333 and 53.3 for this port. Since then its pool claims rows in chunks of about M / (4 × threads) instead of one slice per thread, and its batched prefill reads every K and V row once for two query heads. It now decodes as fast as this port after a short prompt, where both read the weights as fast as the memory of this guest allows, and 3–4% slower after 1732 tokens; this port prefills 1.3–1.9 times as fast. The comparison of 3 December is in the results file.
+On one thread both engines decoded at 5 to 11 tok/s from run to run while other guests loaded the host, so that row shows prefill only. On 3 December (`cb3d23c`) upstream's build prefilled the 227-token prompt at 110 tok/s on 16 threads and decoded at 35.9 tok/s after the 34-token prompt, against 333 and 53.3 for this port. Since then its pool claims rows in chunks of about M / (4 × threads) instead of one slice per thread, and its batched prefill reads every K and V row once for two query heads. It now decodes as fast as this port after a short prompt, where both read the weights as fast as the memory of this guest allows, and 3–4% slower after 1732 tokens; this port prefills 1.3–1.9 times as fast. Since then this port's prefill gained another 5–14% ([Pipelined pass kernels](#pipelined-pass-kernels)). The comparison of 3 December is in the results file.
 
 Upstream's build needs no F16C, so it also runs on Sandy Bridge (Xeon E5 v1), which this port does not; it still refuses Q4_0 and Q4_K files. Without `-t` it picks 31 threads on this guest (the CPUs it may use, minus one) and gave 117 / 30.1 tok/s (prefill / decode) on the 34-token prompt; this port picks 16 ([Default thread count](#default-thread-count)) and gave 299 / 54.4.
 
