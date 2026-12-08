@@ -249,6 +249,26 @@ align 16
     vaddps     %5, %5, ymm4
 %endmacro
 
+; The software-pipelined steps (PIPE_INT in matmul.asm): the int32 sums
+; [A | B] of block %1 (0..3) of the 128-weight step at rax into ymm%2, with
+; its codes unpacked at [r15 + rax*2 + 32 * %1] and the x sums of token A / B
+; at [rbx + rax + 16 * %1] / [r10 + rax + 16 * %1]; the operations of Q4P_BLK.
+%macro Q4P_INT 2
+    vmovdqa    xmm13, [r15 + rax*2 + 32*%1]
+    vmovdqa    xmm14, [r15 + rax*2 + 32*%1 + 16]
+    vpmaddubsw xmm4, xmm13, [r11 + 32*%1]
+    vpmaddubsw xmm5, xmm14, [r11 + 32*%1 + 16]
+    vpaddw     xmm4, xmm4, xmm5
+    vpmaddwd   xmm4, xmm4, xmm15
+    vpsubd     xmm4, xmm4, [rbx + rax + 16*%1]
+    vpmaddubsw xmm5, xmm13, [r11 + r12 + 32*%1]
+    vpmaddubsw xmm6, xmm14, [r11 + r12 + 32*%1 + 16]
+    vpaddw     xmm5, xmm5, xmm6
+    vpmaddwd   xmm5, xmm5, xmm15
+    vpsubd     xmm5, xmm5, [r10 + rax + 16*%1]
+    vinsertf128 ymm%2, ymm4, xmm5, 1
+%endmacro
+
 ; One 64-weight group (32 packed bytes at [rax + %1]): %2/%3 accumulator and
 ; lane of the low-nibble block, %4/%5 of the high-nibble block. Its codes come
 ; unpacked from the row's buffer (64 bytes per group at 2 * the packed offset:
@@ -328,6 +348,7 @@ matmul_q4_0_batch_range:
     mov     rcx, [rel g_mm_m4]          ; token stride in out (bytes)
 
 .p_row:
+    vmovdqa xmm14, [rel q4_mask0f]      ; (the pair loop takes xmm14)
     mov     rbx, [rsp + 8]              ; the row's codes, unpacked once
     mov     r10, [rsp + 56]
     Q4_UNPACK
@@ -365,22 +386,34 @@ matmul_q4_0_batch_range:
     sub     r15, rax                    ; unpacked codes at [r15 + rax*2 + 2h]
     cmp     rax, r9
     jae     .p_tail
+    Q8_PREFETCH [rax + r14]             ; the first step: sums only
+    Q8P_SCALES
+    Q4P_INT    0, 7
+    Q4P_INT    1, 8
+    Q4P_INT    2, 9
+    Q4P_INT    3, 10
+    jmp     .p_next
 align 16
-.p_blk4:
+.p_blk4:                                ; sums of this step, floats of the last
     Q8_PREFETCH [rax + r14]
-    vmovq      xmm7, qword [r8]
-    vcvtph2ps  xmm7, xmm7
-    vmulps     xmm12, xmm7, [rbp]
-    vmulps     xmm8, xmm7, [rbp + r13]
-    vinsertf128 ymm12, ymm12, xmm8, 1
-    Q4P_GROUP  0,  ymm0, 0x00, ymm1, 0x55
-    Q4P_GROUP  32, ymm2, 0xAA, ymm3, 0xFF
+    Q8P_SCALES
+    PIPE_FLT   7, 0x00, 0
+    Q4P_INT    0, 7
+    PIPE_FLT   8, 0x55, 1
+    Q4P_INT    1, 8
+    PIPE_FLT   9, 0xAA, 2
+    Q4P_INT    2, 9
+    PIPE_FLT   10, 0xFF, 3
+    Q4P_INT    3, 10
+.p_next:
+    vmovaps ymm11, ymm12
     add     rax, 64
     add     r11, 128
     add     r8, 8
     add     rbp, 16
     cmp     rax, r9
     jb      .p_blk4
+    PIPE_FLT4                           ; the floats of the last step
 .p_tail:
     cmp     rax, [rsp + 64]
     jae     .p_red
@@ -575,33 +608,47 @@ align 16
     pop     rbx
     ret
 
-; Q4_K batch kernel: as Q4P_BLK without the x-sum correction; %5 is the
-; scale ymm ([A | B]) of the block.
-%macro Q4KP_BLK 6
-    vpmaddubsw xmm4, %1, [r11 + %3]
-    vpmaddubsw xmm5, %2, [r11 + %3 + 16]
+; Q4_K batch kernel, software-pipelined over half super-blocks (PIPE_INT in
+; matmul.asm): the int32 sums [A | B] of block %1 (0..7) of the super-block
+; into ymm%2, as Q4P_INT without the x-sum correction; the codes are unpacked
+; at [rbx + 32 * %1] (64 bytes per 64-weight group: the low nibbles = the
+; even block, then the high nibbles = the odd one).
+%macro Q4KP_INT 2
+    vmovdqa    xmm13, [rbx + 32*%1]
+    vmovdqa    xmm14, [rbx + 32*%1 + 16]
+    vpmaddubsw xmm4, xmm13, [r11 + 32*%1]
+    vpmaddubsw xmm5, xmm14, [r11 + 32*%1 + 16]
     vpaddw     xmm4, xmm4, xmm5         ; int16 sum of both halves (see top)
     vpmaddwd   xmm4, xmm4, xmm15
-    vpmaddubsw xmm5, %1, [r11 + r12 + %3]
-    vpmaddubsw xmm6, %2, [r11 + r12 + %3 + 16]
-    vpaddw     xmm5, xmm5, xmm6         ; int16 sum of both halves (see top)
+    vpmaddubsw xmm5, xmm13, [r11 + r12 + 32*%1]
+    vpmaddubsw xmm6, xmm14, [r11 + r12 + 32*%1 + 16]
+    vpaddw     xmm5, xmm5, xmm6
     vpmaddwd   xmm5, xmm5, xmm15
-    vinsertf128 ymm4, ymm4, xmm5, 1
-    vcvtdq2ps  ymm4, ymm4
-    vpermilps  ymm5, %5, %6
-    vmulps     ymm4, ymm4, ymm5
-    vaddps     %4, %4, ymm4
+    vinsertf128 ymm%2, ymm4, xmm5, 1
 %endmacro
-
-; One 64-weight group from the row's unpacked codes (rbx, 64 bytes per group:
-; the low nibbles = block A, then the high nibbles = block B).
-%macro Q4KP_GROUP 7
-    vmovdqa    xmm10, [rbx + 2*%1]
-    vmovdqa    xmm11, [rbx + 2*%1 + 16]
-    vmovdqa    xmm8, [rbx + 2*%1 + 32]
-    vmovdqa    xmm9, [rbx + 2*%1 + 48]
-    Q4KP_BLK   xmm10, xmm11, 2*%1, %2, %3, %4
-    Q4KP_BLK   xmm8, xmm9, 2*%1 + 32, %5, %6, %7
+; ymm12 = d * sc of the sub-blocks of one half ([r8 + %1], %1 = 0: 0..3,
+; 16: 4..7) times the x scales of tokens A and B
+%macro Q4KP_SCALES 1
+    vmovups    xmm4, [r8 + %1]
+    vmulps     xmm12, xmm4, [rbp + %1]
+    vmulps     xmm4, xmm4, [rbp + r13 + %1]
+    vinsertf128 ymm12, ymm12, xmm4, 1
+%endmacro
+; ymm0 -= dmin * (m_j * x scale * x sum of sub-block j, summed over j): the
+; minima of a super-block, taken off before the floats of its blocks
+%macro Q4KP_MIN 0
+    vmovups    xmm4, [r8 + 32]          ; m 0..3
+    vmovups    xmm13, [r8 + 48]         ; m 4..7
+    vmulps     xmm5, xmm4, [rbp + Q8B_XF_XS]
+    vmulps     xmm6, xmm13, [rbp + Q8B_XF_XS + 16]
+    vaddps     xmm5, xmm5, xmm6
+    vmulps     xmm6, xmm4, [rbp + r13 + Q8B_XF_XS]
+    vmulps     xmm4, xmm13, [rbp + r13 + Q8B_XF_XS + 16]
+    vaddps     xmm6, xmm6, xmm4
+    vinsertf128 ymm5, ymm5, xmm6, 1
+    vbroadcastss ymm6, [r8 + 64]        ; dmin
+    vmulps     ymm5, ymm5, ymm6
+    vsubps     ymm0, ymm0, ymm5
 %endmacro
 
 %define Q8B_XF_XS (Q8B_XF - Q8B_XS)     ; x sums of a slot from its scales
@@ -653,6 +700,7 @@ matmul_q4k_batch_range:
     mov     rcx, [rel g_mm_m4]
 
 .p_row:
+    vmovdqa xmm14, [rel q4_mask0f]      ; (the pair loop takes xmm14)
     mov     r8, [rsp + 8]
     add     r8, [rsp + 40]              ; headers of the row
     lea     r10, [rsp + Q4K_TAB]
@@ -698,41 +746,49 @@ matmul_q4k_batch_range:
     add     r9, [rsp + 40]              ; end of the packed codes
     lea     r8, [rsp + Q4K_TAB]         ; decoded headers
     mov     rbx, [rsp + 56]             ; unpacked codes
-align 16
-.p_sb:
     Q8_PREFETCH [rax + r14]
     Q8_PREFETCH [rax + r14 + 64]
-    vmovups    xmm10, [r8]              ; d * sc 0..3
-    vmulps     xmm12, xmm10, [rbp]
-    vmulps     xmm10, xmm10, [rbp + r13]
-    vinsertf128 ymm12, ymm12, xmm10, 1
-    vmovups    xmm10, [r8 + 16]         ; d * sc 4..7
-    vmulps     xmm13, xmm10, [rbp + 16]
-    vmulps     xmm10, xmm10, [rbp + r13 + 16]
-    vinsertf128 ymm13, ymm13, xmm10, 1
-    vmovups    xmm4, [r8 + 32]          ; m 0..3
-    vmovups    xmm7, [r8 + 48]          ; m 4..7
-    vmulps     xmm10, xmm4, [rbp + Q8B_XF_XS]
-    vmulps     xmm9, xmm7, [rbp + Q8B_XF_XS + 16]
-    vaddps     xmm10, xmm10, xmm9
-    vmulps     xmm9, xmm4, [rbp + r13 + Q8B_XF_XS]
-    vmulps     xmm4, xmm7, [rbp + r13 + Q8B_XF_XS + 16]
-    vaddps     xmm9, xmm9, xmm4
-    vinsertf128 ymm10, ymm10, xmm9, 1
-    vbroadcastss ymm11, [r8 + 64]       ; dmin
-    vmulps     ymm10, ymm10, ymm11
-    vsubps     ymm0, ymm0, ymm10
-    Q4KP_GROUP 0,  ymm0, ymm12, 0x00, ymm1, ymm12, 0x55
-    Q4KP_GROUP 32, ymm2, ymm12, 0xAA, ymm3, ymm12, 0xFF
-    Q4KP_GROUP 64, ymm0, ymm13, 0x00, ymm1, ymm13, 0x55
-    Q4KP_GROUP 96, ymm2, ymm13, 0xAA, ymm3, ymm13, 0xFF
+    Q4KP_MIN                            ; the first super-block: its minima,
+    Q4KP_SCALES 0                       ; the sums of blocks 0..3
+    Q4KP_INT   0, 7
+    Q4KP_INT   1, 8
+    Q4KP_INT   2, 9
+    Q4KP_INT   3, 10
+align 16
+.p_sb:                                  ; the sums of blocks 4..7, the floats
+    vmovaps ymm11, ymm12                ; of 0..3
+    Q4KP_SCALES 16
+    PIPE_FLT   7, 0x00, 0
+    Q4KP_INT   4, 7
+    PIPE_FLT   8, 0x55, 1
+    Q4KP_INT   5, 8
+    PIPE_FLT   9, 0xAA, 2
+    Q4KP_INT   6, 9
+    PIPE_FLT   10, 0xFF, 3
+    Q4KP_INT   7, 10
+    vmovaps ymm11, ymm12
     add     rax, 128
     add     rbx, 256
     add     r11, 256
     add     r8, 80
     add     rbp, 32
     cmp     rax, r9
-    jb      .p_sb
+    jae     .p_last
+    Q8_PREFETCH [rax + r14]             ; the next super-block: the sums of
+    Q8_PREFETCH [rax + r14 + 64]        ; blocks 0..3, the floats of 4..7 of
+    Q4KP_SCALES 0                       ; the last one, then its minima
+    PIPE_FLT   7, 0x00, 0
+    Q4KP_INT   0, 7
+    PIPE_FLT   8, 0x55, 1
+    Q4KP_INT   1, 8
+    PIPE_FLT   9, 0xAA, 2
+    Q4KP_INT   2, 9
+    PIPE_FLT   10, 0xFF, 3
+    Q4KP_INT   3, 10
+    Q4KP_MIN
+    jmp     .p_sb
+.p_last:
+    PIPE_FLT4                           ; the floats of blocks 4..7
     vaddps  ymm0, ymm0, ymm1
     vaddps  ymm2, ymm2, ymm3
     vaddps  ymm0, ymm0, ymm2

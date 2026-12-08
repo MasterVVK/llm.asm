@@ -618,6 +618,64 @@ quantize_x_slot:
     vaddps     %2, %2, ymm4
 %endmacro
 
+; The batch kernels run software-pipelined over groups of four blocks: an
+; iteration forms the int32 sums [A | B] of its group (PIPE_INT here, its Q4
+; forms in matmul_q4.inc) in ymm7..10 and finishes the group before it
+; (PIPE_FLT: convert, scale, add into the accumulators ymm0..3) with that
+; group's scales in ymm11. In program order each block's float steps waited
+; at the end of a chain of about 30 cycles (load, sign, two multiplies,
+; convert, multiply, add), and these waiting uops filled the scheduler; now
+; their inputs are ready when they issue. The operations and the order of
+; the additions into each accumulator are those of PAIR_BLK, so the results
+; keep their bits (Q8_0 kernel alone 6.2-6.8 -> 5.3-5.7 cycles per row,
+; token and block; results/prefill-pipeline.txt).
+;   PIPE_INT %1 = byte offset of the block in the group, %2 = ymm index
+;   PIPE_FLT %1 = ymm index of the sums, %2 = vpermilps immediate, %3 = acc
+; ymm12 = the scales [A | B] of the 4 blocks at r8 (fp16) and rbp / rbp + r13
+%macro Q8P_SCALES 0
+    vmovq      xmm4, qword [r8]
+    vcvtph2ps  xmm4, xmm4
+    vmulps     xmm12, xmm4, [rbp]
+    vmulps     xmm5, xmm4, [rbp + r13]
+    vinsertf128 ymm12, ymm12, xmm5, 1
+%endmacro
+%macro PIPE_INT 2
+    vpabsb     xmm14, [rax + %1]
+    vpabsb     xmm13, [rax + %1 + 16]
+    vmovdqu    xmm4, [r11 + %1]
+    vmovdqu    xmm5, [r11 + %1 + 16]
+    vpsignb    xmm4, xmm4, [rax + %1]
+    vpsignb    xmm5, xmm5, [rax + %1 + 16]
+    vpmaddubsw xmm4, xmm14, xmm4
+    vpmaddubsw xmm5, xmm13, xmm5
+    vpmaddwd   xmm4, xmm4, xmm15
+    vpmaddwd   xmm5, xmm5, xmm15
+    vpaddd     xmm4, xmm4, xmm5
+    vmovdqu    xmm5, [r11 + r12 + %1]
+    vmovdqu    xmm6, [r11 + r12 + %1 + 16]
+    vpsignb    xmm5, xmm5, [rax + %1]
+    vpsignb    xmm6, xmm6, [rax + %1 + 16]
+    vpmaddubsw xmm5, xmm14, xmm5
+    vpmaddubsw xmm6, xmm13, xmm6
+    vpmaddwd   xmm5, xmm5, xmm15
+    vpmaddwd   xmm6, xmm6, xmm15
+    vpaddd     xmm5, xmm5, xmm6
+    vinsertf128 ymm%2, ymm4, xmm5, 1
+%endmacro
+%macro PIPE_FLT 3
+    vcvtdq2ps  ymm%1, ymm%1
+    vpermilps  ymm6, ymm11, %2
+    vmulps     ymm%1, ymm%1, ymm6
+    vaddps     ymm%3, ymm%3, ymm%1
+%endmacro
+; the float steps of the group in ymm7..10 (scales ymm11)
+%macro PIPE_FLT4 0
+    PIPE_FLT   7, 0x00, 0
+    PIPE_FLT   8, 0x55, 1
+    PIPE_FLT   9, 0xAA, 2
+    PIPE_FLT   10, 0xFF, 3
+%endmacro
+
 ; void matmul_q8_0_batch_range(const void *W, const void *set, float *out,
 ;                              uint64 K, uint64 r0, uint64 r1)
 ; out[t * M + r] for t < g_mm_b, token stride M * 4 in g_mm_m4; activations
@@ -676,25 +734,36 @@ matmul_q8_0_batch_range:
     mov     r10, r8                     ; end of the int8 part
     cmp     rax, r9
     jae     .p_tail
+    Q8_PREFETCH [rax + r14]             ; the first group: sums only
+    Q8_PREFETCH [rax + r14 + 64]
+    Q8P_SCALES
+    PIPE_INT   0, 7
+    PIPE_INT   32, 8
+    PIPE_INT   64, 9
+    PIPE_INT   96, 10
+    jmp     .p_next
 align 16
-.p_blk4:
+.p_blk4:                                ; sums of this group, floats of the last
     Q8_PREFETCH [rax + r14]
     Q8_PREFETCH [rax + r14 + 64]
-    vmovq      xmm7, qword [r8]
-    vcvtph2ps  xmm7, xmm7
-    vmulps     xmm12, xmm7, [rbp]
-    vmulps     xmm8, xmm7, [rbp + r13]
-    vinsertf128 ymm12, ymm12, xmm8, 1
-    PAIR_BLK 0,  ymm0, 0x00
-    PAIR_BLK 32, ymm1, 0x55
-    PAIR_BLK 64, ymm2, 0xAA
-    PAIR_BLK 96, ymm3, 0xFF
+    Q8P_SCALES
+    PIPE_FLT   7, 0x00, 0
+    PIPE_INT   0, 7
+    PIPE_FLT   8, 0x55, 1
+    PIPE_INT   32, 8
+    PIPE_FLT   9, 0xAA, 2
+    PIPE_INT   64, 9
+    PIPE_FLT   10, 0xFF, 3
+    PIPE_INT   96, 10
+.p_next:
+    vmovaps ymm11, ymm12
     add     rax, 128
     add     r11, 128
     add     r8, 8
     add     rbp, 16
     cmp     rax, r9
     jb      .p_blk4
+    PIPE_FLT4                           ; the floats of the last group
 .p_tail:
     cmp     rax, r10
     jae     .p_red
