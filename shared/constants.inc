@@ -183,6 +183,13 @@
 %ifndef ATT_CHUNK
 %define ATT_CHUNK           32
 %endif
+; Attention items also split the positions into slices of ATT_SLICE (a power
+; of two): partial softmax and sums per slice, merged by attn_merge_item
+%ifndef ATT_SLICE_SHIFT
+%define ATT_SLICE_SHIFT     9
+%endif
+%define ATT_SLICE           (1 << ATT_SLICE_SHIFT)
+%define ATTP_SLOT           1088        ; 2 x 128 sums, 2 maxima, 2 sums, padding
 %ifndef ATT_GRP
 %define ATT_GRP             8
 %endif

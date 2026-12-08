@@ -35,6 +35,9 @@ extern compute_rope_cs
 extern rope_apply_avx2
 extern rmsnorm_avx2
 extern softmax_avx2
+extern softmax_part_avx2
+extern fast_expf_scalar
+extern tp_n_threads
 extern silu_mul_avx2
 extern vec_add_avx2
 
@@ -396,6 +399,20 @@ model_init:
     shl     rax, 2                      ; scores of every head of every token
     imul    rax, rax, MAX_BATCH
     ALLOC_BUF CTX_BUF_BSCR, rax
+%if FAST_Q8
+    ; Partial attention results per token, head pair and slice of ATT_SLICE
+    ; positions (attn_pair_item, attn_merge_item)
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    add     rax, ATT_SLICE - 1
+    shr     rax, ATT_SLICE_SHIFT
+    mov     [rel g_nsl_max], rax
+    imul    rax, [rbx + CTX_N_HEADS]
+    shr     rax, 1
+    imul    rax, rax, MAX_BATCH * ATTP_SLOT
+    ALIGN64 rbp
+    mov     [rel g_attp], rbp
+    add     rbp, rax
+%endif
 
     cmp     dword [rbx + CTX_IS_LFM2], 0
     je      .arena_ready
@@ -427,6 +444,9 @@ model_init:
     dec     edx
     jnz     .reloc2_lp
 
+%if FAST_Q8
+    add     [rel g_attp], rax
+%endif
     cmp     dword [rbx + CTX_IS_LFM2], 0
     je      .no_conv_cache
     add     [rbx + CTX_CONV_CACHE], rax
@@ -1056,6 +1076,10 @@ transformer_forward:
     lea     rdi, [rel attn_pair_item]
     mov     rsi, [rbx + CTX_N_HEADS]
     shr     rsi, 1                      ; head pairs
+    mov     qword [rel ab_nsl], 1       ; an item walks every slice and merges
+    call    tp_for
+    mov     qword [rel ab_prep], 0
+    jmp     .att_done
 .att_items:
     call    tp_for
     mov     qword [rel ab_prep], 0
@@ -1458,27 +1482,39 @@ gqa_attn_range:
 ; ----------------------------------------------------------------------------
 ; void attn_pair_item(uint64 item)
 ; Attention of query heads h and h + 1, which read one kv head (gqa is even,
-; head_dim is 128), for tokens b0 .. b1 - 1: a group of ab_grp tokens of the
-; ab_b of the pass. item = pair * ab_ngrp + rank, group ab_ngrp - 1 - rank, so
-; the items of a pair are consecutive and the longest rows go first. Token b
-; attends to positions 0 .. ab_pos0 + b. The rows are walked in chunks of
-; ATT_CHUNK positions: the scores of every token of the group over a chunk
-; while its K rows are in L1, and after the softmax of every token and head,
-; the sums over V of every token over a chunk, the 4 blocks of 32 outputs of
-; both heads in turn, kept in the outputs between chunks. The K and V rows
-; come from memory once per group and head pair, not once per token and
-; query head (Qwen3-4B has two pairs per kv head); the
-; first token of the group also prefetches the lines of its walk ATT_VPF
+; head_dim is 128), for tokens b0 .. b1 - 1, a group of ab_grp tokens of the
+; ab_b of the pass, over the positions of one slice of ATT_SLICE: item =
+; (pair * ab_ngrp + rank) * ab_nsl + slice, group ab_ngrp - 1 - rank, so the
+; items of a pair are consecutive and the longest rows go first. Token b
+; attends to positions 0 .. ab_pos0 + b; the item takes those in the slice.
+; The rows are walked in chunks of ATT_CHUNK positions: the scores of every
+; token of the group over a chunk while its K rows are in L1; per token and
+; head softmax_part_avx2 over the slice (exp(score - the slice's maximum),
+; the maximum and the sum into the token's slot); then the sums over V of
+; these weights for every token over a chunk, the 4 blocks of 32 outputs of
+; both heads in turn, kept between chunks. A token whose positions all lie in
+; slice 0 sums into its outputs, which its item then multiplies by 1 / sum
+; (and in prefill quantizes); the sums of the other tokens go to their slots
+; and attn_merge_item finishes them. With many slices the whole pass is one
+; group, so the K and V rows come from memory once per pass and head pair;
+; the first token of a group also prefetches the lines of its walk ATT_VPF
 ; positions ahead, so the next chunk arrives while the group walks this one.
-; Scores: one K load serves both heads. Every float operation matches
-; gqa_attn_range (dot_f32_avx2, softmax_avx2, saxpy_f32_avx2) lane for lane
-; and in the same order, so the scores, weights and outputs are bit-identical.
+; Scores: tiles of 4 positions of both heads (AP_SCT): q of the two heads is
+; loaded once per 8 floats and position group instead of once per position,
+; one accumulator per score adds the 16 chunks in order, and each sum is
+; reduced as ((l0+l1)+(l2+l3))+((l4+l5)+(l6+l7)); the last 1-3 positions
+; (AP_SC1) give the same bits as a tile would. The slices are fixed in the
+; positions, so a token gets the same bits in a pass of any size, token by
+; token and on any number of threads; dot_f32_avx2 and softmax_avx2
+; (gqa_attn_range) compute in another order.
 ; Token b: q at ab_qbase + b * ab_qstride and outputs at ab_obase + b * q_dim
 ; * 4 (head h at h * 128 floats in both), scores at ab_sbase + b * n_heads *
 ; max_seq * 4 (head h at h * max_seq floats). Prefill: with ab_quant the 256
-; outputs of a token are quantized
-; into its slot of set q8b_x for the output projection. Decode: one group of
-; one token, q in buf_q, f32 outputs in buf_att_out.
+; outputs of a token are quantized into its slot of set q8b_x for the output
+; projection. Decode: one group of one token, q in buf_q, f32 outputs in
+; buf_att_out; an item is a head pair that walks every slice and merges them
+; (ab_nsl = 1), as prefill items do when the slices alone would give fewer
+; than two items per thread.
 ; ----------------------------------------------------------------------------
 %define AP_KBASE 0
 %define AP_VBASE 8
@@ -1498,27 +1534,107 @@ gqa_attn_range:
 %define AP_KH    120                    ; 1: f16 cache, one token: the loops widen
                                         ; the rows themselves (no copy)
 %ifdef BARE_METAL
-%define AP_FRAME 120                    ; f32 cache only: 32 KiB stacks
+%define AP_EXT   120                    ; f32 cache only: 32 KiB stacks
 %else
-%define AP_FRAME (136 + ATT_CHUNK*512 + 64) ; 6 pushes + frame + ret = 0 mod 16
+%define AP_EXT   (136 + ATT_CHUNK*512 + 64) ; past the f16 copy
 %endif
+%define AP_S     (AP_EXT + 0)           ; slice of ATT_SLICE positions
+%define AP_P0    (AP_EXT + 8)           ; its first position
+%define AP_PAIR  (AP_EXT + 16)          ; head pair
+%define AP_SLAST (AP_EXT + 24)          ; last slice of the item
+%define AP_SFST  (AP_EXT + 32)          ; first slice of the item
+%define AP_GEND  (AP_EXT + 40)          ; positions of the group's last token
+%define AP_CS    (AP_EXT + 48)          ; slice of the slot AP_SLOT gives
+%define AP_FRAME (AP_EXT + 64)          ; 6 pushes + frame + ret = 0 mod 16
 
-; score chunk c (8 floats at byte 32c) into accumulators a (head h), b (h + 1)
-%macro AP_SC 3
-    vmovups ymm8, [rax + 32*%1]
-    vmulps  ymm9, ymm8, [r13 + 32*%1]
-    vmulps  ymm10, ymm8, [r13 + 512 + 32*%1]
-    vaddps  ymm%2, ymm%2, ymm9
-    vaddps  ymm%3, ymm%3, ymm10
+; rax = the partial slot of token r8 for the pair and slice AP_CS:
+; g_attp + ((b * pairs + pair) * g_nsl_max + slice) * ATTP_SLOT, outputs of
+; heads h, h + 1 at 0 and 512, the maxima at 1024, 1028, the sums at 1032, 1036
+%macro AP_SLOT 0
+    mov     rax, [rbx + CTX_N_HEADS]
+    shr     rax, 1
+    imul    rax, r8
+    add     rax, [rsp + AP_PAIR]
+    imul    rax, [rel g_nsl_max]
+    add     rax, [rsp + AP_CS]
+    imul    rax, rax, ATTP_SLOT
+    add     rax, [rel g_attp]
 %endmacro
 
-; the same from an f16 K row, widened by VCVTPH2PS (exact)
-%macro AP_SC16 3
-    vcvtph2ps ymm8, [rax + 16*%1]
-    vmulps  ymm9, ymm8, [r13 + 32*%1]
-    vmulps  ymm10, ymm8, [r13 + 512 + 32*%1]
-    vaddps  ymm%2, ymm%2, ymm9
-    vaddps  ymm%3, ymm%3, ymm10
+; scores of positions rcx .. rcx + 3 of both heads, the K rows from rax (%1 =
+; 32: f32 rows 512 bytes apart, 16: f16 rows 256 bytes apart): per chunk c of
+; 8 floats, q of heads h, h + 1 (ymm8, ymm9) times the chunk of each row into
+; one accumulator per score (ymm0-3: head h, ymm4-7: h + 1), then the sums as
+; ((l0+l1)+(l2+l3))+((l4+l5)+(l6+l7)), times att_scale (ymm15), into the score
+; rows r14, r10 at rcx
+%macro AP_SCT 1
+%assign %%c 0
+%rep 16
+    vmovups ymm8, [r13 + 32*%%c]
+    vmovups ymm9, [r13 + 512 + 32*%%c]
+%assign %%k 0
+%rep 4
+%assign %%kb %%k + 4
+%if %1 == 32
+    vmovups ymm10, [rax + 512*%%k + 32*%%c]
+%else
+    vcvtph2ps ymm10, [rax + 256*%%k + 16*%%c]
+%endif
+%if %%c == 0
+    vmulps  ymm%[%%k], ymm10, ymm8
+    vmulps  ymm%[%%kb], ymm10, ymm9
+%else
+    vmulps  ymm11, ymm10, ymm8
+    vmulps  ymm12, ymm10, ymm9
+    vaddps  ymm%[%%k], ymm%[%%k], ymm11
+    vaddps  ymm%[%%kb], ymm%[%%kb], ymm12
+%endif
+%assign %%k %%k + 1
+%endrep
+%assign %%c %%c + 1
+%endrep
+    vhaddps ymm0, ymm0, ymm1            ; [l01 l23 of t, t + 1 | l45 l67 ...]
+    vhaddps ymm2, ymm2, ymm3
+    vhaddps ymm0, ymm0, ymm2            ; [l0123 of t .. t + 3 | l4567 ...]
+    vhaddps ymm4, ymm4, ymm5
+    vhaddps ymm6, ymm6, ymm7
+    vhaddps ymm4, ymm4, ymm6
+    vperm2f128 ymm1, ymm0, ymm4, 0x20
+    vperm2f128 ymm2, ymm0, ymm4, 0x31
+    vaddps  ymm1, ymm1, ymm2            ; [4 scores of h | 4 of h + 1]
+    vmulps  ymm1, ymm1, ymm15
+    vmovups [r14 + rcx*4], xmm1
+    vextractf128 [r10 + rcx*4], ymm1, 1
+%endmacro
+
+; the same for the one position rcx (K row rax), the same bits as in a tile
+%macro AP_SC1 1
+%assign %%c 0
+%rep 16
+%if %1 == 32
+    vmovups ymm10, [rax + 32*%%c]
+%else
+    vcvtph2ps ymm10, [rax + 16*%%c]
+%endif
+%if %%c == 0
+    vmulps  ymm0, ymm10, [r13 + 32*%%c]
+    vmulps  ymm4, ymm10, [r13 + 512 + 32*%%c]
+%else
+    vmulps  ymm11, ymm10, [r13 + 32*%%c]
+    vmulps  ymm12, ymm10, [r13 + 512 + 32*%%c]
+    vaddps  ymm0, ymm0, ymm11
+    vaddps  ymm4, ymm4, ymm12
+%endif
+%assign %%c %%c + 1
+%endrep
+    vhaddps ymm0, ymm0, ymm4            ; [l01 l23 of h, h + 1 | l45 l67 ...]
+    vhaddps ymm0, ymm0, ymm0
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vmulps  xmm0, xmm0, xmm15
+    vmovss  [r14 + rcx*4], xmm0
+    vmovshdup xmm1, xmm0
+    vmovss  [r10 + rcx*4], xmm1
 %endmacro
 
 ; value chunk j (8 floats at byte 32j of the d-block) times weights ymm8, ymm9
@@ -1589,38 +1705,6 @@ gqa_attn_range:
     cmp     rcx, [rsp + AP_NL]
     cmova   rcx, [rsp + AP_NL]
     mov     [rsp + AP_T1], rcx
-%endmacro
-
-; ymm0-ymm7 = 0
-%macro AP_ZERO8 0
-    vxorps  ymm0, ymm0, ymm0
-    vxorps  ymm1, ymm1, ymm1
-    vxorps  ymm2, ymm2, ymm2
-    vxorps  ymm3, ymm3, ymm3
-    vxorps  ymm4, ymm4, ymm4
-    vxorps  ymm5, ymm5, ymm5
-    vxorps  ymm6, ymm6, ymm6
-    vxorps  ymm7, ymm7, ymm7
-%endmacro
-
-; the two sums of ymm0-ymm3 (head h) and ymm4-ymm7 (h + 1) as dot_f32_avx2
-; adds them, times att_scale (ymm11), into the score rows r14, r10 at rcx
-%macro AP_SCRED 0
-    vaddps  ymm0, ymm0, ymm1            ; reduction order of dot_f32_avx2
-    vaddps  ymm2, ymm2, ymm3
-    vaddps  ymm0, ymm0, ymm2
-    vaddps  ymm4, ymm4, ymm5
-    vaddps  ymm6, ymm6, ymm7
-    vaddps  ymm4, ymm4, ymm6
-    vperm2f128 ymm1, ymm0, ymm4, 0x20   ; [low half h | low half h + 1]
-    vperm2f128 ymm2, ymm0, ymm4, 0x31   ; [high half h | high half h + 1]
-    vaddps  ymm1, ymm1, ymm2
-    vhaddps ymm1, ymm1, ymm1
-    vhaddps ymm1, ymm1, ymm1
-    vmulps  ymm1, ymm1, ymm11           ; * att_scale
-    vmovss  [r14 + rcx*4], xmm1
-    vextractf128 xmm2, ymm1, 1
-    vmovss  [r10 + rcx*4], xmm2
 %endmacro
 
 ; ap_kv_setup (attn_pair_item / attn_tri_item, after their frame is set up;
@@ -1845,7 +1929,12 @@ attn_pair_item:
     lea     rbx, [rel g_ctx]
     mov     rax, rdi
     xor     edx, edx
+    div     qword [rel ab_nsl]          ; rax = pair * ab_ngrp + rank, rdx = slice
+    mov     [rsp + AP_SFST], rdx
+    mov     [rsp + AP_SLAST], rdx
+    xor     edx, edx
     div     qword [rel ab_ngrp]         ; rax = head pair, rdx = rank of the group
+    mov     [rsp + AP_PAIR], rax
     mov     r8, [rel ab_ngrp]
     dec     r8
     sub     r8, rdx
@@ -1855,8 +1944,20 @@ attn_pair_item:
     cmp     r8, [rel ab_b]
     cmova   r8, [rel ab_b]              ; r8 = b1
     mov     [rsp + AP_B1], r8
-    add     r8, [rel ab_pos0]
-    mov     [rsp + AP_NL], r8
+    add     r8, [rel ab_pos0]           ; positions of the last token
+    cmp     qword [rel ab_nsl], 1
+    jne     .one_slice
+    lea     rcx, [r8 - 1]               ; ab_nsl = 1: every slice of the group
+    shr     rcx, ATT_SLICE_SHIFT
+    mov     [rsp + AP_SLAST], rcx
+    jmp     .slices_set
+.one_slice:
+    mov     rcx, [rsp + AP_SFST]
+    shl     rcx, ATT_SLICE_SHIFT
+    cmp     rcx, r8
+    jae     .ret                        ; no token of the group reaches the slice
+.slices_set:
+    mov     [rsp + AP_GEND], r8
     add     rax, rax
     mov     [rsp + AP_H], rax           ; h
     mov     rbp, [rbx + CTX_MAX_SEQ]
@@ -1870,8 +1971,36 @@ attn_pair_item:
     mov     qword [rsp + AP_RB], 256
     call    ap_kv_setup
 
-    ; Scores of both heads, one position at a time
-    xor     ecx, ecx
+    mov     rax, [rsp + AP_SFST]
+    mov     [rsp + AP_S], rax
+    mov     rax, [rsp + AP_B1]          ; one token (decode): one walk over all
+    sub     rax, [rsp + AP_B0]          ; the slices, so the K and then the V
+    cmp     rax, 1                      ; rows stream in order; the phases
+    jne     .slice                      ; still keep every slice apart
+    mov     rax, [rsp + AP_SLAST]
+    mov     [rsp + AP_S], rax           ; (no further walk)
+    mov     rax, [rsp + AP_SFST]
+    shl     rax, ATT_SLICE_SHIFT
+    mov     [rsp + AP_P0], rax
+    mov     rax, [rsp + AP_SLAST]
+    inc     rax
+    shl     rax, ATT_SLICE_SHIFT        ; end of the item's last slice
+    cmp     rax, [rsp + AP_GEND]
+    cmova   rax, [rsp + AP_GEND]
+    mov     [rsp + AP_NL], rax
+    mov     rcx, [rsp + AP_P0]          ; the walk's first chunk
+    jmp     .walk
+.slice:                                 ; positions P0 .. NL - 1 of slice AP_S
+    mov     rcx, [rsp + AP_S]
+    shl     rcx, ATT_SLICE_SHIFT
+    mov     [rsp + AP_P0], rcx
+    lea     rax, [rcx + ATT_SLICE]
+    cmp     rax, [rsp + AP_GEND]
+    cmova   rax, [rsp + AP_GEND]
+    mov     [rsp + AP_NL], rax
+.walk:
+
+    ; Scores of both heads over the slice, 4 positions at a time
 .sc_chunk:
     AP_CHUNK
     mov     rsi, [rsp + AP_KBASE]
@@ -1891,63 +2020,45 @@ attn_pair_item:
     shl     rax, 9
     add     r13, rax                    ; r13 = q of head h (h + 1 at +512)
     mov     r15, [rsp + AP_KCUR]
-    vbroadcastss ymm11, [rel ab_scale]
+    vbroadcastss ymm15, [rel ab_scale]
 %ifndef BARE_METAL
     cmp     qword [rsp + AP_KH], 0
     jne     .sc_lp16
 %endif
-.sc_lp:
+    mov     rax, [rsp + AP_B1]          ; one token: position by position, so
+    sub     rax, [rsp + AP_B0]          ; the K rows are read in order (AP_SC1
+    cmp     rax, 1                      ; gives the bits of a tile)
+    je      .sc_one
+.sc_lp:                                 ; tiles of 4 positions
+    lea     rax, [rcx + 4]
+    cmp     rax, r12
+    ja      .sc_one
     mov     rax, rcx
     shl     rax, 9
     add     rax, r15                    ; K row of position t
-    AP_ZERO8
-    AP_SC   0, 0, 4
-    AP_SC   1, 1, 5
-    AP_SC   2, 2, 6
-    AP_SC   3, 3, 7
-    AP_SC   4, 0, 4
-    AP_SC   5, 1, 5
-    AP_SC   6, 2, 6
-    AP_SC   7, 3, 7
-    AP_SC   8, 0, 4
-    AP_SC   9, 1, 5
-    AP_SC   10, 2, 6
-    AP_SC   11, 3, 7
-    AP_SC   12, 0, 4
-    AP_SC   13, 1, 5
-    AP_SC   14, 2, 6
-    AP_SC   15, 3, 7
-    AP_SCRED
-    inc     rcx
+    AP_SCT  32
+    add     rcx, 4
+    jmp     .sc_lp
+.sc_one:                                ; the last 1-3
     cmp     rcx, r12
-    jb      .sc_lp
+    jae     .sc_next
+    mov     rax, rcx
+    shl     rax, 9
+    add     rax, r15
+    AP_SC1  32
+    inc     rcx
+    jmp     .sc_one
 %ifndef BARE_METAL
-    jmp     .sc_next
-.sc_lp16:                               ; f16 K rows, widened as loaded
+.sc_lp16:                               ; f16 K rows (one token), widened as
+.sc_one16:                              ; loaded, position by position
+    cmp     rcx, r12
+    jae     .sc_next
     mov     rax, rcx
     shl     rax, 8
     add     rax, r15
-    AP_ZERO8
-    AP_SC16 0, 0, 4
-    AP_SC16 1, 1, 5
-    AP_SC16 2, 2, 6
-    AP_SC16 3, 3, 7
-    AP_SC16 4, 0, 4
-    AP_SC16 5, 1, 5
-    AP_SC16 6, 2, 6
-    AP_SC16 7, 3, 7
-    AP_SC16 8, 0, 4
-    AP_SC16 9, 1, 5
-    AP_SC16 10, 2, 6
-    AP_SC16 11, 3, 7
-    AP_SC16 12, 0, 4
-    AP_SC16 13, 1, 5
-    AP_SC16 14, 2, 6
-    AP_SC16 15, 3, 7
-    AP_SCRED
+    AP_SC1  16
     inc     rcx
-    cmp     rcx, r12
-    jb      .sc_lp16
+    jmp     .sc_one16
 %endif
 .sc_next:
     mov     r8, [rsp + AP_B]
@@ -1958,32 +2069,61 @@ attn_pair_item:
     cmp     rcx, [rsp + AP_NL]
     jb      .sc_chunk
 
-    ; Softmax of both heads of every token
+    ; Softmax part of both heads of every token per slice of the walk:
+    ; exp(score - the slice's maximum) in place, the maximum and the sum into
+    ; the token's slot of that slice
     mov     r8, [rsp + AP_B0]
 .sm_tok:
     mov     [rsp + AP_B], r8
+    mov     rax, [rel ab_pos0]
+    lea     rax, [rax + r8 + 1]         ; positions of token b
+    cmp     rax, [rsp + AP_NL]
+    cmova   rax, [rsp + AP_NL]
+    mov     [rsp + AP_T1], rax          ; its end in the walk
+    mov     r13, [rsp + AP_P0]          ; start of the current slice part
+.sm_part:
+    cmp     r13, [rsp + AP_T1]
+    jae     .sm_next
+    mov     r12, r13
+    shr     r12, ATT_SLICE_SHIFT
+    mov     [rsp + AP_CS], r12
+    inc     r12
+    shl     r12, ATT_SLICE_SHIFT        ; end of the slice
+    cmp     r12, [rsp + AP_T1]
+    cmova   r12, [rsp + AP_T1]
+    mov     [rsp + AP_T0], r12          ; end of this part
+    sub     r12, r13                    ; n
+    mov     r8, [rsp + AP_B]
     mov     rax, [rbx + CTX_N_HEADS]
     imul    rax, r8
     add     rax, [rsp + AP_H]
     imul    rax, rbp
     add     rax, [rel ab_sbase]
-    mov     r14, rax
-    mov     r12, [rel ab_pos0]
-    lea     r12, [r12 + r8 + 1]         ; positions of token b
+    lea     r14, [rax + r13*4]          ; scores of head h from the part's start
+    AP_SLOT
+    mov     r15, rax
     mov     rdi, r14
     mov     rsi, r12
-    call    softmax_avx2
+    call    softmax_part_avx2
+    vmovss  [r15 + 1024], xmm0
+    vmovss  [r15 + 1032], xmm1
     lea     rdi, [r14 + rbp]
     mov     rsi, r12
-    call    softmax_avx2
+    call    softmax_part_avx2
+    vmovss  [r15 + 1028], xmm0
+    vmovss  [r15 + 1036], xmm1
+    mov     r13, [rsp + AP_T0]
+    jmp     .sm_part
+.sm_next:
     mov     r8, [rsp + AP_B]
     inc     r8
     cmp     r8, [rsp + AP_B1]
     jb      .sm_tok
 
     ; Outputs: per chunk and token, 4 blocks of 32 floats per head, from zero
-    ; in the first chunk
-    xor     ecx, ecx
+    ; in the first chunk of the slice; a token with one slice sums into its
+    ; outputs, a token with more into its slot
+    mov     rcx, [rsp + AP_P0]
 .v_chunk:
     AP_CHUNK
     mov     rsi, [rsp + AP_VBASE]
@@ -1996,6 +2136,10 @@ attn_pair_item:
     mov     rcx, [rsp + AP_T0]
     cmp     rcx, r12
     jae     .v_next
+    mov     rax, [rel ab_pos0]
+    add     rax, r8
+    cmp     rax, ATT_SLICE
+    jae     .v_slot
     mov     rax, [rbx + CTX_Q_DIM]
     imul    rax, r8
     shl     rax, 2
@@ -2003,12 +2147,19 @@ attn_pair_item:
     shl     rdx, 9
     add     rax, rdx
     add     rax, [rel ab_obase]
-    mov     [rsp + AP_OUT], rax         ; outputs of head h (h + 1 at +512)
+    jmp     .v_outp
+.v_slot:
+    mov     rax, rcx                    ; the slot of the chunk's slice
+    shr     rax, ATT_SLICE_SHIFT
+    mov     [rsp + AP_CS], rax
+    AP_SLOT
+.v_outp:
+    mov     [rsp + AP_OUT], rax         ; sums of head h (h + 1 at +512)
     xor     r9d, r9d                    ; block byte offset
 .v_blk:
     mov     rdx, [rsp + AP_OUT]
     add     rdx, r9
-    test    rcx, rcx
+    test    ecx, ATT_SLICE - 1          ; from zero at the start of a slice
     jnz     .v_load
     vxorps  ymm0, ymm0, ymm0
     vxorps  ymm1, ymm1, ymm1
@@ -2090,19 +2241,49 @@ attn_pair_item:
     mov     rcx, [rsp + AP_T1]
     cmp     rcx, [rsp + AP_NL]
     jb      .v_chunk
+    mov     rax, [rsp + AP_S]           ; the next slice of the item
+    inc     rax
+    mov     [rsp + AP_S], rax
+    cmp     rax, [rsp + AP_SLAST]
+    jbe     .slice
 
-    cmp     qword [rel ab_quant], 0
-    je      .ret
+    ; Tokens with one slice (in the item of slice 0): outputs times 1 / sum,
+    ; then in prefill their Q8_0 slot
+    cmp     qword [rsp + AP_SFST], 0
+    jne     .merge
+    mov     qword [rsp + AP_CS], 0
     mov     r8, [rsp + AP_B0]
 .q_tok:
     mov     [rsp + AP_B], r8
+    mov     rax, [rel ab_pos0]
+    add     rax, r8
+    cmp     rax, ATT_SLICE
+    jae     .q_next
+    AP_SLOT
+    vmovss  xmm0, [rel t_one]
+    vdivss  xmm1, xmm0, [rax + 1032]
+    vdivss  xmm2, xmm0, [rax + 1036]
+    vshufps xmm1, xmm1, xmm1, 0
+    vinsertf128 ymm1, ymm1, xmm1, 1     ; 1 / sum of head h
+    vshufps xmm2, xmm2, xmm2, 0
+    vinsertf128 ymm2, ymm2, xmm2, 1     ; of h + 1
     mov     rax, [rbx + CTX_Q_DIM]
     imul    rax, r8
     shl     rax, 2
     mov     rcx, [rsp + AP_H]
     shl     rcx, 9
     add     rax, rcx
-    add     rax, [rel ab_obase]
+    add     rax, [rel ab_obase]         ; outputs of head h
+%assign i 0
+%rep 16
+    vmulps  ymm0, ymm1, [rax + 32*i]
+    vmovups [rax + 32*i], ymm0
+    vmulps  ymm0, ymm2, [rax + 512 + 32*i]
+    vmovups [rax + 512 + 32*i], ymm0
+%assign i i+1
+%endrep
+    cmp     qword [rel ab_quant], 0
+    je      .q_next
     mov     rdi, rax                    ; heads h, h + 1 into the q8b slot of
     mov     esi, 256                    ; token b at element h * 128
     mov     rdx, r8
@@ -2110,13 +2291,187 @@ attn_pair_item:
     shl     rcx, 7
     lea     r8, [rel q8b_x]
     call    quantize_x_slot
+.q_next:
     mov     r8, [rsp + AP_B]
     inc     r8
     cmp     r8, [rsp + AP_B1]
     jb      .q_tok
+.merge:                                 ; an item that walked every slice
+    cmp     qword [rel ab_nsl], 1       ; merges its tokens with more than
+    jne     .ret                        ; one; else attn_merge_item does
+    mov     r8, [rsp + AP_B0]
+.mg_tok:
+    mov     [rsp + AP_B], r8
+    mov     rax, [rel ab_pos0]
+    add     rax, r8
+    cmp     rax, ATT_SLICE
+    jb      .mg_next
+    mov     rdi, r8
+    mov     rsi, [rsp + AP_PAIR]
+    call    ap_merge
+.mg_next:
+    mov     r8, [rsp + AP_B]
+    inc     r8
+    cmp     r8, [rsp + AP_B1]
+    jb      .mg_tok
 .ret:
     vzeroupper
     add     rsp, AP_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void attn_merge_item(uint64 i)
+; Token b = i / pairs, head pair i mod pairs, of a pass (or decode) whose last
+; token reaches past the first slice of ATT_SLICE positions. A token with S
+; slices has, per head and slice s, the maximum m_s of its scores, the sum
+; l_s of exp(score - m_s) and the sums o_s of exp(score - m_s) * V in its
+; slots (attn_pair_item). Per head: m = the largest m_s, f_s = exp(m_s - m),
+; l = sum of l_s * f_s and o = sum of o_s * f_s, s in order, outputs o * (1 /
+; l); in prefill then the Q8_0 slot of the token. A token with one slice
+; returns: its item finished it.
+; ----------------------------------------------------------------------------
+%define MG_F     0                      ; f_s of the current head, up to 1024 slices
+%define MG_FRAME 4104                   ; 6 pushes + frame + ret = 0 mod 16
+attn_merge_item:
+    mov     rax, rdi
+    xor     edx, edx
+    mov     rcx, [rel g_ctx + CTX_N_HEADS]
+    shr     rcx, 1
+    div     rcx
+    mov     rdi, rax                    ; b
+    mov     rsi, rdx                    ; pair
+; ap_merge(b rdi, pair rsi): the merge of one token and head pair, also run by
+; attn_pair_item when its item walked every slice (ab_nsl = 1)
+ap_merge:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, MG_FRAME
+    lea     rbx, [rel g_ctx]
+    mov     r12, rdi                    ; b
+    mov     r13, rsi                    ; pair
+    mov     rax, [rel ab_pos0]
+    add     rax, r12
+    shr     rax, ATT_SLICE_SHIFT
+    test    rax, rax
+    jz      .ret                        ; one slice
+    lea     r14, [rax + 1]              ; slices S
+    mov     rax, [rbx + CTX_N_HEADS]
+    shr     rax, 1
+    imul    rax, r12
+    add     rax, r13
+    imul    rax, [rel g_nsl_max]
+    imul    rax, rax, ATTP_SLOT
+    add     rax, [rel g_attp]
+    mov     r15, rax                    ; slot of slice 0
+    mov     rax, [rbx + CTX_Q_DIM]
+    imul    rax, r12
+    shl     rax, 2
+    mov     rdx, r13
+    shl     rdx, 10                     ; h * 512 with h = 2 * pair
+    add     rax, rdx
+    add     rax, [rel ab_obase]
+    mov     rbp, rax                    ; outputs of head h (h + 1 at +512)
+    xor     r9d, r9d                    ; head k: 4k into the maxima and sums
+.head:
+    vmovss  xmm6, [r15 + 1024 + r9]     ; m = the largest m_s
+    mov     ecx, 1
+    lea     rdx, [r15 + ATTP_SLOT]
+.mx:
+    cmp     rcx, r14
+    jae     .mx_done
+    vmaxss  xmm6, xmm6, [rdx + 1024 + r9]
+    add     rdx, ATTP_SLOT
+    inc     rcx
+    jmp     .mx
+.mx_done:
+    vxorps  xmm7, xmm7, xmm7            ; l = sum of l_s * f_s, s in order
+    xor     ecx, ecx
+    mov     rdx, r15
+.fs:
+    vmovss  xmm0, [rdx + 1024 + r9]
+    vsubss  xmm0, xmm0, xmm6
+    push    rcx
+    push    rdx
+    call    fast_expf_scalar            ; f_s; clobbers ymm0-ymm5
+    pop     rdx
+    pop     rcx
+    vmovss  [rsp + MG_F + rcx*4], xmm0
+    vmulss  xmm1, xmm0, [rdx + 1032 + r9]
+    vaddss  xmm7, xmm7, xmm1
+    add     rdx, ATTP_SLOT
+    inc     rcx
+    cmp     rcx, r14
+    jb      .fs
+    vmovss  xmm0, [rel t_one]
+    vdivss  xmm7, xmm0, xmm7
+    vshufps xmm7, xmm7, xmm7, 0
+    vinsertf128 ymm7, ymm7, xmm7, 1     ; 1 / l
+    mov     r10, r9
+    shl     r10, 7                      ; 512k: outputs of head k
+    xor     r11d, r11d                  ; block of 32 outputs
+.blk:
+    lea     rdx, [r15 + r10]
+    add     rdx, r11
+    vbroadcastss ymm5, [rsp + MG_F]
+    vmulps  ymm0, ymm5, [rdx]
+    vmulps  ymm1, ymm5, [rdx + 32]
+    vmulps  ymm2, ymm5, [rdx + 64]
+    vmulps  ymm3, ymm5, [rdx + 96]
+    mov     ecx, 1
+.os:
+    cmp     rcx, r14
+    jae     .os_done
+    add     rdx, ATTP_SLOT
+    vbroadcastss ymm5, [rsp + MG_F + rcx*4]
+    vmulps  ymm4, ymm5, [rdx]
+    vaddps  ymm0, ymm0, ymm4
+    vmulps  ymm4, ymm5, [rdx + 32]
+    vaddps  ymm1, ymm1, ymm4
+    vmulps  ymm4, ymm5, [rdx + 64]
+    vaddps  ymm2, ymm2, ymm4
+    vmulps  ymm4, ymm5, [rdx + 96]
+    vaddps  ymm3, ymm3, ymm4
+    inc     rcx
+    jmp     .os
+.os_done:
+    lea     rdx, [rbp + r10]
+    add     rdx, r11
+    vmulps  ymm0, ymm0, ymm7
+    vmulps  ymm1, ymm1, ymm7
+    vmulps  ymm2, ymm2, ymm7
+    vmulps  ymm3, ymm3, ymm7
+    vmovups [rdx], ymm0
+    vmovups [rdx + 32], ymm1
+    vmovups [rdx + 64], ymm2
+    vmovups [rdx + 96], ymm3
+    add     r11, 128
+    cmp     r11, 512
+    jb      .blk
+    add     r9, 4
+    cmp     r9, 8
+    jb      .head
+    cmp     qword [rel ab_quant], 0
+    je      .ret
+    mov     rdi, rbp                    ; heads h, h + 1 into the q8b slot of
+    mov     esi, 256                    ; token b at element h * 128
+    mov     rdx, r12
+    mov     rcx, r13
+    shl     rcx, 8
+    lea     r8, [rel q8b_x]
+    call    quantize_x_slot
+.ret:
+    vzeroupper
+    add     rsp, MG_FRAME
     pop     r15
     pop     r14
     pop     r13
@@ -3139,6 +3494,28 @@ transformer_forward_batch:
     mov     ecx, ATT_GRP
     div     rcx
     mov     [rel ab_ngrp], rax          ; groups of the pass
+    mov     qword [rel ab_nsl], 1       ; items walk every slice of their tokens
+    cmp     qword [rsp + FB_PAIR], 1
+    jne     .fb_grp_done
+    ; Qwen3: when the slices of ATT_SLICE positions alone give two items per
+    ; thread, an item is one slice of the whole pass, so each K and V row is
+    ; read once per pass, and attn_merge_item merges the slices afterwards
+    mov     rax, [rel ab_pos0]
+    lea     rax, [rax + r12 - 1]
+    shr     rax, ATT_SLICE_SHIFT
+    inc     rax                         ; slices of the last token
+    mov     rdx, rax
+    mov     rcx, [rbx + CTX_N_HEADS]
+    shr     rcx, 1
+    imul    rax, rcx                    ; pairs x slices
+    mov     rcx, [rel tp_n_threads]
+    add     rcx, rcx
+    cmp     rax, rcx
+    jb      .fb_grp_done
+    mov     [rel ab_nsl], rdx
+    mov     [rel ab_grp], r12
+    mov     qword [rel ab_ngrp], 1
+.fb_grp_done:
     mov     qword [rel ab_quant], 1
     mov     rax, [rbx + CTX_BUF_BQKV]
     mov     [rel ab_qbase], rax
@@ -3158,6 +3535,14 @@ transformer_forward_batch:
     mov     rsi, [rbx + CTX_N_KV_HEADS] ; kv heads, three query heads each
 .fb_att_items:
     imul    rsi, [rel ab_ngrp]
+    imul    rsi, [rel ab_nsl]
+    call    tp_for
+    cmp     qword [rel ab_nsl], 1
+    je      .fb_oproj
+    lea     rdi, [rel attn_merge_item]  ; tokens past the first slice
+    mov     rsi, [rbx + CTX_N_HEADS]
+    shr     rsi, 1
+    imul    rsi, r12
     call    tp_for
     jmp     .fb_oproj
 
@@ -3370,4 +3755,7 @@ kv_ready:  resd 128                     ; decode: ab_stamp once a kv head's K/V 
 ab_stamp:  resd 1                       ; decode layers run through attn_pair_item so far
 alignb 8
 ab_prep:   resq 1                       ; 1 = attn_pair_item runs ap_decode_prep first
+ab_nsl:    resq 1                       ; slices of ATT_SLICE positions of the attention job
+g_attp:    resq 1                       ; partial results: [MAX_BATCH][pairs][g_nsl_max] slots
+g_nsl_max: resq 1                       ; slices of max_seq
 %endif

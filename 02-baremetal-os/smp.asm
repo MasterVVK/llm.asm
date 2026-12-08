@@ -40,6 +40,7 @@ global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
 global tp_for
+global tp_n_threads
 %endif
 global g_smp_total_cpus
 global g_smp_online_cpus

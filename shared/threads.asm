@@ -85,6 +85,7 @@ global tp_shutdown
 global tp_matmul_q8_0
 global tp_gqa_attn
 global tp_for
+global tp_n_threads
 
 ; rax = TSC (clobbers rdx)
 %macro READ_TSC 0

@@ -55,6 +55,7 @@ global compute_rope_cs
 global rope_apply_avx2
 global rmsnorm_avx2
 global softmax_avx2
+global softmax_part_avx2
 global silu_mul_avx2
 global vec_add_avx2
 global argmax_f32
@@ -548,6 +549,78 @@ softmax_avx2:
     inc     rcx
     jmp     .norm1_lp
 .done:
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; softmax_part_avx2(float *x, uint64 n) -> xmm0 = max, xmm1 = sum
+; The part of a softmax over one slice of positions (attn_pair_item): x[i] =
+; exp(x[i] - max) in place, 8 at a time with fast_expf_avx2 and the last n mod
+; 8 with fast_expf_scalar, sum = the 8 lanes reduced as in softmax_avx2 plus
+; the tail in order; no division (the merge scales the slices). The maximum
+; takes 8 lanes at a time; the maximum of floats does not depend on the order.
+; ----------------------------------------------------------------------------
+softmax_part_avx2:
+    push    rbx
+    push    r12
+    mov     r12, rdi                    ; x
+    mov     rbx, rsi                    ; n
+    vbroadcastss ymm6, [r12]
+    xor     ecx, ecx
+.max8:
+    lea     rax, [rcx + 8]
+    cmp     rax, rbx
+    ja      .max_red
+    vmaxps  ymm6, ymm6, [r12 + rcx*4]
+    add     rcx, 8
+    jmp     .max8
+.max_red:
+    vextractf128 xmm7, ymm6, 1
+    vmaxps  xmm6, xmm6, xmm7
+    vpermilps xmm7, xmm6, 0x4e
+    vmaxps  xmm6, xmm6, xmm7
+    vpermilps xmm7, xmm6, 0xb1
+    vmaxss  xmm6, xmm6, xmm7
+.max1:
+    cmp     rcx, rbx
+    jae     .max_done
+    vmaxss  xmm6, xmm6, [r12 + rcx*4]
+    inc     rcx
+    jmp     .max1
+.max_done:
+    BCAST_SS 6                          ; ymm6 = max (kept by fast_expf_avx2)
+    vxorps  ymm7, ymm7, ymm7            ; sum of the 8 lanes
+    xor     ecx, ecx
+.exp8:
+    lea     rax, [rcx + 8]
+    cmp     rax, rbx
+    ja      .sum_red
+    vmovups ymm0, [r12 + rcx*4]
+    vsubps  ymm0, ymm0, ymm6
+    call    fast_expf_avx2              ; clobbers ymm0..ymm5 only
+    vmovups [r12 + rcx*4], ymm0
+    vaddps  ymm7, ymm7, ymm0
+    add     rcx, 8
+    jmp     .exp8
+.sum_red:
+    vextractf128 xmm8, ymm7, 1
+    vaddps  xmm7, xmm7, xmm8
+    vhaddps xmm7, xmm7, xmm7
+    vhaddps xmm7, xmm7, xmm7
+.tail:
+    cmp     rcx, rbx
+    jae     .done
+    vmovss  xmm0, [r12 + rcx*4]
+    vsubss  xmm0, xmm0, xmm6
+    call    fast_expf_scalar
+    vmovss  [r12 + rcx*4], xmm0
+    vaddss  xmm7, xmm7, xmm0
+    inc     rcx
+    jmp     .tail
+.done:
+    vmovaps xmm0, xmm6
+    vmovaps xmm1, xmm7
     pop     r12
     pop     rbx
     ret
