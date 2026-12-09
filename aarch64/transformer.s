@@ -1142,16 +1142,21 @@ norm_item:
         ret
 
 // void npu_norm_item(uint64 g x0): norm_item for the NPU, tokens 4 g ..
-// 4 g + 3 of the pass (fewer in the last group): if fb_res, BX[t] += the
-// outputs of the last matmul (O, or down of the previous layer); then BXB[t] =
-// RMSNorm(BX[t]) * fb_norm, and its fp16 into the input of the next matmul
-// (Q/K/V or gate/up). Four tokens share the 64-byte lines of the NPU's planes.
+// 4 g + 3 of the NPU's pass (fewer in the last group), rows fb_t0 + t of the
+// pass (a half of it when pipelined): if fb_res, BX += the outputs of the
+// last matmul (O, or down of the previous layer); then BXB = RMSNorm(BX) *
+// fb_norm, and its fp16 into the input of the next matmul (Q/K/V or
+// gate/up). Four tokens share the 64-byte lines of the NPU's planes.
 npu_norm_item:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        str     x23, [sp, #48]
         ADR_L   x19, g_ctx
-        lsl     x20, x0, #2             // t0
+        lsl     x20, x0, #2             // t0 in the NPU's pass
+        ADR_L   x9, fb_t0
+        ldr     x23, [x9]
+        add     x23, x23, x20           // x23 = its row
         ADR_L   x9, tp_ab_b
         ldr     x21, [x9]
         sub     x21, x21, x20
@@ -1162,7 +1167,7 @@ npu_norm_item:
         ldr     x9, [x9]
         cbz     x9, 2f
         ldr     x2, [x19, #CTX_DIM]
-        mul     x5, x20, x2
+        mul     x5, x23, x2
         ldr     x3, [x19, #CTX_BUF_BX]
         add     x3, x3, x5, lsl #2
         cmp     x21, #4
@@ -1177,7 +1182,8 @@ npu_norm_item:
 1:      mov     x22, #0                 // the last group: one token at a time
 11:     ldr     x2, [x19, #CTX_DIM]
         add     x0, x20, x22
-        mul     x5, x0, x2
+        add     x5, x23, x22
+        mul     x5, x5, x2
         ldr     x3, [x19, #CTX_BUF_BX]
         add     x3, x3, x5, lsl #2
         mov     x1, #0
@@ -1189,7 +1195,7 @@ npu_norm_item:
         b.lo    11b
 2:      mov     x22, #0                 // the norms
 21:     ldr     x3, [x19, #CTX_DIM]
-        add     x5, x20, x22
+        add     x5, x23, x22
         mul     x5, x5, x3
         ldr     x0, [x19, #CTX_BUF_BXB]
         add     x0, x0, x5, lsl #2
@@ -1203,7 +1209,7 @@ npu_norm_item:
         cmp     x22, x21
         b.lo    21b
         ldr     x3, [x19, #CTX_DIM]
-        mul     x5, x20, x3
+        mul     x5, x23, x3
         ldr     x1, [x19, #CTX_BUF_BXB]
         add     x1, x1, x5, lsl #2
         cmp     x21, #4
@@ -1217,7 +1223,8 @@ npu_norm_item:
 3:      mov     x22, #0
 31:     ldr     x3, [x19, #CTX_DIM]
         add     x0, x20, x22
-        mul     x5, x0, x3
+        add     x5, x23, x22
+        mul     x5, x5, x3
         ldr     x1, [x19, #CTX_BUF_BXB]
         add     x1, x1, x5, lsl #2
         mov     x2, #0
@@ -1226,15 +1233,17 @@ npu_norm_item:
         add     x22, x22, #1
         cmp     x22, x21
         b.lo    31b
-9:      ldp     x21, x22, [sp, #32]
+9:      ldr     x23, [sp, #48]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
 // void npu_silu_item(uint64 i x0): silu_item for the NPU, quarter i % 4 of
-// tokens 4 (i / 4) .. 4 (i / 4) + 3 (fewer in the last group): their gate and
-// up from the outputs of gate + up into their BGU rows, gate = silu(gate) * up
-// there, and its fp16 into the input of down
+// tokens 4 (i / 4) .. 4 (i / 4) + 3 of the NPU's pass (fewer in the last
+// group), rows fb_t0 + t: their gate and up from the outputs of gate + up
+// into their BGU rows, gate = silu(gate) * up there, and its fp16 into the
+// input of down
 npu_silu_item:
         stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
@@ -1261,7 +1270,10 @@ npu_silu_item:
         mov     x9, #4
         csel    x24, x24, x9, lo        // x24 = tokens of the group
         lsl     x25, x5, #3             // x25 = BGU row stride
-        mul     x6, x25, x20
+        ADR_L   x9, fb_t0
+        ldr     x9, [x9]
+        add     x9, x9, x20
+        mul     x6, x25, x9
         ldr     x23, [x19, #CTX_BUF_BGU]
         add     x23, x23, x6
         add     x23, x23, x21, lsl #2   // x23 = gate + k0 in the BGU row of t0
@@ -1339,9 +1351,10 @@ npu_silu_item:
 
 // void qkv_item(uint64 i x0, uint64 variant x1)
 // Rows of head i of the fused Q/K/V matrix (q heads, then k, then v) for all
-// tokens. Then per token t: q heads get QK-norm and RoPE; k heads QK-norm,
-// RoPE and the copy into the K cache at pos0 + t; v heads the copy into the
-// V cache.
+// tokens (with the NPU, those of tokens fb_t0 .. fb_t0 + tp_ab_b - 1, from
+// the planes of its outputs). Then per token t: q heads get QK-norm and RoPE;
+// k heads QK-norm, RoPE and the copy into the K cache at pos0 + t; v heads
+// the copy into the V cache.
 qkv_item:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -1355,7 +1368,12 @@ qkv_item:
         ldr     x22, [x19, #CTX_HEAD_DIM]
         mul     x3, x20, x22            // first row of the head
         ldr     x1, [x19, #CTX_BUF_BQKV]
-        add     x21, x1, x3, lsl #2     // x21 = its output for token 0
+        add     x21, x1, x3, lsl #2
+        ADR_L   x10, fb_t0              // (x9 holds the kernel)
+        ldr     x10, [x10]
+        ADR_L   x11, g_mm_m4
+        ldr     x11, [x11]
+        madd    x21, x10, x11, x21      // x21 = its output for token fb_t0
         ADR_L   x0, fb_w
         ldr     x0, [x0]
         ldr     x2, [x19, #CTX_DIM]
@@ -1401,7 +1419,10 @@ qkv_item:
 2:      ldr     x0, [x19, #CTX_MAX_SEQ]
         ADR_L   x9, tp_pos
         ldr     x1, [x9]
-        madd    x20, x20, x0, x1        // kv head * max_seq + pos0
+        ADR_L   x9, fb_t0
+        ldr     x9, [x9]
+        add     x1, x1, x9
+        madd    x20, x20, x0, x1        // kv head * max_seq + pos0 + fb_t0
         mul     x20, x20, x22
         ADR_L   x9, g_kv16
         ldr     x9, [x9]
@@ -1412,8 +1433,11 @@ qkv_item:
         ldr     x1, [x9]
         add     x20, x1, x20
         add     x24, x6, x20
-3:      mov     x20, #0                 // t
-        mov     x25, #0                 // RoPE table offset of token t
+3:      mov     x20, #0                 // t - fb_t0
+        ADR_L   x9, fb_t0
+        ldr     x25, [x9]
+        mul     x25, x25, x22
+        lsl     x25, x25, #1            // RoPE table offset of token t
         ADR_L   x9, tp_ab_b
         ldr     x26, [x9]
         ADR_L   x9, g_mm_m4
@@ -1709,7 +1733,20 @@ transformer_forward_batch:
         str     x20, [x9]
         ADR_L   x9, tp_ab_b
         str     x20, [x9]
+        ADR_L   x9, fb_t0
+        str     xzr, [x9]
         mov     x24, #0                 // layer
+        ADR_L   x9, fb_npu              // the NPU and the CPU at once on the two
+        ldr     x9, [x9]                // halves of the pass, when the helper
+        cbz     x9, .Lfb_layer          // thread submits the jobs
+        ADR_L   x9, npu_hok
+        ldr     x9, [x9]
+        cbz     x9, .Lfb_layer
+        cmp     x20, #(2 * NPU_MIN_B)
+        b.lo    .Lfb_layer
+        mov     x0, x20                 // and when the halves do not read the
+        bl      npu_pipe_ok             // weights much more often
+        cbnz    x0, .Lfb_pipe
 .Lfb_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
@@ -1773,6 +1810,7 @@ transformer_forward_batch:
         mov     x0, #0                  // NPU: the norm writes the input of Q/K/V
         mov     x1, x20
         mov     x2, x24
+        mov     x3, #0
         bl      npu_mm_in
         ADR_L   x0, npu_norm_item
         add     x1, x20, #3
@@ -1926,10 +1964,12 @@ transformer_forward_batch:
         mov     x0, #1                  // NPU: output projection of buf_batt
         mov     x1, x20
         mov     x2, x24
+        mov     x3, #0
         bl      npu_mm_in
         ldr     x0, [x19, #CTX_BUF_BATT]
         ldr     x1, [x19, #CTX_Q_DIM]
         lsl     x1, x1, #2
+        mov     x2, x20
         bl      npu_pack_rows
         .ifdef NPU_PROF
         mov     x0, #4
@@ -1951,6 +1991,7 @@ transformer_forward_batch:
         mov     x0, #2
         mov     x1, x20
         mov     x2, x24
+        mov     x3, #0
         bl      npu_mm_in
         ADR_L   x0, npu_norm_item
         add     x1, x20, #3
@@ -1970,6 +2011,7 @@ transformer_forward_batch:
         mov     x0, #3                  // SwiGLU writes the input of down
         mov     x1, x20
         mov     x2, x24
+        mov     x3, #0
         bl      npu_mm_in
         ADR_L   x0, npu_silu_item
         add     x1, x20, #3
@@ -2063,7 +2105,9 @@ transformer_forward_batch:
         bl      vec_add
         add     x23, x23, #1
         b       17b
-18:     ldr     x0, [sp, #FB_LOGITS]
+18:
+.Lfb_logits:
+        ldr     x0, [sp, #FB_LOGITS]
         cbz     x0, 19f
         sub     x1, x20, #1             // final RMSNorm of the last token + LM head
         mul     x1, x1, x21
@@ -2102,6 +2146,369 @@ transformer_forward_batch:
         bl      write_cstr
         mov     x0, #1
         b       sys_exit_group
+
+        // NPU_PROF: the pipelined pass's time in submits, cache drops, CPU
+        // steps and waits for the NPU (npu_prof_mark slots 0-3)
+        .macro FBP_MARK slot
+        .ifdef NPU_PROF
+        str     x0, [sp, #-16]!
+        mov     x0, #\slot
+        bl      npu_prof_mark
+        ldr     x0, [sp], #16
+        .endif
+        .endm
+// The pass on the NPU and the CPU at once (fb_npu, the helper thread, B >=
+// 2 * NPU_MIN_B, npu_pipe_ok): the tokens in two halves h = 0, 1 (n0 = B / 2
+// rounded up to 4 tokens, n1 = B - n0), each an NPU pass of its own in slot
+// h. While the NPU runs a matmul of one half, the threads run a CPU step of
+// the other; per layer, job | CPU step:
+//   Q/K/V(0) | norm(1)          Q/K/V(1) | heads, attention, O input(0)
+//   O(0) | heads, attention, O input(1)     O(1) | norm 2(0)
+//   gate/up(0) | norm 2(1)      gate/up(1) | SwiGLU(0)
+//   down(0) | SwiGLU(1)         down(1) | norm of the next layer(0)
+// Each CPU step reads the outputs of the job before it (of its half, the
+// caches dropped by npu_mm_post) and writes the input of its half's next job;
+// half 1 attends to the K and V of half 0, which the step before has written.
+// One job runs at a time. The logits are those of the pass in one piece.
+.Lfb_pipe:
+        add     x0, x20, #1
+        lsr     x0, x0, #1
+        add     x0, x0, #3
+        and     x0, x0, #~3             // n0
+        sub     x1, x20, x0             // n1
+        ADR_L   x9, fbp_n
+        stp     x0, x1, [x9]            // tokens of each half,
+        stp     xzr, x0, [x9, #16]      // its first token
+        ldr     x0, [sp, #FB_QKVM]      // token stride of the Q/K/V outputs
+        lsl     x0, x0, #2
+        ADR_L   x9, g_mm_m4
+        str     x0, [x9]
+        ldr     x0, [sp, #FB_POS0]
+        ADR_L   x9, tp_pos
+        str     x0, [x9]
+        mov     x0, #0                  // the input norm of layer 0, half 0
+        mov     x1, #0
+        bl      fbp_norm1
+.Lfbp_layer:
+        mov     x0, x24                 // Q/K/V(0) | norm(1)
+        mov     x1, #0
+        bl      npu_mm_submit
+        FBP_MARK 0
+        cbz     x24, 1f
+        mov     x0, #1
+        bl      npu_mm_post
+        FBP_MARK 1
+1:      mov     x0, x24
+        mov     x1, #1
+        bl      fbp_norm1
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        mov     x0, x24                 // Q/K/V(1) | attention(0)
+        mov     x1, #1
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #0
+        bl      npu_mm_post
+        FBP_MARK 1
+        mov     x0, x24
+        mov     x1, #0
+        bl      fbp_attn
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        mov     x0, x24                 // O(0) | attention(1)
+        mov     x1, #0
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #1
+        bl      npu_mm_post
+        FBP_MARK 1
+        mov     x0, x24
+        mov     x1, #1
+        bl      fbp_attn
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        mov     x0, x24                 // O(1) | norm 2(0)
+        mov     x1, #1
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #0
+        bl      npu_mm_post
+        FBP_MARK 1
+        mov     x0, x24
+        mov     x1, #0
+        bl      fbp_norm2
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        mov     x0, x24                 // gate/up(0) | norm 2(1)
+        mov     x1, #0
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #1
+        bl      npu_mm_post
+        FBP_MARK 1
+        mov     x0, x24
+        mov     x1, #1
+        bl      fbp_norm2
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        mov     x0, x24                 // gate/up(1) | SwiGLU(0)
+        mov     x1, #1
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #0
+        bl      npu_mm_post
+        FBP_MARK 1
+        mov     x0, x24
+        mov     x1, #0
+        bl      fbp_silu
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        mov     x0, x24                 // down(0) | SwiGLU(1)
+        mov     x1, #0
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #1
+        bl      npu_mm_post
+        FBP_MARK 1
+        mov     x0, x24
+        mov     x1, #1
+        bl      fbp_silu
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        mov     x0, x24                 // down(1) | norm of the next layer(0)
+        mov     x1, #1
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #0
+        bl      npu_mm_post
+        FBP_MARK 1
+        add     x24, x24, #1
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x24, x0
+        b.hs    2f
+        mov     x0, x24
+        mov     x1, #0
+        bl      fbp_norm1
+        FBP_MARK 2
+2:      bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x24, x0
+        b.lo    .Lfbp_layer
+        mov     x0, #1                  // the last down's residual of the last
+        bl      npu_mm_post             // token, in half 1 (only its hidden
+        mov     x0, #1                  // state is needed)
+        bl      npu_use
+        ADR_L   x9, fbp_n
+        ldr     x0, [x9, #8]
+        sub     x0, x0, #1
+        sub     x5, x20, #1
+        mul     x5, x5, x21
+        ldr     x3, [x19, #CTX_BUF_BX]
+        add     x3, x3, x5, lsl #2
+        mov     x1, #0
+        lsr     x2, x21, #2
+        mov     x4, #1
+        bl      npu_gather
+        ADR_L   x9, fb_t0
+        str     xzr, [x9]
+        ADR_L   x9, tp_ab_b
+        str     x20, [x9]
+        b       .Lfb_logits
+
+// void fbp_half(uint64 h x0): fb_t0 and tp_ab_b of half h of a pipelined
+// pass (fbp_n). Leaf.
+fbp_half:
+        ADR_L   x9, fbp_n
+        ldr     x10, [x9, x0, lsl #3]   // tokens
+        add     x9, x9, #16
+        ldr     x11, [x9, x0, lsl #3]   // first token
+        ADR_L   x9, tp_ab_b
+        str     x10, [x9]
+        ADR_L   x9, fb_t0
+        str     x11, [x9]
+        ret
+
+// uint64 fbp_layer(uint64 l x0) -> the weights of layer l (its in_norm, then
+// q_norm, k_norm, post_norm, the projections). Leaf; clobbers x10-x12 only.
+fbp_layer:
+        ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_LAYER_STRIDE]
+        ldr     x12, [x10, #CTX_LAYERS_PTR]
+        madd    x0, x0, x11, x12
+        ret
+
+// void fbp_norm1(uint64 l x0, uint64 h x1): the input RMSNorm of layer l for
+// half h, after the residual of down of layer l - 1 (l > 0): the input of
+// Q/K/V in slot h. fbp_norm2: the post-attention RMSNorm after the residual
+// of O: the input of gate/up. fbp_norm(l x0, h x1, m x2, weights x3, res x4).
+fbp_norm1:
+        stp     x29, x30, [sp, #-16]!
+        mov     x9, x0
+        bl      fbp_layer
+        mov     x3, x0
+        mov     x0, x9
+        cmp     x0, #0
+        cset    x4, ne
+        mov     x2, #0
+        bl      fbp_norm
+        ldp     x29, x30, [sp], #16
+        ret
+fbp_norm2:
+        stp     x29, x30, [sp, #-16]!
+        mov     x9, x0
+        bl      fbp_layer
+        ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_DIM]
+        ldr     x12, [x10, #CTX_HEAD_DIM]
+        add     x11, x11, x12, lsl #1
+        add     x3, x0, x11, lsl #2     // post_norm
+        mov     x0, x9
+        mov     x4, #1
+        mov     x2, #2
+        bl      fbp_norm
+        ldp     x29, x30, [sp], #16
+        ret
+fbp_norm:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        ADR_L   x9, fb_norm
+        str     x3, [x9]
+        ADR_L   x9, fb_res
+        str     x4, [x9]
+        mov     x0, x20
+        bl      fbp_half
+        mov     x0, x21
+        ADR_L   x9, tp_ab_b
+        ldr     x1, [x9]
+        mov     x2, x19
+        mov     x3, x20
+        bl      npu_mm_in
+        mov     x0, x20                 // npu_up: the outputs of down or O
+        bl      npu_use
+        ADR_L   x0, npu_norm_item
+        ADR_L   x9, tp_ab_b
+        ldr     x1, [x9]
+        add     x1, x1, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void fbp_attn(uint64 l x0, uint64 h x1): the Q/K/V heads of layer l for
+// half h (QK-norm, RoPE, the K and V cache), their attention, and the input
+// of O in slot h
+fbp_attn:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        ADR_L   x21, g_ctx
+        bl      fbp_layer
+        ldr     x1, [x21, #CTX_DIM]
+        add     x0, x0, x1, lsl #2      // q_norm
+        ADR_L   x9, fb_qnorm
+        str     x0, [x9]
+        ldr     x1, [x21, #CTX_HEAD_DIM]
+        add     x0, x0, x1, lsl #2      // k_norm
+        ADR_L   x9, fb_knorm
+        str     x0, [x9]
+        ADR_L   x9, g_kv_off
+        ldr     x0, [x9, x19, lsl #3]
+        ADR_L   x9, tp_kv_base
+        str     x0, [x9]
+        mov     x0, x20
+        bl      fbp_half
+        mov     x0, x20                 // npu_up: the outputs of Q/K/V
+        bl      npu_use
+        ADR_L   x0, qkv_item
+        ldr     x1, [x21, #CTX_N_KV_HEADS]
+        ldr     x2, [x21, #CTX_N_HEADS]
+        add     x1, x2, x1, lsl #1
+        bl      tp_for
+        ADR_L   x9, tp_att_shift        // head pairs x groups of tokens
+        ldr     x3, [x9]
+        mov     x4, #1
+        lsl     x4, x4, x3
+        sub     x4, x4, #1
+        ADR_L   x9, tp_ab_b
+        ldr     x2, [x9]
+        add     x2, x2, x4
+        lsr     x2, x2, x3
+        ldr     x1, [x21, #CTX_N_HEADS]
+        lsr     x1, x1, #1
+        mul     x1, x1, x2
+        ADR_L   x0, attn_pair_item
+        bl      tp_for
+        mov     x0, #1                  // the input of O: buf_batt from token
+        ADR_L   x9, tp_ab_b             // fb_t0
+        ldr     x1, [x9]
+        mov     x2, x19
+        mov     x3, x20
+        bl      npu_mm_in
+        ADR_L   x9, fb_t0
+        ldr     x0, [x9]
+        ldr     x1, [x21, #CTX_Q_DIM]
+        lsl     x1, x1, #2
+        ldr     x2, [x21, #CTX_BUF_BATT]
+        madd    x0, x0, x1, x2
+        ADR_L   x9, tp_ab_b
+        ldr     x2, [x9]
+        bl      npu_pack_rows
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void fbp_silu(uint64 l x0, uint64 h x1): SwiGLU of half h from the outputs
+// of gate/up: the input of down of layer l in slot h
+fbp_silu:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x0, x20
+        bl      fbp_half
+        mov     x0, #3
+        ADR_L   x9, tp_ab_b
+        ldr     x1, [x9]
+        mov     x2, x19
+        mov     x3, x20
+        bl      npu_mm_in
+        mov     x0, x20                 // npu_up: the outputs of gate/up
+        bl      npu_use
+        ADR_L   x0, npu_silu_item
+        ADR_L   x9, tp_ab_b
+        ldr     x1, [x9]
+        add     x1, x1, #3
+        lsr     x1, x1, #2
+        lsl     x1, x1, #2
+        bl      tp_for
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
 
 // void gqa_attn_head(uint64 h x0) — one query head over cache[l, kv_h, 0..pos]
 // Inputs come from tp_kv_base, tp_pos, tp_scale, tp_gqa (set per token/layer).
@@ -2485,6 +2892,10 @@ attn_pair_item:
         add     x7, x6, x10
         cmp     x7, x5
         csel    x7, x7, x5, ls          // b1 = min(b0 + 2^x9, B)
+        ADR_L   x9, fb_t0               // tokens from fb_t0 (a half of the
+        ldr     x9, [x9]                // pass when pipelined)
+        add     x6, x6, x9
+        add     x7, x7, x9
         str     x6, [sp, #AP_B0]
         str     x7, [sp, #AP_B1]
         ADR_L   x9, tp_pos
@@ -3311,6 +3722,10 @@ attn_tri_item:
         add     x7, x6, x10
         cmp     x7, x5
         csel    x7, x7, x5, ls          // b1 = min(b0 + 2^x9, B)
+        ADR_L   x9, fb_t0               // tokens from fb_t0 (a half of the
+        ldr     x9, [x9]                // pass when pipelined)
+        add     x6, x6, x9
+        add     x7, x7, x9
         str     x6, [sp, #AP_B0]
         str     x7, [sp, #AP_B1]
         ADR_L   x9, tp_pos
@@ -3835,6 +4250,9 @@ g_batch_cap: .quad MAX_BATCH            // tokens of the pass buffers (main.s)
         .balign 64
 g_ctx:  .skip   CTX_SIZE
         .balign 8
+fb_t0:    .skip 8                       // first token of the items with the NPU (0, or
+                                        // a half of a pipelined pass), tp_ab_b tokens
+fbp_n:    .skip 32                      // pipelined pass: tokens, first token of each half
 fb_norm:  .skip 8                       // RMSNorm weights of norm_item
 fb_res:   .skip 8                       // 1 = norm_item adds the residual first
 fb_qnorm: .skip 8                       // QK-norm weights of qkv_item
