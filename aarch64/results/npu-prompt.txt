@@ -270,3 +270,91 @@
 #   qwen3-4b-q4_k      227 cpus=0-3 | CPU 9.97 10.07 9.99 | one piece 51.71 52.03 52.05 | pipelined 60.40 58.89 60.32
 #                                     decode CPU 4.37 4.39 4.37 | one piece 4.41 4.40 4.41 | pipelined 3.95 4.41 3.95
 #   qwen3-4b-q4_k      872 cpus=4-7 | CPU 31.15 31.00 30.80 | one piece 105.32 105.29 105.17 | pipelined 116.95 116.78 116.45
+#
+# 10. fp16 outputs (same day, night). A log of every step of the pipelined
+# pass (a diagnostic build: the start and end of each of the helper's submit
+# ioctls next to the marks of the CPU steps), 227 tokens on 4xA76, ms summed
+# over the layers:
+#   4B Q4_K: NPU busy 1294 of 1488 (87 %), idle 194, of it 173 while the
+#            threads run the attention of a half (the NPU then has only
+#            Q/K/V of the other half and O); CPU steps 959
+#   1.7B:    NPU busy 595 of 687 (87 %), CPU steps 438
+#   0.6B:    NPU busy 198 of 306 (65 %), CPU steps 230, of them the two
+#            attention steps 134
+#   A search over every order of the two halves' jobs, on a model with these
+#   times (dataflow: a job starts when its input is ready and its unit free),
+#   found at best 5 % for 4B (1389 against 1464 ms) and nothing for 0.6B.
+#   In layer 0 of a pass the helper started its submits only after the CPU
+#   step (14 ms per pass: the pool held the cores); a SCHED_FIFO helper
+#   removed that but the pass gained under 1 %, as the CPU steps of layer 0
+#   take 2.5 times longer anyway (first touch of the pass's buffers). Neither
+#   was taken.
+# - The CPU steps read the products as fp32, from the planes the NPU has just
+#   written, in up to 8 copies: 2.5 GB per 227-token prompt of 4B (copies:
+#   Q/K/V 2, O 2, gate/up 2, down 8), 0.34 GB of 0.6B. With fp16 outputs the
+#   NPU writes and the threads read half of that. Four fields of the output
+#   unit: DPU_DATA_FORMAT 0xa8000002 -> 0x48000002 (output precision fp16),
+#   DPU_BS_OW_CFG 0x36e -> 0x126 (element size), DPU_OUT_CVT_SCALE 0x1 ->
+#   0x10001 (the fp32-to-fp16 conversion), DPU_SURFACE_ADD 4 Mt -> 2 Mt: the
+#   values of rk3588-npu's fp16 output. The outputs are 8 channels per 16
+#   bytes, one plane of Mt rows per 8 channels; npu_gather and npu_gather4
+#   widen them with FCVTL and add the parts in fp32 in order.
+# - Before the hardware, a batched NumPy model of the --npu path (fp16 inputs
+#   and weights, fp32 sums per part of K, parts added in fp32), Qwen3-0.6B,
+#   227 tokens, against the per-token reference: parts kept in fp32 cosine
+#   1.000000, max |d| 0.015, KL 4.7e-06; parts rounded to fp16 0.999999,
+#   0.023, 1.3e-05.
+# - The largest |output| of each product (a diagnostic build that scans the
+#   outputs after each job), the same on eight prompts (the 227-, 872- and
+#   1732-token ones, 34 tokens, code 97, Chinese 43, numbers 133, one word
+#   repeated 52), against 65504, the largest fp16 value:
+#     Qwen3-0.6B     Q/K/V 185  O 102  gate/up 265  down  8136
+#     Qwen3-1.7B     Q/K/V 448  O 491  gate/up 164  down 14456
+#     Qwen3-4B Q4_K  Q/K/V 116  O 251  gate/up 199  down  8272
+#   (down of the first layers: the massive activations of these models).
+# - Beyond 65504 the output unit writes inf (a probe outside the repository,
+#   sums of 4 x 32 x 32: 65504 -> 0x7bff, 65536 -> 0x7c00, -96000 -> 0xfc00;
+#   the scale of DPU_OUT_CVT_SCALE does not act on fp16 outputs). inf becomes
+#   NaN in the norm and attention carries it to the logits of the last token,
+#   so after a prompt with --npu main.s checks the logits (npu_finite); if one
+#   is not finite it prints "outputs beyond fp16, the prompt again on the CPU"
+#   and runs the prompt again in the CPU's passes (MAX_BATCH tokens: a first
+#   version kept the NPU's 256 and overran the CPU's buffers). Tested with a
+#   build that scales the NPU's inputs by 16 (down 8136 -> 130000): the
+#   message, the logits of the CPU path (04e94def), the same text.
+# - Checks (chk6, then again on the final build): the CPU path keeps its
+#   logits (Q8_0 0.6B / 1.7B, Q4_K 0.6B / 4B, 872 tokens, LFM2 with --npu,
+#   A55); with --npu the logits are the same on 1, 2, 4 and 8 threads, A55,
+#   all eight cores, passes of 64, 100 and 256 tokens, and with 10 layers per
+#   IOMMU domain (0.6B and 1.7B in 3 domains, 4B in 4).
+# - Against the NumPy reference (227 tokens, its token IDs), fp32 -> fp16
+#   outputs:
+#     Qwen3-0.6B      cosine 0.999950 -> 0.999961, max |d| 0.146 -> 0.130, KL 2.88e-04 -> 2.78e-04
+#     Qwen3-1.7B      cosine 0.999958 -> 0.999959, max |d| 0.265 -> 0.279, KL 3.86e-04 -> 3.80e-05
+#     Qwen3-0.6B Q4_K cosine 0.999970 -> 0.999968, max |d| 0.118 -> 0.143, KL 1.59e-04 -> 1.37e-04
+#     Qwen3-1.7B Q4_K cosine 0.999969 -> 0.999969, max |d| 0.232 -> 0.229, KL 6.59e-04 -> 4.01e-04
+#     Qwen3-4B Q4_K   cosine 0.999937 -> 0.999935, max |d| 0.184 -> 0.179, KL 5.88e-05 -> 8.31e-05
+#   the first token the same everywhere.
+# - Prompt speed, tokens per second, 3 rounds, in each fp32 outputs (the
+#   build of section 9) and fp16 outputs in turn, every run starting below
+#   72 C; the CPU path as an anchor on the 227-token rows of 4xA76:
+#   qwen3-0.6b-q8_0     34 cpus=4-7 | fp32 514.30 514.02 498.79 | fp16 563.04 555.46 493.34
+#   qwen3-0.6b-q8_0    227 cpus=4-7 | CPU 299.95 298.54 297.84 | fp32 697.92 676.65 734.05 | fp16 805.43 766.57 811.64
+#   qwen3-0.6b-q8_0    227 cpus=4   | fp32 331.86 329.07 340.00 | fp16 371.32 396.79 398.01
+#   qwen3-0.6b-q8_0    227 cpus=0-3 | fp32 262.02 261.72 263.82 | fp16 294.19 294.67 292.34
+#   qwen3-0.6b-q8_0    872 cpus=4-7 | fp32 440.32 439.77 440.05 | fp16 478.50 471.68 481.68
+#   qwen3-0.6b-q8_0   1732 cpus=4-7 | fp32 289.79 287.87 287.66 | fp16 302.63 305.95 300.24
+#   qwen3-1.7b-q8_0     34 cpus=4-7 | fp32 217.19 216.13 217.07 | fp16 236.22 236.30 235.87
+#   qwen3-1.7b-q8_0    227 cpus=4-7 | CPU 103.16 105.73 105.91 | fp32 314.15 317.07 312.68 | fp16 344.34 336.89 344.13
+#   qwen3-1.7b-q8_0    227 cpus=4   | fp32 209.91 204.89 209.46 | fp16 227.91 228.38 227.56
+#   qwen3-1.7b-q8_0    227 cpus=0-3 | fp32 209.53 209.28 211.09 | fp16 219.77 221.80 215.11
+#   qwen3-1.7b-q8_0    872 cpus=4-7 | fp32 245.42 244.26 245.12 | fp16 260.32 264.08 259.17
+#   qwen3-1.7b-q8_0   1732 cpus=4-7 | fp32 194.31 192.87 194.36 | fp16 207.68 202.52 207.96
+#   qwen3-4b-q4_k       34 cpus=4-7 | fp32 85.52 84.43 87.01 | fp16 96.62 98.09 97.10
+#   qwen3-4b-q4_k      227 cpus=4-7 | CPU 35.82 35.23 35.75 | fp32 146.98 149.21 149.16 | fp16 168.78 168.76 168.77
+#   qwen3-4b-q4_k      227 cpus=4   | fp32 85.76 78.20 77.90 | fp16 97.09 97.38 97.18
+#   qwen3-4b-q4_k      227 cpus=0-3 | fp32 60.41 58.55 60.68 | fp16 78.70 76.85 75.79
+#   qwen3-4b-q4_k      872 cpus=4-7 | fp32 115.02 117.21 116.66 | fp16 131.13 130.90 130.80
+#   Medians, fp16 against fp32: 0.6B +5 % (1732 tokens) to +20 % (one A76),
+#   1.7B +5 % to +10 %, 4B +12 % to +27 % (four A55). The CPU column of the
+#   README joins these anchors to the runs of section 9.
