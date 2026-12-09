@@ -35,6 +35,17 @@ Hardware: a Proxmox VE 8.4 host with 2× Xeon E5-2696 v2 (Ivy Bridge-EP, 12 core
 
 Prefill in this table is token by token, as first measured for the port; current numbers are under [Batched prefill](#batched-prefill).
 
+The current build against llama.cpp b12810 on the same guest at a quiet hour (December 2026, after the changes described below): 64 tokens decoded after the 34-token prompt and prefill of 34, 227 and 1732 tokens, this port / llama.cpp in tokens per second, medians of 3 runs (llama-bench: means of 3; `results/summary-2026-12.txt`):
+
+| Threads | Decode | Prefill, 34 tokens | 227 tokens | 1732 tokens |
+|---:|---:|---:|---:|---:|
+| 1 | 9.4–11.5 / 7.8 | 29.8 / 21.6 | 32.0 / 21.4 | – |
+| 4 | 37.7 / 24.0 | 106.6 / 75.3 | 115.0 / 78.1 | 92.8 / 61.0 |
+| 8 | 54.1 / 39.0 | 210.9 / 150.5 | 225.6 / 141.9 | 174.9 / 114.4 |
+| 16 | 55.9 / 39.5 | 297.6 / 245.6 | 366.2 / 223.0 | 298.1 / 200.9 |
+
+Decode and prefill both run at 1.2–1.6 times llama.cpp's speed. One thread decodes at either about 9.5 or about 11.3 tok/s from run to run, with every build of the port; the first table was taken in the faster state.
+
 Bare-metal OS in a diskless Proxmox VM on the same host (`results/proxmox-os-vm250.txt`): the kernel boots in 170–180 ms and the prompt appears 8 s after the VM starts. On the same prompt it decodes faster than the Linux build by 24% with 1 core, 12% with 4, 4% with 8 and 5% with 12 cores, reaching 55.4 tok/s at 12 cores.
 
 ## Batched prefill

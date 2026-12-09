@@ -1,0 +1,37 @@
+# Summary of the pushed build 5b3b2b1 (asm-llm c4eb2dd2..., 68,280 B) against
+# llama.cpp b12810 (release binary, CPU backend ivybridge, run in a container
+# without network) on the 32-vCPU KVM guest (2x Xeon E5-2696 v2), at a quiet
+# hour (load average 1.6 before the first run; the loads printed are those of
+# the runs themselves). Qwen3-0.6B Q8_0 (.asmbin v2 / official GGUF); decode of
+# 64 tokens after the 34-token prompt, prefill of the 34-, 227- and 1732-token
+# prompts with -n 1; medians of 3 runs; llama-bench -p 34,227[,1732] -n 64 -r 3
+# (means of 3, flash attention auto).
+start 2026-12-09T06:37:32Z load 1.63 1.78 1.53
+t=1 asm-llm: tg64 9.44 | pp34 29.79 | pp227 32.00 | pp1732  | runs: 9.44 9.59 9.42 / 24.34 31.20 29.79 / 32.00 32.39 31.58 /
+t=1 llama.cpp: pp34:21.55 pp227:21.43 tg64:7.77 | load 2.05
+t=4 asm-llm: tg64 37.73 | pp34 106.63 | pp227 114.97 | pp1732 92.82 | runs: 38.56 37.73 37.73 / 105.61 106.63 113.34 / 114.88 115.00 114.97 / 92.82 92.20 94.22
+t=4 llama.cpp: pp34:75.25 pp227:78.10 pp1732:60.95 tg64:23.98 | load 5.10
+t=8 asm-llm: tg64 54.12 | pp34 210.93 | pp227 225.61 | pp1732 174.88 | runs: 54.16 54.08 54.12 / 194.85 214.87 210.93 / 225.61 229.22 223.57 / 174.51 176.65 174.88
+t=8 llama.cpp: pp34:150.51 pp227:141.87 pp1732:114.37 tg64:39.02 | load 9.38
+t=16 asm-llm: tg64 55.88 | pp34 297.56 | pp227 366.23 | pp1732 298.11 | runs: 55.88 54.74 57.14 / 297.56 316.43 282.18 / 359.22 366.23 367.04 / 296.32 298.11 301.39
+t=16 llama.cpp: pp34:245.58 pp227:222.95 pp1732:200.92 tg64:39.50 | load 14.65
+end 2026-12-09T06:46:02Z load 14.65 8.15 4.30
+#
+# One thread decodes at either about 9.5 or about 11.3 tok/s from run to run,
+# with every build: decode of 64 tokens after the 34-token prompt, the build
+# before the per-head decode steps (fbase, 1ef5994c), after them (hbase,
+# 37aa135e) and this one (spk6) in turn, 7 runs each:
+qwen3-0.6b-q8_0.asmbin S t=1 | fbase 11.32 | hbase 11.24 | spk6 9.81 | load 2.07
+   fbase 11.32 11.49 11.26 9.94 11.51 11.22 11.55
+   hbase 11.17 11.24 11.41 9.47 11.31 9.84 11.25
+   spk6 11.25 9.50 11.50 9.51 9.81 9.56 11.48
+qwen3-0.6b-q8_0.asmbin S t=2 | fbase 19.85 | hbase 20.06 | spk6 20.19 | load 3.00
+   fbase 19.82 19.85 21.81 20.16 18.57 20.19 18.78
+   hbase 19.02 21.55 21.09 20.06 20.05 21.87 18.84
+   spk6 20.83 19.99 21.42 19.99 22.05 18.76 20.19
+qwen3-0.6b-q8_0.asmbin S t=3 | fbase 29.91 | hbase 29.75 | spk6 29.43 | load 4.54
+   fbase 29.99 29.45 28.56 31.08 30.63 29.91 29.52
+   hbase 28.18 28.77 32.55 32.17 29.75 30.00 29.56
+   spk6 29.43 28.20 30.11 29.43 28.37 30.15 31.31
+# (an earlier series of 5 runs gave t=1 11.31 / 9.71 / 11.22 and t=2 21.45 /
+# 19.39 / 20.09: the medians follow how many runs land in the slow state)
