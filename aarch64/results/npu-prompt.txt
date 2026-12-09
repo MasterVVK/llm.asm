@@ -219,3 +219,54 @@
 # 1.4 TFLOPS: Q/K/V 182, O 150, gate/up 562, down 243), SwiGLU 221 (gate and up
 # are read in 2 copies of fp32), attention 186, norms 133 (down in 8 copies),
 # Q/K/V heads 77, the rest 33.
+#
+# 9. The NPU and the CPU at once (same day, evening): a helper thread runs the
+# blocking submit; a pass runs as two halves, each an NPU pass of its own in
+# a slot of buffers, the NPU on a product of one while the threads run a CPU
+# step of the other (8 steps per layer). Logits unchanged everywhere: chk4 /
+# chk5 (0.6B, 1.7B, 4B; 1, 2, 4, 8 threads, A55, passes of 16, 64, 100, 256,
+# f16 cache, 872 tokens), and the text of 48 generated tokens.
+# - A half reads all the weights again: 34-token prompts got 1.6 times slower
+#   in halves. npu_pipe_ok keeps a pass whole when its halves would read the
+#   weights more than 35 % more often (0.6B below ~180 tokens, 1.7B below
+#   100, 4B below 150).
+# - Profile, 227 tokens on 4xA76, ms (as --defsym NPU_PROF=1), pipelined vs
+#   the same halves with every job waited for at once (no overlap):
+#     0.6B: submits 12, cache drops 3, CPU steps 232-235, waits 78-83, total
+#           332-341 | no overlap: NPU 156-176, CPU steps 175-177, total 342-364
+#     4B:   submits 23-36, cache drops 21, CPU steps 999-1005, waits 453-492,
+#           total 1513-1571 | no overlap: NPU 1046-1068, CPU steps 665-670,
+#           total 1755-1770
+#   the CPU steps take 32 % / 50 % longer while the NPU streams the weights.
+# - The board throttles its A76 at 85 C (soc-thermal trips 75 / 85 / 115 C;
+#   fan at full speed): back-to-back runs heated it to 77 C idle, 85 C within
+#   1.5 s of a 4B run, A76 at 2016 instead of 2304 MHz. Each of these runs
+#   starts below 72 C (at most 45 s of waiting; they started at 67-72 C).
+# Prompt speed, tokens per second, 3 rounds, in each the CPU path, the pass in
+# one piece (the previous build) and the pipelined pass in turn:
+#   qwen3-0.6b-q8_0     34 cpus=4-7 | CPU 284.69 279.72 284.21 | one piece 473.49 530.45 525.91 | pipelined 528.82 522.64 528.14
+#   qwen3-0.6b-q8_0    227 cpus=4-7 | CPU 296.58 283.32 296.31 | one piece 660.25 635.11 669.40 | pipelined 692.24 685.29 727.37
+#                                     decode CPU 33.59 33.42 33.07 | one piece 33.47 33.47 33.74 | pipelined 33.84 33.63 33.36
+#   qwen3-0.6b-q8_0    227 cpus=4   | CPU 73.05 73.23 73.00 | one piece 295.52 296.64 295.68 | pipelined 319.89 319.90 327.38
+#                                     decode CPU 24.75 24.59 24.62 | one piece 24.56 24.53 24.82 | pipelined 24.88 24.58 24.84
+#   qwen3-0.6b-q8_0    227 cpus=0-3 | CPU 85.03 77.37 84.04 | one piece 224.21 234.78 232.90 | pipelined 263.18 263.70 262.62
+#                                     decode CPU 18.22 18.22 18.09 | one piece 18.89 18.82 18.97 | pipelined 18.52 18.08 18.09
+#   qwen3-0.6b-q8_0    872 cpus=4-7 | CPU 236.99 236.78 236.36 | one piece 428.97 416.21 425.26 | pipelined 442.57 445.49 445.65
+#   qwen3-0.6b-q8_0   1732 cpus=4-7 | CPU 181.54 181.81 182.30 | one piece 283.67 279.20 272.45 | pipelined 288.41 286.61 285.68
+#   qwen3-1.7b-q8_0     34 cpus=4-7 | CPU 97.11 97.23 97.44 | one piece 219.31 221.56 220.03 | pipelined 218.05 220.57 219.93
+#   qwen3-1.7b-q8_0    227 cpus=4-7 | CPU 105.70 105.69 105.59 | one piece 275.73 280.79 272.00 | pipelined 319.43 311.47 306.54
+#                                     decode CPU 12.40 12.46 12.37 | one piece 12.49 12.43 12.45 | pipelined 12.45 12.49 12.42
+#   qwen3-1.7b-q8_0    227 cpus=4   | CPU 25.26 25.18 25.42 | one piece 173.55 173.78 164.24 | pipelined 209.75 209.46 210.06
+#                                     decode CPU 9.50 9.50 9.59 | one piece 9.57 9.57 9.57 | pipelined 9.51 9.51 9.59
+#   qwen3-1.7b-q8_0    227 cpus=0-3 | CPU 28.08 28.31 27.86 | one piece 132.97 132.89 132.38 | pipelined 205.64 208.62 208.96
+#                                     decode CPU 8.07 8.04 8.04 | one piece 7.93 7.92 7.97 | pipelined 7.95 7.97 7.95
+#   qwen3-1.7b-q8_0    872 cpus=4-7 | CPU 94.78 95.43 96.43 | one piece 223.52 223.87 224.60 | pipelined 246.77 241.93 245.30
+#   qwen3-1.7b-q8_0   1732 cpus=4-7 | CPU 82.74 82.06 82.01 | one piece 189.78 189.92 190.04 | pipelined 195.98 194.42 193.05
+#   qwen3-4b-q4_k       34 cpus=4-7 | CPU 32.63 31.96 31.72 | one piece 86.97 86.68 85.74 | pipelined 86.05 86.38 85.99
+#   qwen3-4b-q4_k      227 cpus=4-7 | CPU 35.72 35.73 35.12 | one piece 120.74 119.94 121.67 | pipelined 149.50 148.42 148.92
+#                                     decode CPU 8.19 8.81 8.83 | one piece 9.15 9.22 9.22 | pipelined 9.20 9.19 9.11
+#   qwen3-4b-q4_k      227 cpus=4   | CPU 9.28 9.33 9.30 | one piece 68.36 67.97 68.01 | pipelined 85.90 83.28 86.12
+#                                     decode CPU 3.84 3.84 3.83 | one piece 3.84 3.85 3.85 | pipelined 3.85 3.85 3.85
+#   qwen3-4b-q4_k      227 cpus=0-3 | CPU 9.97 10.07 9.99 | one piece 51.71 52.03 52.05 | pipelined 60.40 58.89 60.32
+#                                     decode CPU 4.37 4.39 4.37 | one piece 4.41 4.40 4.41 | pipelined 3.95 4.41 3.95
+#   qwen3-4b-q4_k      872 cpus=4-7 | CPU 31.15 31.00 30.80 | one piece 105.32 105.29 105.17 | pipelined 116.95 116.78 116.45
