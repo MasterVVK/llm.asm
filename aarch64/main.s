@@ -23,6 +23,8 @@
         .equ O_TOKENS,  128
         .equ O_TOKENIZE, 136
         .equ O_MERGE,   144
+        .equ O_NPU,     152
+        .equ O_CAP,     160
 
 
         .text
@@ -86,6 +88,7 @@ _start:
         FLAG    flg_tokens, .Lopt_tokens
         FLAG    flg_tokenize, .Lopt_tokenize
         FLAG    flg_kv, .Lopt_kv
+        FLAG    flg_npu, .Lopt_npu
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -126,12 +129,16 @@ _start:
         ADR_L   x1, tp_chunk_shift
         str     x0, [x1]
         b       .Lnext
-.Lopt_batch: NEXT_ARG x0
+.Lopt_batch: NEXT_ARG x0                 // capped once the pass buffers are known
         bl      parse_u64
-        cmp     x0, #MAX_BATCH
-        mov     x1, #MAX_BATCH
-        csel    x0, x0, x1, ls
         str     x0, [x24, #O_BATCH]
+        b       .Lnext
+.Lopt_npu:
+        mov     x0, #1
+        str     x0, [x24, #O_NPU]
+        ADR_L   x1, g_batch_cap         // passes of up to NPU_BATCH tokens
+        mov     x0, #NPU_BATCH
+        str     x0, [x1]
         b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
@@ -198,14 +205,29 @@ _start:
         bl      write_cstr
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
-        ldr     x0, [x24, #O_BATCH]     // tokens per pass: unless --batch, the
+        mov     x0, #MAX_BATCH
+        str     x0, [x24, #O_CAP]
+        ldr     x0, [x24, #O_NPU]
+        cbz     x0, 34f
+        bl      npu_init                // --npu: the prompt's matmuls on the NPU,
+        cbnz    x0, 34f                 // NPU_BATCH tokens per pass by default
+        mov     x0, #NPU_BATCH
+        str     x0, [x24, #O_CAP]
+        ldr     x1, [x24, #O_BATCH]
+        cbnz    x1, 34f
+        str     x0, [x24, #O_BATCH]
+34:     ldr     x0, [x24, #O_BATCH]     // tokens per pass: unless --batch, the
         cbnz    x0, 33f                 // choice of tp_init, and a last pass of
         ADR_L   x1, tp_batch            // up to BATCH_MERGE tokens joins the
         ldr     x0, [x1]                // one before
         str     x0, [x24, #O_BATCH]
         mov     x0, #BATCH_MERGE
         str     x0, [x24, #O_MERGE]
-33:
+33:     ldr     x0, [x24, #O_BATCH]     // at most the pass buffers
+        ldr     x1, [x24, #O_CAP]
+        cmp     x0, x1
+        csel    x0, x0, x1, ls
+        str     x0, [x24, #O_BATCH]
         ADR_L   x25, g_ctx
         ldr     x0, [x24, #O_TOKENS]
         cbnz    x0, 30f
@@ -252,15 +274,26 @@ _start:
 40:     cmp     x26, x23
         b.hs    5f
         sub     x1, x23, x26
+        ADR_L   x9, g_npu_on            // NPU: the rest in passes of equal size
+        ldr     x9, [x9]                // (no small last pass for the tiles)
+        cbz     x9, 41f
         ldr     x0, [x24, #O_BATCH]
+        add     x2, x1, x0
+        sub     x2, x2, #1
+        udiv    x2, x2, x0
+        add     x1, x1, x2
+        sub     x1, x1, #1
+        udiv    x1, x1, x2
+        b       42f
+41:     ldr     x0, [x24, #O_BATCH]
         ldr     x2, [x24, #O_MERGE]
         add     x2, x2, x0
-        cmp     x2, #MAX_BATCH
-        mov     x3, #MAX_BATCH
+        ldr     x3, [x24, #O_CAP]
+        cmp     x2, x3
         csel    x2, x2, x3, ls
         cmp     x1, x2
         csel    x1, x1, x0, ls          // tokens in this pass: the rest if it fits
-        mov     x27, x1
+42:     mov     x27, x1
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         add     x0, x0, x26, lsl #2
         mov     x2, x26                 // pos0
@@ -283,6 +316,9 @@ _start:
         b       4b
 5:      bl      sys_clock_ns
         str     x0, [x24, #O_T1]
+        .ifdef NPU_PROF
+        bl      npu_prof_print
+        .endif
         ldr     x0, [x24, #O_DUMP]
         cbz     x0, 6f
         bl      sys_open_wr
@@ -510,6 +546,7 @@ flg_batch: .asciz "--batch"
 flg_tokens: .asciz "--tokens"
 flg_tokenize: .asciz "--tokenize"
 flg_kv: .asciz "--kv"
+flg_npu: .asciz "--npu"
 val_f16: .asciz "f16"
 val_f32: .asciz "f32"
 msg_empty: .asciz ""
@@ -547,8 +584,9 @@ msg_usage:
         .ascii "  --hugepages          (default) 2 MiB pages; with --norepack copies the file\n"
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved (Q8_0 only)\n"
         .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default: by core type and thread count)\n"
-        .asciz "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
+        .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
+        .asciz "  --npu                Prompt matmuls on the RK3588 NPU in fp16 (Qwen3 Q8_0; passes of 256 tokens)\n"
 
         .bss
         .balign 8
-opts:   .skip   152
+opts:   .skip   168

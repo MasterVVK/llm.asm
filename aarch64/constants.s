@@ -111,6 +111,9 @@
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
         .equ MAX_BATCH,         32              // prompt tokens per weight pass, at most
+        .equ NPU_BATCH,         256             // with --npu (npu.s): the fp16 tiles of
+                                                // the NPU need passes of a few hundred
+        .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
         // Tokens per pass unless --batch (tp_init, main.s): 24 on one or four
         // A76, 2-6% faster there than 16, which stays best on the A55 and on
         // two or three A76; and a last pass of up to BATCH_MERGE tokens joins
