@@ -6,18 +6,24 @@
 // with fp32 sums and fp32 outputs, through the vendor rknpu driver (DRM
 // render node, ioctls of the vendor kernel 6.1). Generation stays on the CPU.
 //
-// - Weights: the Q8_0 projections become fp16 once, at start, in the layout
-//   of the convolution unit: groups of 16 output rows; in a group, for each
-//   block of 32 input channels, the 16 rows of 32 fp16 values (1 KiB). One
-//   driver buffer per layer: the NPU sees about 3.9 GiB of device addresses
-//   and the driver aligns a buffer to its size rounded up to a power of two,
-//   so 28 layers of 101 MiB (Qwen3-1.7B) fit where one 2.8 GiB buffer does not.
+// - Weights: the Q8_0, Q4_0 or Q4_K projections become fp16 once, at start,
+//   in the layout of the convolution unit: groups of 16 output rows; in a
+//   group, for each block of 32 input channels, the 16 rows of 32 fp16 values
+//   (1 KiB). One buffer per layer. The NPU addresses 32 bits, a little under
+//   4 GiB per IOMMU domain: the layers fill the domains in order (Qwen3-4B:
+//   three), each domain has its own buffers of a pass, and a job names the
+//   domain of its layer (the driver switches). Domain 0 takes its layers from
+//   the system dma-heap when it opens (root): large blocks of pages, which the
+//   IOMMU maps quickly, at addresses aligned to the buffer rounded up to a
+//   power of two. The other domains (an imported buffer is unmapped in domain
+//   0) take the driver's pages at unaligned addresses: the IOMMU maps those
+//   one page at a time, so a layer of Qwen3-4B takes about 0.1 s.
 // - A pass of B tokens is cut into tiles of Mt tokens: the fp16 features of a
 //   tile stay in the data banks of the convolution buffer (12 banks of
 //   32 KiB) while the weights stream through the other banks, one group of
 //   16 rows (32 K bytes) at a time, so each tile reads all the weights. Where
-//   that leaves fewer than 64 tokens per tile, K is split in 2 or 4 parts and
-//   the CPU adds the parts' outputs (npu_kind). The features of a tile are 8
+//   that leaves fewer than 64 tokens per tile, K is split in 2, 4 or 8 parts
+//   and the CPU adds the parts' outputs (npu_kind). The features of a tile are 8
 //   channels per 16 bytes, one plane of Mt rows per 8 channels; the outputs
 //   4 channels per 16 bytes, one plane of Mt rows per 4 channels.
 // - The N outputs are split in three parts at multiples of 32, one per core;
@@ -44,13 +50,14 @@
         .equ NPU_IOC_SUBMIT,    0xc0686441      // rknpu_submit, 104 bytes
         .equ NPU_IOC_MEM_CREATE, 0xc0306442     // rknpu_mem_create, 48
         .equ NPU_IOC_MEM_MAP,   0xc0106443      // rknpu_mem_map, 16
-        .equ NPU_IOC_MEM_SYNC,  0xc0206445      // rknpu_mem_sync, 32
         .equ DRM_IOC_VERSION,   0xc0406400      // drm_version, 64
+        .equ DRM_IOC_PRIME_FD_TO_HANDLE, 0xc00c642e // drm_prime_handle, 12
+        .equ NPU_IOC_HEAP_ALLOC, 0xc0184800     // dma_heap_allocation_data, 24
 
-        .equ NPU_MEM_PAGES,     3               // NON_CONTIGUOUS | CACHEABLE
+        .equ NPU_MEM_PAGES,     0x403           // NON_CONTIGUOUS | CACHEABLE |
+                                                // IOMMU_LIMIT_IOVA_ALIGNMENT
         .equ NPU_MEM_UNCACHED,  0               // contiguous, mapped uncached
         .equ NPU_MEM_KMAP,      8               // and mapped in the kernel (task table)
-        .equ NPU_SYNC_TO_DEV,   1               // MEM_SYNC: clean (the weights, once)
         .equ NPU_JOB_FLAGS,     5               // PC mode | ping-pong (blocking)
         .equ NPU_TASK_OPS,      108             // 64-bit ops of a task's register list
         .equ NPU_TASK_BODY,     104             // without the 4 ops of the PC tail
@@ -69,6 +76,11 @@
         .equ NB_OUT,    40                      // outputs of a pass
         .equ NB_RC,     80                      // register lists
         .equ NB_TASK,   120                     // task table
+        .equ NB_DSZ,    160                     // the four of an IOMMU domain
+        .equ NPU_MAX_DOM, 16                    // domains of the driver
+        .equ NPU_DOM_MIB, 4032                  // device addresses of a domain
+                                                // (21 buffers of 192 MiB fit)
+        .equ NPU_MEM_SPARE, 1024                // MiB left to the system
 
         // the four matmuls
         .equ NK_K,      0
@@ -171,8 +183,9 @@ npu_open:
         ldp     x29, x30, [sp], #112
         ret
 
-// int npu_alloc(uint64 size x0, uint32 flags x1, desc *d x2) -> 0, else an
-// error: a driver buffer, mapped into the process, its device address < 4 GiB
+// int npu_alloc(uint64 size x0, uint32 flags x1, desc *d x2, uint32 domain x3)
+// -> 0, else an error: a driver buffer in an IOMMU domain, mapped into the
+// process, its device address < 4 GiB
 npu_alloc:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -184,6 +197,7 @@ npu_alloc:
         stp     xzr, xzr, [sp, #80]
         str     w1, [sp, #52]           // flags
         str     x19, [sp, #56]          // size
+        str     w3, [sp, #88]           // iommu_domain_id
         ADR_L   x9, npu_fd
         ldr     x0, [x9]
         ldr     x1, =NPU_IOC_MEM_CREATE
@@ -229,26 +243,81 @@ npu_alloc:
         ldp     x29, x30, [sp], #96
         ret
 
-// void npu_sync(desc *d x0, uint64 offset x1, uint64 size x2, uint32 dir x3):
-// clean (to the device) or invalidate (from the device) a cacheable range
-npu_sync:
-        sub     sp, sp, #32
-        str     w3, [sp]
-        str     wzr, [sp, #4]
-        ldr     x9, [x0, #NB_OBJ]
-        str     x9, [sp, #8]
-        stp     x1, x2, [sp, #16]
+// int npu_heap_alloc(uint64 size x0, desc *d x1) -> 0, else an error: a
+// buffer of the system dma-heap (pages in large blocks, so the IOMMU maps it
+// quickly), imported into the driver in its current IOMMU domain, mapped
+// into the process (cacheable), its device address < 4 GiB
+npu_heap_alloc:
+        stp     x29, x30, [sp, #-128]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        str     x19, [sp, #48]          // struct dma_heap_allocation_data: len,
+        ldr     x9, =O_RDWR_CLOEXEC     // fd, fd_flags, heap_flags
+        stp     wzr, w9, [sp, #56]
+        str     xzr, [sp, #64]
+        ADR_L   x9, npu_heap_fd
+        ldr     x0, [x9]
+        ldr     x1, =NPU_IOC_HEAP_ALLOC
+        add     x2, sp, #48
+        SYSCALL SYS_ioctl
+        cbnz    x0, 9f
+        ldr     w21, [sp, #56]          // the dma-buf
+        stp     wzr, wzr, [sp, #72]     // struct drm_prime_handle: handle, flags, fd
+        str     w21, [sp, #80]
         ADR_L   x9, npu_fd
         ldr     x0, [x9]
-        ldr     x1, =NPU_IOC_MEM_SYNC
-        mov     x2, sp
+        ldr     x1, =DRM_IOC_PRIME_FD_TO_HANDLE
+        add     x2, sp, #72
         SYSCALL SYS_ioctl
-        add     sp, sp, #32
+        cbnz    x0, 8f
+        ldr     w22, [sp, #72]          // handle
+        add     x2, sp, #80             // MEM_CREATE of the handle: its addresses
+        stp     xzr, xzr, [x2]
+        stp     xzr, xzr, [x2, #16]
+        stp     xzr, xzr, [x2, #32]
+        str     w22, [x2]
+        ADR_L   x9, npu_fd
+        ldr     x0, [x9]
+        ldr     x1, =NPU_IOC_MEM_CREATE
+        SYSCALL SYS_ioctl
+        cbnz    x0, 8f
+        ldr     x9, [sp, #96]
+        str     x9, [x20, #NB_OBJ]
+        ldr     x9, [sp, #104]
+        str     x9, [x20, #NB_DMA]
+        str     x19, [x20, #NB_SIZE]
+        str     x22, [x20, #NB_HANDLE]
+        add     x9, x9, x19
+        mov     x10, #1
+        lsl     x10, x10, #32
+        cmp     x9, x10
+        mov     x0, #-1
+        b.hi    8f
+        mov     x0, #0
+        mov     x1, x19
+        mov     x2, #PROT_RW
+        mov     x3, #MAP_SHARED
+        mov     x4, x21
+        mov     x5, #0
+        SYSCALL SYS_mmap
+        cmn     x0, #4096
+        b.hi    8f
+        str     x0, [x20, #NB_PTR]
+        mov     x0, #0
+8:      mov     x19, x0                 // the mapping and the import keep the
+        mov     x0, x21                 // dma-buf
+        bl      sys_close
+        mov     x0, x19
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #128
         ret
 
 // int npu_kind(entry x0, uint64 K x1, uint64 N x2, uint64 proj x3) -> 0, or 1
 // when the sizes do not fit. N in three parts at multiples of 32, one per
-// core. K in s = 1, 2 or 4 parts of K' = K / s channels (the CPU adds the
+// core. K in s = 1, 2, 4 or 8 parts of K' = K / s channels (the CPU adds the
 // outputs of the parts), the fewest that give a tile of NPU_GOOD_TILE tokens:
 // a tile's fp16 features fill the data banks, the 12 banks of 32 KiB but
 // those of a group of 16 weight rows of K' (each pass over the weights
@@ -284,7 +353,7 @@ npu_kind:
         and     x5, x5, #~3             // Mt
         cmp     x5, #NPU_GOOD_TILE
         b.hs    4f
-2:      cmp     x8, #4                  // the most parts: take what fits
+2:      cmp     x8, #8                  // the most parts: take what fits
         b.hs    3f
         lsl     x10, x8, #1
         udiv    x11, x1, x10
@@ -306,9 +375,10 @@ npu_kind:
         ret
 
 // int npu_init(void) -> 0 when the NPU takes the batched prompt's matmuls,
-// else 1 (no rknpu device), 2 (not Qwen3 with Q8_0 projections, or sizes
-// the tiles do not fit) or 3 (driver buffers). Prints the outcome. After
-// model_init and tp_init: the fp16 weights are made by the thread pool.
+// else 1 (no rknpu device), 2 (not Qwen3, or sizes the tiles do not fit),
+// 3 (driver buffers) or 4 (the fp16 weights and NPU_MEM_SPARE exceed the
+// available memory). Prints the outcome. After model_init and tp_init: the
+// fp16 weights are made by the thread pool.
 npu_init:
         stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
@@ -320,9 +390,6 @@ npu_init:
         mov     x0, #2
         ldr     x1, [x19, #CTX_IS_LFM2]
         cbnz    x1, .Lni_fail
-        ADR_L   x1, g_q4_on
-        ldr     w1, [x1]
-        cbnz    w1, .Lni_fail
         ldr     x1, [x19, #CTX_HEAD_DIM] // the batched attention by pairs of
         cmp     x1, #128                // query heads (attn_pair_item), whose
         b.ne    .Lni_fail               // outputs stay f32 for the NPU
@@ -400,46 +467,120 @@ npu_init:
         add     x26, x26, #1
         cmp     x26, #4
         b.lo    1b
-        // buffers: those of a pass, then one per layer for the weights
-        mov     x0, x22
-        mov     x1, #NPU_MEM_PAGES
-        ADR_L   x2, npu_bufs + NB_IN
-        bl      npu_alloc
-        cbnz    x0, .Lni_buf
-        mov     x0, x23
-        mov     x1, #NPU_MEM_PAGES
-        ADR_L   x2, npu_bufs + NB_OUT
-        bl      npu_alloc
-        cbnz    x0, .Lni_buf
-        lsl     x0, x25, #10            // NPU_TASK_STRIDE
-        mov     x1, #NPU_MEM_UNCACHED
-        ADR_L   x2, npu_bufs + NB_RC
-        bl      npu_alloc
-        cbnz    x0, .Lni_buf
-        mov     x0, #40
-        mul     x0, x0, x25
-        add     x0, x0, #64
-        mov     x1, #NPU_MEM_KMAP
-        ADR_L   x2, npu_bufs + NB_TASK
-        bl      npu_alloc
-        cbnz    x0, .Lni_buf
-        mov     x22, #0
-5:      ldr     x0, [x19, #CTX_N_LAYERS]
-        cmp     x22, x0
-        b.hs    6f
-        ADR_L   x2, npu_wbufs
-        mov     x9, #NB_SZ
-        madd    x2, x22, x9, x2
-        mov     x0, x21
-        mov     x1, #NPU_MEM_PAGES
-        bl      npu_alloc
-        cbnz    x0, .Lni_buf
-        add     x22, x22, #1
-        b       5b
-6:
-        // fp16 weights: every layer, every matmul, one item per 16 rows
-        bl      sys_clock_ns
+        // buffers: per IOMMU domain those of a pass; the layers' weights fill
+        // the domains in order. First the memory: the weights are pinned
+        ADR_L   x9, npu_io
+        stp     x22, x23, [x9]          // input, output bytes
+        lsl     x10, x25, #10           // register lists: NPU_TASK_STRIDE
+        mov     x11, #40                // task table
+        mul     x11, x11, x25
+        add     x11, x11, #64
+        stp     x10, x11, [x9, #16]
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        mul     x28, x0, x21            // weight bytes
+        bl      npu_mem_avail
+        cbz     x0, 1f                  // unknown: no check
+        mov     x1, #NPU_MEM_SPARE
+        add     x1, x28, x1, lsl #20
+        cmp     x1, x0
+        mov     x0, #4
+        b.hi    .Lni_fail
+1:      bl      sys_clock_ns
         mov     x27, x0
+        mov     x9, #NPU_DOM_MIB        // layers per domain: the driver's
+        lsl     x9, x9, #20             // buffers are unaligned, so the domain's
+        ADR_L   x10, npu_io             // addresses but those of the pass
+        ldp     x11, x12, [x10]         // buffers
+        sub     x9, x9, x11
+        sub     x9, x9, x12
+        udiv    x26, x9, x21            // x26 = layers per domain
+        .ifdef NPU_DOM_LAYERS           // (test builds: fewer layers per domain)
+        mov     x9, #NPU_DOM_LAYERS
+        cmp     x26, x9
+        csel    x26, x9, x26, hi
+        .endif
+        cbz     x26, .Lni_buf
+        // domain 0 from the system dma-heap (root) when it opens: its pages
+        // come in large blocks, which the IOMMU maps far faster than the
+        // driver's single pages; an imported buffer is mapped in the current
+        // domain but unmapped in domain 0 (the driver), so only domain 0.
+        // Its addresses are aligned to the size rounded up to a power of two:
+        // 2^(32 - log2 of that) slots but the top one (the pass buffers) and
+        // the bottom one (address 0)
+        ADR_L   x1, npu_heap_path
+        mov     x0, #AT_FDCWD
+        ldr     x2, =O_RDWR_CLOEXEC
+        mov     x3, #0
+        SYSCALL SYS_openat
+        ADR_L   x9, npu_heap_fd
+        str     x0, [x9]
+        mov     x22, x26                // x22 = layers in domain 0
+        tbnz    x0, #63, 12f
+        sub     x9, x21, #1
+        clz     x9, x9
+        sub     x9, x9, #32
+        cmp     x9, #2
+        b.lt    11f
+        mov     x22, #1
+        lsl     x22, x22, x9
+        sub     x22, x22, #2
+        .ifdef NPU_DOM_LAYERS
+        mov     x9, #NPU_DOM_LAYERS
+        cmp     x22, x9
+        csel    x22, x9, x22, hi
+        .endif
+        b       12f
+11:     bl      npu_heap_close          // a layer of 1 GiB or more: no heap
+12:
+        ldr     x25, [x19, #CTX_N_LAYERS] // x25 = pending layers, in order
+        ADR_L   x9, npu_wa_list
+        mov     x10, #0
+2:      strb    w10, [x9, x10]
+        add     x10, x10, #1
+        cmp     x10, x25
+        b.lo    2b
+        mov     x24, #0                 // domain
+3:      cmp     x24, #NPU_MAX_DOM
+        b.hs    .Lni_buf
+        mov     x0, x24
+        bl      npu_dom_open
+        cbnz    x0, .Lni_buf
+        cmp     x24, #0                 // the domain's layers, by the threads
+        csel    x23, x22, x26, eq
+        cmp     x25, x23
+        csel    x23, x25, x23, ls
+        ADR_L   x9, npu_wa
+        stp     x24, x21, [x9]
+        ADR_L   x0, npu_walloc_item
+        mov     x1, x23
+        bl      tp_for
+        bl      npu_heap_close          // the other domains: the driver's pages
+        ADR_L   x9, npu_wa_list         // those the driver refused stay
+        ADR_L   x10, npu_ldom           // pending, in order
+        mov     x11, #0                 // read
+        mov     x12, #0                 // write
+        mov     x13, #0                 // allocated in this domain
+4:      cmp     x11, x25
+        b.hs    6f
+        ldrb    w14, [x9, x11]
+        cmp     x11, x23
+        b.hs    5f                      // not tried yet
+        ldrb    w15, [x10, x14]
+        cmp     w15, #0xff
+        b.eq    5f
+        add     x13, x13, #1
+        b       7f
+5:      strb    w14, [x9, x12]
+        add     x12, x12, #1
+7:      add     x11, x11, #1
+        b       4b
+6:      cbz     x13, .Lni_buf           // not even one layer in a new domain
+        mov     x25, x12
+        add     x24, x24, #1
+        cbnz    x25, 3b
+        ADR_L   x9, npu_ndom
+        str     x24, [x9]
+        // fp16 weights: every layer, every matmul, one item per 16 rows
         mov     x22, #0                 // layer
 2:      ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x22, x0
@@ -452,8 +593,10 @@ npu_init:
         madd    x1, x22, x1, x2
         ldr     x3, [x24, #NK_PROJ]
         ADR_L   x9, g_proj_off
-        ldr     x3, [x9, x3, lsl #3]
-        add     x1, x1, x3              // its Q8_0 rows
+        ldr     x4, [x9, x3, lsl #3]
+        add     x1, x1, x4              // its rows in the file
+        ADR_L   x9, g_wt
+        ldr     w5, [x9, x3, lsl #2]    // their type
         ADR_L   x9, npu_wbufs
         mov     x10, #NB_SZ
         madd    x9, x22, x10, x9
@@ -466,7 +609,7 @@ npu_init:
         ldr     x3, [x24, #NK_N]
         stp     x2, x3, [x9, #16]
         ldr     x3, [x24, #NK_KP]
-        str     x3, [x9, #32]
+        stp     x3, x5, [x9, #32]
         ADR_L   x0, npu_conv_item
         ldr     x1, [x24, #NK_N]
         lsr     x1, x1, #4
@@ -477,15 +620,13 @@ npu_init:
         ADR_L   x0, npu_wbufs           // the layer's weights to memory
         mov     x9, #NB_SZ
         madd    x0, x22, x9, x0
-        mov     x1, #0
-        mov     x2, x21
-        mov     x3, #NPU_SYNC_TO_DEV
-        bl      npu_sync
+        ldr     x0, [x0, #NB_PTR]
+        mov     x1, x21
+        mov     x2, #0                  // clean
+        bl      npu_cm
         add     x22, x22, #1
         b       2b
-4:      ldr     x0, [x19, #CTX_N_LAYERS]
-        mul     x28, x0, x21
-        bl      sys_clock_ns
+4:      bl      sys_clock_ns
         sub     x27, x0, x27
         mov     x0, #2
         ADR_L   x1, msg_npu_on
@@ -495,6 +636,22 @@ npu_init:
         bl      write_u64
         mov     x0, #2
         ADR_L   x1, msg_npu_mb
+        bl      write_cstr
+        ADR_L   x9, npu_ndom
+        ldr     x22, [x9]
+        cmp     x22, #2
+        b.lo    41f
+        mov     x0, #2
+        ADR_L   x1, msg_npu_dom1
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x22
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_npu_dom2
+        bl      write_cstr
+41:     mov     x0, #2
+        ADR_L   x1, msg_npu_in
         bl      write_cstr
         ucvtf   d0, x27
         ldr     d1, =0x412e848000000000 // 1e6
@@ -513,6 +670,7 @@ npu_init:
         mov     x0, #3
 .Lni_fail:
         mov     x19, x0
+        bl      npu_release
         mov     x0, #2
         ADR_L   x1, msg_npu_off
         bl      write_cstr
@@ -522,6 +680,9 @@ npu_init:
         ADR_L   x1, msg_npu_why2
         b.eq    1f
         ADR_L   x1, msg_npu_why3
+        cmp     x19, #3
+        b.eq    1f
+        ADR_L   x1, msg_npu_why4
 1:      mov     x0, #2
         bl      write_cstr
         mov     x0, x19
@@ -534,17 +695,164 @@ npu_init:
         ldp     x29, x30, [sp], #112
         ret
 
+// int npu_dom_open(uint64 d x0) -> 0, else an error: the buffers of a pass
+// (sizes in npu_io) in IOMMU domain d, at npu_bufs + d * NB_DSZ
+npu_dom_open:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        ADR_L   x20, npu_bufs
+        mov     x9, #NB_DSZ
+        madd    x20, x19, x9, x20
+        ADR_L   x21, npu_io
+        mov     x22, #0                 // NB_IN, NB_OUT, NB_RC, NB_TASK
+1:      ldr     x0, [x21, x22, lsl #3]
+        mov     x1, #NPU_MEM_PAGES
+        cmp     x22, #2
+        mov     x9, #NPU_MEM_UNCACHED
+        csel    x1, x9, x1, eq
+        mov     x9, #NPU_MEM_KMAP
+        csel    x1, x9, x1, hi
+        mov     x9, #NB_SZ
+        madd    x2, x22, x9, x20
+        mov     x3, x19
+        bl      npu_alloc
+        cbnz    x0, 9f
+        add     x22, x22, #1
+        cmp     x22, #4
+        b.lo    1b
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void npu_walloc_item(uint64 i x0): the weight buffer of pending layer i
+// (npu_wa_list) in IOMMU domain npu_wa (domain, bytes): from the dma-heap
+// when it is open (the domain is the current one), else from the driver;
+// npu_ldom of the layer is the domain, or 0xff when that failed
+npu_walloc_item:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, npu_wa_list
+        ldrb    w19, [x9, x0]           // layer
+        ADR_L   x9, npu_wa
+        ldp     x20, x0, [x9]           // domain, bytes
+        ADR_L   x2, npu_wbufs
+        mov     x9, #NB_SZ
+        madd    x2, x19, x9, x2
+        ADR_L   x9, npu_heap_fd
+        ldr     x9, [x9]
+        tbnz    x9, #63, 1f
+        mov     x1, x2
+        bl      npu_heap_alloc
+        b       2f
+1:      mov     x1, #NPU_MEM_PAGES
+        mov     x3, x20
+        bl      npu_alloc
+2:      cmp     x0, #0
+        mov     x9, #0xff
+        csel    x20, x20, x9, eq
+        ADR_L   x9, npu_ldom
+        strb    w20, [x9, x19]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void npu_release(void): after a failed npu_init, the buffers unmapped and
+// the device closed (which frees them)
+npu_release:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, npu_bufs           // npu_wbufs follows it
+        mov     x20, #(NPU_MAX_DOM * 4 + MAX_LAYERS)
+1:      ldr     x0, [x19, #NB_PTR]
+        cbz     x0, 2f
+        ldr     x1, [x19, #NB_SIZE]
+        bl      sys_munmap
+        str     xzr, [x19, #NB_PTR]
+2:      add     x19, x19, #NB_SZ
+        subs    x20, x20, #1
+        b.ne    1b
+        ADR_L   x19, npu_fd
+        ldr     x0, [x19]
+        cbz     x0, 3f
+        bl      sys_close
+        str     xzr, [x19]
+3:      bl      npu_heap_close
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void npu_heap_close(void): the dma-heap closed, if open (its buffers stay)
+npu_heap_close:
+        ADR_L   x9, npu_heap_fd
+        ldr     x0, [x9]
+        tbnz    x0, #63, 1f
+        mov     x10, #-1
+        str     x10, [x9]
+        b       sys_close
+1:      ret
+
+// uint64 npu_mem_avail(void) -> MemAvailable of /proc/meminfo in bytes, 0
+// when it cannot be read
+npu_mem_avail:
+        sub     sp, sp, #560
+        stp     x29, x30, [sp]
+        stp     x19, x20, [sp, #16]
+        mov     x20, #0
+        ADR_L   x0, npu_meminfo
+        bl      sys_open_ro
+        tbnz    x0, #63, 9f
+        mov     x19, x0
+        add     x1, sp, #32
+        mov     x2, #511
+        bl      sys_read_all
+        add     x9, sp, #32
+        strb    wzr, [x9, x0]           // a NUL after the text
+        mov     x20, x0
+        mov     x0, x19
+        bl      sys_close
+        add     x9, sp, #32             // "MemAvail" as a little-endian word
+        ldr     x11, =0x6c696176416d654d
+        mov     x10, #0
+1:      add     x12, x10, #16
+        cmp     x12, x20
+        b.hs    8f
+        ldr     x12, [x9, x10]
+        cmp     x12, x11
+        b.eq    2f
+        add     x10, x10, #1
+        b       1b
+2:      add     x0, x9, x10
+        add     x0, x0, #13             // past "MemAvailable:"
+3:      ldrb    w1, [x0]
+        cmp     w1, #' '
+        b.ne    4f
+        add     x0, x0, #1
+        b       3b
+4:      bl      parse_u64
+        lsl     x20, x0, #10            // kB
+        b       9f
+8:      mov     x20, #0
+9:      mov     x0, x20
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp]
+        add     sp, sp, #560
+        ret
+
 // void npu_conv_item(uint64 g x0): rows 16 g .. 16 g + 15 of the matmul in
-// npu_cv (Q8_0 rows: K int8, then K / 32 fp16 scales) into fp16 group g of
-// each part of K' channels: part j at j * N * K' * 2, in it row 16 g + r at
-// 16 g * K' * 2 + 64 r, block b of 32 channels at 1024 b. The products
-// q * scale are rounded once to fp16 (FP16 SCVTF and FMUL), as an fp32
-// product rounded to fp16 would be.
+// npu_cv into fp16 group g of each part of K' channels: part j at
+// j * N * K' * 2, in it row 16 g + r at 16 g * K' * 2 + 64 r, block b of 32
+// channels at 1024 b. Q8_0 rows (K int8, then K / 32 fp16 scales): the
+// products q * scale are rounded once to fp16 (FP16 SCVTF and FMUL), as an
+// fp32 product rounded to fp16 would be. Q4_0 / Q4_K: npu_conv_q4.
 npu_conv_item:
         ADR_L   x9, npu_cv
-        ldp     x1, x2, [x9]            // Q8_0 rows, K
+        ldp     x1, x2, [x9]            // rows, K
         ldp     x3, x15, [x9, #16]      // fp16 block, N
-        ldr     x16, [x9, #32]          // K'
+        ldp     x16, x9, [x9, #32]      // K', weight type
+        cbnz    x9, npu_conv_q4
         add     x4, x2, x2, lsr #4      // Q8_0 row stride
         lsl     x5, x0, #4
         madd    x1, x5, x4, x1          // row 16 g
@@ -585,6 +893,128 @@ npu_conv_item:
         add     x6, x6, #1
         cmp     x6, #16
         b.lo    1b
+        ret
+
+// npu_conv_q4: npu_conv_item for Q4_0 (x9 = 1) and Q4_K (x9 = 2) rows of
+// K / 2 packed bytes (byte i of group g of 32: weight 64 g + i in its low,
+// 64 g + 32 + i in its high nibble), then K / 16 bytes: Q4_0 one fp16 scale
+// per 32 weights, w = (c - 8) * d, rounded once to fp16 as Q8_0; Q4_K one
+// 16-byte header per 256 (fp16 d, fp16 dmin, 8 bytes of the low bits of sc_j
+// and m_j, a word of their high bits: scripts/export_weights.py),
+// w = d * sc_j * q - dmin * m_j in fp32 (exact products), rounded once to
+// fp16. Registers as npu_conv_item; one block of 32 weights at a time.
+npu_conv_q4:
+        stp     x19, x20, [sp, #-32]!
+        stp     x21, x22, [sp, #16]
+        lsr     x4, x2, #1
+        add     x4, x4, x2, lsr #4      // row stride
+        lsl     x5, x0, #4
+        madd    x1, x5, x4, x1          // row 16 g
+        mul     x5, x5, x16
+        add     x3, x3, x5, lsl #1      // group g of part 0
+        mul     x15, x15, x16
+        lsl     x15, x15, #1            // bytes of a part
+        lsr     x17, x16, #5            // blocks of a part
+        udiv    x10, x2, x16            // parts
+        movi    v7.16b, #0x0F
+        movi    v31.16b, #8
+        mov     x6, #0                  // row r of the group
+1:      madd    x12, x6, x4, x1         // its packed bytes
+        add     x13, x12, x2, lsr #1    // its scales or headers
+        add     x8, x3, x6, lsl #6      // its 64 bytes in block 0 of part 0
+        mov     x11, #0                 // block b of the row
+        mov     x5, x10                 // parts left
+2:      mov     x14, x8
+        mov     x7, x17
+3:      lsr     x0, x11, #1             // packed group b / 2
+        add     x0, x12, x0, lsl #5
+        ldp     q0, q1, [x0]
+        tbnz    x11, #0, 4f
+        and     v0.16b, v0.16b, v7.16b  // even block: the low nibbles
+        and     v1.16b, v1.16b, v7.16b
+        b       5f
+4:      ushr    v0.16b, v0.16b, #4      // odd block: the high nibbles
+        ushr    v1.16b, v1.16b, #4
+5:      cmp     x9, #2
+        b.eq    6f
+        ldr     h6, [x13, x11, lsl #1]  // Q4_0: d
+        sub     v0.16b, v0.16b, v31.16b // c - 8
+        sub     v1.16b, v1.16b, v31.16b
+        sxtl    v2.8h, v0.8b
+        sxtl2   v3.8h, v0.16b
+        sxtl    v4.8h, v1.8b
+        sxtl2   v5.8h, v1.16b
+        scvtf   v2.8h, v2.8h
+        scvtf   v3.8h, v3.8h
+        scvtf   v4.8h, v4.8h
+        scvtf   v5.8h, v5.8h
+        fmul    v2.8h, v2.8h, v6.h[0]
+        fmul    v3.8h, v3.8h, v6.h[0]
+        fmul    v4.8h, v4.8h, v6.h[0]
+        fmul    v5.8h, v5.8h, v6.h[0]
+        b       7f
+6:      lsr     x19, x11, #3            // Q4_K: header of super-block b / 8,
+        add     x19, x13, x19, lsl #4   // sub-block j = b % 8
+        and     x20, x11, #7
+        add     x0, x19, x20
+        ldrb    w21, [x0, #4]           // (sc_j & 15) | (m_j & 15) << 4
+        ldr     w22, [x19, #12]         // sc_j >> 4 at 2 j, m_j >> 4 at 16 + 2 j
+        lsl     w20, w20, #1
+        lsr     w22, w22, w20
+        and     w0, w21, #15
+        ubfiz   w20, w22, #4, #2
+        orr     w0, w0, w20             // sc_j
+        lsr     w21, w21, #4
+        ubfx    w20, w22, #16, #2
+        orr     w21, w21, w20, lsl #4   // m_j
+        ldr     h16, [x19]
+        ldr     h17, [x19, #2]
+        fcvt    s16, h16
+        fcvt    s17, h17
+        ucvtf   s18, w0
+        ucvtf   s19, w21
+        fmul    s18, s18, s16           // S = d * sc_j
+        fmul    s19, s19, s17           // M = dmin * m_j
+        dup     v19.4s, v19.s[0]
+        uxtl    v2.8h, v0.8b
+        uxtl2   v3.8h, v0.16b
+        uxtl    v4.8h, v1.8b
+        uxtl2   v5.8h, v1.16b
+        uxtl    v20.4s, v2.4h
+        uxtl2   v21.4s, v2.8h
+        uxtl    v22.4s, v3.4h
+        uxtl2   v23.4s, v3.8h
+        uxtl    v24.4s, v4.4h
+        uxtl2   v25.4s, v4.8h
+        uxtl    v26.4s, v5.4h
+        uxtl2   v27.4s, v5.8h
+        .irp    v, v20, v21, v22, v23, v24, v25, v26, v27
+        ucvtf   \v\().4s, \v\().4s
+        fmul    \v\().4s, \v\().4s, v18.s[0]
+        fsub    \v\().4s, \v\().4s, v19.4s
+        .endr
+        fcvtn   v2.4h, v20.4s
+        fcvtn2  v2.8h, v21.4s
+        fcvtn   v3.4h, v22.4s
+        fcvtn2  v3.8h, v23.4s
+        fcvtn   v4.4h, v24.4s
+        fcvtn2  v4.8h, v25.4s
+        fcvtn   v5.4h, v26.4s
+        fcvtn2  v5.8h, v27.4s
+7:      stp     q2, q3, [x14]
+        stp     q4, q5, [x14, #32]
+        add     x14, x14, #1024
+        add     x11, x11, #1
+        subs    x7, x7, #1
+        b.ne    3b
+        add     x8, x8, x15             // the next part
+        subs    x5, x5, #1
+        b.ne    2b
+        add     x6, x6, #1
+        cmp     x6, #16
+        b.lo    1b
+        ldp     x21, x22, [sp, #16]
+        ldp     x19, x20, [sp], #32
         ret
 
 // void npu_cm(uint64 base x0, uint64 size x1, uint64 op x2): cache maintenance
@@ -855,10 +1285,16 @@ npu_task:
         PATCH   90, x9                  // DPU_SURFACE_ADD
         ret
 
-// void npu_mm_in(uint64 m x0, uint64 B x1): a pass of B tokens through
-// matmul m (0 Q/K/V, 1 O, 2 gate/up, 3 down): its tiles, and npk for the
-// items that write its input (npu_scatter)
+// void npu_mm_in(uint64 m x0, uint64 B x1, uint64 layer x2): a pass of B
+// tokens through matmul m (0 Q/K/V, 1 O, 2 gate/up, 3 down) of a layer: its
+// tiles, and npk for the items that write its input (npu_scatter) into the
+// input buffer of the layer's IOMMU domain
 npu_mm_in:
+        ADR_L   x9, npu_ldom
+        ldrb    w12, [x9, x2]
+        mov     x9, #NB_DSZ
+        ADR_L   x13, npu_bufs
+        madd    x12, x12, x9, x13       // the domain's buffers
         ADR_L   x9, npu_kinds
         mov     x10, #NK_SZ
         madd    x2, x0, x10, x9
@@ -885,8 +1321,7 @@ npu_mm_in:
         ADR_L   x9, npk
         ldr     x10, [x2, #NK_K]
         stp     x10, x5, [x9, #16]      // K, Mt
-        ADR_L   x11, npu_bufs
-        ldr     x11, [x11, #(NB_IN + NB_PTR)]
+        ldr     x11, [x12, #(NB_IN + NB_PTR)]
         str     x11, [x9, #32]
         ret
 
@@ -901,11 +1336,12 @@ npu_pack_rows:
         b       tp_for
 
 // int npu_mm_run(uint64 layer x0) -> 0, else the ioctl's error: the matmul
-// of npu_mm_in on its input, weights of the layer; then npu_up describes the
-// outputs for npu_gather. Tasks: core c, part j of K, tile t at index
-// (c * s + j) * tiles + t; part j reads the planes of its K' channels and
-// writes its own copy of the outputs.
+// of npu_mm_in on its input, weights of the layer, in the layer's IOMMU
+// domain; then npu_up describes the outputs for npu_gather. Tasks: core c,
+// part j of K, tile t at index (c * s + j) * tiles + t; part j reads the
+// planes of its K' channels and writes its own copy of the outputs.
         .equ MM_SUB,    112                     // struct rknpu_submit (104 bytes)
+        .equ MM_DOM,    216                     // the domain
         .equ MM_SZ,     256                     // + 4 words for NPU_PROF
 npu_mm_run:
         stp     x29, x30, [sp, #-MM_SZ]!
@@ -927,7 +1363,12 @@ npu_mm_run:
         bl      sys_clock_ns
         str     x0, [sp, #(MM_SZ - 16)]
         .endif
-        ADR_L   x28, npu_bufs
+        ADR_L   x9, npu_ldom
+        ldrb    w10, [x9, x20]
+        str     x10, [sp, #MM_DOM]
+        ADR_L   x28, npu_bufs           // x28 = the domain's buffers
+        mov     x9, #NB_DSZ
+        madd    x28, x10, x9, x28
         ldr     x0, [x28, #(NB_IN + NB_PTR)]
         mul     x1, x23, x24
         mul     x1, x1, x21
@@ -1037,6 +1478,8 @@ npu_mm_run:
         str     w9, [x0, #12]           // task_number
         ldr     x9, [x28, #(NB_TASK + NB_OBJ)]
         str     x9, [x0, #24]           // task_obj_addr
+        ldr     x9, [sp, #MM_DOM]
+        str     w9, [x0, #32]           // iommu_domain_id
         mov     w9, #7
         mov     w10, #-1
         stp     w9, w10, [x0, #56]      // core_mask, fence_fd
@@ -1273,22 +1716,38 @@ npu_template_end:
         .endif
 
 msg_npu_on:  .asciz "[asm-llm] npu    : prompt matmuls on the NPU (fp16), weights "
-msg_npu_mb:  .asciz " MiB in "
+msg_npu_mb:  .asciz " MiB"
+msg_npu_dom1: .asciz " ("
+msg_npu_dom2: .asciz " IOMMU domains)"
+msg_npu_in:  .asciz " in "
 msg_npu_ms:  .asciz " ms\n"
 msg_npu_off: .asciz "[asm-llm] npu    : off ("
 msg_npu_why1: .asciz "no rknpu device)\n"
-msg_npu_why2: .asciz "Qwen3 with Q8_0 projections only)\n"
+msg_npu_why2: .asciz "Qwen3 models only)\n"
 msg_npu_why3: .asciz "driver buffers)\n"
+msg_npu_why4: .asciz "not enough free memory for the fp16 weights)\n"
+npu_meminfo: .asciz "/proc/meminfo"
+
+npu_heap_path: .asciz "/dev/dma_heap/system"
 
         .data
 npu_path: .asciz "/dev/dri/renderD128"
+        .balign 8
+npu_heap_fd: .quad -1                   // the system dma-heap while npu_init runs
 
         .bss
         .balign 64
-npu_bufs:  .skip 4 * NB_SZ
-npu_wbufs: .skip MAX_LAYERS * NB_SZ      // weights, one buffer per layer
+npu_bufs:  .skip NPU_MAX_DOM * NB_DSZ   // the buffers of a pass, per domain
+npu_wbufs: .skip MAX_LAYERS * NB_SZ      // weights, one buffer per layer (follows
+                                        // npu_bufs: npu_release)
         .balign 8
 npu_kinds: .skip 4 * NK_SZ
+npu_io:    .skip 32                     // sizes of a domain's buffers (as NB_IN ..)
+npu_ndom:  .skip 8                      // domains in use
+npu_ldom:  .skip MAX_LAYERS             // domain of each layer
+npu_wa_list: .skip MAX_LAYERS           // layers without weight buffers yet
+        .balign 8
+npu_wa:    .skip 16                     // npu_walloc_item: domain, bytes
 npu_fd:    .skip 8
 npk:       .skip 40                     // input of the pass: rows, stride (npu_pack_rows),
                                         // K, Mt, input buffer
@@ -1297,7 +1756,7 @@ npu_up:    .skip 40                     // outputs of the last matmul: buffer, M
 npu_st:    .skip 64                     // the pass (npu_mm_in): matmul, B, tiles, Mt,
                                         // parts, K', bytes of a part's outputs, m
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
-npu_cv:    .skip 40                     // conversion job: Q8_0 rows, K, fp16 block, N, K'
+npu_cv:    .skip 48                     // conversion job: rows, K, fp16 block, N, K', type
 g_npu_on:  .skip 8                      // the NPU takes the prompt's matmuls
 fb_npu:    .skip 8                      // this prompt pass runs them on the NPU
         .ifdef NPU_PROF

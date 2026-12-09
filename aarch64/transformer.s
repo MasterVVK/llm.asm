@@ -1772,6 +1772,7 @@ transformer_forward_batch:
         cbz     x9, 66f
         mov     x0, #0                  // NPU: the norm writes the input of Q/K/V
         mov     x1, x20
+        mov     x2, x24
         bl      npu_mm_in
         ADR_L   x0, npu_norm_item
         add     x1, x20, #3
@@ -1924,6 +1925,7 @@ transformer_forward_batch:
         .endif
         mov     x0, #1                  // NPU: output projection of buf_batt
         mov     x1, x20
+        mov     x2, x24
         bl      npu_mm_in
         ldr     x0, [x19, #CTX_BUF_BATT]
         ldr     x1, [x19, #CTX_Q_DIM]
@@ -1948,6 +1950,7 @@ transformer_forward_batch:
         str     x0, [x9]
         mov     x0, #2
         mov     x1, x20
+        mov     x2, x24
         bl      npu_mm_in
         ADR_L   x0, npu_norm_item
         add     x1, x20, #3
@@ -1966,6 +1969,7 @@ transformer_forward_batch:
         .endif
         mov     x0, #3                  // SwiGLU writes the input of down
         mov     x1, x20
+        mov     x2, x24
         bl      npu_mm_in
         ADR_L   x0, npu_silu_item
         add     x1, x20, #3
