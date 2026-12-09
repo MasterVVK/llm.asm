@@ -1,0 +1,134 @@
+# The prompt's matrix products on the RK3588 NPU (--npu, aarch64/npu.s),
+# 9 December 2026. CM3588 Plus (RK3588, 32 GB), Debian 12, kernel 6.1.118, rknpu
+# 0.9.8, default DDR governor (dmc_ondemand), Qwen3-0.6B / 1.7B Q8_0.
+#
+# 1. Probe before the engine (C, outside the repository): fp16 and int8
+# matmuls Y[M,N] = X[M,K] W[N,K]^T on Qwen3 layer shapes, N in three parts, one
+# per core, tiles of tokens in the convolution buffer; a warm-up as long as the
+# measurement, so the DDR governor has reached 2400 MHz (short runs stay at
+# 534 MHz and are 2-3x slower). GOPS on three cores:
+#   shape (K x N)             M=227 int8 / fp16     M=512 int8 / fp16
+#   0.6B Q/K/V (1024 x 4096)     2788 / 1683           2501 / 1639
+#   0.6B O     (2048 x 1024)     2461 /  980           2212 /  969
+#   0.6B gate/up (1024 x 6144)   2897 / 1768           2575 / 1695
+#   0.6B down  (3072 x 1024)     2201 /  782           1982 /  806
+#   1.7B Q/K/V (2048 x 4096)     3380 / 1188           2713 / 1144
+#   1.7B O     (2048 x 2048)     3012 / 1110           2511 / 1057
+#   1.7B gate/up (2048 x 12288)  3620 / 1249           2865 / 1207
+# int8 sums are exact (checked against integer sums). A group of 16 weight rows
+# (32 K bytes) that does not fit in the banks left beside the features hangs
+# the NPU until the driver resets it (6 s). Per submit the driver adds ~6 us;
+# one ioctl can run the three cores, each with a chain of tasks (the
+# PC_REGISTER_AMOUNTS of a chained task is 53 for 104 + 4 ops, as the driver
+# computes for the first), at the speed of one thread per core.
+#
+# 2. int8 or fp16: scripts/npu_numerics.py (NumPy model of the formats on top
+# of scripts/verify_ref.py), Qwen3-0.6B, logits after the prompt against the
+# reference (fp16 = fp16 weights and activations with fp32 sums; w8a8 = int8
+# weights with a scale per row and int8 activations with a scale per token):
+#   34 tokens:  fp16 cosine 1.000000, max |dlogit| 0.014 | w8a8 0.995019, 2.466
+#               w8 (weights only) 0.999293, 0.837 | a8 (activations only)
+#               0.997159, 1.740, top token different
+#   227 tokens: fp16 cosine 0.999999, max |dlogit| 0.017 | w8a8 0.983409, 3.278
+#               w8 0.998796, 0.778 | a8 0.984261, 2.963
+#
+# 3. fp16 on the NPU with real inputs: X of q, o, gate and down in layers 0, 14
+# and 27 of Qwen3-0.6B for the 227-token prompt (from the reference), W the
+# dequantized Q8_0 rows; relative Frobenius errors of the NPU's outputs (fp32)
+# against exact sums of the same fp16 inputs, the effect of rounding the inputs
+# to fp16, the NPU against fp32 sums, the largest error over the largest output,
+# and the CPU path's int8 activations (blocks of 32) for comparison:
+#   matrix      NPU vs exact(fp16 in)  fp16 rounding of inputs  NPU vs exact  max err/max|y|  CPU path Q8 acts
+#   L0_q                     1.22e-07                 1.74e-04      1.74e-04        3.76e-04          3.92e-03
+#   L0_o                     1.40e-07                 2.24e-04      2.24e-04        1.88e-04          5.51e-03
+#   L0_gate                  1.22e-07                 1.95e-04      1.95e-04        3.00e-04          5.12e-03
+#   L0_down                  1.87e-07                 2.61e-04      2.61e-04        9.05e-05          8.76e-03
+#   L14_q                    1.25e-07                 1.89e-04      1.89e-04        2.96e-04          7.39e-03
+#   L14_o                    1.34e-07                 3.11e-04      3.11e-04        1.28e-04          8.84e-03
+#   L14_gate                 1.24e-07                 2.19e-04      2.19e-04        3.30e-04          6.72e-03
+#   L14_down                 2.09e-07                 2.93e-04      2.93e-04        3.35e-04          9.18e-03
+#   L27_q                    1.23e-07                 1.76e-04      1.76e-04        2.28e-04          5.52e-03
+#   L27_o                    1.31e-07                 3.02e-04      3.02e-04        1.84e-04          6.92e-03
+#   L27_gate                 1.31e-07                 1.67e-04      1.67e-04        2.76e-04          5.63e-03
+#   L27_down                 1.79e-07                 2.47e-04      2.47e-04        2.46e-04          5.60e-03
+#
+# 4. The engine: logits after the prompt (md5 of the float32 dump), --npu on
+# every thread count, core set and pass size; --batch 16 makes passes of 15-16
+# tokens, partly below the NPU's minimum of 16, so those run on the CPU; --kv
+# f16 changes the cache. LFM2 and Q4_K stay on the CPU:
+#   qwen3-0.6b_long_cpu rc=0 04e94def prefill: 227 tok in 758.81 ms (299.15 tok/s)
+#   qwen3-0.6b_long_npu rc=0 44741cbe prefill: 227 tok in 335.29 ms (677.02 tok/s)
+#   qwen3-0.6b_long_t1 rc=0 44741cbe prefill: 227 tok in 730.31 ms (310.83 tok/s)
+#   qwen3-0.6b_long_t2 rc=0 44741cbe prefill: 227 tok in 448.18 ms (506.49 tok/s)
+#   qwen3-0.6b_long_a55 rc=0 44741cbe prefill: 227 tok in 951.14 ms (238.66 tok/s)
+#   qwen3-0.6b_long_all rc=0 44741cbe prefill: 227 tok in 340.30 ms (667.05 tok/s)
+#   qwen3-0.6b_long_b16 rc=0 1896e519 prefill: 227 tok in 804.93 ms (282.01 tok/s)
+#   qwen3-0.6b_long_b100 rc=0 44741cbe prefill: 227 tok in 353.60 ms (641.96 tok/s)
+#   qwen3-0.6b_long_kv16 rc=0 40625e00 prefill: 227 tok in 331.75 ms (684.26 tok/s)
+#   qwen3-0.6b_long4_cpu rc=0 120c8d67 prefill: 872 tok in 3662.59 ms (238.08 tok/s)
+#   qwen3-0.6b_long4_npu rc=0 e884ef65 prefill: 872 tok in 2110.95 ms (413.08 tok/s)
+#   qwen3-0.6b_long4_t1 rc=0 e884ef65 prefill: 872 tok in 6541.21 ms (133.31 tok/s)
+#   qwen3-0.6b_long4_t2 rc=0 e884ef65 prefill: 872 tok in 3315.02 ms (263.05 tok/s)
+#   qwen3-0.6b_long4_a55 rc=0 e884ef65 prefill: 872 tok in 8535.18 ms (102.17 tok/s)
+#   qwen3-0.6b_long4_all rc=0 e884ef65 prefill: 872 tok in 2092.71 ms (416.68 tok/s)
+#   qwen3-0.6b_long4_b16 rc=0 52c43906 prefill: 872 tok in 3419.42 ms (255.01 tok/s)
+#   qwen3-0.6b_long4_b100 rc=0 e884ef65 prefill: 872 tok in 2261.59 ms (385.57 tok/s)
+#   qwen3-0.6b_long4_b64 rc=0 e884ef65 prefill: 872 tok in 2202.56 ms (395.90 tok/s)
+#   qwen3-0.6b_long4_kv16 rc=0 d170ed1f prefill: 872 tok in 1976.28 ms (441.23 tok/s)
+#   qwen3-1.7b_long_cpu rc=0 d6bf5491 prefill: 227 tok in 2138.34 ms (106.16 tok/s)
+#   qwen3-1.7b_long_npu rc=0 f22f6b2b prefill: 227 tok in 790.76 ms (287.06 tok/s)
+#   qwen3-1.7b_long_t1 rc=0 f22f6b2b prefill: 227 tok in 1288.87 ms (176.12 tok/s)
+#   qwen3-1.7b_long_t2 rc=0 f22f6b2b prefill: 227 tok in 947.76 ms (239.51 tok/s)
+#   qwen3-1.7b_long_a55 rc=0 f22f6b2b prefill: 227 tok in 1679.36 ms (135.17 tok/s)
+#   qwen3-1.7b_long_all rc=0 f22f6b2b prefill: 227 tok in 798.07 ms (284.44 tok/s)
+#   qwen3-1.7b_long_b16 rc=0 8c0a9c86 prefill: 227 tok in 2211.59 ms (102.64 tok/s)
+#   qwen3-1.7b_long_b100 rc=0 f22f6b2b prefill: 227 tok in 802.44 ms (282.89 tok/s)
+#   qwen3-1.7b_long_kv16 rc=0 a17a8700 prefill: 227 tok in 818.49 ms (277.34 tok/s)
+#   qwen3-1.7b_long4_cpu rc=0 a66e1f51 prefill: 872 tok in 8898.83 ms (97.99 tok/s)
+#   qwen3-1.7b_long4_npu rc=0 39b106a3 prefill: 872 tok in 3854.65 ms (226.22 tok/s)
+#   qwen3-1.7b_long4_t1 rc=0 39b106a3 prefill: 872 tok in 8261.40 ms (105.55 tok/s)
+#   qwen3-1.7b_long4_t2 rc=0 39b106a3 prefill: 872 tok in 5176.81 ms (168.44 tok/s)
+#   qwen3-1.7b_long4_a55 rc=0 39b106a3 prefill: 872 tok in 10883.82 ms (80.12 tok/s)
+#   qwen3-1.7b_long4_all rc=0 39b106a3 prefill: 872 tok in 3910.04 ms (223.02 tok/s)
+#   qwen3-1.7b_long4_b16 rc=0 488d61a1 prefill: 872 tok in 7635.18 ms (114.21 tok/s)
+#   qwen3-1.7b_long4_b100 rc=0 39b106a3 prefill: 872 tok in 3920.24 ms (222.44 tok/s)
+#   qwen3-1.7b_long4_b64 rc=0 39b106a3 prefill: 872 tok in 3791.82 ms (229.97 tok/s)
+#   qwen3-1.7b_long4_kv16 rc=0 31f0a638 prefill: 872 tok in 3817.35 ms (228.43 tok/s)
+#   lfm2 rc=0 fa978e6a prefill: 232 tok in 984.35 ms (235.69 tok/s) npu    : off (Qwen3 with Q8_0 projections only)
+#   q4k rc=0 548fdff8 prefill: 227 tok in 857.49 ms (264.73 tok/s) npu    : off (Qwen3 with Q8_0 projections only)
+#   CHK_DONE
+#
+# 5. Prompt speed, tokens per second, 3 runs, CPU and --npu in turn (-c 4096;
+# decode of 64 tokens after the 227-token prompt):
+#   qwen3-0.6b     34 cpus=4-7  | prefill CPU 282.11 273.18 282.07 | --npu 522.76 532.43 517.34
+#   qwen3-0.6b    227 cpus=4-7  | prefill CPU 296.24 296.13 295.71 | --npu 670.51 680.96 670.86 | decode CPU 33.49 33.25 33.51 | --npu 33.74 33.76 33.52
+#   qwen3-0.6b    227 cpus=4    | prefill CPU 72.70 72.54 73.00 | --npu 305.60 306.93 303.60 | decode CPU 24.43 24.48 24.23 | --npu 24.54 24.67 24.71
+#   qwen3-0.6b    227 cpus=0-3  | prefill CPU 83.28 82.71 83.20 | --npu 223.87 236.39 224.42 | decode CPU 19.07 19.31 18.85 | --npu 19.06 19.05 19.06
+#   qwen3-0.6b    872 cpus=4-7  | prefill CPU 236.11 231.51 229.11 | --npu 430.27 430.30 428.35
+#   qwen3-0.6b   1732 cpus=4-7  | prefill CPU 168.16 162.90 156.22 | --npu 274.69 258.41 255.40
+#   qwen3-1.7b     34 cpus=4-7  | prefill CPU 87.96 93.84 95.62 | --npu 219.49 210.35 222.89
+#   qwen3-1.7b    227 cpus=4-7  | prefill CPU 94.31 88.83 88.21 | --npu 269.63 269.58 268.47 | decode CPU 10.74 9.94 9.80 | --npu 10.84 10.62 10.41
+#   qwen3-1.7b    227 cpus=4    | prefill CPU 24.55 24.64 24.51 | --npu 158.51 167.53 167.55 | decode CPU 9.18 9.19 9.11 | --npu 9.29 9.21 9.27
+#   qwen3-1.7b    227 cpus=0-3  | prefill CPU 27.35 28.06 28.07 | --npu 133.14 136.90 133.67 | decode CPU 7.83 8.05 7.98 | --npu 7.84 7.94 7.92
+#   qwen3-1.7b    872 cpus=4-7  | prefill CPU 90.51 82.33 85.03 | --npu 225.43 224.56 222.56
+#   qwen3-1.7b   1732 cpus=4-7  | prefill CPU 73.46 71.23 67.25 | --npu 181.52 178.43 173.57
+#
+# 6. Accuracy: logits after the 227-token prompt on the reference's token IDs
+# (the prompt file with its final newline) against scripts/verify_ref.py:
+#   Qwen3-0.6B x86-64 CPU      cosine 0.999354, max |d| 0.651, mean |d| 0.1055, KL 1.25e-02
+#   Qwen3-0.6B AArch64 CPU     cosine 0.999513, max |d| 0.493, mean |d| 0.0894, KL 3.01e-03
+#   Qwen3-0.6B AArch64 --npu   cosine 0.999950, max |d| 0.146, mean |d| 0.0306, KL 2.88e-04
+#   Qwen3-1.7B AArch64 CPU     cosine 0.999682, max |d| 0.836, mean |d| 0.1156, KL 1.26e-02
+#   Qwen3-1.7B AArch64 --npu   cosine 0.999958, max |d| 0.265, mean |d| 0.0421, KL 3.86e-04
+#
+# 7. Profile of a 227-token prompt on 4xA76 (as --defsym NPU_PROF=1), ms:
+#   0.6B (334 ms): NPU jobs 152 (of which cache maintenance 6.5, register lists
+#   3.1), attention 74, SwiGLU with its gather and scatter 40, Q/K/V heads 38,
+#   norms 17, input of O 6, the rest 7
+#   1.7B (812 ms): NPU jobs 547, attention 73, SwiGLU 85, Q/K/V heads 37,
+#   norms 51, input of O 6, the rest 13
+# Steps that led there (0.6B / 1.7B, 227 tokens, ms): first version with
+# separate pack and unpack passes and the driver's MEM_SYNC 425 / 1192; K in
+# parts where tiles fall below 64 tokens 416 / 930; CPU steps in the NPU's
+# layout 373 / 863; cache maintenance by the threads 341 / 838; four tokens per
+# norm and SwiGLU item 334 / 812.

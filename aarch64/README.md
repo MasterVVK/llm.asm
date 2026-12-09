@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 109 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build.
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 116 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build. With `--npu` the matrix products of the prompt run on the RK3588's NPU ([Prompt on the NPU](#prompt-on-the-npu)).
 
 ## What differs from the x86-64 code
 
@@ -44,6 +44,7 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 - **Little cores.** llama.cpp was 1.3–1.6× faster on A55 with DDR fixed. With equal work chunks, 64 KB-aligned activation buffers ([A55 and the address of x](#a55-and-the-address-of-x)) the weights in one stream ([Weights in one stream](#weights-in-one-stream)) and 64-bit loads ([A55: 64-bit loads](#a55-64-bit-loads)) this port is now faster with the default governor: Qwen3-0.6B decode 7.8 / 12.4 / 20.2 vs 4.8 / 9.7 / 16.0 tok/s on 1 / 2 / 4 A55, prefill 82 vs 52 on four.
 - **DDR frequency.** With the default governor, work on A55 cores alone keeps the memory at 534 MHz, while any A76 at work raises it to 2400 MHz. A55-only workloads were therefore memory-starved by default: on one A55 the first version gained 49% when DDR was fixed. The governor raises the clock once the DDR load passes 40%, which one A55 now reaches (1320–2400 MHz).
 - **Mixing.** Adding A55 cores to the four A76 slows decode down in both engines, because memory bandwidth is already saturated. Prefill gains since mixed sets run 24-token passes and give the A55 smaller items ([A76 and A55 together](#a76-and-a55-together)): with `-t 6` (two A55 left free) 327 instead of 297 tok/s on a 227-token prompt. With all 8 cores busy, single runs drop to 150–220 tok/s whenever another process takes one of the cores that every job waits for (`results/mixed-cores.txt`, `results/thread-start.txt`). A plain run uses the four A76; with all cores allowed, `-t 4` picks them too.
+- **NPU.** With `--npu` the matrix products of the prompt run on the RK3588's NPU in fp16: on four A76 prompts of Qwen3-0.6B are 1.6–2.3 times faster (227 tokens: 671–681 instead of 296 tok/s) and of Qwen3-1.7B 2.3–3.0 times, with logits closer to the reference ([Prompt on the NPU](#prompt-on-the-npu)).
 - **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 45% faster than llama.cpp on a 227-token prompt (297–300 vs 206 tok/s), 34% on a 34-token one (286 vs 213) and 52% on a 1732-token one (185 vs 122, [Long prompts](#long-prompts)), on one A76 29% faster and on four A55 62–77% faster (84–94 vs 52–53; token by token, llama.cpp is 1.6–4.3× faster).
 
 ## Ollama and two OSes at once
@@ -467,11 +468,61 @@ Tokens per second on the CM3588, default DDR governor, each run started below 65
 
 On four A76 the port is faster than llama.cpp on prompts (+37% on 32 tokens, +38% on 232) and in decode (+12%), on one A76 by 11–12% on prompts and 17% in decode. On four A55 it is 47–55% faster on prompts and decodes 19% faster (2–3% less with the build of 24-token passes, see [Batched prefill](#batched-prefill)). Batched prefill is 2.2–6.5 times faster than token by token. Prefill was measured with the kernel, the attention, the thread start and the pass sizes of [Batched prefill](#batched-prefill) and the attention of [Long prompts](#long-prompts) (`results/long-prompts.txt`, `results/prefill-prefetch.txt`, `results/prefill-slots.txt`, `results/scale-prefetch.txt`, `results/attn-groups.txt`, `results/a55-loads.txt`, `results/thread-start.txt`, `results/batch-size.txt`), decode with the prefetch of [Decode prefetch](#decode-prefetch), the alignment of [A55 and the address of x](#a55-and-the-address-of-x), [Weights in one stream](#weights-in-one-stream) and [A55: 64-bit loads](#a55-64-bit-loads) (`results/decode-prefetch.txt`, `results/a55-alignment.txt`, `results/inline-scales.txt`, `results/a55-loads.txt`), llama.cpp in `results/lfm2.txt`.
 
+## Prompt on the NPU
+
+The RK3588 also has a neural processing unit with three cores. With `--npu` the four matrix products of each layer in a prompt pass (the fused Q/K/V, O, the fused gate/up and down) run on it in fp16 with fp32 sums; the norms, RoPE, attention, SwiGLU and the residual stay on the CPU threads, and so does generation. The logits come closer to the reference than those of the CPU path. Prompt speed in tokens per second, 3 runs in turn (`results/npu-prompt.txt`):
+
+| Model | Cores | Tokens | CPU | `--npu` |
+|---|---|---:|---:|---:|
+| Qwen3-0.6B | 4×A76 | 34 | 273–282 | **517–532** |
+| Qwen3-0.6B | 4×A76 | 227 | 296 | **671–681** |
+| Qwen3-0.6B | 4×A76 | 872 | 229–236 | **428–430** |
+| Qwen3-0.6B | 4×A76 | 1732 | 156–168 | **255–275** |
+| Qwen3-0.6B | 1×A76 | 227 | 73 | **304–307** |
+| Qwen3-0.6B | 4×A55 | 227 | 83 | **224–236** |
+| Qwen3-1.7B | 4×A76 | 34 | 88–96 | **210–223** |
+| Qwen3-1.7B | 4×A76 | 227 | 88–94 | **268–270** |
+| Qwen3-1.7B | 4×A76 | 872 | 82–91 | **223–225** |
+| Qwen3-1.7B | 4×A76 | 1732 | 67–73 | **174–182** |
+| Qwen3-1.7B | 1×A76 | 227 | 24.5 | **159–168** |
+| Qwen3-1.7B | 4×A55 | 227 | 27–28 | **133–137** |
+
+One A76 with the NPU takes a prompt as fast as four A76 alone. Decode does not change. Longer prompts gain less: the attention, which grows with the square of the length, stays on the CPU.
+
+Logits after the 227-token prompt against the NumPy reference of `scripts/verify_ref.py`, on the same token IDs (cosine, largest and mean difference, KL divergence of the next-token distributions):
+
+| Build | Cosine | max \|Δ\| | mean \|Δ\| | KL |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B, x86-64 CPU | 0.99935 | 0.65 | 0.106 | 1.3·10⁻² |
+| Qwen3-0.6B, AArch64 CPU | 0.99951 | 0.49 | 0.089 | 3.0·10⁻³ |
+| Qwen3-0.6B, AArch64 `--npu` | **0.99995** | **0.15** | **0.031** | **2.9·10⁻⁴** |
+| Qwen3-1.7B, AArch64 CPU | 0.99968 | 0.84 | 0.116 | 1.3·10⁻² |
+| Qwen3-1.7B, AArch64 `--npu` | **0.99996** | **0.27** | **0.042** | **3.9·10⁻⁴** |
+
+The logits with `--npu` are bit-identical on 1, 2, 4 and 8 threads, on A76, on A55 and on both, and with passes of 64, 100 or 256 tokens (`results/npu-prompt.txt`).
+
+**Driver.** No Rockchip library is used. The engine opens the render node of the vendor driver `rknpu` (0.9.8 with the board's kernel 6.1), finds it by the DRM version query, and calls four of its ioctls: create, map and sync a buffer, submit a job. Two structs of kernel 6.1 differ from those of 5.10: `rknpu_mem_create` gained an IOMMU domain and a core mask, and `rknpu_submit` has an IOMMU domain and the hardware time in place of two older fields. A task is a list of 108 register writes for the convolution unit (CNA), the core and the output unit (DPU), which the NPU's command processor fetches by DMA. The register names follow the register map of Mesa's Rocket driver (MIT); the values of an fp16 matmul were taken from register dumps of the [rk3588-npu](https://github.com/mtx512/rk3588-npu) experiments and checked against exact sums on the hardware.
+
+**fp16, not int8.** On three cores int8 runs 1.5–2.8 times faster than fp16 on the matrices of Qwen3 (2.0–3.6 against 0.8–1.8 TOPS at 227–512 tokens). But with one scale per weight row and one per token for the activations (the W8A8 scheme of RKLLM), a NumPy model of the int8 path (`scripts/npu_numerics.py`) moves the logits of Qwen3-0.6B to a cosine of 0.995 on the 34-token prompt and 0.983 on the 227-token one, further from the reference than the CPU path; the activations cause most of it (int8 weights alone: 0.9993). The fp16 path accumulates in fp32: on real inputs of Qwen3-0.6B (four matrices in three layers) the NPU's products differ from exact sums of the same fp16 inputs by 1–2·10⁻⁷ (relative) and from fp32 sums by 2–3·10⁻⁴, the rounding of the inputs; the int8 activations of the CPU path, in blocks of 32, give 4–9·10⁻³.
+
+**Tiles.** The convolution buffer (12 banks of 32 KiB) holds the fp16 features of a tile of tokens while the weights stream through the other banks, 16 rows at a time, so each tile reads all the weights. A group of 16 rows of K channels (32 × K bytes) must fit in the banks left, or the NPU hangs until the driver resets it after 6 s. With K = 1024 a tile takes up to 176 tokens, with K = 3072 48 and with K = 6144 (down of Qwen3-1.7B) 16, and then the NPU waits for memory: down of 1.7B took 414 ms of a 1.2 s prompt. So K is split in 2 or 4 parts where a tile would hold fewer than 64 tokens; each part writes its own copy of the outputs, and the CPU adds them in order (down per 227-token prompt: 53 → 34 ms on 0.6B, 414 → 111 ms on 1.7B). The N outputs are split in three parts at multiples of 32, one per core; each core runs its tasks as one chain, each register list ending with the address and size of the next one, and one ioctl starts the three chains. A pass has 256 tokens and the passes of a prompt are made equal; passes of fewer than 16 tokens stay on the CPU.
+
+**Weights.** At start the Q8_0 projections become fp16 in the layout of the convolution unit, q · scale rounded once: 840 MiB in 0.1 s for Qwen3-0.6B, 2.7 GiB in 0.3 s for 1.7B, next to the CPU's copy. The NPU sees about 3.9 GiB of device addresses through its IOMMU, and the driver aligns a buffer to its size rounded up to a power of two: one buffer of 2.8 GiB could not be mapped, 28 buffers of 101 MiB, one per layer, could. Qwen3-4B (7.3 GiB in fp16) would need several IOMMU domains and is not supported; nor are Q4 files and LFM2, whose prompts stay on the CPU.
+
+**Cache.** The buffers of a pass are cacheable pages: the driver maps its contiguous buffers uncached, and reading the outputs of one matrix from such a buffer took 4.7 ms instead of 1.3. The threads clean the input's cache lines before a job and drop the output's after it (`DC CVAC`, `DC CIVAC`, which Linux allows at EL0), 64 KiB per item: 6.5 ms per 227-token prompt of 0.6B instead of 35 ms with the driver's sync ioctl, which runs on one core. The logits do not change.
+
+**CPU steps in the NPU's layout.** The features of a tile are 8 channels per 16 bytes, one plane of the tile's rows per 8 channels; the outputs 4 channels per 16 bytes. The RMSNorm writes the fp16 input of the next product, SwiGLU reads gate and up from the outputs of gate/up and writes the input of down, each Q/K/V head is read from the outputs, and the residual adds the outputs of O and down. Four tokens share each 64-byte line of a plane, so the norm and SwiGLU items take four tokens at once. Separate passes between the two layouts had taken 100 of 425 ms.
+
+**Memory clock.** The board's DDR governor keeps the memory at 534 MHz until it has been busy for about 0.2 s, and until then the NPU runs 2–3 times slower (one fp16 matrix of 227 tokens: 2.08 ms at 534 MHz, 0.74 ms at 2400 MHz), so short prompts gain less.
+
+A 227-token prompt of Qwen3-0.6B on four A76 (334 ms): NPU 152 ms, attention 74, SwiGLU 40, the Q/K/V heads 38, norms 17, the input of O 6, the rest 7 (`as --defsym NPU_PROF=1` builds a binary that prints this). The NPU and the CPU take turns; letting them work at once on two halves of a pass is the next step.
+
 ## Build and run
 
 ```bash
 aarch64/build.sh                     # on an AArch64 Linux machine (GNU as + ld)
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." -n 64 -t 4
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." --npu   # prompt on the NPU (rknpu driver)
 python3 scripts/export_lfm2.py --model-dir <LFM2-700M checkpoint> --out models/lfm2-q8.bin
 taskset -c 4-7 build/asm-llm-arm64 -m models/lfm2-q8.bin -p "..." -n 64
 aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.gguf> 3 out.csv
