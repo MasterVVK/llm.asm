@@ -1,6 +1,7 @@
 # The prompt's matrix products on the RK3588 NPU (--npu, aarch64/npu.s),
 # 9 December 2026. CM3588 Plus (RK3588, 32 GB), Debian 12, kernel 6.1.118, rknpu
-# 0.9.8, default DDR governor (dmc_ondemand), Qwen3-0.6B / 1.7B Q8_0.
+# 0.9.8, default DDR governor (dmc_ondemand), Qwen3-0.6B / 1.7B Q8_0; section 8:
+# Qwen3-4B Q4_K and the Q4 files of 0.6B / 1.7B.
 #
 # 1. Probe before the engine (C, outside the repository): fp16 and int8
 # matmuls Y[M,N] = X[M,K] W[N,K]^T on Qwen3 layer shapes, N in three parts, one
@@ -132,3 +133,89 @@
 # parts where tiles fall below 64 tokens 416 / 930; CPU steps in the NPU's
 # layout 373 / 863; cache maintenance by the threads 341 / 838; four tokens per
 # norm and SwiGLU item 334 / 812.
+#
+# 8. Larger models and Q4 files (same day, later): Qwen3-4B Q4_K (2.4 GiB file,
+# 6.8 GiB of fp16 weights), and the Q4_0 / Q4_K files of 0.6B and 1.7B.
+# - IOMMU domains: the NPU addresses 32 bits. With the driver's default a
+#   buffer is aligned to its size rounded up to a power of two (15 layers of
+#   192 MiB in a domain); with RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT (0x400) it
+#   is not (21 buffers of 192 MiB, 4032 MiB, from 0x4000000 to 4 GiB). The
+#   driver has 16 domains, each a 4 GiB address space; a buffer is created in
+#   the domain its mem_create names, a job runs in the domain its submit
+#   names, and the driver switches between them (it waits for the jobs of the
+#   other domain; the switch costs a few ms per pass and logs one line).
+#   Qwen3-1.7B forced into three domains of 10 layers gives the same logits.
+# - Buffer speed: the driver maps the pages of a buffer one at a time into
+#   the IOMMU, under one lock: 115 ms per 192 MiB, 3.7 s for the 36 layers of
+#   4B on four threads (4.6 s on one). A buffer of the system dma-heap
+#   (/dev/dma_heap/system, root) has its pages in large blocks: 13 ms to
+#   allocate and 6 ms to import (DRM_IOCTL_PRIME_FD_TO_HANDLE, then
+#   mem_create with the handle gives its device address). But the driver
+#   unmaps an imported buffer in domain 0, whatever domain it was imported
+#   in: a buffer imported in domain 1-3 left warnings (dma-iommu.c:708) and
+#   lost device addresses until the driver was restarted. So only domain 0
+#   imports; its addresses are aligned (power of two), 14 layers of 4B.
+#   (Unloading the module, rmmod rknpu, crashes this kernel:
+#   rk_iommu_is_stall_active on the powered-down NPU. Only a reboot resets
+#   the domains.)
+# - The weights of all layers are cleaned from the cache by the threads (DC
+#   CVAC) instead of the driver's sync, which an imported buffer does not have.
+# - Q4_0 rows: w = (c - 8) * d rounded once to fp16; Q4_K rows: w = d * sc * q
+#   - dmin * m in fp32 (exact products), rounded once. The fp16 weights of
+#   layer 0 match a NumPy decode of the file bit for bit (0.6B Q8_0, Q4_0,
+#   Q4_K; 1.7B Q4_K, with K in 2 and 4 parts). A Q4_0 file and its Q8_0 copy
+#   (scripts/q4_to_q8.py) give the same logits with --npu (517924d2).
+# - K = 9728 (down of 4B) is split in 8 parts: 4 would leave 60 tokens a tile.
+# - The NPU's memory is pinned: npu_init refuses (off, "not enough free
+#   memory") when the fp16 weights and 1 GiB exceed MemAvailable. While 4B
+#   runs, other drivers that need contiguous memory find less of it (one
+#   logged failed 1-4 MiB allocations and retried smaller ones).
+# Start (fp16 weights: buffers, conversion, cache clean), 4xA76: 0.6B 0.10-
+# 0.15 s, 1.7B 0.38-0.42 s (was 0.9 and 2.0 s), 4B 2.9-3.2 s (3 domains).
+#
+# Logits, 227-token prompt (md5); the same on 1, 2, 4, 8 threads, A55, passes
+# of 64, 100, 256 and in 4 domains of 10 layers:
+#   b4_npu rc=0 438fbe76 prefill: 227 tok in 1878.36 ms (120.85 tok/s) weights 6930 MiB (3 IOMMU domains) in 3188.76 ms
+#   b4_t1 rc=0 438fbe76 prefill: 227 tok in 3153.19 ms (71.99 tok/s)
+#   b4_t2 rc=0 438fbe76 prefill: 227 tok in 2222.36 ms (102.14 tok/s)
+#   b4_a55 rc=0 438fbe76 prefill: 227 tok in 4318.99 ms (52.56 tok/s)
+#   b4_all rc=0 438fbe76 prefill: 227 tok in 1816.32 ms (124.98 tok/s)
+#   b4_b100 rc=0 438fbe76 prefill: 227 tok in 1853.06 ms (122.50 tok/s)
+#   b4_b64 rc=0 438fbe76 prefill: 227 tok in 2103.45 ms (107.92 tok/s)
+#   b4_dom rc=0 438fbe76 prefill: 227 tok in 2252.09 ms (100.80 tok/s) (4 IOMMU domains)
+#   b4_kv16 rc=0 8ad4d7fe prefill: 227 tok in 1858.91 ms (122.11 tok/s)
+#   b4_cpu rc=0 3ed96f37 prefill: 227 tok in 6341.32 ms (35.80 tok/s)
+#   b4_a55cpu rc=0 3ed96f37 prefill: 227 tok in 22417.94 ms (10.13 tok/s)
+#   b4_t1cpu rc=0 3ed96f37 prefill: 227 tok in 24599.92 ms (9.23 tok/s)
+#   b4L_npu rc=0 5674e24a prefill: 872 tok in 8726.30 ms (99.93 tok/s)
+#   b4L_cpu rc=0 0667de9b prefill: 872 tok in 25691.60 ms (33.94 tok/s)
+#   q40_npu rc=0 517924d2 prefill: 227 tok in 426.18 ms (532.64 tok/s)
+#   q40q8_npu rc=0 517924d2 prefill: 227 tok in 492.85 ms (460.58 tok/s)
+#   q17k_npu rc=0 44a0dce2 prefill: 227 tok in 890.86 ms (254.81 tok/s)
+#   q17k_cpu rc=0 99d4f6e8 prefill: 227 tok in 2416.96 ms (93.92 tok/s)
+#   q06k_npu rc=0 08535d5f prefill: 227 tok in 391.08 ms (580.45 tok/s)
+#   q06k_cpu rc=0 548fdff8 prefill: 227 tok in 843.53 ms (269.11 tok/s)
+#   q17_dom rc=0 f22f6b2b prefill: 227 tok in 893.26 ms (254.13 tok/s) (Q8_0, 3 IOMMU domains)
+#
+# Accuracy of the Q4_K files, 227-token prompt on the reference's token IDs,
+# against the NumPy reference on the exactly decoded Q4_K weights
+# (scripts/ref_logits_q4.py):
+#   Qwen3-0.6B Q4_K AArch64 CPU    cosine 0.999021, max |d| 0.577, mean |d| 0.1332, KL 3.50e-03
+#   Qwen3-0.6B Q4_K AArch64 --npu  cosine 0.999970, max |d| 0.118, mean |d| 0.0207, KL 1.59e-04
+#   Qwen3-1.7B Q4_K AArch64 CPU    cosine 0.999520, max |d| 0.807, mean |d| 0.1857, KL 1.09e-02
+#   Qwen3-1.7B Q4_K AArch64 --npu  cosine 0.999969, max |d| 0.232, mean |d| 0.0361, KL 6.59e-04
+#   Qwen3-4B Q4_K AArch64 CPU      cosine 0.999693, max |d| 0.558, mean |d| 0.0676, KL 1.52e-02
+#   Qwen3-4B Q4_K AArch64 --npu    cosine 0.999937, max |d| 0.184, mean |d| 0.0310, KL 5.88e-05
+#
+# Speed of Qwen3-4B Q4_K, tokens per second, 3 runs, CPU and --npu in turn
+# (-c 4096; decode of 64 tokens after the 227-token prompt; start of the NPU's
+# weights in ms):
+#   34   cpus=4-7 | prefill CPU 32.63 32.67 33.08 | --npu 87.98 89.44 91.20 | start 3040 3167 3042
+#   227  cpus=4-7 | prefill CPU 36.02 36.07 35.70 | --npu 122.92 122.70 120.96 | decode CPU 9.41 9.32 9.23 | --npu 9.45 9.32 9.22 | start 3057 3114 3159
+#   227  cpus=4   | prefill CPU 9.24 9.27 9.32 | --npu 68.39 68.27 68.06 | decode CPU 3.84 3.84 3.84 | --npu 3.85 3.84 3.84 | start 6214 6230 5990
+#   227  cpus=0-3 | prefill CPU 9.85 9.81 10.05 | --npu 51.48 51.99 51.47 | decode CPU 4.34 4.32 4.31 | --npu 4.39 4.37 4.35 | start 6952 6979 6962
+#   872  cpus=4-7 | prefill CPU 28.34 26.17 24.57 | --npu 99.54 95.24 92.26 | start 3158 3210 3183
+# Profile of the 227-token prompt of 4B on 4xA76 (1.82 s): NPU 1171 ms (about
+# 1.4 TFLOPS: Q/K/V 182, O 150, gate/up 562, down 243), SwiGLU 221 (gate and up
+# are read in 2 copies of fp32), attention 186, norms 133 (down in 8 copies),
+# Q/K/V heads 77, the rest 33.
