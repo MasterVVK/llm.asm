@@ -3,7 +3,7 @@
 //
 // With --npu the four matmuls of a prompt pass (fused Q/K/V, O, fused gate/up,
 // down) run on the three cores of the NPU in fp16: Y[B, N] = X[B, K] · W[N, K]^T
-// with fp32 sums and fp32 outputs, through the vendor rknpu driver (DRM
+// with fp32 sums and fp16 outputs, through the vendor rknpu driver (DRM
 // render node, ioctls of the vendor kernel 6.1). Generation stays on the CPU.
 //
 // - Weights: the Q8_0, Q4_0 or Q4_K projections become fp16 once, at start,
@@ -23,9 +23,12 @@
 //   32 KiB) while the weights stream through the other banks, one group of
 //   16 rows (32 K bytes) at a time, so each tile reads all the weights. Where
 //   that leaves fewer than 64 tokens per tile, K is split in 2, 4 or 8 parts
-//   and the CPU adds the parts' outputs (npu_kind). The features of a tile are 8
-//   channels per 16 bytes, one plane of Mt rows per 8 channels; the outputs
-//   4 channels per 16 bytes, one plane of Mt rows per 4 channels.
+//   and the CPU adds the parts' outputs in fp32 (npu_kind). The features of a
+//   tile and its outputs are 8 fp16 channels per 16 bytes, one plane of Mt
+//   rows per 8 channels: half the bytes of fp32 outputs, which the NPU writes
+//   and the threads read. The largest outputs, 8100-14500 in Qwen3-0.6B to
+//   4B whatever the prompt, are those of down in the first layers; one beyond
+//   65504 becomes inf, and then main.s runs the prompt again on the CPU.
 // - The N outputs are split in three parts at multiples of 32, one per core;
 //   each core runs its tasks as one chain (each task's register list ends with
 //   the address and size of the next one), and one SUBMIT ioctl starts the
@@ -127,6 +130,7 @@
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
+        .global npu_finite
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
         .endif
@@ -704,7 +708,7 @@ npu_sizes:
         csel    x2, x16, x2, hi
         mul     x16, x15, x11
         mul     x16, x16, x13
-        lsl     x16, x16, #2
+        lsl     x16, x16, #1
         cmp     x16, x3
         csel    x3, x16, x3, hi
         mul     x16, x14, x13
@@ -1110,11 +1114,11 @@ npu_scatter:
         ret
 
 // void npu_gather(uint64 t x0, uint64 p0 x1, uint64 np x2, float *dst x3,
-// uint64 add x4): planes p0 .. p0 + np - 1 (4 channels each) of token t in
-// the outputs of the last matmul (npu_up), with K in parts the sum of the
-// parts' copies in order, into dst[0 .. 4 np), or added to it (add = 1, as
-// dst + sum). The planes of a tile follow each other across the three cores'
-// rows. Leaf.
+// uint64 add x4): channels 4 p0 .. 4 (p0 + np) - 1 (p0 and np even: fp16
+// planes of 8 channels) of token t in the outputs of the last matmul
+// (npu_up), with K in parts the sum of the parts' copies in order in fp32,
+// into dst[0 .. 4 np), or added to it (add = 1, as dst + sum). The planes of
+// a tile follow each other across the three cores' rows. Leaf.
 npu_gather:
         ADR_L   x9, npu_up
         ldp     x5, x6, [x9]            // output buffer, Mt
@@ -1124,23 +1128,31 @@ npu_gather:
         msub    x11, x10, x6, x0        // row in the tile
         mul     x12, x6, x7
         mul     x12, x12, x10
-        add     x5, x5, x12, lsl #2
+        add     x5, x5, x12, lsl #1
         add     x5, x5, x11, lsl #4
         lsl     x12, x6, #4             // plane stride
-        madd    x5, x1, x12, x5         // plane p0
-1:      ldr     q0, [x5]
+        lsr     x1, x1, #1
+        lsr     x2, x2, #1
+        madd    x5, x1, x12, x5         // plane p0 / 2
+1:      ldr     q2, [x5]
+        fcvtl   v0.4s, v2.4h
+        fcvtl2  v1.4s, v2.8h
         add     x13, x5, x15
         sub     x14, x8, #1
         cbz     x14, 3f
-2:      ldr     q1, [x13]
-        fadd    v0.4s, v0.4s, v1.4s
+2:      ldr     q2, [x13]
+        fcvtl   v3.4s, v2.4h
+        fcvtl2  v4.4s, v2.8h
+        fadd    v0.4s, v0.4s, v3.4s
+        fadd    v1.4s, v1.4s, v4.4s
         add     x13, x13, x15
         subs    x14, x14, #1
         b.ne    2b
 3:      cbz     x4, 4f
-        ldr     q1, [x3]
-        fadd    v0.4s, v1.4s, v0.4s
-4:      str     q0, [x3], #16
+        ldp     q3, q4, [x3]
+        fadd    v0.4s, v3.4s, v0.4s
+        fadd    v1.4s, v4.4s, v1.4s
+4:      stp     q0, q1, [x3], #32
         add     x5, x5, x12
         subs    x2, x2, #1
         b.ne    1b
@@ -1160,38 +1172,64 @@ npu_gather4:
         msub    x12, x11, x7, x0        // row in the tile (multiple of 4)
         mul     x13, x7, x8
         mul     x13, x13, x11
-        add     x6, x6, x13, lsl #2
+        add     x6, x6, x13, lsl #1
         add     x6, x6, x12, lsl #4
         lsl     x13, x7, #4             // plane stride
-        madd    x6, x1, x13, x6         // plane p0, rows of the four tokens
+        lsr     x1, x1, #1
+        lsr     x2, x2, #1
+        madd    x6, x1, x13, x6         // plane p0 / 2, rows of the four tokens
         add     x11, x3, x4             // dst of tokens 1, 2, 3
         add     x12, x11, x4
         add     x14, x12, x4
-1:      ld1     {v0.4s, v1.4s, v2.4s, v3.4s}, [x6]
+1:      ld1     {v16.8h, v17.8h, v18.8h, v19.8h}, [x6]
+        fcvtl   v0.4s, v16.4h
+        fcvtl2  v1.4s, v16.8h
+        fcvtl   v2.4s, v17.4h
+        fcvtl2  v3.4s, v17.8h
+        fcvtl   v4.4s, v18.4h
+        fcvtl2  v5.4s, v18.8h
+        fcvtl   v6.4s, v19.4h
+        fcvtl2  v7.4s, v19.8h
         add     x16, x6, x15
         sub     x17, x10, #1
         cbz     x17, 3f
-2:      ld1     {v4.4s, v5.4s, v6.4s, v7.4s}, [x16]
-        fadd    v0.4s, v0.4s, v4.4s
-        fadd    v1.4s, v1.4s, v5.4s
-        fadd    v2.4s, v2.4s, v6.4s
-        fadd    v3.4s, v3.4s, v7.4s
+2:      ld1     {v16.8h, v17.8h, v18.8h, v19.8h}, [x16]
+        fcvtl   v20.4s, v16.4h
+        fcvtl2  v21.4s, v16.8h
+        fcvtl   v22.4s, v17.4h
+        fcvtl2  v23.4s, v17.8h
+        fcvtl   v24.4s, v18.4h
+        fcvtl2  v25.4s, v18.8h
+        fcvtl   v26.4s, v19.4h
+        fcvtl2  v27.4s, v19.8h
+        fadd    v0.4s, v0.4s, v20.4s
+        fadd    v1.4s, v1.4s, v21.4s
+        fadd    v2.4s, v2.4s, v22.4s
+        fadd    v3.4s, v3.4s, v23.4s
+        fadd    v4.4s, v4.4s, v24.4s
+        fadd    v5.4s, v5.4s, v25.4s
+        fadd    v6.4s, v6.4s, v26.4s
+        fadd    v7.4s, v7.4s, v27.4s
         add     x16, x16, x15
         subs    x17, x17, #1
         b.ne    2b
 3:      cbz     x5, 4f
-        ldr     q4, [x3]
-        ldr     q5, [x11]
-        ldr     q6, [x12]
-        ldr     q7, [x14]
-        fadd    v0.4s, v4.4s, v0.4s
-        fadd    v1.4s, v5.4s, v1.4s
-        fadd    v2.4s, v6.4s, v2.4s
-        fadd    v3.4s, v7.4s, v3.4s
-4:      str     q0, [x3], #16
-        str     q1, [x11], #16
-        str     q2, [x12], #16
-        str     q3, [x14], #16
+        ldp     q20, q21, [x3]
+        ldp     q22, q23, [x11]
+        ldp     q24, q25, [x12]
+        ldp     q26, q27, [x14]
+        fadd    v0.4s, v20.4s, v0.4s
+        fadd    v1.4s, v21.4s, v1.4s
+        fadd    v2.4s, v22.4s, v2.4s
+        fadd    v3.4s, v23.4s, v3.4s
+        fadd    v4.4s, v24.4s, v4.4s
+        fadd    v5.4s, v25.4s, v5.4s
+        fadd    v6.4s, v26.4s, v6.4s
+        fadd    v7.4s, v27.4s, v7.4s
+4:      stp     q0, q1, [x3], #32
+        stp     q2, q3, [x11], #32
+        stp     q4, q5, [x12], #32
+        stp     q6, q7, [x14], #32
         add     x6, x6, x13
         subs    x2, x2, #1
         b.ne    1b
@@ -1234,6 +1272,27 @@ npu_scatter4:
         b.ne    1b
         ret
 
+// int npu_finite(const float *x x0, uint64 n x1) -> 1 when x[0 .. n) are all
+// finite, else 0 (n a multiple of 4): the logits after a prompt on the NPU.
+// Its fp16 outputs become inf beyond 65504 (the DPU rounds them so), and NaN
+// downstream, which attention carries to the last token. Leaf.
+npu_finite:
+        movi    v2.4s, #0
+        mvni    v3.4s, #0x80, lsl #24   // 0x7fffffff
+        movi    v4.4s, #0x7f, lsl #24
+        orr     v4.4s, #0x80, lsl #16   // 0x7f800000: inf
+1:      ldr     q0, [x0], #16
+        and     v0.16b, v0.16b, v3.16b
+        cmhs    v0.4s, v0.4s, v4.4s     // |x| inf or NaN
+        orr     v2.16b, v2.16b, v0.16b
+        subs    x1, x1, #4
+        b.hi    1b
+        umaxv   s2, v2.4s
+        fmov    w0, s2
+        cmp     w0, #0
+        cset    x0, eq
+        ret
+
 // void npu_pack_item(uint64 t x0): token t's fp32 row of K at npk.src +
 // t * npk.stride into the input of the next matmul
 npu_pack_item:
@@ -1247,7 +1306,7 @@ npu_pack_item:
 
 // void npu_task(uint64 *ops x0, uint64 Mt x1, uint64 K x2, uint64 N x3,
 // uint32 in x4, uint32 w x5, uint32 out x6): the register list of one task,
-// fp16 features [Mt][K] at in, fp16 weights of N rows at w, fp32 outputs at
+// fp16 features [Mt][K] at in, fp16 weights of N rows at w, fp16 outputs at
 // out, from the template with the fields of the sizes. Leaf.
         .macro PATCH idx, r
         ldr     x16, [x0, #(\idx * 8)]
@@ -1310,8 +1369,8 @@ npu_task:
         PATCH   57, x6                  // DPU_DST_BASE_ADDR
         lsl     x9, x1, #4
         PATCH   58, x9                  // DPU_DST_SURF_STRIDE: a plane, Mt * 16 bytes
-        lsl     x9, x1, #6
-        PATCH   90, x9                  // DPU_SURFACE_ADD
+        lsl     x9, x1, #5
+        PATCH   90, x9                  // DPU_SURFACE_ADD: 2 Mt (fp16 outputs)
         ret
 
 // void npu_mm_in(uint64 m x0, uint64 B x1, uint64 layer x2, uint64 slot x3):
@@ -1349,7 +1408,7 @@ npu_mm_in:
         ldr     x8, [x2, #NK_N]
         mul     x10, x4, x5
         mul     x10, x10, x8
-        lsl     x10, x10, #2
+        lsl     x10, x10, #1
         stp     x10, x0, [x9, #48]      // bytes of a part's outputs, m
         ldr     x10, [x2, #NK_K]
         ldr     x11, [x12, #(NB_IN + NB_PTR)]
@@ -1527,7 +1586,7 @@ npu_mm_submit:
         ldr     x9, [sp, #MM_ST]
         ldr     x9, [x9, #48]
         mul     x9, x9, x26
-        add     x6, x9, x6, lsl #2
+        add     x6, x9, x6, lsl #1
         ldr     x9, [x28, #(NB_OUT + NB_DMA)]
         add     x6, x9, x6
         bl      npu_task
@@ -1920,7 +1979,8 @@ msg_profw:    .asciz "[npu prof] the main thread waited for the NPU "
 msg_profw_nl: .asciz " ms\n"
         .endif
         .balign 16
-// register list of a matmul task, fp16 in, fp32 out; the fields of the sizes
+// register list of a matmul task, fp16 in, fp32 sums, fp16 out (the values of
+// rk3588-npu's fp16 output); the fields of the sizes
 // and addresses are zero here (npu_task); ops 104 and 105 chain the next task
         .macro RC tgt, reg, val=0
         .quad   (\tgt << 48) | ((\val) << 16) | \reg
@@ -1968,7 +2028,7 @@ npu_template:
         RC      T_CORE, 0x301c                  // CORE_CLIP_TRUNCATE
         RC      T_CORE, 0x3030
         RC      T_DPU, 0x400c, 0x1e4            // DPU_FEATURE_MODE_CFG: burst 16, out mode 2
-        RC      T_DPU, 0x4010, 0xa8000002       // DPU_DATA_FORMAT: fp32 out, fp16 in
+        RC      T_DPU, 0x4010, 0x48000002       // DPU_DATA_FORMAT: fp16 out, fp16 in
         RC      T_DPU, 0x4014                   // DPU_OFFSET_PEND
         RC      T_DPU, 0x4020                   // DPU_DST_BASE_ADDR
         RC      T_DPU, 0x4024                   // DPU_DST_SURF_STRIDE
@@ -1980,7 +2040,7 @@ npu_template:
         RC      T_DPU, 0x4044                   // DPU_BS_ALU_CFG
         RC      T_DPU, 0x4048                   // DPU_BS_MUL_CFG
         RC      T_DPU, 0x404c                   // DPU_BS_RELUX_CMP_VALUE
-        RC      T_DPU, 0x4050, 0x36e            // DPU_BS_OW_CFG: fp32 elements
+        RC      T_DPU, 0x4050, 0x126            // DPU_BS_OW_CFG: fp16 elements
         RC      T_DPU, 0x4054                   // DPU_BS_OW_OP
         RC      T_DPU, 0x4058                   // DPU_WDMA_SIZE_0
         RC      T_DPU, 0x405c                   // DPU_WDMA_SIZE_1
@@ -1993,7 +2053,7 @@ npu_template:
         RC      T_DPU, 0x4078, 0x01             // DPU_EW_CVT_SCALE_VALUE
         RC      T_DPU, 0x407c                   // DPU_EW_RELUX_CMP_VALUE
         RC      T_DPU, 0x4080                   // DPU_OUT_CVT_OFFSET
-        RC      T_DPU, 0x4084, 0x01             // DPU_OUT_CVT_SCALE: 1, fp32 kept
+        RC      T_DPU, 0x4084, 0x10001          // DPU_OUT_CVT_SCALE: 1, to fp16
         RC      T_DPU, 0x4088                   // DPU_OUT_CVT_SHIFT
         .irp    r, 0x4090, 0x4094, 0x4098, 0x409c, 0x40a0, 0x40a4, 0x40a8, 0x40ac
         RC      T_DPU, \r                       // DPU_EW_OP_VALUE_0..7

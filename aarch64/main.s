@@ -264,7 +264,7 @@ _start:
 3:      // ---------------- prefill ----------------
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
-        mov     x26, #0
+39:     mov     x26, #0
         ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
         cmp     x0, #1
         b.ls    4f
@@ -314,7 +314,27 @@ _start:
         bl      transformer_forward
         add     x26, x26, #1
         b       4b
-5:      bl      sys_clock_ns
+5:      ADR_L   x9, g_npu_on            // the NPU's fp16 outputs became inf
+        ldr     x9, [x9]                // (beyond 65504) when the logits are
+        cbz     x9, 59f                 // not finite: the prompt again on the
+        ldr     x0, [x25, #CTX_BUF_LOGITS] // CPU
+        ldr     x1, [x25, #CTX_VOCAB_SIZE]
+        bl      npu_finite
+        cbnz    x0, 59f
+        ADR_L   x9, g_npu_on
+        str     xzr, [x9]
+        ADR_L   x1, tp_batch            // and in the CPU's passes (its buffers
+        ldr     x0, [x1]                // hold MAX_BATCH tokens)
+        str     x0, [x24, #O_BATCH]
+        mov     x0, #BATCH_MERGE
+        str     x0, [x24, #O_MERGE]
+        mov     x0, #MAX_BATCH
+        str     x0, [x24, #O_CAP]
+        mov     x0, #2
+        ADR_L   x1, msg_npu_inf
+        bl      write_cstr
+        b       39b
+59:     bl      sys_clock_ns
         str     x0, [x24, #O_T1]
         .ifdef NPU_PROF
         bl      npu_prof_print
@@ -559,6 +579,7 @@ msg_comma: .ascii ","
 msg_ptoks: .asciz "PROMPT_TOKENS:"
 msg_gtoks: .asciz "GEN_TOKENS:"
 msg_prefill: .asciz "[asm-llm] prefill: "
+msg_npu_inf: .asciz "[asm-llm] npu    : outputs beyond fp16, the prompt again on the CPU\n"
 msg_decode: .asciz "[asm-llm] decode : "
 msg_in: .asciz " tok in "
 msg_ms_open: .asciz " ms ("
