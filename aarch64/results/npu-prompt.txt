@@ -470,3 +470,92 @@
 #   half already fitted one tile, and O took four parts instead of two) to
 #   +7 % (34); one A76: 0.6B +1 %, 1.7B +18 %, 4B +17 %; four A55: 0.6B and
 #   1.7B +-1 %, 4B +22 %.
+
+# 12. Weight banks (December 10). Qwen3-4B Q4_K hung the NPU on the
+# 1732-token prompt ("the NPU job failed": the driver's job timeout after 6 s
+# with no task done, a soft reset), in the build of section 11 and in the one
+# before it (and, with the same split of down, since 4B ran on the NPU). A
+# profile build that prints its log of steps on the error: layer 0 of the
+# first pass (248 tokens, the 1732 in seven passes of equal size), down of
+# half 0 (124 tokens). With exactly N prompt tokens (one pass, no halves
+# below 129 for 4B), N = 116 and 120 ran, 121, 122, 124 and 128 hung (a tile
+# is N rounded up to 4).
+# Probe (C, outside the repository, the register lists of rk3588-npu): one
+# plain fp16 task [Mt, K'] x [N, K']^T on core 0, d = ceil(2 Mt K' / 32 KiB)
+# data banks and the other w = 12 - d banks for the weights:
+#   Mt 124, K' 1216, N 864 (down of 4B, one core's rows): w 2, d 10, hangs
+#   Mt 120, K' 1216: w 3, d 9, runs
+#   Mt 124, K' 1280 (Q/K/V and gate/up of 4B): w 2, d 10, runs
+#   Mt 124, K' 1216, N 16, 32, 48, 64: runs; N 96, 128, 256, 432: hangs
+# With e = K' / 32, the KiB of a group of 16 weight rows, the largest tile
+# for each w, N 864:
+#   w 1, e 12-32: runs for 16 and 32; hangs for 12, 19, 20, 24, 28, 31
+#   w 2, e 33-64: runs for 33, 34, 36, 40, 48, 64; hangs for the other 26
+#   w 3, e 33-96: runs for 33-66, 68, 72, 80, 96; hangs for the other 26
+#   w 4, e 33-128: runs for 33-98, 100, 104, 112, 128; hangs for the other 26
+# All 201 shapes follow one rule: a task runs if and only if e <= 32 (w - 1)
+# or e - 32 (w - 1) divides 32. The weights go round their banks as a ring,
+# one group at a time; a group must leave a bank free or end in its last
+# bank at a power of two (and below that only after a few groups: e 38 with
+# w 2 ran for up to four).
+# The engine: npu_kind takes the fewest weight banks w the rule allows, and
+# up to 16 parts of K (down of 4B: 8 parts of 1216 for tiles of up to 120
+# tokens, 16 of 608 above); npu_task gives the weights all banks a tile
+# leaves, never fewer than that. The other kinds of 0.6B, 1.7B and 4B keep
+# their parts (down of 0.6B and 1.7B, K' 768, now needs 2 banks instead of
+# 1, which lowers its largest tile from 234 to 213 tokens; Q/K/V and
+# gate/up of 4B, K' 1280, run in 2 as before).
+# - Rule alone (fix7): 4B runs on every prompt, but down in 16 parts costs
+#   4-7 % (227 tokens: 172 -> 161 tok/s, 872: 132 -> 126).
+# - So K is split for the tiles the passes use: where a pass runs as two
+#   halves (B >= 2 NPU_MIN_B and npu_pipe_ok with the tiles of the pass),
+#   npu_init splits it again for the tiles of the first half (fewer parts;
+#   npu_pipe_ok then holds for the same pass with those tiles too). main.s
+#   gives npu_init the size of the first of the equal passes,
+#   ceil(n / ceil(n / 256)), instead of min(n, 256). 4B keeps 8 parts of down
+#   on halves of up to 120 tokens (227 and 872 tokens: the logits and speed
+#   of section 11) and takes 16 on longer ones (1732 tokens: halves of 124).
+#   0.6B and 1.7B take fewer parts on halves of up to 106 tokens (passes of
+#   177-212: down 2 and 4 parts instead of 4 and 8), 4B on halves of up to
+#   80 (passes of 129-160: O in 2 parts instead of 4).
+# Checks, md5 of the logits after the prompt (ewf = section 11, fix7 = the
+# rule alone, fix8 = with the split for halves), 4x A76:
+#   4B, first N tokens of the 1732-token prompt: ewf ran 116 and 120 and hung
+#   on 121-128; fix7 and fix8 alike: 116 184e2911, 120 40ee5c70, 121 42ac568b,
+#   124 b5cdf9f5, 128 b586ff1e (116 and 120 with ewf's split)
+#   4B 1732 tokens: fix7 = fix8 4786ab9c (ewf hung)
+#   4B 227 / 872 tokens: fix8 = ewf 1f7190f4 / 89a4f955 (fix7 884771e2 /
+#   b610e073); 144 tokens (O in 2 parts): ewf 940a2adc, fix8 b261e4b4
+#   0.6B and 1.7B, 34, 173, 227 and 872 tokens: fix7 = fix8 = ewf (2e66beed,
+#   3182cb32, 99e2f32c, ded1bcd8; 5e87f748, ebae320f, d0e4897f, deb99c5d)
+# Against the NumPy reference, on its IDs:
+#   227 tokens, 4B: ewf (= fix8) cosine 0.999936, max |d| 0.179, mean |d|
+#   0.0311, KL 1.15e-04; fix7 (down in 16) 0.999938, 0.181, 0.0308, 3.32e-05
+#   first 200 IDs, 0.6B (down in 2 parts against 4): ewf 0.999970, 0.137,
+#   0.0244, 1.95e-04; fix8 0.999968, 0.142, 0.0258, 1.50e-04
+#   first 200 IDs, 1.7B (down in 4 against 8): ewf 0.999917, 0.221, 0.0368,
+#   1.02e-03; fix8 0.999912, 0.231, 0.0381, 1.28e-03
+#   first 144 IDs, 4B (O in 2 parts against 4): ewf 0.999983, 0.115,
+#   0.0229, 2.86e-04; fix8 0.999983, 0.104, 0.0212, 3.50e-04; both take
+#   token 10262 where the reference has 315, a tie there (20.521 against
+#   20.517); elsewhere the first token is the reference's.
+# Same split, same logits (fix8): 4B on the first 124 tokens (down in 16
+#   parts) on 1, 2, 4 and 8 threads b5cdf9f5; 4B on 1732 tokens with passes
+#   of 248 in halves, with --batch 128 (passes of 124 in one piece) and on
+#   all eight cores 4786ab9c; four A55 (tiles of 64) give the logits of four
+#   A76 with --batch 64 (0.6B 2adce5cf, 1.7B e07b6e41, 4B b22f86df); the CPU
+#   path is unchanged (0.6B 04e94def, 4B Q4_K 3ed96f37, as ewf).
+# Prompt speed, tokens per second, 3 rounds, fix8 and ewf in turn, 4x A76,
+# every run starting below 72 C (the first 200 / 144 IDs of the reference's
+# prompt, and the 144-token prompt of section 11):
+#   qwen3-4b-q4_k    144 | fix8 158.91 164.42 160.03 | ewf 160.79 160.31 113.76
+#   qwen3-4b-q4_k    227 | fix8 171.66 167.70 172.14 | ewf 171.82 172.89 170.26
+#   qwen3-0.6b-q8_0  200 | fix8 821.79 729.16 759.80 | ewf 705.39 760.88 816.49
+#   qwen3-1.7b-q8_0  200 | fix8 381.08 392.79 391.45 | ewf 389.20 377.18 375.23
+#   qwen3-0.6b-q8_0  227 | fix8 824.76 820.59 831.53 | ewf 816.25 813.12 778.18
+#   qwen3-1.7b-q8_0  227 | fix8 404.08 403.78 329.65 | ewf 392.03 391.00 392.35
+#   Medians within +-4 % (the same logits at 227 tokens: run to run).
+# Qwen3-4B Q4_K, 1732 tokens, CPU and --npu (fix8) in turn:
+#   cpu  26.30 26.25 26.36 | npu 86.12 85.32 86.60 (3.3 times; with a
+#   wait of up to 45 s the board started some runs at 73-74 C: cpu 29.03
+#   26.35 25.64, npu 85.96 83.57 82.75)
