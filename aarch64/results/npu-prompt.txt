@@ -672,3 +672,113 @@
 #   | 768.80 770.65 756.53; 1.7B 395.72 397.01 396.55 | 395.17 396.77 395.29;
 #   4B 149.00 149.21 145.97 | 148.92 148.97 149.61; 0.6B 227 tokens 930.04
 #   1006.41 1002.98 | 929.89 862.55 988.75
+#
+# 14. Tiles as images, the weights' ring, parts of K of any size, the CPU
+# steps' rows on the stack (December 10, evening).
+# - The products' tiles as an image of 4 lines of Mt / 4 pixels instead of a
+#   column of Mt (npu_task with npa_task's fields; section 13's probe: as a
+#   column the output unit writes rows of 16 bytes). The same logits bit for
+#   bit (0.6B, 1.7B, 4B at 34, 227, 872 and 1732 tokens, four A55). Two runs
+#   each in turn, 4xA76, tok/s: 0.6B 227 tokens 891-955 -> 1115-1118, 872
+#   874-885 -> 974-994, 1732 763 -> 825; 1.7B 431-436 -> 530-540, 414 ->
+#   511-515, 396 -> 471; 4B 183-185 -> 205-211, 185 -> 217-218, 150 -> 168;
+#   four A55 +1-5%.
+# - The stage log of that build: 0.6B at 1732 tokens keeps the NPU busy 62%
+#   of the pass (the CPU steps: heads 182 + 167 ms, softmax 255 + 265,
+#   SwiGLU 158 + 148), 4B 88%, where gate/up takes 7.6 ms per half of 124
+#   tokens (1732 tokens, passes of 248) and 4.6 ms per half of 109 (872).
+#   Probe (C, outside the repository): one fp16 task per core, [Mt, K'] x
+#   [N, K']^T with N / 3 rows each, the tokens as an image of 4 lines, d data
+#   and w weight banks; gate/up of 4B (N 19440), GMAC/s on three cores:
+#     Mt 124, K' 1280, d 10, w 2:  820    Mt 112, K' 1280, d 9, w 3: 1245
+#     Mt 112, K' 1280, d 10, w 2:  796    Mt  96, K' 1280, d 10, w 2: 740
+#     Mt 116, K'  640, d 5, w 7:  1244    Mt 116, K' 1024, d 8, w 4: 1319
+#   With groups of 16 rows of e = K' / 32 = 40 KiB the weights need three
+#   banks to stream at full speed. A scan of e = 8..64 KiB by w = 1..7 (N
+#   6144, the largest tile up to 128 tokens, 147 shapes; runs of about 350
+#   GMAC/s are the memory clock left low between short runs), GMAC/s:
+#     e 16: w 1 807, w 3 1246        e 26: w 2 925, w 3 1357
+#     e 27: w 3 1358                 e 32: w 1 818, w 2 1383
+#     e 36: w 2 823, w 3 1285, w 4 1358 (Mt 112)
+#     e 40: w 2 826, w 3 1191 (Mt 112), w 4 1232 (Mt 100)
+#     e 44: w 3 945 (Mt 104), w 4 1183 (Mt 92)
+#     e 48: w 2 728, w 3 1048 (Mt 96), w 4 1127 (Mt 84)
+#     e 64: w 2 664, w 3 811 (Mt 72), w 4 917 (Mt 64)
+#   A model of the ring (a script, outside the repository): the weights come
+#   in chunks of one bank, in order; a bank is refilled only once every
+#   group that held part of it is done; a group is computed once its chunks
+#   are in. It deadlocks exactly where the NPU hangs (section 12's rule: a
+#   group waits for a bank it holds itself) and predicts slowdowns of 1.4 to
+#   1.9 where the scan measures 1.2 to 1.5. npu_wbanks: for e = 1..128 the
+#   fewest banks within 1.2 of full speed in the model (a group's products
+#   taking 1.15 times its fetch, as with 128 tokens); within 1.05 split 4B's
+#   872-token prompt finer and cost it 2%.
+# - npu_kind splits K into s = 1..16 parts of K' = ceil(K / s) channels
+#   rounded up to 32, the last part K - (s - 1) K', the fewest that give a
+#   tile of the target tokens with those weight banks (npu_conv_item and
+#   npu_conv_q4 lay out the shorter last part, npu_mm_submit gives it its
+#   K'). Parts before -> now: 4B on halves of 116-124 tokens Q/K/V and
+#   gate/up 2 -> 3 (864, 864, 832 channels), down 16 -> 9 (8 x 1088, 1024);
+#   on halves of 109-112 down 8 -> 9; 0.6B down 4 -> 3; 1.7B down 8 -> 6.
+#   One task per core, chained parts with the EW addition, 4B, 124 tokens:
+#   gate/up 2 x 1280 7538 us -> 3 x 864/832 4515 (4 x 640: 4916); Q/K/V
+#   2431 -> 1527; down 16 x 608 2943 -> 9 x 1088/1024 2540 (10 x 992/800:
+#   2536); O 4 x 1024 1062 (unchanged).
+# - The CPU steps' fp32 rows on the stack of each thread instead of the
+#   buffers of the CPU path (the norms' output, Q/K/V, gate/up): npu_norm_item
+#   four rows, npu_silu_item gate and up of four tokens in pieces of 1024
+#   channels, qkv_item with the attention on the NPU the head's rows (then
+#   npa_head_rows). The heads had run up to 1.8 times slower beside the
+#   NPU's Q/K/V than beside its QK^T: those rows went to memory and back. The
+#   same logits bit for bit.
+# - With them about 1% of runs on one A76 gave other logits, each time
+#   different (0.6B, 227 tokens: 4 of 300; the build before, 0 of 950; each
+#   of the three steps alone, 1 of 300). A build that kept a checksum of
+#   every job's outputs (printed at the end) caught 2 in 1300: the first
+#   difference in the outputs of Q/K/V(0) and of QK^T(0) of layer 0, jobs of
+#   slot 0 run while the threads first wrote slot 1, the chain of half 1
+#   unchanged. Buffers mapped at once (MAP_POPULATE) did not help (4 of
+#   500); dropping all lines of the pass buffers (DC CIVAC) once at start did
+#   (0 of 500 against 4 of 500 in turn, then 0 of 1000): a line in the caches
+#   since the pages were allocated could reach memory over what the NPU
+#   wrote, and the large buffers of the CPU path had pushed such lines out
+#   before.
+# Checks (final build, md5 of the logits after the prompt):
+#   determinism: 0.6B 227 tokens on one A76, 1000 runs 6c000832; 1.7B 200
+#   runs dcdc5d02; 4B on four A76, 60 runs 8765f493
+#   1, 2, 4 and 8 threads 6c000832 (0.6B 227 tokens); four A55 = four A76
+#   --batch 64: 0.6B 872 tokens 813f47ec, 4B 227 25f8cf4c; 4B one A76 = four
+#   8765f493; the CPU path unchanged (0.6B 04e94def, 4B Q4_K 3ed96f37)
+#   tokens 16 to 520 one by one (0.6B, 1.7B, 4B, 54 runs): no hang
+# Against the NumPy references, cosine, max |d|, mean |d|, KL (section 13 in
+# brackets):
+#   227 reference IDs, 0.6B Q8_0: 0.999964, 0.148, 0.0252, 2.5e-04 (0.999967,
+#   0.148, 0.0232, 4.0e-04); 1.7B Q8_0: 0.999959, 0.278, 0.0413, 3.2e-04
+#   (0.999958, 0.268, 0.0422, 1.0e-04); 0.6B Q4_K: 0.999964, 0.146, 0.0232,
+#   1.2e-04 (0.999968, 0.124, 0.0214, 2.3e-04); 1.7B Q4_K: 0.999968, 0.225,
+#   0.0371, 6.1e-04 (0.999968, 0.233, 0.0366, 4.3e-04); 4B Q4_K: 0.999930,
+#   0.187, 0.0328, 1.6e-04 (0.999914, 0.199, 0.0370, 3.7e-05)
+#   first 200 IDs, 0.6B: 0.999971, KL 2.4e-04 (0.999972, 2.3e-04); 1.7B:
+#   0.999914, 1.05e-03 (0.999920, 6.0e-04); first 144 IDs, 4B: 0.999984,
+#   2.4e-04 (0.999983, 3.6e-04), the same tie at the first token
+# Prompt speed, tokens per second, 3 rounds, this build (s14) and section 13's
+# (s13) in turn, every run starting at 73 C or below (the board idled at
+# 72-73 C that evening, its sensor in steps of 0.9 C):
+#   qwen3-0.6b-q8_0   227 4xA76 | s14 1355.25 1317.25 1347.15 | s13 973.21 948.58 983.52
+#   qwen3-1.7b-q8_0   227 4xA76 | s14 629.59 568.65 623.95 | s13 420.92 419.02 420.48
+#   qwen3-4b-q4_k     227 4xA76 | s14 261.97 259.38 266.49 | s13 169.98 183.31 182.98
+#   qwen3-0.6b-q8_0   872 4xA76 | s14 1124.68 1146.73 1174.94 | s13 871.99 871.54 783.29
+#   qwen3-1.7b-q8_0   872 4xA76 | s14 576.13 581.14 580.67 | s13 406.47 358.24 405.85
+#   qwen3-4b-q4_k     872 4xA76 | s14 238.85 220.96 235.50 | s13 184.41 185.04 181.27
+#   qwen3-0.6b-q8_0  1732 4xA76 | s14 935.76 958.30 952.99 | s13 768.05 737.69 763.34
+#   qwen3-1.7b-q8_0  1732 4xA76 | s14 547.91 534.89 542.66 | s13 390.10 393.33 388.99
+#   qwen3-4b-q4_k    1732 4xA76 | s14 218.59 220.96 220.78 | s13 149.27 149.29 149.42
+#   qwen3-0.6b-q8_0   227 1xA76 | s14 765.12 750.51 721.54 | s13 572.89 633.45 602.48
+#   qwen3-1.7b-q8_0   227 1xA76 | s14 439.38 434.04 432.53 | s13 355.39 355.15 354.57
+#   qwen3-4b-q4_k     227 1xA76 | s14 197.52 194.95 201.97 | s13 156.79 152.45 154.78
+#   qwen3-0.6b-q8_0   227 4xA55 | s14 658.01 656.68 659.02 | s13 578.28 578.44 512.86
+#   qwen3-1.7b-q8_0   227 4xA55 | s14 377.56 382.93 377.75 | s13 321.73 320.41 318.63
+#   qwen3-4b-q4_k     227 4xA55 | s14 165.55 165.32 161.40 | s13 142.99 139.30 143.53
+#   qwen3-0.6b-q8_0    34 4xA76 | s14 614.19 595.06 597.95 | s13 488.67 548.28 565.57
+#   qwen3-1.7b-q8_0    34 4xA76 | s14 254.04 251.53 254.70 | s13 237.44 237.90 238.32
+#   qwen3-4b-q4_k      34 4xA76 | s14 101.34 109.23 106.64 | s13 101.77 102.90 102.36
