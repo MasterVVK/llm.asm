@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 120 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build. With `--npu` the matrix products of the prompt run on the RK3588's NPU ([Prompt on the NPU](#prompt-on-the-npu)).
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 130 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build. With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU ([Prompt on the NPU](#prompt-on-the-npu)).
 
 ## What differs from the x86-64 code
 
@@ -44,7 +44,7 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 - **Little cores.** llama.cpp was 1.3–1.6× faster on A55 with DDR fixed. With equal work chunks, 64 KB-aligned activation buffers ([A55 and the address of x](#a55-and-the-address-of-x)) the weights in one stream ([Weights in one stream](#weights-in-one-stream)) and 64-bit loads ([A55: 64-bit loads](#a55-64-bit-loads)) this port is now faster with the default governor: Qwen3-0.6B decode 7.8 / 12.4 / 20.2 vs 4.8 / 9.7 / 16.0 tok/s on 1 / 2 / 4 A55, prefill 82 vs 52 on four.
 - **DDR frequency.** With the default governor, work on A55 cores alone keeps the memory at 534 MHz, while any A76 at work raises it to 2400 MHz. A55-only workloads were therefore memory-starved by default: on one A55 the first version gained 49% when DDR was fixed. The governor raises the clock once the DDR load passes 40%, which one A55 now reaches (1320–2400 MHz).
 - **Mixing.** Adding A55 cores to the four A76 slows decode down in both engines, because memory bandwidth is already saturated. Prefill gains since mixed sets run 24-token passes and give the A55 smaller items ([A76 and A55 together](#a76-and-a55-together)): with `-t 6` (two A55 left free) 327 instead of 297 tok/s on a 227-token prompt. With all 8 cores busy, single runs drop to 150–220 tok/s whenever another process takes one of the cores that every job waits for (`results/mixed-cores.txt`, `results/thread-start.txt`). A plain run uses the four A76; with all cores allowed, `-t 4` picks them too.
-- **NPU.** With `--npu` the matrix products of the prompt run on the RK3588's NPU in fp16: on four A76 prompts of Qwen3-0.6B are 1.7–3.0 times faster (227 tokens: 794–855 instead of 283–300 tok/s), of Qwen3-1.7B 2.3–3.9 times and of Qwen3-4B Q4_K 3.0–4.9 times (171–173 instead of 35–36 tok/s), with logits closer to the reference; the NPU and the CPU work at once on the two halves of a pass, and the NPU adds the parts of a split product itself ([Prompt on the NPU](#prompt-on-the-npu)).
+- **NPU.** With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU in fp16: on four A76 prompts of Qwen3-0.6B are 2.0–4.2 times faster (227 tokens: 917–998 instead of 283–300 tok/s, 1732 tokens: 752–759 instead of 182), of Qwen3-1.7B 2.3–4.8 times and of Qwen3-4B Q4_K 3.0–6.1 times (227 tokens: 180–184 instead of 35–36 tok/s, 1732 tokens: 148–149 instead of 26.3), with logits closer to the reference; the NPU and the CPU work at once on the two halves of a pass, the NPU adds the parts of a split product itself, and the threads keep the softmax ([Prompt on the NPU](#prompt-on-the-npu)).
 - **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 45% faster than llama.cpp on a 227-token prompt (297–300 vs 206 tok/s), 34% on a 34-token one (286 vs 213) and 52% on a 1732-token one (185 vs 122, [Long prompts](#long-prompts)), on one A76 29% faster and on four A55 62–77% faster (84–94 vs 52–53; token by token, llama.cpp is 1.6–4.3× faster).
 
 ## Ollama and two OSes at once
@@ -470,30 +470,30 @@ On four A76 the port is faster than llama.cpp on prompts (+37% on 32 tokens, +38
 
 ## Prompt on the NPU
 
-The RK3588 also has a neural processing unit with three cores. With `--npu` the four matrix products of each layer in a prompt pass (the fused Q/K/V, O, the fused gate/up and down) run on it in fp16 with fp32 sums and fp16 outputs; the norms, RoPE, attention, SwiGLU and the residual stay on the CPU threads, and so does generation. The logits come closer to the reference than those of the CPU path. Qwen3 files with Q8_0, Q4_0 or Q4_K weights work, up to Qwen3-4B on this 32 GB board (6.8 GiB of fp16 weights for the NPU). Prompt speed in tokens per second, 3 runs in turn, each starting with the SoC below 72 °C, as the board slows its A76 at 85 °C (`results/npu-prompt.txt`):
+The RK3588 also has a neural processing unit with three cores. With `--npu` the four matrix products of each layer in a prompt pass (the fused Q/K/V, O, the fused gate/up and down) run on it in fp16 with fp32 sums and fp16 outputs, and so do the two products of the attention ([Attention on the NPU](#prompt-on-the-npu)); the norms, RoPE, the softmax, SwiGLU and the residual stay on the CPU threads, and so does generation. The logits come closer to the reference than those of the CPU path. Qwen3 files with Q8_0, Q4_0 or Q4_K weights work, up to Qwen3-4B on this 32 GB board (6.8 GiB of fp16 weights for the NPU). Prompt speed in tokens per second, 3 runs in turn, each starting with the SoC below 72 °C, as the board slows its A76 at 85 °C (`results/npu-prompt.txt`):
 
 | Model | Cores | Tokens | CPU | `--npu` |
 |---|---|---:|---:|---:|
 | Qwen3-0.6B | 4×A76 | 34 | 280–285 | **571–579** |
-| Qwen3-0.6B | 4×A76 | 227 | 283–300 | **794–855** |
-| Qwen3-0.6B | 4×A76 | 872 | 236–237 | **484–487** |
-| Qwen3-0.6B | 4×A76 | 1732 | 182 | **307–310** |
-| Qwen3-0.6B | 1×A76 | 227 | 73 | **371–406** |
-| Qwen3-0.6B | 4×A55 | 227 | 77–85 | **297–300** |
+| Qwen3-0.6B | 4×A76 | 227 | 283–300 | **917–998** |
+| Qwen3-0.6B | 4×A76 | 872 | 236–237 | **847–861** |
+| Qwen3-0.6B | 4×A76 | 1732 | 182 | **752–759** |
+| Qwen3-0.6B | 1×A76 | 227 | 73 | **619–641** |
+| Qwen3-0.6B | 4×A55 | 227 | 77–85 | **576–581** |
 | Qwen3-1.7B | 4×A76 | 34 | 97 | **224–241** |
-| Qwen3-1.7B | 4×A76 | 227 | 103–106 | **389–406** |
-| Qwen3-1.7B | 4×A76 | 872 | 95–96 | **299–300** |
-| Qwen3-1.7B | 4×A76 | 1732 | 82–83 | **230–232** |
-| Qwen3-1.7B | 1×A76 | 227 | 25.2–25.4 | **270–271** |
-| Qwen3-1.7B | 4×A55 | 227 | 27.9–28.3 | **220–224** |
+| Qwen3-1.7B | 4×A76 | 227 | 103–106 | **420–442** |
+| Qwen3-1.7B | 4×A76 | 872 | 95–96 | **400–408** |
+| Qwen3-1.7B | 4×A76 | 1732 | 82–83 | **381–392** |
+| Qwen3-1.7B | 1×A76 | 227 | 25.2–25.4 | **355–356** |
+| Qwen3-1.7B | 4×A55 | 227 | 27.9–28.3 | **322–325** |
 | Qwen3-4B Q4_K | 4×A76 | 34 | 32–33 | **99–103** |
-| Qwen3-4B Q4_K | 4×A76 | 227 | 35–36 | **171–173** |
-| Qwen3-4B Q4_K | 4×A76 | 872 | 31 | **129–131** |
-| Qwen3-4B Q4_K | 4×A76 | 1732 | 26.3 | **85–87** |
-| Qwen3-4B Q4_K | 1×A76 | 227 | 9.3 | **113–115** |
-| Qwen3-4B Q4_K | 4×A55 | 227 | 10.0–10.1 | **94–96** |
+| Qwen3-4B Q4_K | 4×A76 | 227 | 35–36 | **180–184** |
+| Qwen3-4B Q4_K | 4×A76 | 872 | 31 | **183–190** |
+| Qwen3-4B Q4_K | 4×A76 | 1732 | 26.3 | **148–149** |
+| Qwen3-4B Q4_K | 1×A76 | 227 | 9.3 | **151–158** |
+| Qwen3-4B Q4_K | 4×A55 | 227 | 10.0–10.1 | **139–144** |
 
-One A76 with the NPU takes a prompt faster than four A76 alone: 1.3 times for Qwen3-0.6B, 2.6 for 1.7B, 3.2 for 4B. Decode does not change. Longer prompts gain less: the attention, which grows with the square of the length, stays on the CPU.
+One A76 with the NPU takes a prompt faster than four A76 alone: 2.1 times for Qwen3-0.6B, 3.4 for 1.7B, 4.4 for 4B. Decode does not change. With the attention on the NPU too, long prompts keep most of their speed: Qwen3-4B takes 872 tokens as fast as 227, and 1732 at 148–149 tok/s, 5.6 times the CPU.
 
 Logits after the 227-token prompt against the NumPy reference of `scripts/verify_ref.py`, on the same token IDs (cosine, largest and mean difference, KL divergence of the next-token distributions); for Q4_K files the reference runs on the exactly decoded weights (`scripts/ref_logits_q4.py`):
 
@@ -501,17 +501,17 @@ Logits after the 227-token prompt against the NumPy reference of `scripts/verify
 |---|---:|---:|---:|---:|
 | Qwen3-0.6B, x86-64 CPU | 0.99935 | 0.65 | 0.106 | 1.3·10⁻² |
 | Qwen3-0.6B, AArch64 CPU | 0.99951 | 0.49 | 0.089 | 3.0·10⁻³ |
-| Qwen3-0.6B, AArch64 `--npu` | **0.99997** | **0.16** | **0.022** | **3.0·10⁻⁴** |
+| Qwen3-0.6B, AArch64 `--npu` | **0.99997** | **0.15** | **0.023** | **4.0·10⁻⁴** |
 | Qwen3-1.7B, AArch64 CPU | 0.99968 | 0.84 | 0.116 | 1.3·10⁻² |
-| Qwen3-1.7B, AArch64 `--npu` | **0.99995** | **0.25** | **0.045** | **6.0·10⁻⁴** |
+| Qwen3-1.7B, AArch64 `--npu` | **0.99996** | **0.27** | **0.042** | **1.0·10⁻⁴** |
 | Qwen3-0.6B Q4_K, AArch64 CPU | 0.99902 | 0.58 | 0.133 | 3.5·10⁻³ |
-| Qwen3-0.6B Q4_K, AArch64 `--npu` | **0.99997** | **0.13** | **0.023** | **1.6·10⁻⁴** |
+| Qwen3-0.6B Q4_K, AArch64 `--npu` | **0.99997** | **0.12** | **0.021** | **2.3·10⁻⁴** |
 | Qwen3-1.7B Q4_K, AArch64 CPU | 0.99952 | 0.81 | 0.186 | 1.1·10⁻² |
-| Qwen3-1.7B Q4_K, AArch64 `--npu` | **0.99997** | **0.22** | **0.037** | **7.6·10⁻⁴** |
+| Qwen3-1.7B Q4_K, AArch64 `--npu` | **0.99997** | **0.23** | **0.037** | **4.3·10⁻⁴** |
 | Qwen3-4B Q4_K, AArch64 CPU | 0.99969 | 0.56 | 0.068 | 1.5·10⁻² |
-| Qwen3-4B Q4_K, AArch64 `--npu` | **0.99994** | **0.18** | **0.031** | **1.2·10⁻⁴** |
+| Qwen3-4B Q4_K, AArch64 `--npu` | **0.99991** | **0.20** | **0.037** | **3.7·10⁻⁵** |
 
-The logits with `--npu` are bit-identical on 1, 2, 4 and 8 threads, on A76 and on A76 with A55, with passes of any size, and with the layers spread over more IOMMU domains, as long as K is split the same way: the split follows the prompt's largest pass, or its halves where it runs as two ([Weight banks](#prompt-on-the-npu)), and with only A55 cores is coarser ([Parts of K on the NPU](#prompt-on-the-npu)); four A55 alone give the logits of four A76 with `--batch 64` (`results/npu-prompt.txt`).
+The logits with `--npu` are bit-identical on 1, 2, 4 and 8 threads, on A76 and on A76 with A55, with passes of any size, and with the layers spread over more IOMMU domains, as long as K is split the same way: the split follows the prompt's largest pass, or its halves where it runs as two ([Weight banks](#prompt-on-the-npu)), and with only A55 cores is coarser ([Parts of K on the NPU](#prompt-on-the-npu)); four A55 alone give the logits of four A76 with `--batch 64` (`results/npu-prompt.txt`). With the attention on the NPU this holds as long as it runs there in the same passes: a short pass in one piece at the start of a prompt keeps it on the threads ([Attention on the NPU](#prompt-on-the-npu)).
 
 **Driver.** No Rockchip library is used. The engine opens the render node of the vendor driver `rknpu` (0.9.8 with the board's kernel 6.1), finds it by the DRM version query, and calls three of its ioctls: create and map a buffer, submit a job (and DRM's import of a dma-buf, below). Two structs of kernel 6.1 differ from those of 5.10: `rknpu_mem_create` gained an IOMMU domain and a core mask, and `rknpu_submit` has an IOMMU domain and the hardware time in place of two older fields. A task is a list of 126 register writes for the convolution unit (CNA), the core, the output unit (DPU) and the output unit's read unit (DPU RDMA), which the NPU's command processor fetches by DMA. The register names follow the register map of Mesa's Rocket driver (MIT); the values of an fp16 matmul were taken from register dumps of the [rk3588-npu](https://github.com/mtx512/rk3588-npu) experiments and checked against exact sums on the hardware.
 
@@ -536,6 +536,8 @@ In one piece and with fp32 outputs, a 227-token prompt of Qwen3-0.6B on four A76
 **Parts of K on the NPU.** Each part of K wrote its own copy of the outputs, and the threads added the copies: up to 8 for down of Qwen3-4B. The output unit can instead add a tensor from memory to its sums before it rounds them (its element-wise unit, EW, fed by its read unit), and with the outputs' own address as that operand the parts add up in place: the first part writes the outputs, and each later one, next in the core's chain, reads them back, adds its sums and writes them over. One read channel takes 16 channels per row, two planes of these outputs, so both channels share the operand as Mesa's Rocket sets them for an int8 addition, one reading the even planes and one the odd; a task also enables the read unit, without which a task with the addition hangs. On the hardware the sums of 2 to 8 parts in place match exact sums within the fp16 rounding, and a task with the addition takes about as long as one that writes its own copy. The threads then read one copy, and K can be split for larger tiles at no cost to them: tiles of 128 tokens, half a pass, read the weights of Qwen3-1.7B once per half instead of twice. A short prompt fits one tile anyway, and more parts only add work there, so the split follows the prompt's largest pass (`main.s` tokenizes before the NPU starts): tiles of 128 tokens, or of the pass where it is shorter, and a pass of 1.7B of 81 to 176 tokens now runs in one piece instead of two halves. With only A55 cores the memory clock stays low (above), and the NPU's reads of the sums cost more than they save: Qwen3-1.7B on four A55 took 201–222 tok/s with tiles of 128, against 220–224 before and with tiles of 64, which such a pool keeps. Against the parts added by the threads (tiles of 64), in turn in the same runs (medians): on four A76 Qwen3-0.6B ±0% (1732 tokens) to +9% (227), 1.7B +1% (34) to +17% (227) and +9–14% at 105–173 tokens, 4B −4% (144) to +7% (34); on one A76 0.6B +1%, 1.7B +18%, 4B +17%; on four A55 0.6B and 1.7B ±1%, 4B +22%. At 144 tokens of 4B each half already fitted one tile, and O took four parts instead of two. The logits stay as close to the reference (table above).
 
 **Weight banks.** Qwen3-4B hung the NPU on some prompts in every build with the NPU: a pass or a half of 121 to 128 tokens stopped at down (K = 9728 in eight parts of 1216 channels) until the driver reset the NPU after 6 s. The 1732-token prompt (passes of 248 tokens, halves of 124) has such halves, the 227- and 872-token prompts do not. A tile of 122 tokens or more takes ten data banks there, and the weights go round the two banks left in groups of 16 rows, 38 KiB each. A probe that runs one task at a time, about 200 shapes on the hardware (`results/npu-prompt.txt`), gave the rule: the weights stream through their banks as a ring, and with w banks a task runs only if a group of K′/32 KiB leaves a bank free (K′/32 ≤ 32 (w − 1)), or its part in the last bank divides 32 KiB (1, 2, 4, 8, 16 or 32 KiB). With two banks, groups of 33, 34, 36, 40, 48 and 64 KiB run and the others from 33 to 64 hang, 38 KiB from the sixth group on; with one bank, of the groups of 12 to 32 KiB tried, only 16 and 32 KiB run. `npu_kind` now gives the weights the banks this rule needs and splits K in up to 16 parts: down of 4B takes 16 parts of 608 channels for tiles of more than 120 tokens. Those cost 4B 4–7% (227 tokens: 172 → 161 tok/s), so K is now split for the tiles the passes use, those of the first half where a pass runs as two halves (`main.s` gives `npu_init` the size of the largest of the equal passes). 4B then keeps eight parts of down on halves of up to 120 tokens, with the logits and speed of before on the 227- and 872-token prompts, and takes 16 only above: the 1732-token prompt now runs at 86 tok/s, against 26.3 on the CPU. Fewer parts elsewhere (0.6B and 1.7B on halves of up to 106 tokens, O of 4B on halves of up to 80) moved neither the speed (within ±4%) nor the accuracy: on the first 200 IDs of the reference's prompt Qwen3-0.6B gives a cosine of 0.99997 (KL 1.5·10⁻⁴, before 2.0·10⁻⁴) and 1.7B 0.99991 (1.3·10⁻³, before 1.0·10⁻³), and on the first 144 IDs 4B 0.99998 (3.5·10⁻⁴, before 2.9·10⁻⁴).
+
+**Attention on the NPU.** The log of each step of a pass (as for the fp16 outputs above) then put the threads' attention first among the CPU steps: 125 of 196 ms of them in a 227-token prompt of Qwen3-0.6B and 3.1 of 6.4 s in an 872-token prompt of 4B, while the NPU, busy 60% of the pass, waited; at 1732 tokens of 0.6B the steps with the attention took 4.4 of 5.6 s, the NPU busy 24%. Now QKᵀ and P V run on the NPU too, two more jobs per half of a pass between Q/K/V and O (twelve steps per layer), and the threads keep the softmax. Per kv head, QKᵀ multiplies the K rows of the positions a half attends to (the positions as the pixels of an image, 8 dimensions per 16 bytes) by the q rows of its G query heads (their tokens as kernels) into fp32 scores, four tokens per 16 bytes, in tasks of up to 1024 positions. The threads take each token's softmax over its positions and write the probabilities in fp16 as the weights of P V, which multiplies Vᵀ (the 128 dimensions as pixels, 8 positions per 16 bytes) by them in parts of 1024 positions added up by the EW unit into fp16 Oᵀ, and the threads transpose Oᵀ into the input of O. Each layer keeps the prompt's K and V in these two layouts after its weights, 512 bytes per position and kv head (248 MiB for 1732 tokens of Qwen3-4B), which the Q/K/V heads write next to the f32 cache that generation reads. A probe on the hardware (`results/npu-prompt.txt`) shaped the tasks: as a column of tokens (width 1, as the products run) a task with K = 128 spends about 2.4 ns per fp16 output and core besides its products, the output unit writing rows of 16 bytes, and the same bytes described as an image of four lines take half that; a task over part of a larger plane needs the outputs' plane stride in `DPU_SURFACE_ADD` too, or its outputs land elsewhere; a submit that names a core without tasks hangs; and the NPU takes fp16 subnormals exactly, so the probabilities need no scaling. With the memory clock up, QKᵀ of Qwen3-4B's eight kv heads takes 0.23 ns per score and P V runs at 950 GMAC/s. q, K, V and the probabilities are rounded to fp16, as the products' inputs are, and the scores stay fp32: the logits stay as close to the reference (table above), and since each token's softmax sums its positions in order and P V splits at fixed positions, they do not depend on the passes either. A pass in one piece with little attention (up to 35 to 50 tokens at the start of a prompt) keeps it on the threads, where it costs less than two jobs per layer; its K and V still go into the layouts. Against the attention on the threads, in turn in the same runs (medians), on four A76: Qwen3-0.6B +14% at 227 tokens, 1.77 times at 872, 2.46 times at 1732; 1.7B +7%, 1.35 and 1.67 times; 4B +6%, 1.41 and 1.71 times; on one A76 at 227 tokens 0.6B 1.68 times, 1.7B 1.32, 4B 1.39; on four A55 0.6B 1.93 times, 1.7B 1.46, 4B 1.53. At 227 tokens Qwen3-4B now keeps the NPU busy 93% of the pass, on its products; at 872 tokens the NPU waits 11% of the pass for the threads, mostly for the softmax, which reads 8.6 MB of scores and writes 4.3 MB of probabilities per half.
 
 ## Build and run
 

@@ -559,3 +559,116 @@
 #   cpu  26.30 26.25 26.36 | npu 86.12 85.32 86.60 (3.3 times; with a
 #   wait of up to 45 s the board started some runs at 73-74 C: cpu 29.03
 #   26.35 25.64, npu 85.96 83.57 82.75)
+#
+# 13. Attention on the NPU (December 10). The stage log of section 12's
+# build put the threads' attention first among the CPU steps: Qwen3-0.6B,
+# 227 tokens, 125 of 196 ms of CPU steps in a 267 ms pass with the NPU busy
+# 60%; 4B, 872 tokens, 3.1 of 6.4 s; 0.6B, 1732 tokens, 4.4 of 5.6 s with
+# the NPU busy 24%. Probes (C, outside the repository, npu.s's task template
+# with the fields of npu_task):
+#   fp32 outputs (the values before b5671b2) with K' = 128: within 1.5e-5
+#   of exact sums of 160 (the NPU sums in fp32)
+#   fp16 subnormal features (6.0e-5 down to 6e-8) times 1.0: exact
+#   a submit with core_mask 7 and a core without tasks hangs (job timeout)
+#   [Mt, K'] x [N, K']^T, one task per core, Mt 112, N 896, fp16 outputs:
+#   332 us at K' 128, 433 at 256, 652 at 512, 984 at 1024: about 240 us
+#   beside the products, 2.4 ns per output (fp32 outputs: 531 us at 128).
+#   As a column of tokens (width 1, height Mt) the output unit writes rows of
+#   16 bytes. The same bytes as an image of 4 lines of Mt / 4 pixels
+#   (CNA_CONV_CON2 grains H + 1, CNA_DATA_SIZE0 / 2 / 3, CBUF_CON1 W K' / 32,
+#   DMA_CON1 4 W, DMA_CON2, FC_DATA_SIZE0, CORE_DATAOUT_SIZE_0, the DPU's
+#   and its RDMA's cube width and height, WDMA_SIZE_1): 177 us fp16, 284 us
+#   fp32 (8 lines: 180 / 262; 16 lines: 247 fp16)
+#   positions as pixels, tokens as kernels (S^T = K Q^T), 896 x 112, fp32:
+#   610 us as a column, 250 us as 4 lines
+#   part of a larger plane: the CNA's surface stride is the plane's stride
+#   in 16 bytes past the first 4 lines (stride / 16 - 4 W); DPU_SURFACE_ADD
+#   follows the outputs' plane stride (2 or 4 times it in 16 bytes, fp16 or
+#   fp32), else the outputs land in other places
+#   P V as V^T (128 dimensions as pixels, positions as channels) times P
+#   (tokens as kernels), parts added by EW, the last part shorter: exact
+#   sums within the fp16 roundings
+#   memory clock: P V of 8 kv heads x 512 kernels x 1760 positions 2650 us
+#   at 534 MHz, 980 us at 2400 MHz (a lone job does not raise it). At 2400
+#   MHz, 8 kv heads (4B): QK^T, 4 x 112 tokens x 896 positions, 730 us (0.23
+#   ns per score), 4 x 128 x 1792 1688 us; P V 4 x 112 x 896 434 us (950
+#   GMAC/s), 4 x 128 x 1760 974 us
+#   DC CIVAC over 32 MiB not in the cache: 0.46 ms on one A76 (0.9 ns a line)
+# The engine (npu.s npa_*): after each layer's weights the prompt's K
+# ([16][Pcap][8] fp16 per kv head) and V^T ([Pcap / 8][128][8]), Pcap = n
+# rounded up to 32 (n up to 8192); per slot and IOMMU domain Q weights, O^T,
+# P weights and fp32 scores for the tokens the slot holds; qkv_item writes q,
+# k and v in fp16 there (npa_head) and cleans the lines; QK^T in tasks of up
+# to 1024 positions, P V in parts of 1024 from position 0, kv head j on core
+# j mod 3; the threads' softmax (max, exp(scale (s - max)) and its sum
+# position by position, fp16 P transposed into the weights) and 8 x 8
+# transposes of O^T into the input of O. A pass in halves: 12 steps per
+# layer (transformer.s .Lfbq_layer); a pass in one piece runs QK^T, softmax,
+# P V and the input of O after the heads, unless its work B (2 pos0 + B)
+# n_heads stays below 40000 (a short prompt: the attention stays on the
+# threads, the K and V still go into the layouts). The prompt's attention
+# stays on the CPU when its buffers and the weights exceed the memory, or a
+# pass breaks the run of positions.
+# Checks (att1: the first version, two sums per lane in the softmax and P V
+# parts of equal size; att2: sums position by position, parts from 0; att3:
+# att2 and the threads' attention for a short pass in one piece), md5 of the
+# logits after the prompt:
+#   att1 against section 12, 0.6B, 1.7B, 4B at 34, 173, 227, 872 and 1732
+#   tokens, four A55, 8 threads, 1 thread, --batch 64: the same first token
+#   everywhere, cosine 0.99995-0.999996
+#   att2 = att3, same split of K, same logits: 0.6B 227 tokens on 1, 2, 4
+#   and 8 threads c72722f6; 0.6B 872 tokens four A55 = four A76 --batch 64
+#   813f47ec; 4B 227 tokens four A55 = --batch 64 e6651803; 4B 1732 tokens,
+#   passes of 248 in halves = --batch 128 = eight cores 6b0de871 (att1:
+#   6b7c9157 against 30912137, f7a4aa4e against 3417cdf3: a token's softmax
+#   sums depended on its lane in a group of four)
+#   att3 34 tokens = section 12 (2e66beed, 5e87f748, 198a45c3); att3 = att2
+#   at 227 tokens (c72722f6, 5e301c75, 447d2553) and 872 (0.6B 1302fcf0);
+#   0.6B 872 tokens with --batch 32 (the first pass's attention on the
+#   threads): 511 tok/s against 348; the CPU path is unchanged (0.6B
+#   04e94def, 4B Q4_K 3ed96f37)
+# Against the NumPy references (att2 = att3), cosine, max |d|, mean |d|, KL
+# (section 12 in brackets):
+#   227 reference IDs, 0.6B Q8_0: 0.999967, 0.148, 0.0232, 4.0e-04 (0.999970,
+#   0.163, 0.0218, 3.0e-04); 1.7B Q8_0: 0.999958, 0.268, 0.0422, 1.0e-04
+#   (0.999954, 0.250, 0.0450, 6.0e-04); 0.6B Q4_K: 0.999968, 0.124, 0.0214,
+#   2.3e-04 (0.999966, 0.129, 0.0228, 1.6e-04); 1.7B Q4_K: 0.999968, 0.233,
+#   0.0366, 4.3e-04 (0.999969, 0.218, 0.0365, 7.6e-04); 4B Q4_K: 0.999914,
+#   0.199, 0.0370, 3.7e-05 (0.999936, 0.179, 0.0311, 1.2e-04)
+#   first 200 IDs, 0.6B: 0.999972, KL 2.3e-04 (0.999968, 1.5e-04); 1.7B:
+#   0.999920, 6.0e-04 (0.999912, 1.3e-03); first 144 IDs, 4B: 0.999983,
+#   3.6e-04 (0.999983, 3.5e-04), the same tie at the first token
+# Stage log of att1 (prof8), NPU busy: 0.6B 227 tokens 75%; 4B 227 93% (its
+# products); 4B 872 89%: the NPU waits for the heads of half 1 (151 ms
+# against QK^T(0), 87 ms) and the softmax (223 + 239 ms against QK^T(1) and
+# P V(0), 128 ms), which reads 8.6 MB of scores and writes 4.3 MB per half.
+# Without npa_head (a test build) the heads take 208 + 125 ms instead of
+# 268 + 151. A model of the halves' schedule: the order above is the best
+# of those that alternate the halves.
+# Prompt speed, tokens per second, 3 rounds, att1 and section 12 in turn,
+# every run starting at 72 C or below:
+#   qwen3-0.6b-q8_0   227 4xA76 | att1 917.03 997.53 930.69 | s12 815.08 828.80 776.38
+#   qwen3-0.6b-q8_0   872 4xA76 | att1 860.98 846.91 855.53 | s12 481.36 483.10 484.37
+#   qwen3-0.6b-q8_0  1732 4xA76 | att1 758.57 755.22 751.80 | s12 312.25 306.43 305.29
+#   qwen3-1.7b-q8_0   227 4xA76 | att1 442.43 435.40 419.91 | s12 408.65 394.68 405.80
+#   qwen3-1.7b-q8_0   872 4xA76 | att1 408.47 399.93 403.24 | s12 296.59 302.56 299.59
+#   qwen3-1.7b-q8_0  1732 4xA76 | att1 380.58 383.55 391.98 | s12 229.51 229.34 226.88
+#   qwen3-4b-q4_k     227 4xA76 | att1 183.85 181.67 179.90 | s12 171.64 171.65 171.89
+#   qwen3-4b-q4_k     872 4xA76 | att1 189.73 186.41 182.81 | s12 133.81 132.23 131.16
+#   qwen3-4b-q4_k    1732 4xA76 | att1 148.75 149.07 147.63 | s12 86.81 86.80 86.05
+#   qwen3-0.6b-q8_0   227 1xA76 | att1 623.13 618.72 640.62 | s12 371.60 374.35 364.68
+#   qwen3-1.7b-q8_0   227 1xA76 | att1 354.89 355.49 355.51 | s12 268.95 268.94 268.89
+#   qwen3-4b-q4_k     227 1xA76 | att1 151.46 158.22 158.16 | s12 113.65 113.53 112.52
+#   qwen3-0.6b-q8_0   227 4xA55 | att1 581.46 577.36 576.41 | s12 299.21 297.18 298.60
+#   qwen3-1.7b-q8_0   227 4xA55 | att1 324.64 324.83 321.98 | s12 224.18 222.86 222.65
+#   qwen3-4b-q4_k     227 4xA55 | att1 144.06 139.19 142.76 | s12 92.79 94.34 93.08
+#   34 tokens, 4xA76 (one piece; att3 runs the attention of section 12 there):
+#   0.6B att1 513.50 496.79 568.64 | s12 560.23 541.31 575.65; 1.7B 237.56
+#   240.68 243.14 | 213.56 239.78 240.54; 4B 103.97 103.41 104.47 | 103.86
+#   103.02 99.21; 6 more rounds of 0.6B, att3 / att2 / s12: 553 561 547 521
+#   561 530 / 560 542 548 548 541 471 / 433 566 437 558 571 575 (run to run)
+#   att2 and att1 in turn, 3 rounds, at 1732 tokens (P V in parts of 1024
+#   and the rest against two equal parts) and 227: 0.6B 769.14 767.90 768.26
+#   | 768.80 770.65 756.53; 1.7B 395.72 397.01 396.55 | 395.17 396.77 395.29;
+#   4B 149.00 149.21 145.97 | 148.92 148.97 149.61; 0.6B 227 tokens 930.04
+#   1006.41 1002.98 | 929.89 862.55 988.75
