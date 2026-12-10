@@ -358,3 +358,115 @@
 #   Medians, fp16 against fp32: 0.6B +5 % (1732 tokens) to +20 % (one A76),
 #   1.7B +5 % to +10 %, 4B +12 % to +27 % (four A55). The CPU column of the
 #   README joins these anchors to the runs of section 9.
+
+# 11. The parts of K added by the NPU (December 10). The output unit's
+# element-wise unit (EW) adds a tensor from memory to the fp32 sums before
+# the fp16 rounding; the output unit's read unit (DPU RDMA, registers
+# 0x5004-0x506c, target 0x2001) fetches it. Probe (C, outside the
+# repository), one core:
+# - With the read unit's channel E alone (ERDMA), output (m, n) received the
+#   operand's element m * 16 + n: 16 channels per row, where the outputs are
+#   8 channels per 16 bytes. Both channels combined (COMB_USE 5, as Mesa's
+#   Rocket sets an int8 addition): M reads the even 8-channel planes
+#   (RDMA_SRC_BASE_ADDR = the operand), E the odd ones (RDMA_EW_BASE_ADDR =
+#   the operand + Mt * 16), each skipping the other's (RDMA_SURF_NOTCH and
+#   RDMA_EW_SURF_NOTCH one plane, RDMA_EW_SURF_STRIDE one plane). Fields:
+#   DPU_EW_CFG 0x908202c0 (conversion type 1, per element, 16-bit operand,
+#   ALU sum, operand from memory; with the operand's conversion bypassed the
+#   outputs came out NaN), RDMA_ERDMA_CFG 0x40000008, RDMA_FEATURE_MODE_CFG
+#   0x17d40 (fp16, bursts of 16, COMB_USE 5), RDMA_WEIGHT 0x01010101,
+#   operation enable 0x1d (with 0x0d, as before, a task with the addition
+#   hangs until the driver resets the NPU after 6 s).
+# - [Mt, K] x [N, K]^T + E: largest error 0.0036 at |y| <= 11, the fp16
+#   rounding; the same with E at the output address (in place) and for Mt 4,
+#   8, 12, 16, 32, 64, 80, 116, 128 and K up to 2048.
+# - K in 2, 4 or 8 parts, chained on one core, part 0 plain (the read unit
+#   enabled but idle), parts 1.. adding in place: the outputs within one fp16
+#   unit in the last place of the largest one (largest error 0.016-0.060 at
+#   |y| 23-80). The read unit's pointer register may come after the DPU's.
+# - Time of a chain, best of 20, us: Mt 104, K 6144, N 704 in 4 parts (down
+#   of 1.7B, one core's rows): own copies 2322 (lists without the read unit),
+#   2353 (lists with it idle), in place 2345; Mt 104, K 2048, N 704 in 2:
+#   735, 699, 708; Mt 116, K 2048, N 1376 in 4: copies 2228, in place 2509.
+# The engine: each task's list has the 18 registers of the read unit (126
+# ops, chain amount 62), npu_task sets the addition for the parts after the
+# first, all parts write one copy, npu_gather converts it alone.
+# - With tiles of 64 as before: no gain where the NPU is the bound. 1.7B,
+#   227 tokens, profile build: the threads' steps 404-408 -> 340-347 ms, the
+#   main thread's wait for the NPU 209-217 -> 279-283 ms, the prompt 645-657
+#   -> 652-663 ms.
+# - Tiles of 128 tokens, half a pass (1.7B: K = 2048 in 2 parts, down in 8;
+#   0.6B: O in 2, down in 4; 4B: O in 4): the weights once per half. Tiles of
+#   256 hang the NPU on 1.7B, also in HEAD with the copies (an older limit of
+#   the split, not of the addition).
+# - The split follows the prompt (main.s now tokenizes before npu_init):
+#   tiles of min(128, the largest pass), with only A55 cores in the pool of
+#   min(64, it). A pass of 1.7B of 81-176 tokens then runs in one piece
+#   (the halves would read the weights twice); 0.6B stays in one piece below
+#   177 tokens and 4B below 129, as before.
+# Checks: chk8 (tiles of 128), chk9 (the split by the prompt), chk10 (the
+# final build), 24 + 30 + 23 runs, none different: the CPU path keeps its
+# logits (Q8_0 0.6B / 1.7B, Q4_K 0.6B / 4B, 872 tokens, LFM2 with --npu,
+# A55); with --npu the logits are the same on 1, 2, 4 and 8 threads, A55,
+# all eight cores and any pass size as long as K is split the same: four A55
+# (tiles of 64) give those of four A76 with --batch 64, and the 227- and
+# 872-token prompts on A76 those of chk8.
+# Against the NumPy reference (227 tokens, its IDs), HEAD -> final:
+#     Qwen3-0.6B      cosine 0.999961 -> 0.999970, max |d| 0.130 -> 0.163, mean |d| 0.0254 -> 0.0218, KL 2.78e-04 -> 3.01e-04
+#     Qwen3-1.7B      cosine 0.999959 -> 0.999954, max |d| 0.279 -> 0.250, mean |d| 0.0408 -> 0.0450, KL 3.80e-05 -> 6.01e-04
+#     Qwen3-0.6B Q4_K cosine 0.999968 -> 0.999966, max |d| 0.143 -> 0.129, mean |d| 0.0217 -> 0.0228, KL 1.37e-04 -> 1.56e-04
+#     Qwen3-1.7B Q4_K cosine 0.999969 -> 0.999969, max |d| 0.229 -> 0.218, mean |d| 0.0360 -> 0.0365, KL 4.01e-04 -> 7.58e-04
+#     Qwen3-4B Q4_K   cosine 0.999935 -> 0.999936, max |d| 0.179 -> 0.179, mean |d| 0.0313 -> 0.0311, KL 8.31e-05 -> 1.15e-04
+#   on four A55 (tiles of 64): 0.6B 0.999959 / 0.143 / 0.0268 / 3.61e-04,
+#   1.7B 0.999959 / 0.250 / 0.0412 / 2.54e-04, 4B 0.999941 / 0.177 / 0.0298
+#   / 6.17e-05; the first token the same everywhere.
+# Prompt speed, tokens per second, 3 rounds, HEAD (the parts added by the
+# threads, tiles of 64) and the new build in turn, every run starting below
+# 72 C. Tiles of 128 (the final build splits K the same on A76 for these
+# prompts):
+#   qwen3-0.6b-q8_0     34 cpus=4-7 | HEAD 582.07 578.22 576.16 | 128 433.23 555.15 559.18
+#   qwen3-0.6b-q8_0    227 cpus=4-7 | HEAD 830.91 744.08 778.28 | 128 848.25 793.64 854.63
+#   qwen3-0.6b-q8_0    227 cpus=4   | HEAD 375.19 402.19 368.14 | 128 370.88 405.68 377.64
+#   qwen3-0.6b-q8_0    227 cpus=0-3 | HEAD 297.07 299.15 300.68 | 128 300.93 302.35 302.97
+#   qwen3-0.6b-q8_0    872 cpus=4-7 | HEAD 464.75 484.65 444.48 | 128 484.34 484.97 487.10
+#   qwen3-0.6b-q8_0   1732 cpus=4-7 | HEAD 305.49 309.81 308.89 | 128 307.30 308.48 310.00
+#   qwen3-1.7b-q8_0     34 cpus=4-7 | HEAD 238.46 237.50 210.55 | 128 213.72 213.49 212.52
+#   qwen3-1.7b-q8_0    227 cpus=4-7 | HEAD 355.63 353.12 353.11 | 128 396.67 396.71 395.79
+#   qwen3-1.7b-q8_0    227 cpus=4   | HEAD 230.13 229.42 230.58 | 128 270.43 271.10 269.57
+#   qwen3-1.7b-q8_0    227 cpus=0-3 | HEAD 223.68 223.78 224.56 | 128 200.64 200.25 221.78
+#   qwen3-1.7b-q8_0    872 cpus=4-7 | HEAD 265.68 266.58 266.49 | 128 298.84 299.87 298.53
+#   qwen3-1.7b-q8_0   1732 cpus=4-7 | HEAD 207.78 206.98 209.26 | 128 229.68 230.49 231.72
+#   qwen3-4b-q4_k       34 cpus=4-7 | HEAD 97.36 95.97 93.32 | 128 94.28 94.22 93.52
+#   qwen3-4b-q4_k      227 cpus=4-7 | HEAD 167.98 168.79 168.74 | 128 170.51 172.52 171.48
+#   qwen3-4b-q4_k      227 cpus=4   | HEAD 96.52 97.18 97.40 | 128 113.97 113.32 114.55
+#   qwen3-4b-q4_k      227 cpus=0-3 | HEAD 78.60 77.25 76.75 | 128 94.64 94.71 92.72
+#   qwen3-4b-q4_k      872 cpus=4-7 | HEAD 130.85 130.17 131.34 | 128 131.10 129.37 131.06
+#   The split by the prompt (BY B: tiles of min(128, B); BY B, 64: min(64, B),
+#   the final build's choice with only A55):
+#   qwen3-0.6b-q8_0     34 cpus=4-7 | HEAD 568.79 510.00 571.53 | BY B 571.24 578.84 578.13
+#   qwen3-0.6b-q8_0    227 cpus=0-3 | HEAD 296.38 293.68 297.16 | BY B 300.36 300.32 299.77 | BY B, 64 299.95 299.51 298.36
+#   qwen3-1.7b-q8_0     34 cpus=4-7 | HEAD 226.50 209.39 211.05 | BY B 223.66 235.78 232.75
+#   qwen3-1.7b-q8_0    227 cpus=0-3 | HEAD 223.38 222.17 223.38 | BY B 220.73 219.80 200.96 | BY B, 64 223.92 223.93 223.68
+#   qwen3-4b-q4_k       34 cpus=4-7 | HEAD 97.81 96.37 96.65 | BY B 103.41 99.02 103.30
+#   qwen3-4b-q4_k      227 cpus=0-3 | HEAD 76.56 78.92 75.98 | BY B 95.16 94.27 94.50 | BY B, 64 94.31 95.63 95.04
+#   The final build:
+#   qwen3-0.6b-q8_0    227 cpus=0-3 | HEAD 295.91 296.86 295.34 | final 297.22 297.03 296.78
+#   qwen3-1.7b-q8_0    227 cpus=0-3 | HEAD 222.97 222.47 221.13 | final 222.91 220.48 220.43
+#   qwen3-4b-q4_k      227 cpus=0-3 | HEAD 79.26 76.60 76.68 | final 93.91 94.90 93.64
+#   qwen3-1.7b-q8_0     34 cpus=4-7 | HEAD 237.73 236.40 235.37 | final 240.51 239.51 238.02
+#   qwen3-1.7b-q8_0    227 cpus=4-7 | HEAD 348.53 243.00 345.66 | final 389.10 405.83 405.53
+#   qwen3-1.7b-q8_0    105 cpus=4-7 | HEAD 316.29 336.58 336.07 | final 373.19 378.54 375.57
+#   qwen3-1.7b-q8_0    144 cpus=4-7 | HEAD 375.55 382.64 379.29 | final 397.59 417.97 411.88
+#   qwen3-1.7b-q8_0    173 cpus=4-7 | HEAD 316.57 323.96 325.01 | final 372.17 370.53 368.72
+#   qwen3-0.6b-q8_0    105 cpus=4-7 | HEAD 746.30 772.74 776.47 | final 819.08 830.37 816.16
+#   qwen3-0.6b-q8_0    144 cpus=4-7 | HEAD 837.15 831.08 823.26 | final 860.05 852.59 836.38
+#   qwen3-0.6b-q8_0    173 cpus=4-7 | HEAD 724.90 688.14 736.04 | final 696.72 747.29 742.52
+#   qwen3-4b-q4_k      105 cpus=4-7 | HEAD 164.14 167.43 167.25 | final 173.52 160.43 169.97
+#   qwen3-4b-q4_k      144 cpus=4-7 | HEAD 165.21 163.01 164.69 | final 158.50 158.06 161.02
+#   qwen3-4b-q4_k      173 cpus=4-7 | HEAD 170.23 169.46 164.87 | final 172.63 159.15 169.76
+#   (the prompts of 105-173 tokens: the first 75, 110 and 135 words of the
+#   227-token one). Medians, final against HEAD: on four A76 0.6B +0 % (1732
+#   tokens) to +9 % (227), 1.7B +1 % (34) to +17 % (227), 4B -4 % (144: each
+#   half already fitted one tile, and O took four parts instead of two) to
+#   +7 % (34); one A76: 0.6B +1 %, 1.7B +18 %, 4B +17 %; four A55: 0.6B and
+#   1.7B +-1 %, 4B +22 %.
