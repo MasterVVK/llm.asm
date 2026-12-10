@@ -45,8 +45,9 @@
 //   SwiGLU reads gate and up and writes the input of down, qkv_item reads its
 //   head, the residual adds the outputs of O and down.
 // - Buffers of a pass are cacheable pages: the threads clean the input's lines
-//   before a job and drop the outputs' lines after it (npu_cm); the register
-//   lists and the task table are uncached.
+//   before a job and drop the outputs' lines after it (npu_cm), and drop all
+//   their lines once at start (npu_init); the register lists and the task
+//   table are uncached.
 // - The attention of the pass runs there too (npa_*), when the prompt fits
 //   (npa_setup): two jobs per half between Q/K/V and O. QK^T scores, per kv
 //   head: its K rows (positions as pixels of an image of 4 lines, 16 planes
@@ -826,7 +827,26 @@ npu_init:
         mov     x0, #2
         ADR_L   x1, msg_npu_ms
         bl      write_cstr
-        bl      npu_helper_start
+        mov     x22, #0                 // the lines of the pass buffers out of
+        ADR_L   x9, npu_ndom            // the caches before the first job: a
+        ldr     x23, [x9]               // dirty one left since their pages were
+        lsl     x23, x23, #1            // allocated could reach memory over
+        mov     x9, #NB_N               // what the NPU writes there (about 1 %
+        mul     x23, x23, x9            // of runs on one core: another layer 0)
+5:      cmp     x22, x23
+        b.hs    6f
+        ADR_L   x9, npu_bufs
+        mov     x10, #NB_SZ
+        madd    x9, x22, x10, x9
+        ldr     x0, [x9, #NB_PTR]
+        ldr     x1, [x9, #NB_SIZE]
+        add     x22, x22, #1
+        cbz     x0, 5b
+        cbz     x1, 5b
+        mov     x2, #1                  // clean and invalidate
+        bl      npu_cm
+        b       5b
+6:      bl      npu_helper_start
         ADR_L   x9, g_npu_on
         mov     x0, #1
         str     x0, [x9]
