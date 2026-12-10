@@ -23,15 +23,15 @@
 //   32 KiB) while the weights stream through the other banks, one group of
 //   16 rows (32 K bytes) at a time, so each tile reads all the weights. Where
 //   that leaves fewer than 128 tokens per tile (half a pass of 256), K is
-//   split in 2, 4 or 8 parts (npu_kind), and the DPU of each part after the
-//   first adds the outputs so far, read back by its RDMA, to its sums before
-//   it writes them over them (npu_task): one copy of the outputs, as without
-//   parts. The features of a tile and its outputs are 8 fp16 channels per 16
-//   bytes, one plane of Mt rows per 8 channels: half the bytes of fp32
-//   outputs, which the NPU writes and the threads read. The largest outputs,
-//   8100-14500 in Qwen3-0.6B to 4B whatever the prompt, are those of down in
-//   the first layers; one beyond 65504 becomes inf, and then main.s runs the
-//   prompt again on the CPU.
+//   split in 2, 4, 8 or 16 parts (npu_kind), and the DPU of each part after
+//   the first adds the outputs so far, read back by its RDMA, to its sums
+//   before it writes them over them (npu_task): one copy of the outputs, as
+//   without parts. The features of a tile and its outputs are 8 fp16
+//   channels per 16 bytes, one plane of Mt rows per 8 channels: half the
+//   bytes of fp32 outputs, which the NPU writes and the threads read. The
+//   largest outputs, 8100-14500 in Qwen3-0.6B to 4B whatever the prompt, are
+//   those of down in the first layers; one beyond 65504 becomes inf, and then
+//   main.s runs the prompt again on the CPU.
 // - The N outputs are split in three parts at multiples of 32, one per core;
 //   each core runs its tasks as one chain (each task's register list ends with
 //   the address and size of the next one), and one SUBMIT ioctl starts the
@@ -332,14 +332,19 @@ npu_heap_alloc:
         ldp     x29, x30, [sp], #128
         ret
 
-// int npu_kind(entry x0, uint64 K x1, uint64 N x2, uint64 proj x3, uint64
-// tile x4) -> 0, or 1 when the sizes do not fit. N in three parts at
-// multiples of 32, one per core. K in s = 1, 2, 4 or 8 parts of K' = K / s
-// channels (each part adds its sums to the outputs of those before it,
-// npu_task), the fewest that give a tile of the given tokens: a tile's fp16
-// features fill the data banks, the 12 banks of 32 KiB but those of a group
-// of 16 weight rows of K' (each pass over the weights serves one tile, so
-// small tiles make the NPU wait for memory, while each part adds work).
+// int npu_kind(entry x0, uint64 K x1, uint64 N x2, uint64 proj x3, uint64 tile
+// x4) -> 0, or 1 when the sizes do not fit. N in three parts at multiples of
+// 32, one per core. K in s = 1, 2, 4, 8 or 16 parts of K' = K / s channels
+// (each part adds its sums to the outputs of those before it, npu_task), the
+// fewest that give a tile of the given tokens: a tile's fp16 features fill the
+// data banks, the 12 banks of 32 KiB but the weight banks (each pass over the
+// weights serves one tile, so small tiles make the NPU wait for memory, while
+// each part adds work). The weights stream through their banks as a ring, one
+// group of 16 rows of K' at a time, e = K' / 32 KiB: with w banks a task hangs
+// unless e <= 32 (w - 1), or the e - 32 (w - 1) KiB of the group in its last
+// bank divide 32 (1, 2, 4, 8, 16 or 32 KiB; about 200 shapes on the hardware).
+// w is the fewest banks that allow it, and npu_task gives the weights all
+// banks a tile leaves, never fewer.
 npu_kind:
         mov     x12, x4
         str     x1, [x0, #NK_K]
@@ -361,8 +366,14 @@ npu_kind:
         str     x7, [x0, #(NK_NCH + 16)]
         mov     x8, #1                  // s
 1:      udiv    x9, x1, x8              // K'
-        add     x4, x9, #1023
-        lsr     x4, x4, #10             // weight banks: 16 rows of K' fp16
+        lsr     x10, x9, #5             // e: KiB of 16 weight rows of K' fp16
+        add     x4, x10, #31
+        lsr     x4, x4, #5              // weight banks w: at least the group,
+        sub     x11, x4, #1
+        sub     x11, x10, x11, lsl #5   // whose KiB in its last bank must
+        sub     x10, x11, #1            // divide the bank's 32, or one bank
+        tst     x11, x10                // more (the weight banks hang the NPU
+        cinc    x4, x4, ne              // otherwise, results/npu-prompt.txt)
         mov     x5, #0
         mov     x6, #12
         subs    x6, x6, x4
@@ -372,7 +383,7 @@ npu_kind:
         and     x5, x5, #~3             // Mt
         cmp     x5, x12
         b.hs    4f
-2:      cmp     x8, #8                  // the most parts: take what fits
+2:      cmp     x8, #16                 // the most parts: take what fits
         b.hs    3f
         lsl     x10, x8, #1
         udiv    x11, x1, x10
@@ -398,11 +409,12 @@ npu_kind:
 // fit), 3 (driver buffers) or 4 (the fp16 weights and NPU_MEM_SPARE exceed the
 // available memory). B: the tokens of the prompt's largest pass; K is split
 // for tiles of NPU_GOOD_TILE tokens, or of B where that is fewer (a short
-// prompt fits one tile anyway, and the parts only add work). With only A55
-// cores in the pool the memory clock stays low (the DDR governor), and the
-// NPU's reads of the parts' sums cost more there than a second pass over the
-// weights: tiles of NPU_GOOD_TILE_A55. Prints the outcome. After model_init
-// and tp_init: the fp16 weights are made by the thread pool.
+// prompt fits one tile anyway, and the parts only add work), or of its first
+// half where the pass runs as two halves. With only A55 cores in the pool the
+// memory clock stays low (the DDR governor), and the NPU's reads of the
+// parts' sums cost more there than a second pass over the weights: tiles of
+// NPU_GOOD_TILE_A55. Prints the outcome. After model_init and tp_init: the
+// fp16 weights are made by the thread pool.
 npu_init:
         stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
@@ -420,6 +432,7 @@ npu_init:
         and     x22, x22, #~3
         cmp     x22, x9
         csel    x22, x22, x9, lo        // x22 = tokens of a tile (npu_kind)
+        str     x0, [sp, #96]           // B
         ADR_L   x19, g_ctx
         mov     x0, #2
         ldr     x1, [x19, #CTX_IS_LFM2]
@@ -436,6 +449,7 @@ npu_init:
         mov     x0, #1
         cbnz    x1, .Lni_fail
         ADR_L   x20, npu_kinds
+.Lni_kinds:
         mov     x0, x20                 // fused Q/K/V: K = dim
         ldr     x1, [x19, #CTX_DIM]
         ldr     x2, [x19, #CTX_Q_DIM]
@@ -469,6 +483,21 @@ npu_init:
         orr     x21, x21, x0
         mov     x0, #2
         cbnz    x21, .Lni_fail
+        ldr     x0, [sp, #96]           // a pass that runs as two halves
+        cmp     x0, #(2 * NPU_MIN_B)    // (transformer.s: npu_pipe_ok with
+        b.lo    .Lni_tiled              // these tiles) needs tiles of its
+        bl      npu_pipe_ok             // first half only: K split for those,
+        cbz     x0, .Lni_tiled          // in fewer parts
+        ldr     x0, [sp, #96]
+        add     x0, x0, #1
+        lsr     x0, x0, #1
+        add     x0, x0, #3
+        and     x0, x0, #~3             // n0
+        cmp     x0, x22
+        b.hs    .Lni_tiled
+        mov     x22, x0
+        b       .Lni_kinds
+.Lni_tiled:
         // a layer's block of weights; for a pass of NPU_BATCH tokens the most
         // input bytes, output bytes and tasks of the four matmuls
         mov     x21, #0                 // offset of the matmul in the block

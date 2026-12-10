@@ -245,9 +245,15 @@ _start:
         ldr     x0, [x24, #O_BATCH]     // --npu: the prompt's matmuls on the NPU,
         cmp     x0, #0                  // NPU_BATCH tokens per pass by default;
         mov     x1, #NPU_BATCH          // its largest pass sets how finely K is
-        csel    x0, x1, x0, eq          // split (npu_init)
-        cmp     x0, x23
-        csel    x0, x0, x23, ls
+        csel    x0, x1, x0, eq          // split (npu_init): the first of the
+        cmp     x0, x1                  // passes of equal size below
+        csel    x0, x0, x1, ls
+        add     x2, x23, x0
+        sub     x2, x2, #1
+        udiv    x2, x2, x0              // passes
+        add     x0, x23, x2
+        sub     x0, x0, #1
+        udiv    x0, x0, x2              // tokens of the first
         bl      npu_init
         cbnz    x0, 34f
         mov     x0, #NPU_BATCH
