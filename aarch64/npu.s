@@ -21,14 +21,18 @@
 // - A pass of B tokens is cut into tiles of Mt tokens: the fp16 features of a
 //   tile stay in the data banks of the convolution buffer (12 banks of
 //   32 KiB) while the weights stream through the other banks, one group of
-//   16 rows (32 K bytes) at a time, so each tile reads all the weights. Where
-//   that leaves fewer than 128 tokens per tile (half a pass of 256), K is
-//   split in 2, 4, 8 or 16 parts (npu_kind), and the DPU of each part after
-//   the first adds the outputs so far, read back by its RDMA, to its sums
-//   before it writes them over them (npu_task): one copy of the outputs, as
-//   without parts. The features of a tile and its outputs are 8 fp16
-//   channels per 16 bytes, one plane of Mt rows per 8 channels: half the
-//   bytes of fp32 outputs, which the NPU writes and the threads read. The
+//   16 rows (32 K bytes) at a time, so each tile reads all the weights. The
+//   NPU refills a weight bank only when every group in it is done, so the
+//   weights need enough banks to run at full speed (npu_wbanks). Where that
+//   leaves fewer than 128 tokens per tile (half a pass of 256), K is split
+//   in up to 16 parts, the last one shorter (npu_kind), and the DPU of each
+//   part after the first adds the outputs so far, read back by its RDMA, to
+//   its sums before it writes them over them (npu_task): one copy of the
+//   outputs, as without parts. The features of a tile and its outputs are 8
+//   fp16 channels per 16 bytes, one plane of Mt rows per 8 channels, which
+//   the tasks describe as an image of 4 lines of Mt / 4 pixels (as a column
+//   of Mt the output unit writes rows of 16 bytes, about 1.2-1.4 times
+//   slower): half the bytes of fp32 outputs, which the threads read. The
 //   largest outputs, 8100-14500 in Qwen3-0.6B to 4B whatever the prompt, are
 //   those of down in the first layers; one beyond 65504 becomes inf, and then
 //   main.s runs the prompt again on the CPU.
@@ -121,6 +125,7 @@
         .equ NK_PROJ,   80                      // projection of the first rows (g_proj_off)
         .equ NK_SPLIT,  88                      // s: K in s parts of K' channels
         .equ NK_KP,     96                      // K'
+        .equ NK_KL,     104                     // K of the last part: K - (s - 1) K'
         .equ NK_SZ,     112
         .equ NPU_GOOD_TILE, 128                 // K is split until a tile has this many
                                                 // tokens: half a pass in one tile
@@ -392,17 +397,20 @@ npu_heap_alloc:
 
 // int npu_kind(entry x0, uint64 K x1, uint64 N x2, uint64 proj x3, uint64 tile
 // x4) -> 0, or 1 when the sizes do not fit. N in three parts at multiples of
-// 32, one per core. K in s = 1, 2, 4, 8 or 16 parts of K' = K / s channels
-// (each part adds its sums to the outputs of those before it, npu_task), the
-// fewest that give a tile of the given tokens: a tile's fp16 features fill the
+// 32, one per core. K in s parts (s = 1 .. 16) of K' = ceil(K / s) channels
+// rounded up to 32, the last part K - (s - 1) K' (each part adds its sums to
+// the outputs of those before it, npu_task): the fewest that give a tile of
+// the given tokens, else the largest tile. A tile's fp16 features fill the
 // data banks, the 12 banks of 32 KiB but the weight banks (each pass over the
 // weights serves one tile, so small tiles make the NPU wait for memory, while
 // each part adds work). The weights stream through their banks as a ring, one
-// group of 16 rows of K' at a time, e = K' / 32 KiB: with w banks a task hangs
-// unless e <= 32 (w - 1), or the e - 32 (w - 1) KiB of the group in its last
-// bank divide 32 (1, 2, 4, 8, 16 or 32 KiB; about 200 shapes on the hardware).
-// w is the fewest banks that allow it, and npu_task gives the weights all
-// banks a tile leaves, never fewer.
+// group of 16 rows of K' at a time, e = K' / 32 KiB, and the NPU refills a
+// bank only when every group in it is done: with too few banks a task hangs
+// (a group waits for a bank that it holds itself), with a few more it runs
+// but waits for each refill (up to half the speed). npu_wbanks holds the
+// fewest banks at full speed for e = 1 .. 128 (a model of the ring that
+// gives both the hangs and the measured speeds, results/npu-prompt.txt);
+// npu_task gives the weights all banks a tile leaves, never fewer.
 npu_kind:
         mov     x12, x4
         str     x1, [x0, #NK_K]
@@ -422,34 +430,46 @@ npu_kind:
         stp     x5, x6, [x0, #(NK_N0 + 8)]
         stp     x5, x5, [x0, #NK_NCH]
         str     x7, [x0, #(NK_NCH + 16)]
-        mov     x8, #1                  // s
-1:      udiv    x9, x1, x8              // K'
+        ADR_L   x13, npu_wbanks
+        mov     x8, #0                  // s
+        mov     x14, #0                 // the largest tile so far, its s, K'
+        mov     x15, #0
+        mov     x16, #0
+1:      add     x8, x8, #1
+        cmp     x8, #16
+        b.hi    3f
+        add     x9, x1, x8
+        sub     x9, x9, #1
+        udiv    x9, x9, x8
+        add     x9, x9, #31
+        and     x9, x9, #~31            // K'
+        sub     x10, x8, #1
+        mul     x10, x10, x9
+        cmp     x10, x1
+        b.hs    1b                      // no last part
         lsr     x10, x9, #5             // e: KiB of 16 weight rows of K' fp16
-        add     x4, x10, #31
-        lsr     x4, x4, #5              // weight banks w: at least the group,
-        sub     x11, x4, #1
-        sub     x11, x10, x11, lsl #5   // whose KiB in its last bank must
-        sub     x10, x11, #1            // divide the bank's 32, or one bank
-        tst     x11, x10                // more (the weight banks hang the NPU
-        cinc    x4, x4, ne              // otherwise, results/npu-prompt.txt)
-        mov     x5, #0
+        cmp     x10, #128
+        b.hi    1b
+        sub     x10, x10, #1
+        ldrb    w4, [x13, x10]          // weight banks w
         mov     x6, #12
         subs    x6, x6, x4
-        b.le    2f
+        b.le    1b
         lsl     x5, x6, #14             // data banks * 32768 / 2 bytes
         udiv    x5, x5, x9
         and     x5, x5, #~3             // Mt
-        cmp     x5, x12
-        b.hs    4f
-2:      cmp     x8, #16                 // the most parts: take what fits
-        b.hs    3f
-        lsl     x10, x8, #1
-        udiv    x11, x1, x10
-        tst     x11, #31                // K' stays a multiple of 32
-        b.ne    3f
-        mov     x8, x10
-        b       1b
-3:      cmp     x5, #8
+        cmp     x5, x14
+        b.ls    2f
+        mov     x14, x5
+        mov     x15, x8
+        mov     x16, x9
+2:      cmp     x5, x12
+        b.lo    1b
+        b       4f
+3:      mov     x5, x14
+        mov     x8, x15
+        mov     x9, x16
+        cmp     x5, #8
         b.lo    9f
 4:      mov     x6, #512
         cmp     x5, x6
@@ -457,6 +477,9 @@ npu_kind:
         str     x5, [x0, #NK_MT]
         str     x8, [x0, #NK_SPLIT]
         str     x9, [x0, #NK_KP]
+        sub     x10, x8, #1
+        msub    x10, x10, x9, x1
+        str     x10, [x0, #NK_KL]
         mov     x0, #0
         ret
 9:      mov     x0, #1
@@ -764,6 +787,8 @@ npu_init:
         stp     x2, x3, [x9, #16]
         ldr     x3, [x24, #NK_KP]
         stp     x3, x5, [x9, #32]
+        ldr     x3, [x24, #NK_KL]
+        str     x3, [x9, #48]
         ADR_L   x0, npu_conv_item
         ldr     x1, [x24, #NK_N]
         lsr     x1, x1, #4
@@ -1074,11 +1099,12 @@ npu_mem_avail:
         ret
 
 // void npu_conv_item(uint64 g x0): rows 16 g .. 16 g + 15 of the matmul in
-// npu_cv into fp16 group g of each part of K' channels: part j at
-// j * N * K' * 2, in it row 16 g + r at 16 g * K' * 2 + 64 r, block b of 32
-// channels at 1024 b. Q8_0 rows (K int8, then K / 32 fp16 scales): the
-// products q * scale are rounded once to fp16 (FP16 SCVTF and FMUL), as an
-// fp32 product rounded to fp16 would be. Q4_0 / Q4_K: npu_conv_q4.
+// npu_cv into fp16 group g of each part of K' channels (the last one of
+// K_l = K - (s - 1) K'): part j at j * N * K' * 2, in it row 16 g + r at
+// 16 g * K_j * 2 + 64 r, block b of 32 channels at 1024 b. Q8_0 rows (K
+// int8, then K / 32 fp16 scales): the products q * scale are rounded once
+// to fp16 (FP16 SCVTF and FMUL), as an fp32 product rounded to fp16 would
+// be. Q4_0 / Q4_K: npu_conv_q4.
 npu_conv_item:
         ADR_L   x9, npu_cv
         ldp     x1, x2, [x9]            // rows, K
@@ -1093,13 +1119,25 @@ npu_conv_item:
         mul     x15, x15, x16
         lsl     x15, x15, #1            // bytes of a part
         lsr     x17, x16, #5            // blocks of a part
-        mov     x6, #0                  // row r of the group
-1:      madd    x12, x6, x4, x1         // its int8
+        ADR_L   x9, npu_cv
+        ldr     x9, [x9, #48]           // K_l
+        sub     x11, x16, x9
+        mul     x0, x0, x11
+        lsl     x0, x0, #5              // group g of the last part: 16 g (K' - K_l)
+        lsr     x11, x9, #5             // * 2 bytes before where part 0's would be;
+        mov     x6, #0                  // K_l / 32 blocks
+1:      madd    x12, x6, x4, x1         // row r of the group: its int8
         add     x13, x12, x2            // its scales
         add     x8, x3, x6, lsl #6      // its 64 bytes in block 0 of part 0
-        udiv    x10, x2, x16            // parts
+        add     x10, x2, x16
+        sub     x10, x10, #1
+        udiv    x10, x10, x16           // parts
 2:      mov     x14, x8
         mov     x7, x17
+        cmp     x10, #1
+        b.ne    3f
+        sub     x14, x8, x0             // the last part
+        mov     x7, x11
 3:      ldr     h6, [x13], #2
         ldp     q0, q1, [x12], #32
         sxtl    v2.8h, v0.8b
@@ -1136,8 +1174,16 @@ npu_conv_item:
 // w = d * sc_j * q - dmin * m_j in fp32 (exact products), rounded once to
 // fp16. Registers as npu_conv_item; one block of 32 weights at a time.
 npu_conv_q4:
-        stp     x19, x20, [sp, #-32]!
+        stp     x19, x20, [sp, #-48]!
         stp     x21, x22, [sp, #16]
+        stp     x23, x24, [sp, #32]
+        ADR_L   x9, npu_cv
+        ldr     x24, [x9, #40]          // the type again (x9 is reused)
+        ldr     x9, [x9, #48]           // K_l
+        sub     x23, x16, x9
+        mul     x23, x23, x0
+        lsl     x23, x23, #5            // the last part's offset (npu_conv_item)
+        lsr     x9, x9, #5
         lsr     x4, x2, #1
         add     x4, x4, x2, lsr #4      // row stride
         lsl     x5, x0, #4
@@ -1147,7 +1193,9 @@ npu_conv_q4:
         mul     x15, x15, x16
         lsl     x15, x15, #1            // bytes of a part
         lsr     x17, x16, #5            // blocks of a part
-        udiv    x10, x2, x16            // parts
+        add     x10, x2, x16
+        sub     x10, x10, #1
+        udiv    x10, x10, x16           // parts
         movi    v7.16b, #0x0F
         movi    v31.16b, #8
         mov     x6, #0                  // row r of the group
@@ -1158,6 +1206,10 @@ npu_conv_q4:
         mov     x5, x10                 // parts left
 2:      mov     x14, x8
         mov     x7, x17
+        cmp     x5, #1
+        b.ne    3f
+        sub     x14, x8, x23            // the last part
+        mov     x7, x9
 3:      lsr     x0, x11, #1             // packed group b / 2
         add     x0, x12, x0, lsl #5
         ldp     q0, q1, [x0]
@@ -1167,7 +1219,7 @@ npu_conv_q4:
         b       5f
 4:      ushr    v0.16b, v0.16b, #4      // odd block: the high nibbles
         ushr    v1.16b, v1.16b, #4
-5:      cmp     x9, #2
+5:      cmp     x24, #2
         b.eq    6f
         ldr     h6, [x13, x11, lsl #1]  // Q4_0: d
         sub     v0.16b, v0.16b, v31.16b // c - 8
@@ -1245,8 +1297,9 @@ npu_conv_q4:
         add     x6, x6, #1
         cmp     x6, #16
         b.lo    1b
+        ldp     x23, x24, [sp, #32]
         ldp     x21, x22, [sp, #16]
-        ldp     x19, x20, [sp], #32
+        ldp     x19, x20, [sp], #48
         ret
 
 // void npu_cm(uint64 base x0, uint64 size x1, uint64 op x2): cache maintenance
@@ -1470,17 +1523,12 @@ npu_pack_item:
 // void npu_task(uint64 *ops x0, uint64 Mt x1, uint64 K x2, uint64 N x3,
 // uint32 in x4, uint32 w x5, uint32 out x6, uint64 ew x7): the register list
 // of one task, fp16 features [Mt][K] at in, fp16 weights of N rows at w, fp16
-// outputs at out, from the template with the fields of the sizes. With ew = 1
-// the DPU adds the fp16 values at out (the sums of the parts of K before this
-// one) to the task's sums before it rounds them to fp16 and writes them there:
+// outputs at out: npa_task with the Mt tokens as an image of 4 lines of Mt /
+// 4 pixels (Mt a multiple of 4), planes of Mt * 16 bytes. With ew = 1 the DPU
+// adds the fp16 values at out (the sums of the parts of K before this one)
+// to the task's sums before it rounds them to fp16 and writes them there:
 // the EW unit's operand, read by the DPU RDMA, its MRDMA taking the even
 // planes and its ERDMA the odd ones (one alone reads 16 channels per row).
-// Leaf.
-        .macro PATCH idx, r
-        ldr     x16, [x0, #((\idx) * 8)]
-        orr     x16, x16, \r, lsl #16
-        str     x16, [x0, #((\idx) * 8)]
-        .endm
         .macro SETOP idx, tgt, reg, val
         movz    x16, #\reg
         movk    x16, #((\val) & 0xffff), lsl #16
@@ -1489,83 +1537,20 @@ npu_pack_item:
         str     x16, [x0, #((\idx) * 8)]
         .endm
 npu_task:
-        ADR_L   x9, npu_template
-        mov     x10, x0
-        mov     x11, #(NPU_TASK_OPS / 2)
-1:      ldr     q0, [x9], #16
-        str     q0, [x10], #16
-        subs    x11, x11, #1
-        b.ne    1b
-        add     x9, x1, #1
-        lsl     x9, x9, #4
-        PATCH   2, x9                   // CNA_CONV_CON2: feature grains Mt + 1
-        mov     x9, #0x10000
-        orr     x9, x9, x1
-        PATCH   4, x9                   // CNA_DATA_SIZE0: width 1, height Mt
-        PATCH   26, x9                  // CNA_FC_DATA_SIZE0: the same for the DMA
-        sub     x9, x2, #1
-        lsl     x9, x9, #16
-        orr     x9, x9, x2
-        PATCH   5, x9                   // CNA_DATA_SIZE1: channels K (real K - 1)
-        PATCH   7, x1                   // CNA_DATA_SIZE3: Mt output atomics
-        mul     x9, x2, x3
-        lsl     x9, x9, #1
-        PATCH   8, x9                   // CNA_WEIGHT_SIZE0: weight bytes
-        lsl     x9, x2, #1
-        PATCH   9, x9                   // CNA_WEIGHT_SIZE1: bytes of a row
-        mov     x9, #0x01010000
-        orr     x9, x9, x3
-        PATCH   10, x9                  // CNA_WEIGHT_SIZE2: 1 x 1, N kernels
-        mul     x9, x1, x2
-        mov     x10, #0x3fff
-        add     x9, x9, x10
-        lsr     x9, x9, #14             // data banks: Mt * K * 2 bytes
-        mov     x10, #12
-        sub     x10, x10, x9
-        orr     x9, x9, x10, lsl #4
-        PATCH   11, x9                  // CNA_CBUF_CON0: weight | data banks
-        lsr     x9, x2, #5
-        PATCH   12, x9                  // CNA_CBUF_CON1: 64-byte entries of a row
-        PATCH   21, x4                  // CNA_FEATURE_DATA_ADDR
-        sub     x9, x1, #4
-        PATCH   25, x9                  // CNA_DMA_CON2: surface stride
-        PATCH   27, x2                  // CNA_FC_DATA_SIZE1: channels
-        PATCH   30, x5                  // CNA_DCOMP_ADDR0: weights
-        sub     x9, x1, #1
-        lsl     x10, x9, #16
-        PATCH   50, x10                 // CORE_DATAOUT_SIZE_0: height Mt - 1
-        PATCH   70, x10                 // DPU_WDMA_SIZE_1
-        PATCH   60, x9                  // DPU_DATA_CUBE_HEIGHT
-        sub     x9, x3, #1
-        PATCH   51, x9                  // CORE_DATAOUT_SIZE_1: N - 1 channels
-        PATCH   69, x9                  // DPU_WDMA_SIZE_0
-        orr     x9, x9, x9, lsl #16
-        PATCH   62, x9                  // DPU_DATA_CUBE_CHANNEL
-        PATCH   57, x6                  // DPU_DST_BASE_ADDR
-        lsl     x9, x1, #4
-        PATCH   58, x9                  // DPU_DST_SURF_STRIDE: a plane, Mt * 16 bytes
-        lsl     x9, x1, #5
-        PATCH   90, x9                  // DPU_SURFACE_ADD: 2 Mt (fp16 outputs)
-        sub     x9, x1, #1
-        PATCH   NPU_OP_RDMA+2, x9       // RDMA_DATA_CUBE_HEIGHT: Mt - 1
-        sub     x9, x3, #1
-        PATCH   NPU_OP_RDMA+3, x9       // RDMA_DATA_CUBE_CHANNEL: N - 1
-        cbz     x7, 9f
-        SETOP   NPU_OP_EW_CFG, T_DPU, 0x4070, 0x908202c0 // DPU_EW_CFG: add the
-                                        // operand (fp16, per element, from memory)
-        PATCH   NPU_OP_RDMA+4, x6       // RDMA_SRC_BASE_ADDR: MRDMA, even planes
-        add     x9, x6, x1, lsl #4
-        PATCH   NPU_OP_RDMA+10, x9      // RDMA_EW_BASE_ADDR: ERDMA, odd planes
-        SETOP   NPU_OP_RDMA+9, T_RDMA, 0x5034, 0x40000008 // RDMA_ERDMA_CFG: per
-                                        // element, 16-bit
-        SETOP   NPU_OP_RDMA+12, T_RDMA, 0x5044, 0x17d40 // RDMA_FEATURE_MODE_CFG:
-                                        // fp16, bursts of 16, MRDMA and ERDMA
-                                        // combined
-        lsl     x9, x1, #4
-        PATCH   NPU_OP_RDMA+11, x9      // RDMA_EW_SURF_STRIDE: a plane
-        PATCH   NPU_OP_RDMA+14, x9      // RDMA_SURF_NOTCH: past the ERDMA's plane
-        PATCH   NPU_OP_RDMA+17, x9      // RDMA_EW_SURF_NOTCH: past the MRDMA's
-9:      ret
+        stp     x29, x30, [sp, #-112]!
+        lsr     x9, x1, #2              // W, H
+        mov     x10, #4
+        stp     x9, x10, [sp, #(16 + NT_W)]
+        stp     x2, x3, [sp, #(16 + NT_K)]
+        lsl     x9, x1, #4              // planes of Mt * 16 bytes
+        stp     x4, x9, [sp, #(16 + NT_IN)]
+        stp     x5, x6, [sp, #(16 + NT_WT)]
+        stp     x9, x7, [sp, #(16 + NT_OS)]
+        str     xzr, [sp, #(16 + NT_F32)]
+        add     x1, sp, #16
+        bl      npa_task
+        ldp     x29, x30, [sp], #112
+        ret
 
 // void npu_mm_in(uint64 m x0, uint64 B x1, uint64 layer x2, uint64 slot x3):
 // a pass of B tokens through matmul m (0 Q/K/V, 1 O, 2 gate/up, 3 down) of a
@@ -1697,9 +1682,9 @@ npu_pack_rows:
 // the layer, in the layer's IOMMU domain, started (npu_kick): the helper
 // thread waits for it, and npu_mm_wait for the helper. npu_up_s of the slot
 // describes its outputs. Tasks: core c, part j of K, tile t at index
-// (c * s + j) * tiles + t; part j reads the planes of its K' channels, part 0
-// writes the outputs and each later part adds its sums to them (the chain of
-// a core runs the parts in order).
+// (c * s + j) * tiles + t; part j reads the planes of its K' channels (the
+// last part K_l), part 0 writes the outputs and each later part adds its
+// sums to them (the chain of a core runs the parts in order).
         .equ MM_ST,     112                     // the slot's npu_st_s
         .equ MM_SLOT,   120
         .equ MM_DOM,    128                     // the domain
@@ -1767,10 +1752,15 @@ npu_mm_submit:
         mul     x4, x4, x24
         ldr     x9, [x28, #(NB_IN + NB_DMA)]
         add     x4, x9, x4, lsl #1
-        ldr     x10, [sp, #104]
-        mul     x5, x26, x22            // weights: part j, rows of core c
-        add     x5, x5, x10
-        mul     x5, x5, x2
+        mul     x5, x26, x22            // weights: part j at j N K', the rows
+        mul     x5, x5, x2              // of core c in it (K_l channels each in
+        ldr     x9, [x19, #NK_SPLIT]    // the last part)
+        sub     x9, x9, #1
+        cmp     x26, x9
+        b.lo    31f
+        ldr     x2, [x19, #NK_KL]
+31:     ldr     x10, [sp, #104]
+        madd    x5, x10, x2, x5
         ldr     x9, [sp, #96]
         add     x5, x9, x5, lsl #1
         mul     x6, x20, x22            // outputs: (t * N + n0) * Mt, the same
@@ -2447,13 +2437,13 @@ npa_head:
         ret
 
 // void npa_task(uint64 *ops x0, const uint64 *p x1): the register list of one
-// task of the attention from the template (npu_task's fields, for an image of
-// W x H pixels instead of a column of Mt): p = W, H, K channels, N kernels,
-// features and their plane stride, weights, outputs and their plane stride,
-// ew (the DPU adds the fp16 outputs there, as npu_task), fp32 outputs. The
-// CNA's surface stride counts past the first 4 lines of a plane, and
-// DPU_SURFACE_ADD follows the outputs' plane stride (both checked on the
-// hardware, results/npu-prompt.txt). Leaf.
+// task from the template (the attention's tasks and npu_task's), its features
+// an image of W x H pixels: p = W, H, K channels, N kernels, features and
+// their plane stride, weights, outputs and their plane stride, ew (the DPU
+// adds the fp16 outputs there, as npu_task), fp32 outputs. The CNA's surface
+// stride counts past the first 4 lines of a plane, and DPU_SURFACE_ADD
+// follows the outputs' plane stride (both checked on the hardware,
+// results/npu-prompt.txt). Leaf.
         .macro SETR idx, tgt, reg, r
         lsl     x16, \r, #16
         movk    x16, #\reg
@@ -3441,6 +3431,16 @@ npa_masks: .word 0, -1, -1, -1          // the lanes still counting at L0, L0 + 
         .word   0, 0, -1, -1            // L0 + 2 (npa_smax_item)
         .word   0, 0, 0, -1
 
+npu_wbanks:                             // npu_kind: weight banks for groups of
+        .byte   2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 2  // e 1 .. 16
+        .byte   3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2  // e 17 .. 32
+        .byte   3, 3, 3, 3, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4, 4  // e 33 .. 48
+        .byte   4, 4, 4, 4, 4, 4, 5, 4, 5, 5, 5, 5, 5, 5, 5, 4  // e 49 .. 64
+        .byte   5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 5  // e 65 .. 80
+        .byte   6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 6, 7, 7, 7, 6  // e 81 .. 96
+        .byte   7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 7  // e 97 .. 112
+        .byte   8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8  // e 113 .. 128
+
 npu_heap_path: .asciz "/dev/dma_heap/system"
 
         .data
@@ -3480,7 +3480,8 @@ npu_hok:   .skip 8                      // the helper thread runs
 npu_hreq:  .skip 64                     // generation kicked (futex word of the helper)
 npu_hdone: .skip 64                     // generation done (futex word of the main thread)
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
-npu_cv:    .skip 48                     // conversion job: rows, K, fp16 block, N, K', type
+npu_cv:    .skip 56                     // conversion job: rows, K, fp16 block, N, K', type,
+                                        // K of the last part
 g_npu_on:  .skip 8                      // the NPU takes the prompt's matmuls
 npa_on:    .skip 8                      // and the attention of this prompt
 npa_act:   .skip 8                      // of this pass
