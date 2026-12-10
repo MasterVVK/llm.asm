@@ -72,6 +72,7 @@
 
         .text
         .global tp_init, tp_matmul, tp_attn, tp_n_threads, g_mm_delta, tp_n_little, tp_chunk_shift, tp_batch
+        .global tp_big_count
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
         .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
         .global tp_mixed, g_ktab

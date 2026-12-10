@@ -205,29 +205,6 @@ _start:
         bl      write_cstr
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
-        mov     x0, #MAX_BATCH
-        str     x0, [x24, #O_CAP]
-        ldr     x0, [x24, #O_NPU]
-        cbz     x0, 34f
-        bl      npu_init                // --npu: the prompt's matmuls on the NPU,
-        cbnz    x0, 34f                 // NPU_BATCH tokens per pass by default
-        mov     x0, #NPU_BATCH
-        str     x0, [x24, #O_CAP]
-        ldr     x1, [x24, #O_BATCH]
-        cbnz    x1, 34f
-        str     x0, [x24, #O_BATCH]
-34:     ldr     x0, [x24, #O_BATCH]     // tokens per pass: unless --batch, the
-        cbnz    x0, 33f                 // choice of tp_init, and a last pass of
-        ADR_L   x1, tp_batch            // up to BATCH_MERGE tokens joins the
-        ldr     x0, [x1]                // one before
-        str     x0, [x24, #O_BATCH]
-        mov     x0, #BATCH_MERGE
-        str     x0, [x24, #O_MERGE]
-33:     ldr     x0, [x24, #O_BATCH]     // at most the pass buffers
-        ldr     x1, [x24, #O_CAP]
-        cmp     x0, x1
-        csel    x0, x0, x1, ls
-        str     x0, [x24, #O_BATCH]
         ADR_L   x25, g_ctx
         ldr     x0, [x24, #O_TOKENS]
         cbnz    x0, 30f
@@ -261,7 +238,36 @@ _start:
         mov     x2, x23
         mov     x3, #2
         bl      write_tok_csv
-3:      // ---------------- prefill ----------------
+3:      mov     x0, #MAX_BATCH
+        str     x0, [x24, #O_CAP]
+        ldr     x0, [x24, #O_NPU]
+        cbz     x0, 34f
+        ldr     x0, [x24, #O_BATCH]     // --npu: the prompt's matmuls on the NPU,
+        cmp     x0, #0                  // NPU_BATCH tokens per pass by default;
+        mov     x1, #NPU_BATCH          // its largest pass sets how finely K is
+        csel    x0, x1, x0, eq          // split (npu_init)
+        cmp     x0, x23
+        csel    x0, x0, x23, ls
+        bl      npu_init
+        cbnz    x0, 34f
+        mov     x0, #NPU_BATCH
+        str     x0, [x24, #O_CAP]
+        ldr     x1, [x24, #O_BATCH]
+        cbnz    x1, 34f
+        str     x0, [x24, #O_BATCH]
+34:     ldr     x0, [x24, #O_BATCH]     // tokens per pass: unless --batch, the
+        cbnz    x0, 33f                 // choice of tp_init, and a last pass of
+        ADR_L   x1, tp_batch            // up to BATCH_MERGE tokens joins the
+        ldr     x0, [x1]                // one before
+        str     x0, [x24, #O_BATCH]
+        mov     x0, #BATCH_MERGE
+        str     x0, [x24, #O_MERGE]
+33:     ldr     x0, [x24, #O_BATCH]     // at most the pass buffers
+        ldr     x1, [x24, #O_CAP]
+        cmp     x0, x1
+        csel    x0, x0, x1, ls
+        str     x0, [x24, #O_BATCH]
+        // ---------------- prefill ----------------
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
 39:     mov     x26, #0

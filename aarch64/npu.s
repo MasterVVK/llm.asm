@@ -22,13 +22,16 @@
 //   tile stay in the data banks of the convolution buffer (12 banks of
 //   32 KiB) while the weights stream through the other banks, one group of
 //   16 rows (32 K bytes) at a time, so each tile reads all the weights. Where
-//   that leaves fewer than 64 tokens per tile, K is split in 2, 4 or 8 parts
-//   and the CPU adds the parts' outputs in fp32 (npu_kind). The features of a
-//   tile and its outputs are 8 fp16 channels per 16 bytes, one plane of Mt
-//   rows per 8 channels: half the bytes of fp32 outputs, which the NPU writes
-//   and the threads read. The largest outputs, 8100-14500 in Qwen3-0.6B to
-//   4B whatever the prompt, are those of down in the first layers; one beyond
-//   65504 becomes inf, and then main.s runs the prompt again on the CPU.
+//   that leaves fewer than 128 tokens per tile (half a pass of 256), K is
+//   split in 2, 4 or 8 parts (npu_kind), and the DPU of each part after the
+//   first adds the outputs so far, read back by its RDMA, to its sums before
+//   it writes them over them (npu_task): one copy of the outputs, as without
+//   parts. The features of a tile and its outputs are 8 fp16 channels per 16
+//   bytes, one plane of Mt rows per 8 channels: half the bytes of fp32
+//   outputs, which the NPU writes and the threads read. The largest outputs,
+//   8100-14500 in Qwen3-0.6B to 4B whatever the prompt, are those of down in
+//   the first layers; one beyond 65504 becomes inf, and then main.s runs the
+//   prompt again on the CPU.
 // - The N outputs are split in three parts at multiples of 32, one per core;
 //   each core runs its tasks as one chain (each task's register list ends with
 //   the address and size of the next one), and one SUBMIT ioctl starts the
@@ -66,11 +69,13 @@
         .equ NPU_MEM_UNCACHED,  0               // contiguous, mapped uncached
         .equ NPU_MEM_KMAP,      8               // and mapped in the kernel (task table)
         .equ NPU_JOB_FLAGS,     5               // PC mode | ping-pong (blocking)
-        .equ NPU_TASK_OPS,      108             // 64-bit ops of a task's register list
-        .equ NPU_TASK_BODY,     104             // without the 4 ops of the PC tail
+        .equ NPU_TASK_OPS,      126             // 64-bit ops of a task's register list
+        .equ NPU_TASK_BODY,     122             // without the 4 ops of the PC tail
         .equ NPU_TASK_STRIDE,   1024            // bytes between register lists
-        .equ NPU_CHAIN_AMOUNT,  53              // (body + 4 + 1) / 2 - 1, as the driver
+        .equ NPU_CHAIN_AMOUNT,  62              // (body + 4 + 1) / 2 - 1, as the driver
                                                 // sets it for the first task
+        .equ NPU_OP_EW_CFG,     75              // ops of the template: DPU_EW_CFG,
+        .equ NPU_OP_RDMA,       104             // the 18 of the DPU RDMA
 
         // buffer descriptors
         .equ NB_PTR,    0
@@ -100,13 +105,16 @@
         .equ NK_SPLIT,  88                      // s: K in s parts of K' channels
         .equ NK_KP,     96                      // K'
         .equ NK_SZ,     112
-        .equ NPU_GOOD_TILE, 64                  // K is split until a tile has this many tokens
+        .equ NPU_GOOD_TILE, 128                 // K is split until a tile has this many
+                                                // tokens: half a pass in one tile
+        .equ NPU_GOOD_TILE_A55, 64              // the same with only A55 in the pool
 
         // targets of the register list ops (block | 1)
         .equ T_PC,      0x0101
         .equ T_CNA,     0x0201
         .equ T_CORE,    0x0801
         .equ T_DPU,     0x1001
+        .equ T_RDMA,    0x2001                  // DPU RDMA
 
         // --defsym NPU_PROF=1: time of each phase of npu_mm_run per matmul and
         // of the steps of the batched pass, printed by npu_prof_print after the
@@ -324,14 +332,16 @@ npu_heap_alloc:
         ldp     x29, x30, [sp], #128
         ret
 
-// int npu_kind(entry x0, uint64 K x1, uint64 N x2, uint64 proj x3) -> 0, or 1
-// when the sizes do not fit. N in three parts at multiples of 32, one per
-// core. K in s = 1, 2, 4 or 8 parts of K' = K / s channels (the CPU adds the
-// outputs of the parts), the fewest that give a tile of NPU_GOOD_TILE tokens:
-// a tile's fp16 features fill the data banks, the 12 banks of 32 KiB but
-// those of a group of 16 weight rows of K' (each pass over the weights
-// serves one tile, so small tiles make the NPU wait for memory).
+// int npu_kind(entry x0, uint64 K x1, uint64 N x2, uint64 proj x3, uint64
+// tile x4) -> 0, or 1 when the sizes do not fit. N in three parts at
+// multiples of 32, one per core. K in s = 1, 2, 4 or 8 parts of K' = K / s
+// channels (each part adds its sums to the outputs of those before it,
+// npu_task), the fewest that give a tile of the given tokens: a tile's fp16
+// features fill the data banks, the 12 banks of 32 KiB but those of a group
+// of 16 weight rows of K' (each pass over the weights serves one tile, so
+// small tiles make the NPU wait for memory, while each part adds work).
 npu_kind:
+        mov     x12, x4
         str     x1, [x0, #NK_K]
         str     x2, [x0, #NK_N]
         str     x3, [x0, #NK_PROJ]
@@ -360,7 +370,7 @@ npu_kind:
         lsl     x5, x6, #14             // data banks * 32768 / 2 bytes
         udiv    x5, x5, x9
         and     x5, x5, #~3             // Mt
-        cmp     x5, #NPU_GOOD_TILE
+        cmp     x5, x12
         b.hs    4f
 2:      cmp     x8, #8                  // the most parts: take what fits
         b.hs    3f
@@ -383,11 +393,16 @@ npu_kind:
 9:      mov     x0, #1
         ret
 
-// int npu_init(void) -> 0 when the NPU takes the batched prompt's matmuls,
-// else 1 (no rknpu device), 2 (not Qwen3, or sizes the tiles do not fit),
-// 3 (driver buffers) or 4 (the fp16 weights and NPU_MEM_SPARE exceed the
-// available memory). Prints the outcome. After model_init and tp_init: the
-// fp16 weights are made by the thread pool.
+// int npu_init(uint64 B x0) -> 0 when the NPU takes the batched prompt's
+// matmuls, else 1 (no rknpu device), 2 (not Qwen3, or sizes the tiles do not
+// fit), 3 (driver buffers) or 4 (the fp16 weights and NPU_MEM_SPARE exceed the
+// available memory). B: the tokens of the prompt's largest pass; K is split
+// for tiles of NPU_GOOD_TILE tokens, or of B where that is fewer (a short
+// prompt fits one tile anyway, and the parts only add work). With only A55
+// cores in the pool the memory clock stays low (the DDR governor), and the
+// NPU's reads of the parts' sums cost more there than a second pass over the
+// weights: tiles of NPU_GOOD_TILE_A55. Prints the outcome. After model_init
+// and tp_init: the fp16 weights are made by the thread pool.
 npu_init:
         stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
@@ -395,6 +410,16 @@ npu_init:
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
+        ADR_L   x9, tp_big_count        // A76 cores in the pool
+        ldr     x9, [x9]
+        cmp     x9, #0
+        mov     x9, #NPU_GOOD_TILE
+        mov     x10, #NPU_GOOD_TILE_A55
+        csel    x9, x9, x10, ne
+        add     x22, x0, #3
+        and     x22, x22, #~3
+        cmp     x22, x9
+        csel    x22, x22, x9, lo        // x22 = tokens of a tile (npu_kind)
         ADR_L   x19, g_ctx
         mov     x0, #2
         ldr     x1, [x19, #CTX_IS_LFM2]
@@ -417,12 +442,14 @@ npu_init:
         ldr     x3, [x19, #CTX_KV_DIM]
         add     x2, x2, x3, lsl #1
         mov     x3, #0
+        mov     x4, x22
         bl      npu_kind
         mov     x21, x0
         add     x0, x20, #NK_SZ         // O: K = q_dim
         ldr     x1, [x19, #CTX_Q_DIM]
         ldr     x2, [x19, #CTX_DIM]
         mov     x3, #3
+        mov     x4, x22
         bl      npu_kind
         orr     x21, x21, x0
         add     x0, x20, #(2 * NK_SZ)   // fused gate/up
@@ -430,18 +457,20 @@ npu_init:
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
         lsl     x2, x2, #1
         mov     x3, #4
+        mov     x4, x22
         bl      npu_kind
         orr     x21, x21, x0
         add     x0, x20, #(3 * NK_SZ)   // down: K = hidden_dim
         ldr     x1, [x19, #CTX_HIDDEN_DIM]
         ldr     x2, [x19, #CTX_DIM]
         mov     x3, #6
+        mov     x4, x22
         bl      npu_kind
         orr     x21, x21, x0
         mov     x0, #2
         cbnz    x21, .Lni_fail
         // a layer's block of weights; for a pass of NPU_BATCH tokens the most
-        // input bytes, output bytes (s copies) and tasks of the four matmuls
+        // input bytes, output bytes and tasks of the four matmuls
         mov     x21, #0                 // offset of the matmul in the block
         mov     x26, #0                 // matmul
 1:      mov     x9, #NK_SZ
@@ -687,8 +716,8 @@ npu_init:
         ret
 
 // void npu_sizes(uint64 B x0, uint64 *io x1): the bytes of the buffers of a
-// pass of B tokens, for the four matmuls the most: input, outputs (s copies),
-// register lists, task table. Leaf.
+// pass of B tokens, for the four matmuls the most: input, outputs, register
+// lists, task table. Leaf.
 npu_sizes:
         ADR_L   x9, npu_kinds
         mov     x2, #0                  // input bytes
@@ -707,7 +736,6 @@ npu_sizes:
         cmp     x16, x2
         csel    x2, x16, x2, hi
         mul     x16, x15, x11
-        mul     x16, x16, x13
         lsl     x16, x16, #1
         cmp     x16, x3
         csel    x3, x16, x3, hi
@@ -1116,14 +1144,13 @@ npu_scatter:
 // void npu_gather(uint64 t x0, uint64 p0 x1, uint64 np x2, float *dst x3,
 // uint64 add x4): channels 4 p0 .. 4 (p0 + np) - 1 (p0 and np even: fp16
 // planes of 8 channels) of token t in the outputs of the last matmul
-// (npu_up), with K in parts the sum of the parts' copies in order in fp32,
-// into dst[0 .. 4 np), or added to it (add = 1, as dst + sum). The planes of
-// a tile follow each other across the three cores' rows. Leaf.
+// (npu_up) into dst[0 .. 4 np) in fp32, or added to it (add = 1, as dst +
+// output). The planes of a tile follow each other across the three cores'
+// rows. Leaf.
 npu_gather:
         ADR_L   x9, npu_up
         ldp     x5, x6, [x9]            // output buffer, Mt
-        ldp     x7, x8, [x9, #16]       // N, parts
-        ldr     x15, [x9, #32]          // bytes of a part's copy
+        ldr     x7, [x9, #16]           // N
         udiv    x10, x0, x6             // tile
         msub    x11, x10, x6, x0        // row in the tile
         mul     x12, x6, x7
@@ -1137,18 +1164,7 @@ npu_gather:
 1:      ldr     q2, [x5]
         fcvtl   v0.4s, v2.4h
         fcvtl2  v1.4s, v2.8h
-        add     x13, x5, x15
-        sub     x14, x8, #1
-        cbz     x14, 3f
-2:      ldr     q2, [x13]
-        fcvtl   v3.4s, v2.4h
-        fcvtl2  v4.4s, v2.8h
-        fadd    v0.4s, v0.4s, v3.4s
-        fadd    v1.4s, v1.4s, v4.4s
-        add     x13, x13, x15
-        subs    x14, x14, #1
-        b.ne    2b
-3:      cbz     x4, 4f
+        cbz     x4, 4f
         ldp     q3, q4, [x3]
         fadd    v0.4s, v3.4s, v0.4s
         fadd    v1.4s, v4.4s, v1.4s
@@ -1166,8 +1182,7 @@ npu_gather:
 npu_gather4:
         ADR_L   x9, npu_up
         ldp     x6, x7, [x9]            // output buffer, Mt
-        ldp     x8, x10, [x9, #16]      // N, parts
-        ldr     x15, [x9, #32]          // bytes of a part's copy
+        ldr     x8, [x9, #16]           // N
         udiv    x11, x0, x7             // tile
         msub    x12, x11, x7, x0        // row in the tile (multiple of 4)
         mul     x13, x7, x8
@@ -1190,30 +1205,7 @@ npu_gather4:
         fcvtl2  v5.4s, v18.8h
         fcvtl   v6.4s, v19.4h
         fcvtl2  v7.4s, v19.8h
-        add     x16, x6, x15
-        sub     x17, x10, #1
-        cbz     x17, 3f
-2:      ld1     {v16.8h, v17.8h, v18.8h, v19.8h}, [x16]
-        fcvtl   v20.4s, v16.4h
-        fcvtl2  v21.4s, v16.8h
-        fcvtl   v22.4s, v17.4h
-        fcvtl2  v23.4s, v17.8h
-        fcvtl   v24.4s, v18.4h
-        fcvtl2  v25.4s, v18.8h
-        fcvtl   v26.4s, v19.4h
-        fcvtl2  v27.4s, v19.8h
-        fadd    v0.4s, v0.4s, v20.4s
-        fadd    v1.4s, v1.4s, v21.4s
-        fadd    v2.4s, v2.4s, v22.4s
-        fadd    v3.4s, v3.4s, v23.4s
-        fadd    v4.4s, v4.4s, v24.4s
-        fadd    v5.4s, v5.4s, v25.4s
-        fadd    v6.4s, v6.4s, v26.4s
-        fadd    v7.4s, v7.4s, v27.4s
-        add     x16, x16, x15
-        subs    x17, x17, #1
-        b.ne    2b
-3:      cbz     x5, 4f
+        cbz     x5, 4f
         ldp     q20, q21, [x3]
         ldp     q22, q23, [x11]
         ldp     q24, q25, [x12]
@@ -1305,20 +1297,32 @@ npu_pack_item:
         b       npu_scatter
 
 // void npu_task(uint64 *ops x0, uint64 Mt x1, uint64 K x2, uint64 N x3,
-// uint32 in x4, uint32 w x5, uint32 out x6): the register list of one task,
-// fp16 features [Mt][K] at in, fp16 weights of N rows at w, fp16 outputs at
-// out, from the template with the fields of the sizes. Leaf.
+// uint32 in x4, uint32 w x5, uint32 out x6, uint64 ew x7): the register list
+// of one task, fp16 features [Mt][K] at in, fp16 weights of N rows at w, fp16
+// outputs at out, from the template with the fields of the sizes. With ew = 1
+// the DPU adds the fp16 values at out (the sums of the parts of K before this
+// one) to the task's sums before it rounds them to fp16 and writes them there:
+// the EW unit's operand, read by the DPU RDMA, its MRDMA taking the even
+// planes and its ERDMA the odd ones (one alone reads 16 channels per row).
+// Leaf.
         .macro PATCH idx, r
-        ldr     x16, [x0, #(\idx * 8)]
+        ldr     x16, [x0, #((\idx) * 8)]
         orr     x16, x16, \r, lsl #16
-        str     x16, [x0, #(\idx * 8)]
+        str     x16, [x0, #((\idx) * 8)]
+        .endm
+        .macro SETOP idx, tgt, reg, val
+        movz    x16, #\reg
+        movk    x16, #((\val) & 0xffff), lsl #16
+        movk    x16, #(((\val) >> 16) & 0xffff), lsl #32
+        movk    x16, #\tgt, lsl #48
+        str     x16, [x0, #((\idx) * 8)]
         .endm
 npu_task:
         ADR_L   x9, npu_template
         mov     x10, x0
-        mov     x11, #(NPU_TASK_OPS / 4)
-1:      ldp     q0, q1, [x9], #32
-        stp     q0, q1, [x10], #32
+        mov     x11, #(NPU_TASK_OPS / 2)
+1:      ldr     q0, [x9], #16
+        str     q0, [x10], #16
         subs    x11, x11, #1
         b.ne    1b
         add     x9, x1, #1
@@ -1371,7 +1375,26 @@ npu_task:
         PATCH   58, x9                  // DPU_DST_SURF_STRIDE: a plane, Mt * 16 bytes
         lsl     x9, x1, #5
         PATCH   90, x9                  // DPU_SURFACE_ADD: 2 Mt (fp16 outputs)
-        ret
+        sub     x9, x1, #1
+        PATCH   NPU_OP_RDMA+2, x9       // RDMA_DATA_CUBE_HEIGHT: Mt - 1
+        sub     x9, x3, #1
+        PATCH   NPU_OP_RDMA+3, x9       // RDMA_DATA_CUBE_CHANNEL: N - 1
+        cbz     x7, 9f
+        SETOP   NPU_OP_EW_CFG, T_DPU, 0x4070, 0x908202c0 // DPU_EW_CFG: add the
+                                        // operand (fp16, per element, from memory)
+        PATCH   NPU_OP_RDMA+4, x6       // RDMA_SRC_BASE_ADDR: MRDMA, even planes
+        add     x9, x6, x1, lsl #4
+        PATCH   NPU_OP_RDMA+10, x9      // RDMA_EW_BASE_ADDR: ERDMA, odd planes
+        SETOP   NPU_OP_RDMA+9, T_RDMA, 0x5034, 0x40000008 // RDMA_ERDMA_CFG: per
+                                        // element, 16-bit
+        SETOP   NPU_OP_RDMA+12, T_RDMA, 0x5044, 0x17d40 // RDMA_FEATURE_MODE_CFG:
+                                        // fp16, bursts of 16, MRDMA and ERDMA
+                                        // combined
+        lsl     x9, x1, #4
+        PATCH   NPU_OP_RDMA+11, x9      // RDMA_EW_SURF_STRIDE: a plane
+        PATCH   NPU_OP_RDMA+14, x9      // RDMA_SURF_NOTCH: past the ERDMA's plane
+        PATCH   NPU_OP_RDMA+17, x9      // RDMA_EW_SURF_NOTCH: past the MRDMA's
+9:      ret
 
 // void npu_mm_in(uint64 m x0, uint64 B x1, uint64 layer x2, uint64 slot x3):
 // a pass of B tokens through matmul m (0 Q/K/V, 1 O, 2 gate/up, 3 down) of a
@@ -1409,7 +1432,7 @@ npu_mm_in:
         mul     x10, x4, x5
         mul     x10, x10, x8
         lsl     x10, x10, #1
-        stp     x10, x0, [x9, #48]      // bytes of a part's outputs, m
+        stp     x10, x0, [x9, #48]      // bytes of the outputs, m
         ldr     x10, [x2, #NK_K]
         ldr     x11, [x12, #(NB_IN + NB_PTR)]
         ADR_L   x9, npk_s
@@ -1481,14 +1504,12 @@ npu_use:
         stp     x14, x15, [x11, #16]
         str     x16, [x11, #32]
         ADR_L   x10, npu_up_s
-        madd    x10, x0, x9, x10
+        add     x10, x10, x0, lsl #5
         ADR_L   x11, npu_up
         ldp     x12, x13, [x10]
         ldp     x14, x15, [x10, #16]
-        ldr     x16, [x10, #32]
         stp     x12, x13, [x11]
         stp     x14, x15, [x11, #16]
-        str     x16, [x11, #32]
         ret
 
 // void npu_pack_rows(const float *rows x0, uint64 stride x1, uint64 n x2):
@@ -1505,8 +1526,9 @@ npu_pack_rows:
 // the layer, in the layer's IOMMU domain, started (npu_kick): the helper
 // thread waits for it, and npu_mm_wait for the helper. npu_up_s of the slot
 // describes its outputs. Tasks: core c, part j of K, tile t at index
-// (c * s + j) * tiles + t; part j reads the planes of its K' channels and
-// writes its own copy of the outputs.
+// (c * s + j) * tiles + t; part j reads the planes of its K' channels, part 0
+// writes the outputs and each later part adds its sums to them (the chain of
+// a core runs the parts in order).
         .equ MM_ST,     112                     // the slot's npu_st_s
         .equ MM_SLOT,   120
         .equ MM_DOM,    128                     // the domain
@@ -1580,15 +1602,13 @@ npu_mm_submit:
         mul     x5, x5, x2
         ldr     x9, [sp, #96]
         add     x5, x9, x5, lsl #1
-        mul     x6, x20, x22            // outputs: (t * N + n0) * Mt in part j
-        add     x6, x6, x10
+        mul     x6, x20, x22            // outputs: (t * N + n0) * Mt, the same
+        add     x6, x6, x10             // for every part
         mul     x6, x6, x24
-        ldr     x9, [sp, #MM_ST]
-        ldr     x9, [x9, #48]
-        mul     x9, x9, x26
-        add     x6, x9, x6, lsl #1
         ldr     x9, [x28, #(NB_OUT + NB_DMA)]
-        add     x6, x9, x6
+        add     x6, x9, x6, lsl #1
+        cmp     x26, #0
+        cset    x7, ne                  // part j > 0 adds to them
         bl      npu_task
         ldr     x9, [x28, #(NB_RC + NB_DMA)]
         add     x9, x9, x27, lsl #10    // this list
@@ -1605,16 +1625,16 @@ npu_mm_submit:
         lsl     x10, x10, #16
         movk    x10, #0x0010            // PC_BASE_ADDRESS: the next list
         movk    x10, #T_PC, lsl #48
-        str     x10, [x0, #(104 * 8)]
+        str     x10, [x0, #(NPU_TASK_BODY * 8)]
         movz    x10, #0x0014            // PC_REGISTER_AMOUNTS: its size
         movk    x10, #NPU_CHAIN_AMOUNT, lsl #16
         movk    x10, #T_PC, lsl #48
-        str     x10, [x0, #(105 * 8)]
+        str     x10, [x0, #((NPU_TASK_BODY + 1) * 8)]
 5:      ldr     x0, [x28, #(NB_TASK + NB_PTR)]
         mov     x10, #40                // struct rknpu_task
         madd    x0, x27, x10, x0
         stp     wzr, wzr, [x0]          // flags, op_idx
-        mov     w10, #0xd               // enable_mask: PC, CNA, DPU
+        mov     w10, #0x1d              // enable_mask: PC, CNA, DPU, DPU RDMA
         mov     w11, #0x300             // int_mask: the end of the DPU
         stp     w10, w11, [x0, #8]
         mov     w10, #0x1ffff           // int_clear, int_status
@@ -1669,15 +1689,12 @@ npu_mm_submit:
         mov     x27, x0
         ADR_L   x9, npu_up_s            // the outputs, for npu_gather once
         ldr     x10, [sp, #MM_SLOT]     // the job is done
-        mov     x11, #40
-        madd    x9, x10, x11, x9
+        add     x9, x9, x10, lsl #5
         ldr     x10, [x28, #(NB_OUT + NB_PTR)]
         stp     x10, x24, [x9]          // buffer, Mt
-        ldr     x10, [x19, #NK_SPLIT]
-        stp     x22, x10, [x9, #16]     // N, parts
         ldr     x10, [sp, #MM_ST]
         ldr     x10, [x10, #48]
-        str     x10, [x9, #32]          // bytes of a part's copy
+        stp     x22, x10, [x9, #16]     // N, bytes of the outputs
         PROF    2
         ldr     x0, [sp, #MM_SLOT]
         mov     x1, x27
@@ -1768,12 +1785,9 @@ npu_mm_wait:
 // dropped from the caches (npu_cm) before the items read them
 npu_mm_post:
         ADR_L   x9, npu_up_s
-        mov     x10, #40
-        madd    x9, x0, x10, x9
+        add     x9, x9, x0, lsl #5
         ldr     x0, [x9]                // buffer
-        ldr     x1, [x9, #24]           // parts
-        ldr     x10, [x9, #32]          // bytes of a part's copy
-        mul     x1, x1, x10
+        ldr     x1, [x9, #24]           // bytes of the outputs
         mov     x2, #1
         b       npu_cm
 
@@ -1980,8 +1994,11 @@ msg_profw_nl: .asciz " ms\n"
         .endif
         .balign 16
 // register list of a matmul task, fp16 in, fp32 sums, fp16 out (the values of
-// rk3588-npu's fp16 output); the fields of the sizes
-// and addresses are zero here (npu_task); ops 104 and 105 chain the next task
+// rk3588-npu's fp16 output); the fields of the sizes and addresses are zero
+// here (npu_task). The DPU RDMA is enabled but idle: npu_task turns on its
+// operand reads and the EW add for the parts of K after the first (the
+// fields as Mesa's Rocket sets them for an int8 add, checked on the hardware
+// for fp16 in place). Ops 122 and 123 chain the next task.
         .macro RC tgt, reg, val=0
         .quad   (\tgt << 48) | ((\val) << 16) | \reg
         .endm
@@ -2048,6 +2065,7 @@ npu_template:
         RC      T_DPU, 0x4064                   // DPU_BN_ALU_CFG
         RC      T_DPU, 0x4068                   // DPU_BN_MUL_CFG
         RC      T_DPU, 0x406c                   // DPU_BN_RELUX_CMP_VALUE
+npu_t_ewcfg:
         RC      T_DPU, 0x4070, 0x383            // DPU_EW_CFG: bypassed
         RC      T_DPU, 0x4074                   // DPU_EW_CVT_OFFSET_VALUE
         RC      T_DPU, 0x4078, 0x01             // DPU_EW_CVT_SCALE_VALUE
@@ -2063,13 +2081,44 @@ npu_template:
         .irp    r, 0x4100, 0x4104, 0x4108, 0x410c, 0x4110, 0x4114, 0x4118, 0x411c, 0x4120, 0x4124, 0x4128, 0x412c
         RC      T_DPU, \r                       // DPU_LUT_*: unused
         .endr
-        .quad   0                               // 104: PC_BASE_ADDRESS of a next task
-        RC      T_PC, 0x0014                    // 105: PC_REGISTER_AMOUNTS of it
-        .quad   0x0041000000000000              // 106: required before the enable
-        .quad   (0x0081 << 48) | (0x0d << 16) | 0x0008  // 107: PC_OPERATION_ENABLE
+npu_t_rdma:
+        RC      T_RDMA, 0x5004, 0x0e            // RDMA_S_POINTER: ping-pong
+        RC      T_RDMA, 0x500c                  // RDMA_DATA_CUBE_WIDTH: 1
+        RC      T_RDMA, 0x5010                  // RDMA_DATA_CUBE_HEIGHT
+        RC      T_RDMA, 0x5014                  // RDMA_DATA_CUBE_CHANNEL
+        RC      T_RDMA, 0x5018                  // RDMA_SRC_BASE_ADDR
+        RC      T_RDMA, 0x501c                  // RDMA_BRDMA_CFG: no bias
+        RC      T_RDMA, 0x5020                  // RDMA_BS_BASE_ADDR
+        RC      T_RDMA, 0x5028                  // RDMA_NRDMA_CFG
+        RC      T_RDMA, 0x502c                  // RDMA_BN_BASE_ADDR
+        RC      T_RDMA, 0x5034, 0x01            // RDMA_ERDMA_CFG: disabled
+        RC      T_RDMA, 0x5038                  // RDMA_EW_BASE_ADDR
+        RC      T_RDMA, 0x5040                  // RDMA_EW_SURF_STRIDE
+        RC      T_RDMA, 0x5044, 0x17850         // RDMA_FEATURE_MODE_CFG: fp16, bursts
+                                                // of 16, MRDMA disabled
+        RC      T_RDMA, 0x5048                  // RDMA_SRC_DMA_CFG
+        RC      T_RDMA, 0x504c                  // RDMA_SURF_NOTCH
+        RC      T_RDMA, 0x5064                  // RDMA_PAD_CFG
+        RC      T_RDMA, 0x5068, 0x01010101      // RDMA_WEIGHT: the four reads alike
+        RC      T_RDMA, 0x506c                  // RDMA_EW_SURF_NOTCH
+        .quad   0                               // 122: PC_BASE_ADDRESS of a next task
+        RC      T_PC, 0x0014                    // 123: PC_REGISTER_AMOUNTS of it
+        .quad   0x0041000000000000              // 124: required before the enable
+        .quad   (0x0081 << 48) | (0x1d << 16) | 0x0008  // 125: PC_OPERATION_ENABLE:
+                                                // as enable_mask (an EW task hangs
+                                                // without 0x10, the DPU RDMA)
 npu_template_end:
         .if     (npu_template_end - npu_template) != NPU_TASK_OPS * 8
         .error  "npu_template: wrong number of ops"
+        .endif
+        .if     (npu_t_ewcfg - npu_template) != NPU_OP_EW_CFG * 8
+        .error  "npu_template: DPU_EW_CFG moved"
+        .endif
+        .if     (npu_t_rdma - npu_template) != NPU_OP_RDMA * 8
+        .error  "npu_template: the DPU RDMA ops moved"
+        .endif
+        .if     NPU_TASK_BODY + 4 != NPU_TASK_OPS || NPU_TASK_OPS * 8 > NPU_TASK_STRIDE
+        .error  "npu_template: the PC tail or the list stride"
         .endif
 
 msg_npu_on:  .asciz "[asm-llm] npu    : prompt matmuls on the NPU (fp16), weights "
@@ -2109,12 +2158,11 @@ npu_wa:    .skip 16                     // npu_walloc_item: domain, bytes
 npu_fd:    .skip 8
 npk:       .skip 40                     // input of the pass for the items: rows, stride
                                         // (npu_pack_rows), K, Mt, input buffer
-npu_up:    .skip 40                     // outputs for the items: buffer, Mt, N, parts,
-                                        // bytes of a part's copy
+npu_up:    .skip 32                     // outputs for the items: buffer, Mt, N, bytes
 npk_s:     .skip 2 * 40                 // per slot: npk of its next matmul
-npu_up_s:  .skip 2 * 40                 // npu_up of its last matmul
+npu_up_s:  .skip 2 * 32                 // npu_up of its last matmul
 npu_st_s:  .skip 2 * 64                 // its pass (npu_mm_in): matmul, B, tiles, Mt,
-                                        // parts, K', bytes of a part's outputs, m
+                                        // parts, K', bytes of the outputs, m
 npu_sub:   .skip 2 * 112                // its struct rknpu_submit
 npu_hsub:  .skip 8                      // the helper's job: struct, slot, result,
 npu_hslot: .skip 8                      // generation of the last kick (main thread)
