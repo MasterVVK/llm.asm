@@ -47,7 +47,9 @@
 // - The CPU items of the pass read and write this layout themselves
 //   (npu_scatter / npu_gather, transformer.s): the norms write the next input,
 //   SwiGLU reads gate and up and writes the input of down, qkv_item reads its
-//   head, the residual adds the outputs of O and down.
+//   head, the residual adds the outputs of O and down. Their fp32 rows stay
+//   on the stack of the thread, not in the buffers of the CPU path, whose
+//   lines would go to memory and back.
 // - Buffers of a pass are cacheable pages: the threads clean the input's lines
 //   before a job and drop the outputs' lines after it (npu_cm), and drop all
 //   their lines once at start (npu_init); the register lists and the task
@@ -201,7 +203,7 @@
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
         .global npu_finite
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
-        .global npa_smax, npa_out, npa_act, npa_wr
+        .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
         .endif
@@ -2284,7 +2286,9 @@ npa_use:
 // its kv head (kernel g Mq + t, g = i mod G), a k head into the K features at
 // the tokens' positions (16 planes of 8 dimensions), a v head into the V^T
 // features (a plane per 8 positions, 8 positions per dimension). The lines it
-// wrote are cleaned to memory for the NPU. Leaf.
+// wrote are cleaned to memory for the NPU. npa_head_rows(i x0, const float
+// *rows x1, uint64 stride x2): the same from rows elsewhere (the half's first
+// token at rows, stride bytes per token). Leaf.
 npa_head:
         ADR_L   x15, g_ctx
         ADR_L   x16, npa_cur
@@ -2294,6 +2298,9 @@ npa_head:
         ldr     x2, [x9]                // bytes per token
         ldr     x9, [x16, #NG_T0]
         madd    x1, x9, x2, x1          // of the half's first token
+npa_head_rows:
+        ADR_L   x15, g_ctx
+        ADR_L   x16, npa_cur
         ldr     x3, [x16, #NG_N]        // its tokens
         ADR_L   x9, npa_pcap
         ldr     x4, [x9]                // Pcap

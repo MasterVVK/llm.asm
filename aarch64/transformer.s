@@ -1145,15 +1145,22 @@ norm_item:
 // void npu_norm_item(uint64 g x0): norm_item for the NPU, tokens 4 g ..
 // 4 g + 3 of the NPU's pass (fewer in the last group), rows fb_t0 + t of the
 // pass (a half of it when pipelined): if fb_res, BX += the outputs of the
-// last matmul (O, or down of the previous layer); then BXB = RMSNorm(BX) *
-// fb_norm, and its fp16 into the input of the next matmul (Q/K/V or
-// gate/up). Four tokens share the 64-byte lines of the NPU's planes.
+// last matmul (O, or down of the previous layer); then RMSNorm(BX) * fb_norm
+// into four rows on the stack (they stay in this core's caches, where rows
+// of BXB would go to memory and back), and their fp16 into the input of the
+// next matmul (Q/K/V or gate/up). Four tokens share the 64-byte lines of the
+// NPU's planes.
 npu_norm_item:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
-        str     x23, [sp, #48]
+        stp     x23, x24, [sp, #48]
+        mov     x29, sp
         ADR_L   x19, g_ctx
+        ldr     x9, [x19, #CTX_DIM]
+        lsl     x9, x9, #4
+        sub     sp, sp, x9
+        mov     x24, sp                 // x24 = the four rows
         lsl     x20, x0, #2             // t0 in the NPU's pass
         ADR_L   x9, fb_t0
         ldr     x23, [x9]
@@ -1198,8 +1205,8 @@ npu_norm_item:
 21:     ldr     x3, [x19, #CTX_DIM]
         add     x5, x23, x22
         mul     x5, x5, x3
-        ldr     x0, [x19, #CTX_BUF_BXB]
-        add     x0, x0, x5, lsl #2
+        mul     x0, x22, x3
+        add     x0, x24, x0, lsl #2
         ldr     x1, [x19, #CTX_BUF_BX]
         add     x1, x1, x5, lsl #2
         ADR_L   x9, fb_norm
@@ -1210,9 +1217,7 @@ npu_norm_item:
         cmp     x22, x21
         b.lo    21b
         ldr     x3, [x19, #CTX_DIM]
-        mul     x5, x23, x3
-        ldr     x1, [x19, #CTX_BUF_BXB]
-        add     x1, x1, x5, lsl #2
+        mov     x1, x24
         cmp     x21, #4
         b.lo    3f
         mov     x0, x20                 // their fp16 into the next input
@@ -1224,17 +1229,16 @@ npu_norm_item:
 3:      mov     x22, #0
 31:     ldr     x3, [x19, #CTX_DIM]
         add     x0, x20, x22
-        add     x5, x23, x22
-        mul     x5, x5, x3
-        ldr     x1, [x19, #CTX_BUF_BXB]
-        add     x1, x1, x5, lsl #2
+        mul     x1, x22, x3
+        add     x1, x24, x1, lsl #2
         mov     x2, #0
         lsr     x3, x3, #3
         bl      npu_scatter
         add     x22, x22, #1
         cmp     x22, x21
         b.lo    31b
-9:      ldr     x23, [sp, #48]
+9:      mov     sp, x29
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
@@ -1242,15 +1246,21 @@ npu_norm_item:
 
 // void npu_silu_item(uint64 i x0): silu_item for the NPU, quarter i % 4 of
 // tokens 4 (i / 4) .. 4 (i / 4) + 3 of the NPU's pass (fewer in the last
-// group), rows fb_t0 + t: their gate and up from the outputs of gate + up
-// into their BGU rows, gate = silu(gate) * up there, and its fp16 into the
-// input of down
+// group), in pieces of up to 1024 channels: their gate and up from the
+// outputs of gate + up into rows on the stack (they stay in this core's
+// caches, where rows of BGU would go to memory and back), gate = silu(gate)
+// * up there, and its fp16 into the input of down
 npu_silu_item:
-        stp     x29, x30, [sp, #-80]!
+        stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
+        str     x27, [sp, #80]
+        mov     x29, sp
+        sub     sp, sp, #(4 * 8192)
+        mov     x23, sp                 // x23 = gate of token 0, up at + 4 KiB
+        mov     x25, #8192              // x25 = row stride
         ADR_L   x19, g_ctx
         lsr     x20, x0, #2
         lsl     x20, x20, #2            // x20 = t0
@@ -1261,28 +1271,23 @@ npu_silu_item:
         lsr     x2, x2, #2              // first block of the quarter
         madd    x3, x1, x0, x1          // (quarter + 1) * blocks
         lsr     x3, x3, #2
-        sub     x3, x3, x2
-        lsl     x22, x3, #5             // x22 = floats in the quarter
-        lsl     x21, x2, #5             // x21 = k0
+        lsl     x22, x3, #5             // x22 = the quarter's end
+        lsl     x21, x2, #5             // x21 = k0 of the piece
         ADR_L   x9, tp_ab_b
         ldr     x24, [x9]
         sub     x24, x24, x20
         cmp     x24, #4
         mov     x9, #4
         csel    x24, x24, x9, lo        // x24 = tokens of the group
-        lsl     x25, x5, #3             // x25 = BGU row stride
-        ADR_L   x9, fb_t0
-        ldr     x9, [x9]
-        add     x9, x9, x20
-        mul     x6, x25, x9
-        ldr     x23, [x19, #CTX_BUF_BGU]
-        add     x23, x23, x6
-        add     x23, x23, x21, lsl #2   // x23 = gate + k0 in the BGU row of t0
+1:      sub     x27, x22, x21
+        mov     x9, #1024
+        cmp     x27, x9
+        csel    x27, x27, x9, lo        // x27 = channels of the piece
         cmp     x24, #4
         b.lo    5f
         mov     x0, x20                 // gate and up of four tokens
         lsr     x1, x21, #2
-        lsr     x2, x22, #2
+        lsr     x2, x27, #2
         mov     x3, x23
         mov     x4, x25
         mov     x5, #0
@@ -1291,8 +1296,8 @@ npu_silu_item:
         mov     x0, x20                 // up + k0: rows hidden_dim + k0 ..
         add     x1, x21, x5
         lsr     x1, x1, #2
-        lsr     x2, x22, #2
-        add     x3, x23, x5, lsl #2
+        lsr     x2, x27, #2
+        add     x3, x23, #4096
         mov     x4, x25
         mov     x5, #0
         bl      npu_gather4
@@ -1300,7 +1305,7 @@ npu_silu_item:
 5:      mov     x26, #0                 // the last group: one token at a time
 51:     add     x0, x20, x26
         lsr     x1, x21, #2
-        lsr     x2, x22, #2
+        lsr     x2, x27, #2
         madd    x3, x26, x25, x23
         mov     x4, #0
         bl      npu_gather
@@ -1308,19 +1313,18 @@ npu_silu_item:
         add     x0, x20, x26
         add     x1, x21, x5
         lsr     x1, x1, #2
-        lsr     x2, x22, #2
+        lsr     x2, x27, #2
         madd    x3, x26, x25, x23
-        add     x3, x3, x5, lsl #2
+        add     x3, x3, #4096
         mov     x4, #0
         bl      npu_gather
         add     x26, x26, #1
         cmp     x26, x24
         b.lo    51b
 6:      mov     x26, #0                 // SwiGLU of each token
-61:     ldr     x5, [x19, #CTX_HIDDEN_DIM]
-        madd    x0, x26, x25, x23
-        add     x1, x0, x5, lsl #2
-        mov     x2, x22
+61:     madd    x0, x26, x25, x23
+        add     x1, x0, #4096
+        mov     x2, x27
         bl      silu_mul
         add     x26, x26, #1
         cmp     x26, x24
@@ -1331,23 +1335,28 @@ npu_silu_item:
         mov     x1, x23
         mov     x2, x25
         lsr     x3, x21, #3
-        lsr     x4, x22, #3
+        lsr     x4, x27, #3
         bl      npu_scatter4
-        b       9f
+        b       8f
 7:      mov     x26, #0
 71:     add     x0, x20, x26
         madd    x1, x26, x25, x23
         lsr     x2, x21, #3
-        lsr     x3, x22, #3
+        lsr     x3, x27, #3
         bl      npu_scatter
         add     x26, x26, #1
         cmp     x26, x24
         b.lo    71b
-9:      ldp     x25, x26, [sp, #64]
+8:      add     x21, x21, x27
+        cmp     x21, x22
+        b.lo    1b
+        mov     sp, x29
+        ldr     x27, [sp, #80]
+        ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
+        ldp     x29, x30, [sp], #96
         ret
 
 // void qkv_item(uint64 i x0, uint64 variant x1)
@@ -1356,14 +1365,22 @@ npu_silu_item:
 // the planes of its outputs). Then per token t: q heads get QK-norm and RoPE;
 // k heads QK-norm, RoPE and the copy into the K cache at pos0 + t; v heads
 // the copy into the V cache. With the K and V in the NPU's layouts too
-// (npa_wr) the head goes there (npa_head).
+// (npa_wr) the head goes there (npa_head). With the attention on the NPU
+// (npa_act) nothing reads the rows of BQKV: the head's rows go on the stack
+// instead (they stay in this core's caches) and from there into the layouts.
+        .equ QI_STRIDE, 96                      // bytes per token of the rows
+        .equ QI_ROWS,   104                     // the rows on the stack, else 0
 qkv_item:
-        stp     x29, x30, [sp, #-96]!
+        stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x0, [sp, #80]
+        mov     x29, sp
+        ADR_L   x9, g_mm_m4
+        ldr     x9, [x9]
+        stp     x9, xzr, [x29, #QI_STRIDE]
         ADR_L   x19, g_ctx
         mov     x20, x0                 // i
         PICK_KERNEL x9
@@ -1386,11 +1403,20 @@ qkv_item:
         blr     x9
         b       10f
 11:     lsr     x25, x3, #2             // NPU: the head's rows of every token
-        mov     x26, x21                // from the planes of its outputs
-        ADR_L   x9, tp_ab_b
+        ADR_L   x9, tp_ab_b             // from the planes of its outputs
         ldr     x24, [x9]
-        ADR_L   x9, g_mm_m4
-        ldr     x27, [x9]
+        ADR_L   x9, npa_act
+        ldr     x9, [x9]
+        cbz     x9, 13f
+        lsl     x27, x22, #2            // the attention on the NPU: rows on
+        mul     x9, x24, x27            // the stack
+        add     x9, x9, #15
+        and     x9, x9, #~15
+        sub     sp, sp, x9
+        mov     x21, sp
+        stp     x27, x21, [x29, #QI_STRIDE]
+13:     mov     x26, x21
+        ldr     x27, [x29, #QI_STRIDE]
         mov     x23, #0
 12:     mov     x0, x23
         mov     x1, x25
@@ -1442,8 +1468,7 @@ qkv_item:
         lsl     x25, x25, #1            // RoPE table offset of token t
         ADR_L   x9, tp_ab_b
         ldr     x26, [x9]
-        ADR_L   x9, g_mm_m4
-        ldr     x27, [x9]               // token stride of the outputs
+        ldr     x27, [x29, #QI_STRIDE]  // token stride of the rows
 4:      cmp     x20, x26
         b.hs    9f
         cbz     x23, 5f
@@ -1490,17 +1515,22 @@ qkv_item:
         add     x25, x25, x22, lsl #1
         add     x20, x20, #1
         b       4b
-9:      ADR_L   x9, npa_wr              // the K and V in the NPU's layouts: the
+9:      ldp     x2, x1, [x29, #QI_STRIDE]
+        ldr     x0, [x29, #88]
+        cbz     x1, 92f
+        bl      npa_head_rows           // from the rows on the stack
+        b       91f
+92:     ADR_L   x9, npa_wr              // the K and V in the NPU's layouts: the
         ldr     x9, [x9]                // head there too
         cbz     x9, 91f
-        ldr     x0, [sp, #88]
         bl      npa_head
-91:     ldr     x27, [sp, #80]
+91:     mov     sp, x29
+        ldr     x27, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #112
         ret
 
 // void mm_item(uint64 i x0, uint64 variant x1, uint64 n x2)
