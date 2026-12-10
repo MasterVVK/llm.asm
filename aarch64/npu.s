@@ -47,6 +47,20 @@
 // - Buffers of a pass are cacheable pages: the threads clean the input's lines
 //   before a job and drop the outputs' lines after it (npu_cm); the register
 //   lists and the task table are uncached.
+// - The attention of the pass runs there too (npa_*), when the prompt fits
+//   (npa_setup): two jobs per half between Q/K/V and O. QK^T scores, per kv
+//   head: its K rows (positions as pixels of an image of 4 lines, 16 planes
+//   of 8 dimensions) times the q rows of its G query heads (G * Mq kernels),
+//   fp32 scores out, 4 tokens per 16 bytes, in tasks of up to NPA_PT
+//   positions. The threads take the softmax of each token over its positions
+//   and write the fp16 probabilities as weights. P V, per kv head: V^T (128
+//   dimensions as pixels, a plane per 8 positions) times them, in parts of
+//   NPA_KP positions from position 0 added up by the EW unit, fp16 O^T out,
+//   which the threads turn into the input of O. Each layer's block keeps its
+//   K and V of the prompt in these layouts after its weights: qkv_item writes
+//   them (and the q rows of the half) next to the f32 cache that generation
+//   reads. A short pass in one piece keeps its attention on the threads
+//   (npa_pass).
 // Register names follow the register map of Mesa's Rocket driver (MIT); the
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
@@ -88,7 +102,9 @@
         .equ NB_OUT,    40                      // outputs of a pass
         .equ NB_RC,     80                      // register lists
         .equ NB_TASK,   120                     // task table
-        .equ NB_DSZ,    160                     // the four of an IOMMU domain
+        .equ NB_ATT,    160                     // attention: Q, O^T, P, scores
+        .equ NB_DSZ,    200                     // the five of a slot in a domain
+        .equ NB_N,      5
         .equ NPU_MAX_DOM, 16                    // domains of the driver
         .equ NPU_DOM_MIB, 4032                  // device addresses of a domain
                                                 // (21 buffers of 192 MiB fit)
@@ -108,6 +124,45 @@
         .equ NPU_GOOD_TILE, 128                 // K is split until a tile has this many
                                                 // tokens: half a pass in one tile
         .equ NPU_GOOD_TILE_A55, 64              // the same with only A55 in the pool
+
+        // the attention (npa_*): a half of a pass in a slot
+        .equ NPA_PT,    1024                    // positions of a QK^T task, at most
+        .equ NPA_KP,    1024                    // positions of a part of P V (npa_half)
+        .equ NPA_MIN_WORK, 40000                // a pass in one piece below: its
+                                                // attention on the threads (npa_pass)
+        .if     NPA_PT != 1024 || NPA_KP != 1024
+        .error  "npa_setup and npa_half divide by NPA_PT and NPA_KP with shifts"
+        .endif
+        .equ NG_N,      0                       // tokens of the half
+        .equ NG_T0,     8                       // its first token in the pass
+        .equ NG_A0,     16                      // its first position
+        .equ NG_MQ,     24                      // tokens rounded up to 16
+        .equ NG_NK,     32                      // kernels per kv head: G * Mq
+        .equ NG_NPAD,   40                      // positions it attends to, up to 32
+        .equ NG_NT,     48                      // QK^T tasks per kv head
+        .equ NG_PT,     56                      // their positions (the last fewer)
+        .equ NG_NP,     64                      // parts of P V per kv head
+        .equ NG_KP,     72                      // their positions (the last fewer)
+        .equ NG_SZ,     80
+        .equ NC_QW,     80                      // npa_cur: the slot's Q weights,
+        .equ NC_OT,     88                      // O^T, P weights and scores, and the
+        .equ NC_PW,     96                      // layer's K and V features (CPU
+        .equ NC_S,      104                     // addresses)
+        .equ NC_KF,     112
+        .equ NC_VF,     120
+        .equ NC_SZ,     128
+        .equ NT_W,      0                       // npa_task: an image of W x H pixels
+        .equ NT_H,      8
+        .equ NT_K,      16                      // channels
+        .equ NT_N,      24                      // kernels
+        .equ NT_IN,     32                      // features, their plane stride
+        .equ NT_FS,     40
+        .equ NT_WT,     48                      // weights
+        .equ NT_OUT,    56                      // outputs, their plane stride
+        .equ NT_OS,     64
+        .equ NT_EW,     72                      // 1: add the fp16 outputs there
+        .equ NT_F32,    80                      // 1: fp32 outputs
+        .equ NT_SZ,     88
 
         // targets of the register list ops (block | 1)
         .equ T_PC,      0x0101
@@ -139,6 +194,8 @@
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
         .global npu_finite
+        .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
+        .global npa_smax, npa_out, npa_act, npa_wr
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
         .endif
@@ -404,10 +461,12 @@ npu_kind:
 9:      mov     x0, #1
         ret
 
-// int npu_init(uint64 B x0) -> 0 when the NPU takes the batched prompt's
-// matmuls, else 1 (no rknpu device), 2 (not Qwen3, or sizes the tiles do not
-// fit), 3 (driver buffers) or 4 (the fp16 weights and NPU_MEM_SPARE exceed the
-// available memory). B: the tokens of the prompt's largest pass; K is split
+// int npu_init(uint64 B x0, uint64 n x1) -> 0 when the NPU takes the batched
+// prompt's matmuls, else 1 (no rknpu device), 2 (not Qwen3, or sizes the
+// tiles do not fit), 3 (driver buffers) or 4 (the fp16 weights and
+// NPU_MEM_SPARE exceed the available memory). n: the prompt's tokens, whose
+// attention runs there too when its buffers fit the memory (npa_setup). B:
+// the tokens of the prompt's largest pass; K is split
 // for tiles of NPU_GOOD_TILE tokens, or of B where that is fewer (a short
 // prompt fits one tile anyway, and the parts only add work), or of its first
 // half where the pass runs as two halves. With only A55 cores in the pool the
@@ -416,12 +475,13 @@ npu_kind:
 // NPU_GOOD_TILE_A55. Prints the outcome. After model_init and tp_init: the
 // fp16 weights are made by the thread pool.
 npu_init:
-        stp     x29, x30, [sp, #-112]!
+        stp     x29, x30, [sp, #-128]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
+        str     x1, [sp, #104]          // n
         ADR_L   x9, tp_big_count        // A76 cores in the pool
         ldr     x9, [x9]
         cmp     x9, #0
@@ -519,28 +579,73 @@ npu_init:
         ADR_L   x1, npu_io
         bl      npu_sizes
         mov     x0, #(NPU_BATCH / 2)
-        ADR_L   x1, npu_io + 32
+        ADR_L   x1, npu_io + (NB_N * 8)
         bl      npu_sizes
-        ldr     x0, [x19, #CTX_N_LAYERS]
-        mul     x28, x0, x21            // weight bytes
+        // the attention: the tokens slot 0 holds (the pass, or its first half
+        // when it runs as two) and slot 1 (the second half)
+        ldr     x0, [sp, #96]           // B
+        add     x9, x0, #1
+        lsr     x9, x9, #1
+        add     x9, x9, #3
+        and     x9, x9, #~3             // n0
+        add     x9, x9, #15
+        and     x9, x9, #~15
+        str     x9, [sp, #120]          // a half
+        add     x9, x0, #15
+        and     x9, x9, #~15
+        str     x9, [sp, #112]          // the pass
+        cmp     x0, #(2 * NPU_MIN_B)
+        b.lo    1f
+        bl      npu_pipe_ok
+        cbz     x0, 1f
+        ldr     x9, [sp, #120]
+        str     x9, [sp, #112]
+1:      ldr     x0, [sp, #104]          // n
+        mov     x1, x21
+        ldp     x2, x3, [sp, #112]
+        bl      npa_setup
+        str     x0, [sp, #112]          // the K and V of a layer
+        add     x21, x21, x0
+2:      ldr     x0, [x19, #CTX_N_LAYERS]
+        mul     x28, x0, x21            // weight bytes (and K and V)
         bl      npu_mem_avail
         cbz     x0, 1f                  // unknown: no check
         mov     x1, #NPU_MEM_SPARE
         add     x1, x28, x1, lsl #20
+        ADR_L   x9, npu_io              // the slots' attention buffers in each
+        ldr     x10, [x9, #(4 * 8)]     // domain: about one per 3 GiB of
+        ldr     x11, [x9, #(9 * 8)]     // weights, and one
+        add     x10, x10, x11
+        lsr     x11, x28, #30
+        mov     x12, #3
+        udiv    x11, x11, x12
+        madd    x1, x11, x10, x1
+        add     x1, x1, x10
         cmp     x1, x0
+        b.ls    1f
+        ADR_L   x9, npa_on              // too much: the attention stays on the
+        ldr     x10, [x9]               // CPU, or the NPU is off
         mov     x0, #4
-        b.hi    .Lni_fail
+        cbz     x10, .Lni_fail
+        str     xzr, [x9]
+        ldr     x10, [sp, #112]
+        sub     x21, x21, x10
+        str     xzr, [sp, #112]
+        ADR_L   x9, npu_io
+        str     xzr, [x9, #(4 * 8)]
+        str     xzr, [x9, #(9 * 8)]
+        b       2b
 1:      bl      sys_clock_ns
         mov     x27, x0
         mov     x9, #NPU_DOM_MIB        // layers per domain: the driver's
         lsl     x9, x9, #20             // buffers are unaligned, so the domain's
         ADR_L   x10, npu_io             // addresses but those of the pass
-        ldp     x11, x12, [x10]         // buffers of the two slots
-        sub     x9, x9, x11
+        mov     x11, #0                 // buffers of the two slots
+3:      ldr     x12, [x10, x11, lsl #3]
         sub     x9, x9, x12
-        ldp     x11, x12, [x10, #32]
-        sub     x9, x9, x11
-        sub     x9, x9, x12
+        add     x11, x11, #1
+        cmp     x11, #(2 * NB_N)
+        b.lo    3b
         udiv    x26, x9, x21            // x26 = layers per domain
         .ifdef NPU_DOM_LAYERS           // (test builds: fewer layers per domain)
         mov     x9, #NPU_DOM_LAYERS
@@ -679,8 +784,20 @@ npu_init:
         mov     x0, #2
         ADR_L   x1, msg_npu_on
         bl      write_cstr
+        ADR_L   x9, npa_on
+        ldr     x9, [x9]
+        cbz     x9, 42f
         mov     x0, #2
-        lsr     x1, x28, #20
+        ADR_L   x1, msg_npu_att
+        bl      write_cstr
+42:     mov     x0, #2
+        ADR_L   x1, msg_npu_on2
+        bl      write_cstr
+        ldr     x0, [x19, #CTX_N_LAYERS] // the weights (without K and V)
+        ldr     x1, [sp, #112]
+        msub    x1, x0, x1, x28
+        mov     x0, #2
+        lsr     x1, x1, #20
         bl      write_u64
         mov     x0, #2
         ADR_L   x1, msg_npu_mb
@@ -741,7 +858,7 @@ npu_init:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #112
+        ldp     x29, x30, [sp], #128
         ret
 
 // void npu_sizes(uint64 B x0, uint64 *io x1): the bytes of the buffers of a
@@ -795,23 +912,28 @@ npu_dom_open:
         mov     x9, #(2 * NB_DSZ)
         madd    x20, x19, x9, x20
         ADR_L   x21, npu_io
-        mov     x22, #0                 // NB_IN, NB_OUT, NB_RC, NB_TASK of slot
-1:      ldr     x0, [x21, x22, lsl #3]  // 0, then of slot 1
+        mov     x22, #0                 // NB_IN, NB_OUT, NB_RC, NB_TASK, NB_ATT
+1:      ldr     x0, [x21, x22, lsl #3]  // of slot 0, then of slot 1
+        cbz     x0, 2f                  // (no attention buffers)
+        mov     x9, #NB_N
+        udiv    x10, x22, x9
+        msub    x10, x10, x9, x22       // which
         mov     x1, #NPU_MEM_PAGES
-        and     x9, x22, #3
-        cmp     x9, #2
+        cmp     x10, #2
         mov     x9, #NPU_MEM_UNCACHED
         csel    x1, x9, x1, eq
         mov     x9, #NPU_MEM_KMAP
-        csel    x1, x9, x1, hi
+        cmp     x10, #3
+        csel    x1, x9, x1, eq
         mov     x9, #NB_SZ
         madd    x2, x22, x9, x20
         mov     x3, x19
         bl      npu_alloc
         cbnz    x0, 9f
-        add     x22, x22, #1
-        cmp     x22, #8
+2:      add     x22, x22, #1
+        cmp     x22, #(2 * NB_N)
         b.lo    1b
+        mov     x0, #0
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
@@ -855,7 +977,7 @@ npu_release:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
         ADR_L   x19, npu_bufs           // npu_wbufs follows it
-        mov     x20, #(NPU_MAX_DOM * 8 + MAX_LAYERS)
+        mov     x20, #(NPU_MAX_DOM * 2 * NB_N + MAX_LAYERS)
 1:      ldr     x0, [x19, #NB_PTR]
         cbz     x0, 2f
         ldr     x1, [x19, #NB_SIZE]
@@ -1913,6 +2035,1121 @@ npu_helper_main:
         b       1b
         .ltorg
 
+// ---------------------------------------------------------------------------
+// The attention of a pass on the NPU (npa_*). A half of the pass in slot s:
+// tokens t < n from token t0 of the pass at positions a0 + t (a0 = pos0 +
+// t0), each attending to positions 0 .. a0 + t. Per kv head (G query heads
+// each): QK^T, the threads' softmax, P V; buffers of the slot (npu_io
+// NB_ATT, offsets npa_off): Q weights at 0 ([G Mq / 16][4][16][32] fp16 per
+// kv head), O^T ([G Mq / 8][128][8] fp16), P weights (per part of P V
+// [G Mq / 16][K' / 32][16][32] fp16), scores ([G Mq / 4][Npad][4] fp32); per
+// layer after its weights: K features ([16][Pcap][8] fp16 per kv head), then
+// V^T features ([Pcap / 8][128][8]).
+// ---------------------------------------------------------------------------
+
+// uint64 npa_setup(uint64 n x0, uint64 w x1, uint64 m0 x2, uint64 m1 x3) ->
+// the bytes of the K and V layouts of a layer, which its block keeps after
+// its w bytes of weights, or 0: the prompt's attention stays on the CPU. n:
+// the prompt's tokens; m0, m1: the tokens slot 0 and slot 1 hold (multiples
+// of 16). Into npu_io: the size of each slot's attention buffer, and
+// register lists and task tables for the attention jobs where those of the
+// matmuls are fewer. A job needs a task on each core: three kv heads or
+// more. Leaf.
+npa_setup:
+        ADR_L   x9, npa_on
+        str     xzr, [x9]
+        mov     x10, #MAX_PROMPT_TOKENS
+        cmp     x0, x10
+        b.hi    8f
+        ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_N_HEADS]
+        ldr     x12, [x10, #CTX_N_KV_HEADS]
+        cmp     x12, #3
+        b.lo    8f
+        add     x4, x0, #31
+        and     x4, x4, #~31            // x4 = Pcap
+        ADR_L   x10, npa_pcap
+        str     x4, [x10]
+        ADR_L   x10, npa_kvoff
+        str     x1, [x10]
+        ADR_L   x10, npa_mq
+        stp     x2, x3, [x10]
+        add     x5, x4, #(NPA_PT - 1)   // an attention job: per kv head the tasks
+        lsr     x5, x5, #10             // of NPA_PT (= NPA_KP) positions
+        mul     x5, x5, x12
+        lsl     x6, x5, #10             // bytes of their register lists
+        mov     x7, #40
+        mul     x7, x7, x5
+        add     x7, x7, #64             // of their task table
+        ADR_L   x13, npa_off
+        ADR_L   x14, npu_io
+        mov     x16, #0                 // slot
+1:      cmp     x16, #0
+        csel    x15, x2, x3, eq         // its tokens
+        mul     x8, x11, x15
+        lsl     x8, x8, #8              // Q weights, and O^T: n_heads m 256
+        mul     x9, x8, x4
+        lsr     x9, x9, #7              // P weights: n_heads m Pcap 2
+        str     x8, [x13]               // offsets of O^T,
+        lsl     x10, x8, #1
+        str     x10, [x13, #8]          // of P,
+        add     x10, x10, x9
+        str     x10, [x13, #16]         // of the scores
+        add     x10, x10, x9, lsl #1    // (n_heads m Pcap 4)
+        str     x10, [x14, #(4 * 8)]    // the slot's NB_ATT
+        ldr     x10, [x14, #(2 * 8)]
+        cmp     x10, x6
+        csel    x10, x10, x6, hs
+        str     x10, [x14, #(2 * 8)]    // NB_RC
+        ldr     x10, [x14, #(3 * 8)]
+        cmp     x10, x7
+        csel    x10, x10, x7, hs
+        str     x10, [x14, #(3 * 8)]    // NB_TASK
+        add     x13, x13, #32
+        add     x14, x14, #(NB_N * 8)
+        add     x16, x16, #1
+        cmp     x16, #2
+        b.lo    1b
+        ADR_L   x9, npa_on
+        mov     x10, #1
+        str     x10, [x9]
+        mul     x0, x12, x4
+        lsl     x0, x0, #9              // K and V: 2 n_kv Pcap 256
+        ret
+8:      mov     x0, #0
+        ret
+
+// void npa_pass(uint64 pos0 x0, uint64 B x1, uint64 halves x2): whether the
+// pass of B tokens at pos0 writes its K and V into the NPU's layouts (npa_wr)
+// and runs its attention there (npa_act): the layouts when they hold every
+// position before it and its tokens fit the slots (as two halves when halves
+// = 1), else the prompt's attention stays on the CPU from here on; the
+// attention when the pass runs as two halves, or its work B (2 pos0 + B)
+// n_heads (twice the scores) reaches NPA_MIN_WORK: below, the two jobs of
+// a layer cost more than the threads' attention (a short prompt in one
+// piece). Leaf.
+npa_pass:
+        ADR_L   x9, npa_act
+        str     xzr, [x9]
+        ADR_L   x17, npa_wr
+        str     xzr, [x17]
+        ADR_L   x10, npa_on
+        ldr     x11, [x10]
+        cbz     x11, 9f
+        ADR_L   x12, npa_pos
+        ldr     x13, [x12]
+        cmp     x13, x0
+        b.ne    8f
+        add     x13, x0, x1
+        ADR_L   x14, npa_pcap
+        ldr     x14, [x14]
+        cmp     x13, x14
+        b.hi    8f
+        ADR_L   x14, npa_mq
+        ldp     x15, x16, [x14]
+        mov     x3, x1                  // slot 0: the pass
+        cbz     x2, 1f
+        add     x3, x1, #1              // or its first half n0,
+        lsr     x3, x3, #1
+        add     x3, x3, #3
+        and     x3, x3, #~3
+        sub     x4, x1, x3              // and n1 in slot 1
+        add     x4, x4, #15
+        and     x4, x4, #~15
+        cmp     x4, x16
+        b.hi    8f
+1:      add     x3, x3, #15
+        and     x3, x3, #~15
+        cmp     x3, x15
+        b.hi    8f
+        str     x13, [x12]              // the positions after the pass
+        mov     x11, #1
+        str     x11, [x17]
+        cbnz    x2, 2f
+        add     x3, x0, x0
+        add     x3, x3, x1
+        mul     x3, x3, x1
+        ADR_L   x4, g_ctx
+        ldr     x4, [x4, #CTX_N_HEADS]
+        mul     x3, x3, x4
+        mov     x4, #NPA_MIN_WORK
+        cmp     x3, x4
+        b.lo    9f
+2:      str     x11, [x9]
+        ret
+8:      str     xzr, [x10]
+9:      ret
+
+// void npa_half(uint64 slot x0): the half of the pass in the slot (tp_ab_b
+// tokens from fb_t0, at tp_pos + fb_t0) into npa_g: its kernels, the
+// positions it attends to and their tasks. Leaf.
+npa_half:
+        ADR_L   x9, npa_g
+        mov     x10, #NG_SZ
+        madd    x9, x0, x10, x9
+        ADR_L   x10, tp_ab_b
+        ldr     x1, [x10]               // n
+        ADR_L   x10, fb_t0
+        ldr     x2, [x10]               // t0
+        ADR_L   x10, tp_pos
+        ldr     x3, [x10]
+        add     x3, x3, x2              // a0
+        stp     x1, x2, [x9, #NG_N]
+        str     x3, [x9, #NG_A0]
+        add     x4, x1, #15
+        and     x4, x4, #~15            // Mq
+        ADR_L   x10, tp_gqa
+        ldr     w5, [x10]
+        mul     x5, x5, x4              // NK
+        stp     x4, x5, [x9, #NG_MQ]
+        add     x6, x3, x1
+        add     x6, x6, #31
+        and     x6, x6, #~31            // Npad
+        str     x6, [x9, #NG_NPAD]
+        add     x7, x6, #(NPA_PT - 1)
+        mov     x10, #NPA_PT
+        udiv    x7, x7, x10             // QK^T tasks of nearly equal positions,
+        add     x8, x6, x7              // multiples of 16 (4 lines of a multiple
+        sub     x8, x8, #1              // of 4 pixels)
+        udiv    x8, x8, x7
+        add     x8, x8, #15
+        and     x8, x8, #~15
+        stp     x7, x8, [x9, #NG_NT]
+        add     x7, x6, #(NPA_KP - 1)   // parts of P V: of NPA_KP positions
+        lsr     x7, x7, #10             // from 0, the last one fewer (the sums
+        mov     x8, #NPA_KP             // of a token then do not depend on the
+        stp     x7, x8, [x9, #NG_NP]    // passes of the prompt)
+        ret
+
+// void npa_use(uint64 layer x0, uint64 slot x1): npa_cur for the items of
+// the half in the slot: its npa_g, the CPU addresses of the slot's attention
+// buffers in the layer's IOMMU domain and of the layer's K and V features.
+// Leaf.
+npa_use:
+        ADR_L   x9, npa_g
+        mov     x10, #NG_SZ
+        madd    x9, x1, x10, x9
+        ADR_L   x10, npa_cur
+        ldp     q0, q1, [x9]
+        stp     q0, q1, [x10]
+        ldp     q0, q1, [x9, #32]
+        stp     q0, q1, [x10, #32]
+        ldr     q0, [x9, #64]
+        str     q0, [x10, #64]
+        ADR_L   x9, npu_ldom
+        ldrb    w11, [x9, x0]
+        add     x11, x1, x11, lsl #1    // domain * 2 + slot
+        mov     x9, #NB_DSZ
+        ADR_L   x12, npu_bufs
+        madd    x12, x11, x9, x12
+        ldr     x12, [x12, #(NB_ATT + NB_PTR)]
+        ADR_L   x13, npa_off
+        add     x13, x13, x1, lsl #5
+        ldp     x14, x15, [x13]         // O^T, P
+        ldr     x16, [x13, #16]         // scores
+        add     x14, x12, x14
+        add     x15, x12, x15
+        add     x16, x12, x16
+        stp     x12, x14, [x10, #NC_QW]
+        stp     x15, x16, [x10, #NC_PW]
+        ADR_L   x9, npu_wbufs
+        mov     x11, #NB_SZ
+        madd    x9, x0, x11, x9
+        ldr     x9, [x9, #NB_PTR]
+        ADR_L   x11, npa_kvoff
+        ldr     x11, [x11]
+        add     x9, x9, x11             // K features
+        ADR_L   x11, g_ctx
+        ldr     x11, [x11, #CTX_N_KV_HEADS]
+        ADR_L   x12, npa_pcap
+        ldr     x12, [x12]
+        mul     x11, x11, x12
+        add     x11, x9, x11, lsl #8    // V features
+        stp     x9, x11, [x10, #NC_KF]
+        ret
+
+// void npa_head(uint64 i x0): head i of the fused Q/K/V rows (q, then k, then
+// v heads) of the half's tokens (npa_cur), as qkv_item leaves them in
+// buf_bqkv, into the NPU's layouts in fp16: a q head into the Q weights of
+// its kv head (kernel g Mq + t, g = i mod G), a k head into the K features at
+// the tokens' positions (16 planes of 8 dimensions), a v head into the V^T
+// features (a plane per 8 positions, 8 positions per dimension). The lines it
+// wrote are cleaned to memory for the NPU. Leaf.
+npa_head:
+        ADR_L   x15, g_ctx
+        ADR_L   x16, npa_cur
+        ldr     x1, [x15, #CTX_BUF_BQKV]
+        add     x1, x1, x0, lsl #9      // head i (128 f32)
+        ADR_L   x9, g_mm_m4
+        ldr     x2, [x9]                // bytes per token
+        ldr     x9, [x16, #NG_T0]
+        madd    x1, x9, x2, x1          // of the half's first token
+        ldr     x3, [x16, #NG_N]        // its tokens
+        ADR_L   x9, npa_pcap
+        ldr     x4, [x9]                // Pcap
+        ldr     x5, [x15, #CTX_N_HEADS]
+        subs    x6, x0, x5
+        b.lo    .Lnh_q
+        ldr     x7, [x15, #CTX_N_KV_HEADS]
+        subs    x8, x6, x7
+        b.hs    .Lnh_v
+        ldr     x9, [x16, #NC_KF]       // k head x6: its 16 planes of Pcap * 16
+        mul     x10, x6, x4             // bytes, at the half's first position
+        add     x9, x9, x10, lsl #8
+        ldr     x10, [x16, #NG_A0]
+        add     x9, x9, x10, lsl #4
+        lsl     x11, x4, #4             // plane stride
+        mov     x12, x9
+        mov     x13, x3
+1:      mov     x14, x1
+        mov     x15, x12
+        .rept   4
+        ldp     q0, q1, [x14], #32
+        ldp     q2, q3, [x14], #32
+        ldp     q4, q5, [x14], #32
+        ldp     q6, q7, [x14], #32
+        fcvtn   v16.4h, v0.4s
+        fcvtn2  v16.8h, v1.4s
+        fcvtn   v17.4h, v2.4s
+        fcvtn2  v17.8h, v3.4s
+        fcvtn   v18.4h, v4.4s
+        fcvtn2  v18.8h, v5.4s
+        fcvtn   v19.4h, v6.4s
+        fcvtn2  v19.8h, v7.4s
+        str     q16, [x15]
+        add     x15, x15, x11
+        str     q17, [x15]
+        add     x15, x15, x11
+        str     q18, [x15]
+        add     x15, x15, x11
+        str     q19, [x15]
+        add     x15, x15, x11
+        .endr
+        add     x1, x1, x2
+        add     x12, x12, #16
+        subs    x13, x13, #1
+        b.ne    1b
+        mov     x13, #16                // clean n * 16 bytes of each plane
+        lsl     x14, x3, #4
+2:      add     x15, x9, x14
+        bic     x12, x9, #63
+3:      dc      cvac, x12
+        add     x12, x12, #64
+        cmp     x12, x15
+        b.lo    3b
+        add     x9, x9, x11
+        subs    x13, x13, #1
+        b.ne    2b
+        b       .Lnh_done
+.Lnh_v: ldr     x9, [x16, #NC_VF]       // v head x8: its Pcap / 8 planes of
+        mul     x10, x8, x4             // 2 KiB
+        add     x9, x9, x10, lsl #8
+        ldr     x10, [x16, #NG_A0]
+        mov     x13, #16                // dimension stride
+        mov     x14, x3
+        mov     x15, x10                // position
+1:      lsr     x11, x15, #3
+        add     x11, x9, x11, lsl #11   // its plane
+        and     x12, x15, #7
+        add     x11, x11, x12, lsl #1   // its lane in dimension 0
+        .irp    r, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        ldp     q0, q1, [x1, #((\r - 16) * 32)]
+        fcvtn   v\r\().4h, v0.4s
+        fcvtn2  v\r\().8h, v1.4s
+        .endr
+        .irp    r, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        .irp    l, 0, 1, 2, 3, 4, 5, 6, 7
+        st1     {v\r\().h}[\l], [x11], x13
+        .endr
+        .endr
+        add     x1, x1, x2
+        add     x15, x15, #1
+        subs    x14, x14, #1
+        b.ne    1b
+        lsr     x11, x10, #3            // clean its planes a0 / 8 ..
+        add     x11, x9, x11, lsl #11
+        add     x12, x10, x3            // (a0 + n - 1) / 8
+        sub     x12, x12, #1
+        lsr     x12, x12, #3
+        add     x12, x12, #1
+        add     x12, x9, x12, lsl #11
+2:      dc      cvac, x11
+        add     x11, x11, #64
+        cmp     x11, x12
+        b.lo    2b
+        b       .Lnh_done
+.Lnh_q: ADR_L   x9, tp_gqa              // q head x0 of kv head x0 / G
+        ldr     w9, [x9]
+        udiv    x10, x0, x9
+        msub    x11, x10, x9, x0        // g
+        ldr     x12, [x16, #NG_MQ]
+        ldr     x13, [x16, #NG_NK]
+        mul     x10, x10, x13
+        madd    x10, x11, x12, x10      // kernel of token 0: kv NK + g Mq
+        ldr     x9, [x16, #NC_QW]
+        add     x9, x9, x10, lsl #8     // its group of 16 (4 KiB)
+        mov     x13, #0                 // t
+1:      lsr     x10, x13, #4
+        add     x10, x9, x10, lsl #12   // group of token t
+        and     x11, x13, #15
+        add     x10, x10, x11, lsl #6   // its row
+        mov     x14, x1
+        .irp    b, 0, 1, 2, 3           // blocks of 32 dimensions, 1 KiB apart
+        ldp     q0, q1, [x14], #32
+        ldp     q2, q3, [x14], #32
+        ldp     q4, q5, [x14], #32
+        ldp     q6, q7, [x14], #32
+        fcvtn   v16.4h, v0.4s
+        fcvtn2  v16.8h, v1.4s
+        fcvtn   v17.4h, v2.4s
+        fcvtn2  v17.8h, v3.4s
+        fcvtn   v18.4h, v4.4s
+        fcvtn2  v18.8h, v5.4s
+        fcvtn   v19.4h, v6.4s
+        fcvtn2  v19.8h, v7.4s
+        add     x15, x10, #(\b * 1024)
+        stp     q16, q17, [x15]
+        stp     q18, q19, [x15, #32]
+        .endr
+        add     x1, x1, x2
+        add     x13, x13, #1
+        cmp     x13, x3
+        b.lo    1b
+        add     x12, x3, #15            // clean its groups
+        lsr     x12, x12, #4
+        add     x12, x9, x12, lsl #12
+2:      dc      cvac, x9
+        add     x9, x9, #64
+        cmp     x9, x12
+        b.lo    2b
+.Lnh_done:
+        dsb     sy
+        ret
+
+// void npa_task(uint64 *ops x0, const uint64 *p x1): the register list of one
+// task of the attention from the template (npu_task's fields, for an image of
+// W x H pixels instead of a column of Mt): p = W, H, K channels, N kernels,
+// features and their plane stride, weights, outputs and their plane stride,
+// ew (the DPU adds the fp16 outputs there, as npu_task), fp32 outputs. The
+// CNA's surface stride counts past the first 4 lines of a plane, and
+// DPU_SURFACE_ADD follows the outputs' plane stride (both checked on the
+// hardware, results/npu-prompt.txt). Leaf.
+        .macro SETR idx, tgt, reg, r
+        lsl     x16, \r, #16
+        movk    x16, #\reg
+        movk    x16, #\tgt, lsl #48
+        str     x16, [x0, #((\idx) * 8)]
+        .endm
+npa_task:
+        ADR_L   x9, npu_template
+        mov     x10, x0
+        mov     x11, #(NPU_TASK_OPS / 2)
+1:      ldr     q0, [x9], #16
+        str     q0, [x10], #16
+        subs    x11, x11, #1
+        b.ne    1b
+        ldp     x2, x3, [x1, #NT_W]     // W, H
+        ldp     x4, x5, [x1, #NT_K]     // K, N
+        mul     x6, x2, x3              // pixels
+        add     x9, x3, #1
+        lsl     x9, x9, #4
+        SETR    2, T_CNA, 0x1010, x9    // CNA_CONV_CON2: feature grains H + 1
+        orr     x9, x3, x2, lsl #16
+        SETR    4, T_CNA, 0x1020, x9    // CNA_DATA_SIZE0: width W, height H
+        SETR    26, T_CNA, 0x1084, x9   // CNA_FC_DATA_SIZE0
+        sub     x9, x4, #1
+        orr     x9, x4, x9, lsl #16
+        SETR    5, T_CNA, 0x1024, x9    // CNA_DATA_SIZE1: K channels
+        SETR    6, T_CNA, 0x1028, x2    // CNA_DATA_SIZE2: output width
+        SETR    7, T_CNA, 0x102c, x6    // CNA_DATA_SIZE3: output atomics
+        mul     x9, x4, x5
+        lsl     x9, x9, #1
+        SETR    8, T_CNA, 0x1030, x9    // CNA_WEIGHT_SIZE0: weight bytes
+        lsl     x9, x4, #1
+        SETR    9, T_CNA, 0x1034, x9    // CNA_WEIGHT_SIZE1: bytes of a kernel
+        mov     x9, #0x01010000
+        orr     x9, x9, x5
+        SETR    10, T_CNA, 0x1038, x9   // CNA_WEIGHT_SIZE2: 1 x 1, N kernels
+        mul     x9, x6, x4
+        mov     x10, #0x3fff
+        add     x9, x9, x10
+        lsr     x9, x9, #14             // data banks: pixels * K * 2 bytes
+        mov     x10, #12
+        sub     x10, x10, x9
+        orr     x9, x9, x10, lsl #4
+        SETR    11, T_CNA, 0x1040, x9   // CNA_CBUF_CON0: weight | data banks
+        lsr     x9, x4, #5
+        mul     x9, x9, x2
+        SETR    12, T_CNA, 0x1044, x9   // CNA_CBUF_CON1: 64-byte entries of a line
+        ldr     x9, [x1, #NT_IN]
+        SETR    21, T_CNA, 0x1070, x9   // CNA_FEATURE_DATA_ADDR
+        lsl     x9, x2, #2
+        SETR    24, T_CNA, 0x107c, x9   // CNA_DMA_CON1: line stride, 4 W
+        ldr     x10, [x1, #NT_FS]
+        lsr     x10, x10, #4
+        sub     x10, x10, x9
+        SETR    25, T_CNA, 0x1080, x10  // CNA_DMA_CON2: surface stride
+        SETR    27, T_CNA, 0x1088, x4   // CNA_FC_DATA_SIZE1: channels
+        ldr     x9, [x1, #NT_WT]
+        SETR    30, T_CNA, 0x1110, x9   // CNA_DCOMP_ADDR0: weights
+        sub     x9, x3, #1
+        sub     x10, x2, #1
+        orr     x11, x10, x9, lsl #16
+        SETR    50, T_CORE, 0x3014, x11 // CORE_DATAOUT_SIZE_0
+        SETR    70, T_DPU, 0x405c, x11  // DPU_WDMA_SIZE_1
+        SETR    59, T_DPU, 0x4030, x10  // DPU_DATA_CUBE_WIDTH
+        SETR    60, T_DPU, 0x4034, x9   // DPU_DATA_CUBE_HEIGHT
+        SETR    NPU_OP_RDMA+1, T_RDMA, 0x500c, x10 // RDMA_DATA_CUBE_WIDTH
+        SETR    NPU_OP_RDMA+2, T_RDMA, 0x5010, x9  // RDMA_DATA_CUBE_HEIGHT
+        sub     x9, x5, #1
+        SETR    51, T_CORE, 0x3018, x9  // CORE_DATAOUT_SIZE_1: N - 1 channels
+        SETR    69, T_DPU, 0x4058, x9   // DPU_WDMA_SIZE_0
+        SETR    NPU_OP_RDMA+3, T_RDMA, 0x5014, x9  // RDMA_DATA_CUBE_CHANNEL
+        orr     x9, x9, x9, lsl #16
+        SETR    62, T_DPU, 0x403c, x9   // DPU_DATA_CUBE_CHANNEL
+        ldr     x9, [x1, #NT_OUT]
+        SETR    57, T_DPU, 0x4020, x9   // DPU_DST_BASE_ADDR
+        ldr     x10, [x1, #NT_OS]
+        SETR    58, T_DPU, 0x4024, x10  // DPU_DST_SURF_STRIDE
+        ldr     x11, [x1, #NT_F32]
+        lsl     x12, x10, #1            // DPU_SURFACE_ADD: 2 (fp16) or 4 (fp32)
+        lsl     x13, x10, #2            // times the plane stride in 16 bytes,
+        cmp     x11, #0                 // in its field at bit 4
+        csel    x12, x13, x12, ne
+        SETR    90, T_DPU, 0x40c0, x12
+        cbz     x11, 2f
+        SETOP   55, T_DPU, 0x4010, 0xa8000002 // DPU_DATA_FORMAT: fp32 out, fp16 in
+        SETOP   67, T_DPU, 0x4050, 0x36e      // DPU_BS_OW_CFG: fp32 elements
+        SETOP   80, T_DPU, 0x4084, 0x01       // DPU_OUT_CVT_SCALE: 1, fp32 kept
+2:      ldr     x11, [x1, #NT_EW]
+        cbz     x11, 9f
+        SETOP   NPU_OP_EW_CFG, T_DPU, 0x4070, 0x908202c0 // as npu_task
+        SETR    NPU_OP_RDMA+4, T_RDMA, 0x5018, x9  // MRDMA: even planes
+        add     x12, x9, x10
+        SETR    NPU_OP_RDMA+10, T_RDMA, 0x5038, x12 // ERDMA: odd planes
+        SETOP   NPU_OP_RDMA+9, T_RDMA, 0x5034, 0x40000008
+        SETOP   NPU_OP_RDMA+12, T_RDMA, 0x5044, 0x17d40
+        SETR    NPU_OP_RDMA+11, T_RDMA, 0x5040, x10 // RDMA_EW_SURF_STRIDE
+        SETR    NPU_OP_RDMA+14, T_RDMA, 0x504c, x10 // RDMA_SURF_NOTCH
+        SETR    NPU_OP_RDMA+17, T_RDMA, 0x506c, x10 // RDMA_EW_SURF_NOTCH
+9:      ret
+
+// int npa_qk_submit(uint64 layer x0, uint64 slot x1) -> 0 (npa_pv_submit the
+// same): the scores job (the P V job) of the half in the slot (npa_g), in
+// the layer's IOMMU domain, started as npu_mm_submit starts a matmul
+// (npu_kick, npu_mm_wait); npu_up_s of the slot then describes the scores
+// (O^T) for npu_mm_post. Kv head j runs on core j mod 3, its tasks in order
+// (each part of P V after the first adds to the outputs of those before).
+// Tasks: QK^T of positions p0 .. p0 + P' of kv head j: features its K rows
+// there, weights its G q heads' rows, fp32 scores into the planes there;
+// part of P V of positions c0 .. c0 + K': features V^T planes c0 / 8 ..,
+// weights its P block, fp16 O^T.
+        .equ NS_P,      96                      // npa_task's parameters
+        .equ NS_DOM,    184
+        .equ NS_C0,     192                     // first task of core 0, 1, 2
+        .equ NS_SZ,     224
+npa_qk_submit:
+        mov     x2, #0
+        b       npa_submit
+npa_pv_submit:
+        mov     x2, #1
+npa_submit:
+        stp     x29, x30, [sp, #-NS_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x20, x0                 // layer
+        mov     x21, x1                 // slot
+        mov     x22, x2                 // 0 scores, 1 P V
+        ADR_L   x19, npa_g
+        mov     x9, #NG_SZ
+        madd    x19, x21, x9, x19       // x19 = the half
+        ADR_L   x9, npu_ldom
+        ldrb    w10, [x9, x20]
+        str     x10, [sp, #NS_DOM]
+        add     x10, x21, x10, lsl #1
+        mov     x9, #NB_DSZ
+        ADR_L   x28, npu_bufs
+        madd    x28, x10, x9, x28       // x28 = the slot's buffers in the domain
+        ldr     x24, [x28, #(NB_ATT + NB_DMA)] // x24 = its attention buffer
+        ADR_L   x9, npu_wbufs
+        mov     x10, #NB_SZ
+        madd    x9, x20, x10, x9
+        ldr     x25, [x9, #NB_DMA]
+        ADR_L   x9, npa_kvoff
+        ldr     x9, [x9]
+        add     x25, x25, x9            // x25 = the layer's K features,
+        cbz     x22, 1f
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_N_KV_HEADS]
+        ADR_L   x10, npa_pcap
+        ldr     x10, [x10]
+        mul     x9, x9, x10
+        add     x25, x25, x9, lsl #8    // or V features
+1:      mov     x27, #0                 // x27 = task
+        mov     x23, #0                 // x23 = core
+2:      add     x9, sp, #NS_C0
+        str     x27, [x9, x23, lsl #3]
+        mov     x20, x23                // x20 = kv head
+3:      ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_N_KV_HEADS]
+        cmp     x20, x9
+        b.hs    6f
+        mov     x26, #0                 // x26 = its task
+4:      ldr     x9, [x19, #NG_NT]
+        ldr     x10, [x19, #NG_NP]
+        cmp     x22, #0
+        csel    x9, x9, x10, eq
+        cmp     x26, x9
+        b.hs    5f
+        ldr     x11, [x19, #NG_NPAD]
+        ldr     x14, [x19, #NG_NK]
+        ADR_L   x15, npa_pcap
+        ldr     x15, [x15]
+        mul     x16, x20, x15
+        lsl     x16, x16, #8            // kv * Pcap * 256: its K or V^T
+        ADR_L   x17, npa_off
+        add     x17, x17, x21, lsl #5
+        cbnz    x22, 41f
+        ldr     x9, [x19, #NG_PT]       // QK^T: positions p0 .. p0 + P'
+        mul     x10, x26, x9
+        sub     x12, x11, x10
+        cmp     x12, x9
+        csel    x12, x12, x9, lo
+        lsr     x13, x12, #2            // 4 lines of P' / 4 pixels
+        mov     x9, #4
+        stp     x13, x9, [sp, #(NS_P + NT_W)]
+        mov     x13, #128               // head_dim channels, NK kernels
+        stp     x13, x14, [sp, #(NS_P + NT_K)]
+        add     x16, x16, x10, lsl #4
+        add     x16, x25, x16           // its K rows from p0
+        lsl     x15, x15, #4            // planes of Pcap * 16 bytes
+        stp     x16, x15, [sp, #(NS_P + NT_IN)]
+        mul     x16, x20, x14
+        add     x16, x24, x16, lsl #8   // its Q weights
+        str     x16, [sp, #(NS_P + NT_WT)]
+        ldr     x15, [x17, #16]
+        add     x15, x24, x15           // the scores,
+        mul     x16, x20, x14
+        mul     x16, x16, x11
+        add     x15, x15, x16, lsl #2   // its planes of Npad * 16 bytes
+        add     x15, x15, x10, lsl #4   // from p0
+        lsl     x16, x11, #4
+        stp     x15, x16, [sp, #(NS_P + NT_OUT)]
+        mov     x15, #1
+        stp     xzr, x15, [sp, #(NS_P + NT_EW)] // fp32
+        b       42f
+41:     ldr     x9, [x19, #NG_KP]       // P V: positions c0 .. c0 + K'
+        mul     x10, x26, x9
+        sub     x12, x11, x10
+        cmp     x12, x9
+        csel    x12, x12, x9, lo
+        mov     x13, #32                // 128 dimensions in 4 lines
+        mov     x9, #4
+        stp     x13, x9, [sp, #(NS_P + NT_W)]
+        stp     x12, x14, [sp, #(NS_P + NT_K)] // K' channels, NK kernels
+        add     x16, x16, x10, lsl #8   // V^T planes from c0 / 8 (2 KiB each)
+        add     x16, x25, x16
+        mov     x15, #2048
+        stp     x16, x15, [sp, #(NS_P + NT_IN)]
+        ldr     x15, [x17, #8]
+        add     x15, x24, x15           // P weights:
+        mul     x16, x20, x14
+        mul     x16, x16, x11
+        add     x15, x15, x16, lsl #1   // its block of NK * Npad * 2 bytes,
+        mul     x16, x14, x10
+        add     x15, x15, x16, lsl #1   // the part from c0 (NK * c0 * 2)
+        str     x15, [sp, #(NS_P + NT_WT)]
+        ldr     x15, [x17]
+        add     x15, x24, x15           // O^T,
+        mul     x16, x20, x14
+        add     x15, x15, x16, lsl #8   // its NK * 256 bytes
+        mov     x16, #2048
+        stp     x15, x16, [sp, #(NS_P + NT_OUT)]
+        cmp     x26, #0
+        cset    x15, ne                 // the parts after the first add
+        stp     x15, xzr, [sp, #(NS_P + NT_EW)] // fp16
+42:     ldr     x0, [x28, #(NB_RC + NB_PTR)]
+        add     x0, x0, x27, lsl #10
+        add     x1, sp, #NS_P
+        bl      npa_task
+        ldr     x9, [x28, #(NB_RC + NB_DMA)]
+        add     x9, x9, x27, lsl #10    // this list
+        ldr     x0, [x28, #(NB_TASK + NB_PTR)]
+        mov     x10, #40                // struct rknpu_task
+        madd    x0, x27, x10, x0
+        stp     wzr, wzr, [x0]          // flags, op_idx
+        mov     w10, #0x1d              // enable_mask: PC, CNA, DPU, DPU RDMA
+        mov     w11, #0x300             // int_mask: the end of the DPU
+        stp     w10, w11, [x0, #8]
+        mov     w10, #0x1ffff           // int_clear, int_status
+        stp     w10, wzr, [x0, #16]
+        mov     w10, #NPU_TASK_BODY     // regcfg_amount, regcfg_offset
+        stp     w10, wzr, [x0, #24]
+        str     x9, [x0, #32]           // regcmd_addr
+        add     x10, sp, #NS_C0         // the core's task before chains to it
+        ldr     x10, [x10, x23, lsl #3]
+        cmp     x27, x10
+        b.eq    43f
+        ldr     x0, [x28, #(NB_RC + NB_PTR)]
+        sub     x10, x27, #1
+        add     x0, x0, x10, lsl #10
+        lsl     x10, x9, #16
+        movk    x10, #0x0010            // PC_BASE_ADDRESS: this list
+        movk    x10, #T_PC, lsl #48
+        str     x10, [x0, #(NPU_TASK_BODY * 8)]
+        movz    x10, #0x0014            // PC_REGISTER_AMOUNTS: its size
+        movk    x10, #NPU_CHAIN_AMOUNT, lsl #16
+        movk    x10, #T_PC, lsl #48
+        str     x10, [x0, #((NPU_TASK_BODY + 1) * 8)]
+43:     add     x27, x27, #1
+        add     x26, x26, #1
+        b       4b
+5:      add     x20, x20, #3
+        b       3b
+6:      add     x23, x23, #1
+        cmp     x23, #3
+        b.lo    2b
+        ADR_L   x9, npu_sub             // one submit: the three chains
+        mov     x10, #112
+        madd    x20, x21, x10, x9       // x20 = the slot's struct rknpu_submit
+        stp     xzr, xzr, [x20]
+        stp     xzr, xzr, [x20, #16]
+        stp     xzr, xzr, [x20, #32]
+        stp     xzr, xzr, [x20, #48]
+        stp     xzr, xzr, [x20, #64]
+        stp     xzr, xzr, [x20, #80]
+        str     xzr, [x20, #96]
+        mov     w9, #NPU_JOB_FLAGS
+        mov     w10, #6000              // ms
+        stp     w9, w10, [x20]
+        str     w27, [x20, #12]         // task_number
+        ldr     x9, [x28, #(NB_TASK + NB_OBJ)]
+        str     x9, [x20, #24]          // task_obj_addr
+        ldr     x9, [sp, #NS_DOM]
+        str     w9, [x20, #32]          // iommu_domain_id
+        mov     w9, #7
+        mov     w10, #-1
+        stp     w9, w10, [x20, #56]     // core_mask, fence_fd
+        add     x11, sp, #NS_C0         // subcore_task[2 + c]: core c's tasks
+        ldp     x12, x13, [x11]
+        ldr     x14, [x11, #16]
+        sub     x15, x13, x12
+        stp     w12, w15, [x20, #80]
+        sub     x15, x14, x13
+        stp     w13, w15, [x20, #88]
+        sub     x15, x27, x14
+        stp     w14, w15, [x20, #96]
+        ADR_L   x9, npu_up_s            // its outputs, for npu_mm_post
+        add     x9, x9, x21, lsl #5
+        ldr     x10, [x28, #(NB_ATT + NB_PTR)]
+        ADR_L   x11, npa_off
+        add     x11, x11, x21, lsl #5
+        ldr     x14, [x19, #NG_NK]
+        ADR_L   x15, g_ctx
+        ldr     x15, [x15, #CTX_N_KV_HEADS]
+        mul     x14, x14, x15           // kernels of all kv heads
+        cbnz    x22, 7f
+        ldr     x12, [x11, #16]         // scores: NK n_kv Npad 4 bytes
+        ldr     x13, [x19, #NG_NPAD]
+        mul     x14, x14, x13
+        lsl     x14, x14, #2
+        b       8f
+7:      ldr     x12, [x11]              // O^T: NK n_kv 256 bytes
+        lsl     x14, x14, #8
+8:      add     x10, x10, x12
+        stp     x10, xzr, [x9]
+        stp     xzr, x14, [x9, #16]
+        mov     x0, x21
+        mov     x1, x20
+        bl      npu_kick
+        mov     x0, #0
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #NS_SZ
+        ret
+
+// void npa_smax(uint64 layer x0, uint64 slot x1): the softmax items of the
+// half in the slot (after npu_mm_post of its scores job): its P weights
+npa_smax:
+        stp     x29, x30, [sp, #-16]!
+        bl      npa_use
+        ADR_L   x9, npa_cur
+        ldr     x1, [x9, #NG_N]
+        add     x1, x1, #3
+        lsr     x1, x1, #2
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_N_HEADS]
+        mul     x1, x1, x9
+        ADR_L   x0, npa_smax_item
+        bl      tp_for
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void npa_out(uint64 layer x0, uint64 slot x1): O^T of the half in the slot
+// (after npu_mm_post of its P V job) into the input of O there (npu_mm_in)
+npa_out:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x20, x1
+        bl      npa_use
+        mov     x0, #1                  // O: K = q_dim, its tiles of the half
+        ADR_L   x9, npa_cur
+        ldr     x1, [x9, #NG_N]
+        mov     x2, x19
+        mov     x3, x20
+        bl      npu_mm_in
+        ADR_L   x9, npa_cur
+        ldr     x1, [x9, #NG_N]
+        add     x1, x1, #7
+        lsr     x1, x1, #3
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_N_HEADS]
+        mul     x1, x1, x9
+        ADR_L   x0, npa_tr_item
+        bl      tp_for
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void npa_smax_item(uint64 i x0): the softmax of four tokens of a head of
+// the half (npa_cur; item = head * groups of 4 + group): their scores, one
+// plane of 4 lanes per position, scaled by tp_scale; lane l counts positions
+// 0 .. L0 + l - 1, L0 = a0 + 4 group + 1 (at most Npad). Max per lane, then
+// exp(scale (s - max)) into a copy on the stack (the threads write nothing
+// into the scores, which the NPU writes) and its sum per lane, position by
+// position from 0, so that a token's sum does not depend on its lane (the
+// masked lanes add zeros) nor on the passes of the prompt; then the
+// probabilities in fp16, 32 positions of the four tokens at a time, into
+// their rows of the P weights of the part of P V, zero past each token's
+// positions; their lines are cleaned for the NPU. Leaf (EXP_CONSTS clobbers
+// x9).
+npa_smax_item:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        mov     x29, sp
+        ADR_L   x19, npa_cur
+        ldr     x1, [x19, #NG_N]
+        add     x1, x1, #3
+        lsr     x1, x1, #2              // groups of 4 tokens
+        udiv    x2, x0, x1              // head h
+        msub    x3, x2, x1, x0          // group
+        ADR_L   x9, tp_gqa
+        ldr     w4, [x9]
+        udiv    x5, x2, x4              // kv head
+        msub    x6, x5, x4, x2          // g
+        ldr     x7, [x19, #NG_MQ]
+        mul     x6, x6, x7
+        add     x20, x6, x3, lsl #2     // x20 = k0: kernel of the first token
+        ldr     x8, [x19, #NG_NK]
+        ldr     x22, [x19, #NG_NPAD]    // x22 = Npad
+        madd    x21, x5, x8, x20
+        mul     x21, x21, x22
+        ldr     x9, [x19, #NC_S]
+        add     x21, x9, x21, lsl #2    // x21 = the plane: 4 tokens per position
+        ldr     x9, [x19, #NG_A0]
+        add     x23, x9, x3, lsl #2
+        add     x23, x23, #1            // x23 = L0
+        add     x24, x23, #3
+        cmp     x24, x22
+        csel    x24, x24, x22, ls       // x24 = L3 (at most Npad)
+        mul     x10, x5, x8
+        mul     x10, x10, x22
+        ldr     x9, [x19, #NC_PW]
+        add     x25, x9, x10, lsl #1    // x25 = the P weights of the kv head
+        lsl     x9, x22, #4
+        sub     sp, sp, x9
+        mov     x26, sp                 // x26 = e: Npad * 16 bytes
+        // the max per lane
+        mvni    v16.4s, #0x7f, msl #16  // -inf
+        mov     v17.16b, v16.16b
+        mov     v18.16b, v16.16b
+        mov     v19.16b, v16.16b
+        mov     v20.16b, v16.16b
+        mov     x9, x21
+        mov     x10, #0                 // position
+1:      add     x12, x10, #4
+        cmp     x12, x23
+        b.hi    2f
+        ld1     {v0.4s, v1.4s, v2.4s, v3.4s}, [x9], #64
+        fmax    v16.4s, v16.4s, v0.4s
+        fmax    v17.4s, v17.4s, v1.4s
+        fmax    v18.4s, v18.4s, v2.4s
+        fmax    v19.4s, v19.4s, v3.4s
+        mov     x10, x12
+        b       1b
+2:      cmp     x10, x23
+        b.hs    3f
+        ldr     q0, [x9], #16
+        fmax    v16.4s, v16.4s, v0.4s
+        add     x10, x10, #1
+        b       2b
+3:      ADR_L   x14, npa_masks          // L0 .. L3 - 1: lanes 1-3, 2-3, 3
+4:      cmp     x10, x24
+        b.hs    5f
+        ldr     q0, [x9], #16
+        ldr     q1, [x14], #16
+        bif     v0.16b, v20.16b, v1.16b
+        fmax    v16.4s, v16.4s, v0.4s
+        add     x10, x10, #1
+        b       4b
+5:      fmax    v16.4s, v16.4s, v17.4s
+        fmax    v18.4s, v18.4s, v19.4s
+        fmax    v16.4s, v16.4s, v18.4s  // v16 = max
+        // e = exp(scale (s - max)), their sums
+        EXP_CONSTS                      // v20-v31
+        ADR_L   x12, tp_scale
+        ld1r    {v17.4s}, [x12]
+        movi    v18.4s, #0              // the sums, position by position
+        mov     x9, x21
+        mov     x12, x26
+        mov     x10, #0
+6:      add     x13, x10, #2
+        cmp     x13, x23
+        b.hi    7f
+        ldp     q0, q6, [x9], #32
+        fsub    v0.4s, v0.4s, v16.4s
+        fsub    v6.4s, v6.4s, v16.4s
+        fmul    v0.4s, v0.4s, v17.4s
+        fmul    v6.4s, v6.4s, v17.4s
+        EXP2    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11
+        fadd    v18.4s, v18.4s, v0.4s
+        fadd    v18.4s, v18.4s, v6.4s
+        stp     q0, q6, [x12], #32
+        mov     x10, x13
+        b       6b
+7:      ADR_L   x14, npa_masks
+        cmp     x10, x23                // one more of all four lanes, then the
+        b.hs    8f                      // masked ones
+        ldr     q0, [x9], #16
+        fsub    v0.4s, v0.4s, v16.4s
+        fmul    v0.4s, v0.4s, v17.4s
+        EXP1    v0, v1, v2, v3, v4, v5
+        fadd    v18.4s, v18.4s, v0.4s
+        str     q0, [x12], #16
+        add     x10, x10, #1
+8:      cmp     x10, x24
+        b.hs    9f
+        ldr     q0, [x9], #16
+        ldr     q12, [x14], #16
+        fsub    v0.4s, v0.4s, v16.4s
+        fmul    v0.4s, v0.4s, v17.4s
+        EXP1    v0, v1, v2, v3, v4, v5
+        and     v0.16b, v0.16b, v12.16b
+        fadd    v18.4s, v18.4s, v0.4s
+        str     q0, [x12], #16
+        add     x10, x10, #1
+        b       8b
+9:      add     x13, x24, #31           // zeros to the end of the 32 positions
+        and     x13, x13, #~31
+        movi    v0.4s, #0
+10:     cmp     x10, x13
+        b.hs    11f
+        str     q0, [x12], #16
+        add     x10, x10, #1
+        b       10b
+11:     fmov    v19.4s, #1.0
+        fdiv    v31.4s, v19.4s, v18.4s  // 1 / sum per token
+        // P: 32 positions at a time into rows k0 .. k0 + 3 of the 16 of group
+        // k0 / 16 in the block of the part: part j = p0 / Kp at j NK Kp 2
+        // bytes, its block (p0 - j Kp) / 32 at 1 KiB in the group of 16 Kj
+        // 2 bytes
+        ldr     x13, [x19, #NG_KP]
+        ldr     x14, [x19, #NG_NP]
+        ldr     x8, [x19, #NG_NK]
+        mov     x10, #0                 // p0
+        mov     x12, x26
+12:     cmp     x10, x22
+        b.hs    19f
+        udiv    x15, x10, x13           // j
+        msub    x16, x15, x13, x10      // c
+        sub     x17, x14, #1
+        mul     x11, x17, x13
+        sub     x11, x22, x11           // the last part's K'
+        cmp     x15, x17
+        csel    x11, x13, x11, lo       // Kj
+        mul     x3, x15, x8
+        mul     x3, x3, x13             // j NK Kp
+        lsr     x4, x20, #4
+        mul     x4, x4, x11
+        add     x3, x3, x4, lsl #4      // + (k0 / 16) Kj 16
+        lsr     x4, x16, #5
+        add     x3, x3, x4, lsl #9      // + (c / 32) 512
+        and     x4, x20, #15
+        add     x3, x3, x4, lsl #5      // + (k0 mod 16) 32
+        add     x3, x25, x3, lsl #1
+        cmp     x10, x24
+        b.hs    15f
+        mov     x4, #4                  // 8 positions at a time
+13:     ld1     {v0.4s, v1.4s, v2.4s, v3.4s}, [x12], #64
+        ld1     {v4.4s, v5.4s, v6.4s, v7.4s}, [x12], #64
+        .irp    r, 0, 1, 2, 3, 4, 5, 6, 7
+        fmul    v\r\().4s, v\r\().4s, v31.4s
+        .endr
+        trn1    v8.4s, v0.4s, v1.4s     // positions q .. q + 3: lanes -> rows
+        trn2    v9.4s, v0.4s, v1.4s
+        trn1    v10.4s, v2.4s, v3.4s
+        trn2    v11.4s, v2.4s, v3.4s
+        trn1    v0.2d, v8.2d, v10.2d
+        trn1    v1.2d, v9.2d, v11.2d
+        trn2    v2.2d, v8.2d, v10.2d
+        trn2    v3.2d, v9.2d, v11.2d
+        trn1    v8.4s, v4.4s, v5.4s     // q + 4 .. q + 7
+        trn2    v9.4s, v4.4s, v5.4s
+        trn1    v10.4s, v6.4s, v7.4s
+        trn2    v11.4s, v6.4s, v7.4s
+        trn1    v4.2d, v8.2d, v10.2d
+        trn1    v5.2d, v9.2d, v11.2d
+        trn2    v6.2d, v8.2d, v10.2d
+        trn2    v7.2d, v9.2d, v11.2d
+        fcvtn   v8.4h, v0.4s
+        fcvtn2  v8.8h, v4.4s
+        fcvtn   v9.4h, v1.4s
+        fcvtn2  v9.8h, v5.4s
+        fcvtn   v10.4h, v2.4s
+        fcvtn2  v10.8h, v6.4s
+        fcvtn   v11.4h, v3.4s
+        fcvtn2  v11.8h, v7.4s
+        str     q8, [x3]
+        str     q9, [x3, #64]
+        str     q10, [x3, #128]
+        str     q11, [x3, #192]
+        add     x3, x3, #16
+        subs    x4, x4, #1
+        b.ne    13b
+        sub     x3, x3, #64
+        b       16f
+15:     movi    v0.4s, #0               // past every token's positions
+        stp     q0, q0, [x3]
+        stp     q0, q0, [x3, #32]
+        stp     q0, q0, [x3, #64]
+        stp     q0, q0, [x3, #96]
+        stp     q0, q0, [x3, #128]
+        stp     q0, q0, [x3, #160]
+        stp     q0, q0, [x3, #192]
+        stp     q0, q0, [x3, #224]
+16:     dc      cvac, x3
+        add     x4, x3, #64
+        dc      cvac, x4
+        add     x4, x3, #128
+        dc      cvac, x4
+        add     x4, x3, #192
+        dc      cvac, x4
+        add     x10, x10, #32
+        b       12b
+19:     dsb     sy
+        mov     sp, x29
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
+// void npa_tr_item(uint64 i x0): O^T of eight tokens of a head (item = head
+// * groups of 8 + group; a plane of O^T: 8 tokens per dimension) into the
+// input of O (npk: K = q_dim, Mt, buffer): planes 16 h .. 16 h + 15, the
+// row of each token, 8 dimensions per 16 bytes; tokens of the half only.
+// npu_mm_submit cleans the input. Leaf.
+npa_tr_item:
+        sub     sp, sp, #(8 * 16 + 64)  // [0..128): the eight rows, [128..192):
+        ADR_L   x9, npa_cur             // their destinations
+        ldr     x1, [x9, #NG_N]
+        add     x2, x1, #7
+        lsr     x2, x2, #3              // groups of 8 tokens
+        udiv    x3, x0, x2              // head h
+        msub    x4, x3, x2, x0          // group
+        ADR_L   x10, tp_gqa
+        ldr     w10, [x10]
+        udiv    x5, x3, x10             // kv head
+        msub    x6, x5, x10, x3         // g
+        ldr     x7, [x9, #NG_MQ]
+        mul     x6, x6, x7
+        add     x6, x6, x4, lsl #3      // k0
+        ldr     x7, [x9, #NG_NK]
+        madd    x6, x5, x7, x6          // kv NK + k0
+        ldr     x8, [x9, #NC_OT]
+        add     x8, x8, x6, lsl #8      // its plane: 128 dimensions x 8 tokens
+        lsl     x4, x4, #3              // t0 of the group
+        sub     x11, x1, x4
+        cmp     x11, #8
+        mov     x12, #8
+        csel    x11, x11, x12, lo       // tokens in it
+        ADR_L   x9, npk
+        ldp     x12, x13, [x9, #16]     // K, Mt
+        ldr     x14, [x9, #32]          // input buffer
+        lsl     x15, x13, #4            // plane stride Mt * 16
+        mul     x16, x15, x3
+        lsl     x16, x16, #4            // planes of head h: 16 h * Mt * 16
+        add     x14, x14, x16
+        mov     x16, #0
+1:      add     x17, x4, x16            // token t: tile t / Mt, row t mod Mt
+        udiv    x9, x17, x13
+        msub    x10, x9, x13, x17
+        mul     x9, x9, x13
+        mul     x9, x9, x12
+        add     x9, x14, x9, lsl #1
+        add     x9, x9, x10, lsl #4
+        add     x10, sp, #128
+        str     x9, [x10, x16, lsl #3]
+        add     x16, x16, #1
+        cmp     x16, x11
+        b.lo    1b
+        mov     x16, #16                // 16 blocks of 8 dimensions
+2:      ld1     {v0.8h, v1.8h, v2.8h, v3.8h}, [x8], #64
+        ld1     {v4.8h, v5.8h, v6.8h, v7.8h}, [x8], #64
+        trn1    v8.8h, v0.8h, v1.8h     // 8 x 8 transpose: rows of dimensions
+        trn2    v9.8h, v0.8h, v1.8h     // -> rows of tokens
+        trn1    v10.8h, v2.8h, v3.8h
+        trn2    v11.8h, v2.8h, v3.8h
+        trn1    v12.8h, v4.8h, v5.8h
+        trn2    v13.8h, v4.8h, v5.8h
+        trn1    v14.8h, v6.8h, v7.8h
+        trn2    v15.8h, v6.8h, v7.8h
+        trn1    v16.4s, v8.4s, v10.4s
+        trn2    v18.4s, v8.4s, v10.4s
+        trn1    v17.4s, v9.4s, v11.4s
+        trn2    v19.4s, v9.4s, v11.4s
+        trn1    v20.4s, v12.4s, v14.4s
+        trn2    v22.4s, v12.4s, v14.4s
+        trn1    v21.4s, v13.4s, v15.4s
+        trn2    v23.4s, v13.4s, v15.4s
+        trn1    v0.2d, v16.2d, v20.2d
+        trn1    v1.2d, v17.2d, v21.2d
+        trn1    v2.2d, v18.2d, v22.2d
+        trn1    v3.2d, v19.2d, v23.2d
+        trn2    v4.2d, v16.2d, v20.2d
+        trn2    v5.2d, v17.2d, v21.2d
+        trn2    v6.2d, v18.2d, v22.2d
+        trn2    v7.2d, v19.2d, v23.2d
+        st1     {v0.8h, v1.8h, v2.8h, v3.8h}, [sp]
+        add     x9, sp, #64
+        st1     {v4.8h, v5.8h, v6.8h, v7.8h}, [x9]
+        mov     x17, #0
+3:      ldr     q0, [sp, x17, lsl #4]
+        add     x10, sp, #128
+        ldr     x9, [x10, x17, lsl #3]
+        str     q0, [x9]
+        add     x9, x9, x15             // the next plane
+        str     x9, [x10, x17, lsl #3]
+        add     x17, x17, #1
+        cmp     x17, x11
+        b.lo    3b
+        subs    x16, x16, #1
+        b.ne    2b
+        add     sp, sp, #(8 * 16 + 64)
+        ret
+        .ltorg
+
         .ifdef NPU_PROF
 // void npu_prof_mark(uint64 slot x0): the time since the last mark into
 // npu_profc[slot] (keeps x0-x7 except x0; the batched pass calls it)
@@ -2038,6 +3275,7 @@ npu_template:
         RC      T_CNA, 0x1014, 0x09             // CNA_CONV_CON3: stride 1 x 1
         RC      T_CNA, 0x1020                   // CNA_DATA_SIZE0
         RC      T_CNA, 0x1024                   // CNA_DATA_SIZE1
+npu_t_dsize2:
         RC      T_CNA, 0x1028, 0x01             // CNA_DATA_SIZE2: output width 1
         RC      T_CNA, 0x102c                   // CNA_DATA_SIZE3
         RC      T_CNA, 0x1030                   // CNA_WEIGHT_SIZE0
@@ -2056,6 +3294,7 @@ npu_template:
         RC      T_CNA, 0x1070                   // CNA_FEATURE_DATA_ADDR
         RC      T_CNA, 0x1074                   // CNA_FC_CON2
         RC      T_CNA, 0x1078, 0x000f000f       // CNA_DMA_CON0: bursts of 16
+npu_t_dma1:
         RC      T_CNA, 0x107c, 0x04             // CNA_DMA_CON1: line stride
         RC      T_CNA, 0x1080                   // CNA_DMA_CON2
         RC      T_CNA, 0x1084                   // CNA_FC_DATA_SIZE0
@@ -2074,10 +3313,12 @@ npu_template:
         RC      T_CORE, 0x301c                  // CORE_CLIP_TRUNCATE
         RC      T_CORE, 0x3030
         RC      T_DPU, 0x400c, 0x1e4            // DPU_FEATURE_MODE_CFG: burst 16, out mode 2
+npu_t_format:
         RC      T_DPU, 0x4010, 0x48000002       // DPU_DATA_FORMAT: fp16 out, fp16 in
         RC      T_DPU, 0x4014                   // DPU_OFFSET_PEND
         RC      T_DPU, 0x4020                   // DPU_DST_BASE_ADDR
         RC      T_DPU, 0x4024                   // DPU_DST_SURF_STRIDE
+npu_t_width:
         RC      T_DPU, 0x4030                   // DPU_DATA_CUBE_WIDTH: 1
         RC      T_DPU, 0x4034                   // DPU_DATA_CUBE_HEIGHT
         RC      T_DPU, 0x4038                   // DPU_DATA_CUBE_NOTCH_ADDR
@@ -2086,6 +3327,7 @@ npu_template:
         RC      T_DPU, 0x4044                   // DPU_BS_ALU_CFG
         RC      T_DPU, 0x4048                   // DPU_BS_MUL_CFG
         RC      T_DPU, 0x404c                   // DPU_BS_RELUX_CMP_VALUE
+npu_t_owcfg:
         RC      T_DPU, 0x4050, 0x126            // DPU_BS_OW_CFG: fp16 elements
         RC      T_DPU, 0x4054                   // DPU_BS_OW_OP
         RC      T_DPU, 0x4058                   // DPU_WDMA_SIZE_0
@@ -2100,6 +3342,7 @@ npu_t_ewcfg:
         RC      T_DPU, 0x4078, 0x01             // DPU_EW_CVT_SCALE_VALUE
         RC      T_DPU, 0x407c                   // DPU_EW_RELUX_CMP_VALUE
         RC      T_DPU, 0x4080                   // DPU_OUT_CVT_OFFSET
+npu_t_cvtscale:
         RC      T_DPU, 0x4084, 0x10001          // DPU_OUT_CVT_SCALE: 1, to fp16
         RC      T_DPU, 0x4088                   // DPU_OUT_CVT_SHIFT
         .irp    r, 0x4090, 0x4094, 0x4098, 0x409c, 0x40a0, 0x40a4, 0x40a8, 0x40ac
@@ -2149,8 +3392,19 @@ npu_template_end:
         .if     NPU_TASK_BODY + 4 != NPU_TASK_OPS || NPU_TASK_OPS * 8 > NPU_TASK_STRIDE
         .error  "npu_template: the PC tail or the list stride"
         .endif
+        .if     (npu_t_dsize2 - npu_template) != 6 * 8 || (npu_t_dma1 - npu_template) != 24 * 8
+        .error  "npu_template: the CNA ops of npa_task moved"
+        .endif
+        .if     (npu_t_format - npu_template) != 55 * 8 || (npu_t_width - npu_template) != 59 * 8
+        .error  "npu_template: the DPU ops of npa_task moved"
+        .endif
+        .if     (npu_t_owcfg - npu_template) != 67 * 8 || (npu_t_cvtscale - npu_template) != 80 * 8
+        .error  "npu_template: the DPU output ops of npa_task moved"
+        .endif
 
-msg_npu_on:  .asciz "[asm-llm] npu    : prompt matmuls on the NPU (fp16), weights "
+msg_npu_on:  .asciz "[asm-llm] npu    : prompt matmuls"
+msg_npu_att: .asciz " and attention"
+msg_npu_on2: .asciz " on the NPU (fp16), weights "
 msg_npu_mb:  .asciz " MiB"
 msg_npu_dom1: .asciz " ("
 msg_npu_dom2: .asciz " IOMMU domains)"
@@ -2162,6 +3416,10 @@ msg_npu_why2: .asciz "Qwen3 models only)\n"
 msg_npu_why3: .asciz "driver buffers)\n"
 msg_npu_why4: .asciz "not enough free memory for the fp16 weights)\n"
 npu_meminfo: .asciz "/proc/meminfo"
+        .balign 16
+npa_masks: .word 0, -1, -1, -1          // the lanes still counting at L0, L0 + 1,
+        .word   0, 0, -1, -1            // L0 + 2 (npa_smax_item)
+        .word   0, 0, 0, -1
 
 npu_heap_path: .asciz "/dev/dma_heap/system"
 
@@ -2178,7 +3436,7 @@ npu_wbufs: .skip MAX_LAYERS * NB_SZ      // weights, one buffer per layer (follo
                                         // npu_bufs: npu_release)
         .balign 8
 npu_kinds: .skip 4 * NK_SZ
-npu_io:    .skip 64                     // sizes of the buffers of slot 0, 1 (as NB_IN ..)
+npu_io:    .skip 2 * NB_N * 8           // sizes of the buffers of slot 0, 1 (as NB_IN ..)
 npu_ndom:  .skip 8                      // domains in use
 npu_ldom:  .skip MAX_LAYERS             // domain of each layer
 npu_wa_list: .skip MAX_LAYERS           // layers without weight buffers yet
@@ -2204,6 +3462,17 @@ npu_hdone: .skip 64                     // generation done (futex word of the ma
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
 npu_cv:    .skip 48                     // conversion job: rows, K, fp16 block, N, K', type
 g_npu_on:  .skip 8                      // the NPU takes the prompt's matmuls
+npa_on:    .skip 8                      // and the attention of this prompt
+npa_act:   .skip 8                      // of this pass
+npa_wr:    .skip 8                      // its K and V into the NPU's layouts
+npa_pos:   .skip 8                      // positions in the NPU's K and V so far
+npa_pcap:  .skip 8                      // positions they hold (a multiple of 32)
+npa_kvoff: .skip 8                      // offset of K in a layer's block
+npa_mq:    .skip 16                     // tokens slot 0, 1 hold
+npa_off:   .skip 64                     // per slot: offsets of O^T, P, scores
+npa_g:     .skip 2 * NG_SZ              // per slot: its half
+        .balign 16
+npa_cur:   .skip NC_SZ                  // the half the items work on
 fb_npu:    .skip 8                      // this prompt pass runs them on the NPU
         .ifdef NPU_PROF
 npu_prof:  .skip 4 * 48

@@ -254,6 +254,7 @@ _start:
         add     x0, x23, x2
         sub     x0, x0, #1
         udiv    x0, x0, x2              // tokens of the first
+        mov     x1, x23                 // and of the prompt (its attention)
         bl      npu_init
         cbnz    x0, 34f
         mov     x0, #NPU_BATCH

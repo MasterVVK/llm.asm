@@ -266,3 +266,91 @@
         mov     x8, #\nr
         svc     #0
         .endm
+
+// expf on 4 lanes, inline (math.s, npu.s): x < -87.33654 -> 0, x > 88.37626
+// clamped; k = round-half-even(x * log2e), r = x - k * ln2 (in two parts),
+// 2^k times a degree-6 Taylor polynomial of r. EXP_CONSTS loads the
+// constants into v20-v31 once per call of the user (x9 clobbered); EXP1 /
+// EXP2 compute one / two vectors, the two interleaved step by step so that
+// the latency of one chain hides behind the other. Temporaries per vector:
+// keep-mask m, k, k as an integer ki, polynomial p, q.
+        .macro  EXP_CONSTS
+        ADR_L   x9, expf_consts
+        ld1r    {v20.4s}, [x9], #4      // exp_lo
+        ld1r    {v21.4s}, [x9], #4      // exp_hi
+        ld1r    {v22.4s}, [x9], #4      // log2e
+        ld1r    {v23.4s}, [x9], #4      // ln2_hi
+        ld1r    {v24.4s}, [x9], #4      // ln2_lo
+        ld1r    {v25.4s}, [x9], #4      // c6
+        ld1r    {v26.4s}, [x9], #4      // c5
+        ld1r    {v27.4s}, [x9], #4      // c4
+        ld1r    {v28.4s}, [x9], #4      // c3
+        ld1r    {v29.4s}, [x9], #4      // c2
+        ld1r    {v30.4s}, [x9], #4      // 1.0
+        movi    v31.4s, #127
+        .endm
+
+        .macro  EXP_STEP a, m, k, ki, p, q, s
+        .if \s == 0
+        fcmge   \m\().4s, \a\().4s, v20.4s
+        .elseif \s == 1
+        fmax    \a\().4s, \a\().4s, v20.4s
+        .elseif \s == 2
+        fmin    \a\().4s, \a\().4s, v21.4s
+        .elseif \s == 3
+        fmul    \k\().4s, \a\().4s, v22.4s
+        .elseif \s == 4
+        frintn  \k\().4s, \k\().4s
+        .elseif \s == 5
+        fcvtzs  \ki\().4s, \k\().4s
+        .elseif \s == 6
+        fmls    \a\().4s, \k\().4s, v23.4s
+        .elseif \s == 7
+        fmls    \a\().4s, \k\().4s, v24.4s
+        .elseif \s == 8
+        mov     \p\().16b, v26.16b
+        .elseif \s == 9
+        fmla    \p\().4s, v25.4s, \a\().4s
+        .elseif \s == 10
+        mov     \q\().16b, v27.16b
+        .elseif \s == 11
+        fmla    \q\().4s, \p\().4s, \a\().4s
+        .elseif \s == 12
+        mov     \p\().16b, v28.16b
+        .elseif \s == 13
+        fmla    \p\().4s, \q\().4s, \a\().4s
+        .elseif \s == 14
+        mov     \q\().16b, v29.16b
+        .elseif \s == 15
+        fmla    \q\().4s, \p\().4s, \a\().4s
+        .elseif \s == 16
+        mov     \p\().16b, v30.16b
+        .elseif \s == 17
+        fmla    \p\().4s, \q\().4s, \a\().4s
+        .elseif \s == 18
+        mov     \q\().16b, v30.16b
+        .elseif \s == 19
+        fmla    \q\().4s, \p\().4s, \a\().4s
+        .elseif \s == 20
+        add     \ki\().4s, \ki\().4s, v31.4s
+        .elseif \s == 21
+        shl     \ki\().4s, \ki\().4s, #23
+        .elseif \s == 22
+        fmul    \a\().4s, \q\().4s, \ki\().4s
+        .else
+        and     \a\().16b, \a\().16b, \m\().16b
+        .endif
+        .endm
+
+        .macro  EXP1 a, m, k, ki, p, q
+        .irp    s, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
+        EXP_STEP \a, \m, \k, \ki, \p, \q, \s
+        .endr
+        .endm
+
+        .macro  EXP2 a, am, ak, aki, ap, aq, b, bm, bk, bki, bp, bq
+        .irp    s, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
+        EXP_STEP \a, \am, \ak, \aki, \ap, \aq, \s
+        EXP_STEP \b, \bm, \bk, \bki, \bp, \bq, \s
+        .endr
+        .endm

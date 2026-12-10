@@ -12,6 +12,7 @@
         .text
         .global g_ctx, model_init, transformer_forward, gqa_attn_head, transformer_forward_batch
         .global g_wt, g_kv16, g_proj_off, g_q4_on, g_batch_cap
+        .global fb_t0
 
         .macro ALIGN64 reg
         add     \reg, \reg, #63
@@ -1354,14 +1355,15 @@ npu_silu_item:
 // tokens (with the NPU, those of tokens fb_t0 .. fb_t0 + tp_ab_b - 1, from
 // the planes of its outputs). Then per token t: q heads get QK-norm and RoPE;
 // k heads QK-norm, RoPE and the copy into the K cache at pos0 + t; v heads
-// the copy into the V cache.
+// the copy into the V cache. With the K and V in the NPU's layouts too
+// (npa_wr) the head goes there (npa_head).
 qkv_item:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
-        str     x27, [sp, #80]
+        stp     x27, x0, [sp, #80]
         ADR_L   x19, g_ctx
         mov     x20, x0                 // i
         PICK_KERNEL x9
@@ -1488,7 +1490,12 @@ qkv_item:
         add     x25, x25, x22, lsl #1
         add     x20, x20, #1
         b       4b
-9:      ldr     x27, [sp, #80]
+9:      ADR_L   x9, npa_wr              // the K and V in the NPU's layouts: the
+        ldr     x9, [x9]                // head there too
+        cbz     x9, 91f
+        ldr     x0, [sp, #88]
+        bl      npa_head
+91:     ldr     x27, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -1692,6 +1699,10 @@ transformer_forward_batch:
         csel    x9, x9, xzr, hs
         ADR_L   x10, fb_npu
         str     x9, [x10]
+        ADR_L   x10, npa_act            // and its attention (npa_pass)
+        str     xzr, [x10]
+        ADR_L   x10, npa_wr
+        str     xzr, [x10]
         .ifdef NPU_PROF
         mov     x0, #6
         bl      npu_prof_mark
@@ -1741,12 +1752,16 @@ transformer_forward_batch:
         cbz     x9, .Lfb_layer          // thread submits the jobs
         ADR_L   x9, npu_hok
         ldr     x9, [x9]
-        cbz     x9, .Lfb_layer
+        cbz     x9, 1f
         cmp     x20, #(2 * NPU_MIN_B)
-        b.lo    .Lfb_layer
+        b.lo    1f
         mov     x0, x20                 // and when the halves do not read the
         bl      npu_pipe_ok             // weights much more often
         cbnz    x0, .Lfb_pipe
+1:      ldr     x0, [sp, #FB_POS0]      // the pass in one piece on the NPU: its
+        mov     x1, x20                 // attention there too?
+        mov     x2, #0
+        bl      npa_pass
 .Lfb_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
@@ -1884,7 +1899,15 @@ transformer_forward_batch:
         ldr     x0, [sp, #FB_POS0]
         ADR_L   x9, tp_pos
         str     x0, [x9]
-        ADR_L   x0, qkv_item
+        ADR_L   x9, npa_wr              // the K and V in the NPU's layouts: the
+        ldr     x9, [x9]                // pass in slot 0
+        cbz     x9, 74f
+        mov     x0, #0
+        bl      npa_half
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_use
+74:     ADR_L   x0, qkv_item
         ldr     x1, [x19, #CTX_N_KV_HEADS]
         ldr     x2, [x19, #CTX_N_HEADS]
         add     x1, x2, x1, lsl #1
@@ -1893,7 +1916,35 @@ transformer_forward_batch:
         mov     x0, #2
         bl      npu_prof_mark
         .endif
-        // attention of the whole batch in one pool job: a chunk is a pair of
+        ADR_L   x9, npa_act
+        ldr     x9, [x9]
+        cbz     x9, 75f
+        mov     x0, x24                 // scores, softmax, P V, the input of O
+        mov     x1, #0
+        bl      npa_qk_submit
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        mov     x0, #0
+        bl      npu_mm_post
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_smax
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_pv_submit
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        mov     x0, #0
+        bl      npu_mm_post
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_out
+        .ifdef NPU_PROF
+        mov     x0, #3
+        bl      npu_prof_mark
+        .endif
+        b       84f
+75:     // attention of the whole batch in one pool job: a chunk is a pair of
         // query heads of a group of tokens (its outputs come back quantized)
         ldr     x0, [sp, #FB_PAIR]
         cbz     x0, 80f
@@ -1975,7 +2026,7 @@ transformer_forward_batch:
         mov     x0, #4
         bl      npu_prof_mark
         .endif
-        mov     x0, x24
+84:     mov     x0, x24
         bl      npu_mm_run
         cbnz    x0, .Lfb_npu_err
         .ifdef NPU_PROF
@@ -2133,6 +2184,10 @@ transformer_forward_batch:
         .endif
 19:     ADR_L   x9, fb_npu
         str     xzr, [x9]
+        ADR_L   x9, npa_act
+        str     xzr, [x9]
+        ADR_L   x9, npa_wr
+        str     xzr, [x9]
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
@@ -2186,9 +2241,15 @@ transformer_forward_batch:
         ldr     x0, [sp, #FB_POS0]
         ADR_L   x9, tp_pos
         str     x0, [x9]
+        mov     x1, x20                 // its attention on the NPU too?
+        mov     x2, #1
+        bl      npa_pass
         mov     x0, #0                  // the input norm of layer 0, half 0
         mov     x1, #0
         bl      fbp_norm1
+        ADR_L   x9, npa_act
+        ldr     x9, [x9]
+        cbnz    x9, .Lfbq_layer
 .Lfbp_layer:
         mov     x0, x24                 // Q/K/V(0) | norm(1)
         mov     x1, #0
@@ -2310,6 +2371,7 @@ transformer_forward_batch:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
         b.lo    .Lfbp_layer
+.Lfbp_tail:
         mov     x0, #1                  // the last down's residual of the last
         bl      npu_mm_post             // token, in half 1 (only its hidden
         mov     x0, #1                  // state is needed)
@@ -2330,6 +2392,83 @@ transformer_forward_batch:
         ADR_L   x9, tp_ab_b
         str     x20, [x9]
         b       .Lfb_logits
+
+// The pipelined pass with its attention on the NPU too (npa_act): per
+// layer, job | CPU step:
+//   Q/K/V(0) | norm(1)          Q/K/V(1) | heads(0)
+//   QK^T(0) | heads(1)          QK^T(1) | softmax(0)
+//   P V(0) | softmax(1)         P V(1) | O input(0)
+//   O(0) | O input(1)           O(1) | norm 2(0)
+//   gate/up(0) | norm 2(1)      gate/up(1) | SwiGLU(0)
+//   down(0) | SwiGLU(1)         down(1) | norm of the next layer(0)
+// heads: QK-norm, RoPE, the K and V caches and the NPU's layouts of the half
+// (fbp_heads); softmax: the scores into P (npa_smax); O input: O^T into the
+// input of O (npa_out). As in .Lfbp_layer each CPU step reads the outputs of
+// the job before it of its half and writes the input of its half's next job.
+        .macro FBQ_STAGE submit, jh, cpu, ch
+        mov     x0, x24
+        mov     x1, #\jh
+        bl      \submit
+        FBP_MARK 0
+        mov     x0, #\ch
+        bl      npu_mm_post
+        FBP_MARK 1
+        mov     x0, x24
+        mov     x1, #\ch
+        bl      \cpu
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        .endm
+.Lfbq_layer:
+        mov     x0, x24                 // Q/K/V(0) | norm(1)
+        mov     x1, #0
+        bl      npu_mm_submit
+        FBP_MARK 0
+        cbz     x24, 1f
+        mov     x0, #1
+        bl      npu_mm_post
+        FBP_MARK 1
+1:      mov     x0, x24
+        mov     x1, #1
+        bl      fbp_norm1
+        FBP_MARK 2
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        FBQ_STAGE npu_mm_submit, 1, fbp_heads, 0
+        FBQ_STAGE npa_qk_submit, 0, fbp_heads, 1
+        FBQ_STAGE npa_qk_submit, 1, npa_smax, 0
+        FBQ_STAGE npa_pv_submit, 0, npa_smax, 1
+        FBQ_STAGE npa_pv_submit, 1, npa_out, 0
+        FBQ_STAGE npu_mm_submit, 0, npa_out, 1
+        FBQ_STAGE npu_mm_submit, 1, fbp_norm2, 0
+        FBQ_STAGE npu_mm_submit, 0, fbp_norm2, 1
+        FBQ_STAGE npu_mm_submit, 1, fbp_silu, 0
+        FBQ_STAGE npu_mm_submit, 0, fbp_silu, 1
+        mov     x0, x24                 // down(1) | norm of the next layer(0)
+        mov     x1, #1
+        bl      npu_mm_submit
+        FBP_MARK 0
+        mov     x0, #0
+        bl      npu_mm_post
+        FBP_MARK 1
+        add     x24, x24, #1
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x24, x0
+        b.hs    2f
+        mov     x0, x24
+        mov     x1, #0
+        bl      fbp_norm1
+        FBP_MARK 2
+2:      bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        FBP_MARK 3
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x24, x0
+        b.lo    .Lfbq_layer
+        b       .Lfbp_tail
 
 // void fbp_half(uint64 h x0): fb_t0 and tp_ab_b of half h of a pipelined
 // pass (fbp_n). Leaf.
@@ -2416,10 +2555,10 @@ fbp_norm:
         ldp     x29, x30, [sp], #48
         ret
 
-// void fbp_attn(uint64 l x0, uint64 h x1): the Q/K/V heads of layer l for
-// half h (QK-norm, RoPE, the K and V cache), their attention, and the input
-// of O in slot h
-fbp_attn:
+// void fbp_heads(uint64 l x0, uint64 h x1): the Q/K/V heads of layer l for
+// half h: QK-norm, RoPE, the K and V cache, and with the K and V in the
+// NPU's layouts (npa_wr) those there (npa_half, npa_use, npa_head)
+fbp_heads:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
@@ -2443,11 +2582,34 @@ fbp_attn:
         bl      fbp_half
         mov     x0, x20                 // npu_up: the outputs of Q/K/V
         bl      npu_use
-        ADR_L   x0, qkv_item
+        ADR_L   x9, npa_wr
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        mov     x0, x20
+        bl      npa_half
+        mov     x0, x19
+        mov     x1, x20
+        bl      npa_use
+1:      ADR_L   x0, qkv_item
         ldr     x1, [x21, #CTX_N_KV_HEADS]
         ldr     x2, [x21, #CTX_N_HEADS]
         add     x1, x2, x1, lsl #1
         bl      tp_for
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void fbp_attn(uint64 l x0, uint64 h x1): the Q/K/V heads of layer l for
+// half h (fbp_heads), their attention, and the input of O in slot h
+fbp_attn:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        ADR_L   x21, g_ctx
+        bl      fbp_heads
         ADR_L   x9, tp_att_shift        // head pairs x groups of tokens
         ldr     x3, [x9]
         mov     x4, #1
