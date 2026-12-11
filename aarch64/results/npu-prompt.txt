@@ -922,3 +922,31 @@
 #   1732 4xA76 | --npu 148.09 150.44 148.02 | CPU 13.99 14.18 14.04
 #   227  1xA76 | --npu 132.73 128.46 140.14 | CPU 4.92 4.94 4.94
 #   227  4xA55 | --npu 94.69 95.40 90.50 | CPU 5.32 5.32 5.35
+#
+# 17. Against RKLLM 1.3.0 (December 11). The runtime and its w8a8 models of
+# Qwen3-0.6B, 1.7B and 4B (converted 29.12.2025) were on the board. A small
+# program on its public header gave it token IDs (RKLLM_INPUT_TOKEN, no
+# template added: the IDs asm-llm --tokenize gives for the prompts of the
+# tables above), on cores 4-7 as its demo, 128 new tokens with top_k 1 and
+# the end token ignored, speeds from the runtime's own statistics, or the
+# logits of the last token (RKLLM_INFER_GET_LOGITS). Its 4B did not load in
+# IOMMU domain 0 ("failed to allocate IOVA") and ran from domain 5. Prompt /
+# decode, tokens per second, three runs; then asm-llm --npu (prompt on the
+# NPU, decode on the CPU), one run, the same IDs:
+#   RKLLM 0.6B   34: 380-455 / 27     227: 492-532 / 24-25   872: 402-405 / 17-18   1732: 275-299 / 12.6-13.0
+#   RKLLM 1.7B   34: 210-238 / 13     227: 273-279 / 12.4-12.7  872: 243-249 / 10.6-10.7  1732: 197-198 / 8.3-8.4
+#   RKLLM 4B     34: 93-95 / 5.9-6.2  227: 108-109 / 6.1     872: 95-96 / 5.3       1732: 75-80 / 3.6-4.1
+#   0.6B Q8_0    34: 550 / 36.1       227: 1388 / 33.1       872: 1309 / 26.7       1732: 1004 / 20.8
+#   1.7B Q8_0    34: 257 / 13.0       227: 644 / 12.6        872: 604 / 11.4        1732: 579 / 10.1
+#   4B Q8_0      34: 107 / 5.2        227: 266 / 4.9         872: 250 / 4.5         1732: 232 / 4.0
+#   4B Q4_K      34: 110 / 9.0        227: 264 / 8.5         872: 250 / 7.5         1732: 232 / 6.4
+# Logits on the 227 reference IDs against the NumPy reference on the Q8_0
+# weights (verify_ref's model, for 4B on qwen3-4b-q8_0; RKLLM's logits have
+# one -inf, index 11, left out); cosine, max |d|, mean |d|, KL, top token:
+#   0.6B RKLLM w8a8   0.971275  4.049  0.777  2.0e-01  same
+#   0.6B --npu        0.999964  0.148  0.025  2.5e-04  same
+#   1.7B RKLLM w8a8   0.981863  5.538  0.947  3.4e-01  same
+#   1.7B --npu        0.999959  0.278  0.041  3.2e-04  same
+#   4B RKLLM w8a8     0.925199  5.886  1.065  5.4e-01  same
+#   4B Q8_0 --npu     0.999924  0.181  0.035  5.1e-05  same
+#   4B Q8_0 CPU       0.999685  0.491  0.073  3.4e-03  same
