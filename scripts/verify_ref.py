@@ -271,7 +271,7 @@ class AsmBinModel:
         if not compute_logits:
             return None
         x = self.rmsnorm(x, self.final_norm, self.rms_norm_eps)
-        return self.matvec_q8_f32(self.emb_q, self.emb_s, x)
+        return self.matvec_q8_f32(*getattr(self, "lm_head", (self.emb_q, self.emb_s)), x)
 
     def generate_greedy(self, prompt_ids: list[int], max_new_tokens: int = 64):
         max_len = len(prompt_ids) + max_new_tokens + 4

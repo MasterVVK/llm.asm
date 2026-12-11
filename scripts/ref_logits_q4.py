@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
 Logits of the NumPy reference of scripts/verify_ref.py after a chat prompt,
-for an .asmbin v4 file with Q4_0 or Q4_K projections (tied embedding, Q4_0
-or Q8_0): the Q4 rows are decoded exactly by scripts/export_weights.py, Q4_0
-as its Q8_0 copy and Q4_K as fp32 weights with block scales 1, and the
-forward pass is verify_ref's. Writes the float32 logits after the last token
-to OUT and the token IDs of the prompt to OUT.ids, for
+for an .asmbin v4 file with Q4_0 or Q4_K projections (embedding Q4_0 or
+Q8_0, tied or with a Q8_0 lm_head): the Q4 rows are decoded exactly by
+scripts/export_weights.py, Q4_0 as its Q8_0 copy and Q4_K as fp32 weights
+with block scales 1, and the forward pass is verify_ref's. Writes the
+float32 logits after the last token to OUT and the token IDs of the prompt
+to OUT.ids, for
 
   asm-llm -m MODEL --tokens "$(cat OUT.ids)" -n 1 --dump-logits x.bin [--npu]
 
@@ -48,8 +49,7 @@ class AsmBinV4(vr.AsmBinModel):
          self.n_kv_heads, self.head_dim, self.vocab_size, self.max_seq_len, self.rms_norm_eps,
          self.rope_theta, self.eos_1, self.eos_2, self.ht_mask, self.flags, self.off_tokenizer,
          self.off_embed, self.off_layers, self.layer_stride, self.off_final_norm, self.file_size,
-         off_lm_head, q4_mask, _) = h
-        assert off_lm_head == 0, "tied embedding only"
+         self.off_lm_head, q4_mask, _) = h
         self.fp16_scales, self.scale_bytes = True, 2
         self.q_dim = self.n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
@@ -84,6 +84,8 @@ class AsmBinV4(vr.AsmBinModel):
         else:
             self.emb_q, self.emb_s = self._view_q8_0(self.off_embed, self.vocab_size, self.dim)
         self.final_norm = np.frombuffer(self.buf, dtype="<f4", count=self.dim, offset=self.off_final_norm)
+        if self.off_lm_head:                # untied (Qwen3-8B): Q8_0, rows as the embedding's
+            self.lm_head = self._view_q8_0(self.off_lm_head, self.vocab_size, self.dim)
         dims = [(self.q_dim, self.dim), (self.kv_dim, self.dim), (self.kv_dim, self.dim), (self.dim, self.q_dim),
                 (self.hidden_dim, self.dim), (self.hidden_dim, self.dim), (self.dim, self.hidden_dim)]
         names = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
