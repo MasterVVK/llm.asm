@@ -782,3 +782,80 @@
 #   qwen3-0.6b-q8_0    34 4xA76 | s14 614.19 595.06 597.95 | s13 488.67 548.28 565.57
 #   qwen3-1.7b-q8_0    34 4xA76 | s14 254.04 251.53 254.70 | s13 237.44 237.90 238.32
 #   qwen3-4b-q4_k      34 4xA76 | s14 101.34 109.23 106.64 | s13 101.77 102.90 102.36
+#
+# 15. The softmax (December 11). The stage log of section 14's build, now
+# with 32768 events (the whole of a 1732-token prompt), left the NPU idle 645
+# of 1802 ms of 0.6B at 1732 tokens, 500 of them before P V: the softmax of a
+# half took 322 and 338 ms against QK^T of the other half (131) and P V of
+# the first (67); 4B at 872 tokens 436 of 3607 ms, 350 before P V.
+# - Builds for time only: without the softmax 0.6B at 1732 tokens took 1275
+#   ms instead of 1802, 4B at 872 3249 instead of 3607; without the
+#   exponentials the two softmax steps took 417 ms instead of 660, without
+#   writing the probabilities 481. Counter ticks (CNTVCT) of the three parts
+#   of each softmax item, summed over the threads (0.6B), section 14 -> now:
+#     four A76, 1732 tokens: max 339 -> 213 ms, exponentials 1540 -> 1080,
+#                            probabilities 746 -> 465 (-33% in all)
+#     four A55,  872 tokens: max 173 -> 130 ms, exponentials 1025 -> 950,
+#                            probabilities 349 -> 238 (-15%)
+#   Of the probabilities (four A76, the new exponentials): 586 ms without the
+#   cleans of their lines, 213 into the same 256 hot bytes without cleans.
+# - Exponentials with the bits of EXP in fewer steps: the inputs that count
+#   are x = scale (s - max) <= 0 (the masked lanes are zeroed after), so no
+#   fmax / fmin; k = (y + 1.5 2^23) - 1.5 2^23 for y = x log2e rounds to even
+#   as frintn does (an even constant: an odd one such as 1.5 2^23 + 127
+#   rounds the ties the other way); the low 9 bits of that sum, shifted by 23
+#   and added to the bits of 1.0, are 2^k; where frintn gives -0 the sum
+#   gives +0, which only changes the sign of a zero r that each step of the
+#   polynomial adds to a constant. The polynomial's constants come from
+#   memory (ldr) instead of mov from registers, log2e, ln2 and c6 by element;
+#   four positions at a time (NEXP4).
+# - The probabilities: fp16 first (fcvtn), then the transposition as 16-bit
+#   unzips (uzp: 24 vector operations per 32 instead of 32); each token's 32
+#   probabilities of a block written as one 64-byte line (st1 of four
+#   registers), and the block's four lines cleaned after all four stores
+#   (with each clean right after its line's store: on four A55 the
+#   probabilities took 15.8 instead of 8.3 million ticks, an in-order core
+#   waiting for each).
+# - During the exponentials of an item the plane of scores of item i + 4
+#   (the next claim of the thread, mostly) is prefetched into L2: the two
+#   softmax steps of 0.6B at 1732 tokens -4%, 4B at 872 tokens -5%.
+# - npu_gather4 (the norms, SwiGLU) prefetches the line 4 planes on: the
+#   reads of gate and up in SwiGLU 17-19% faster.
+# - Tried and left out: DC ZVA on the lines of the probabilities (3%
+#   slower); a software prefetch in the loop of the max (no change); eight
+#   positions at a time, the mask and 2^k on the stack: the exponentials 15%
+#   faster on four A76, the probabilities as much slower (memory) and 19%
+#   slower on four A55; QK-norm and RoPE of four tokens at once in the Q/K/V
+#   heads: those wait for memory (the outputs, the cache rows, the layouts),
+#   no change.
+# - The logits are bit for bit those of section 14: 0.6B at 34, 227, 872 and
+#   1732 tokens and on 200 IDs, 1.7B at 227 and 872 tokens and on the 227
+#   reference IDs, 4B at 227, 872 and 1732 tokens and on 144 IDs, 4B at 872
+#   tokens on four A55; 1000 runs of 0.6B on one A76, 200 of 1.7B and 60 of
+#   4B on four A76 the same; 1, 2, 4 and 8 threads the same; four A55 give
+#   four A76 with --batch 64; the CPU path unchanged.
+# - Past that the softmax waits for memory: the scores (fp32, 2.7 GB at 1732
+#   tokens of 0.6B) and the probabilities (1.3 GB) share it with the NPU,
+#   whose QK^T and P V stream at about 11 GB/s too. fp16 scores would halve
+#   the first, at the cost of their precision.
+# Prompt speed, tokens per second, 3 rounds, this build (s15) and section
+# 14's (s14) in turn, every run starting at 72 C or below (the board idled
+# cooler, at 62-72 C):
+#   qwen3-0.6b-q8_0    227 4xA76 | s15 1236.88 1385.22 1301.24 | s14 1357.25 1223.19 1200.35
+#   qwen3-1.7b-q8_0    227 4xA76 | s15 601.38 597.57 619.50 | s14 599.69 598.88 601.89
+#   qwen3-4b-q4_k      227 4xA76 | s15 265.23 266.37 265.31 | s14 263.45 261.13 263.91
+#   qwen3-0.6b-q8_0    872 4xA76 | s15 1238.44 1257.49 1255.54 | s14 1161.44 1106.41 1141.88
+#   qwen3-1.7b-q8_0    872 4xA76 | s15 601.58 594.81 605.95 | s14 585.31 566.27 587.39
+#   qwen3-4b-q4_k      872 4xA76 | s15 250.34 250.44 232.67 | s14 241.48 238.27 228.96
+#   qwen3-0.6b-q8_0   1732 4xA76 | s15 1104.59 1097.55 1034.86 | s14 952.96 951.03 948.12
+#   qwen3-1.7b-q8_0   1732 4xA76 | s15 565.29 584.00 589.59 | s14 546.21 539.56 550.44
+#   qwen3-4b-q4_k     1732 4xA76 | s15 242.46 241.68 239.21 | s14 224.63 224.11 223.00
+#   qwen3-0.6b-q8_0    227 1xA76 | s15 794.29 811.29 826.42 | s14 698.84 761.84 762.40
+#   qwen3-1.7b-q8_0    227 1xA76 | s15 450.23 451.05 467.42 | s14 434.18 434.65 439.21
+#   qwen3-4b-q4_k      227 1xA76 | s15 215.54 205.62 207.69 | s14 196.61 196.67 199.55
+#   qwen3-0.6b-q8_0    227 4xA55 | s15 749.63 755.65 740.26 | s14 659.01 658.87 656.28
+#   qwen3-1.7b-q8_0    227 4xA55 | s15 388.80 381.77 387.96 | s14 388.76 383.54 377.38
+#   qwen3-4b-q4_k      227 4xA55 | s15 174.44 174.39 175.38 | s14 161.67 161.55 167.13
+#   qwen3-0.6b-q8_0     34 4xA76 | s15 595.35 614.74 613.64 | s14 456.56 604.70 600.78
+#   qwen3-1.7b-q8_0     34 4xA76 | s15 238.51 251.82 247.56 | s14 253.50 253.16 251.52
+#   qwen3-4b-q4_k       34 4xA76 | s15 107.98 106.40 107.74 | s14 109.65 103.51 108.53
