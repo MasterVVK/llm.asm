@@ -859,3 +859,66 @@
 #   qwen3-0.6b-q8_0     34 4xA76 | s15 595.35 614.74 613.64 | s14 456.56 604.70 600.78
 #   qwen3-1.7b-q8_0     34 4xA76 | s15 238.51 251.82 247.56 | s14 253.50 253.16 251.52
 #   qwen3-4b-q4_k       34 4xA76 | s15 107.98 106.40 107.74 | s14 109.65 103.51 108.53
+#
+# 16. fp16 scores, tried, and Qwen3-8B (December 11).
+# - QK^T with fp16 outputs (eight tokens per 16 bytes, a plane per 8), the
+#   softmax reading its four tokens as half of each position (ldr d, fcvtl),
+#   the scores' buffer halved. The logits are bit for bit those of a build
+#   that rounds the fp32 scores to fp16 on the CPU (fcvtn, round to nearest
+#   even), on 0.6B at 34, 227, 872 and 1732 tokens and on 200 IDs, 1.7B at
+#   227 and 872 and on the 227 reference IDs, 4B at 227, 872 and 1732 and on
+#   144 IDs, and 4B on four A55; 1000 runs of 0.6B on one A76, 200 of 1.7B,
+#   60 of 4B the same, 1 to 8 threads the same, four A55 = --batch 64, no
+#   hang at exactly 16 to 520 tokens. The largest score on 21 prompts (34 to
+#   1732 tokens; prose, code, Chinese, numbers, one word repeated) was 1083,
+#   60 times below the largest fp16 value. Against the NumPy reference (227
+#   IDs; cosine, max |d|, mean |d|, KL; fp32 scores in parentheses):
+#     0.6B Q8_0  0.999966 0.171 0.0225 7.4e-05 (0.999964 0.148 0.0252 2.5e-04)
+#     1.7B Q8_0  0.999959 0.253 0.0403 4.1e-04 (0.999959 0.278 0.0413 3.2e-04)
+#     0.6B Q4_K  0.999968 0.134 0.0211 2.2e-04 (0.999964 0.146 0.0232 1.2e-04)
+#     1.7B Q4_K  0.999968 0.249 0.0369 2.0e-03 (0.999968 0.225 0.0371 6.1e-04)
+#     4B Q4_K    0.999925 0.214 0.0339 2.9e-04 (0.999930 0.187 0.0328 1.6e-04)
+#   The softmax's three parts (0.6B, 1732 tokens, four A76): max 215 -> 219
+#   ms, exponentials 1088 -> 1119 (the conversions), probabilities 470 ->
+#   389: an item reads half of each line of its plane, so it still reads
+#   every line, and two items per claim of an A76 (tp_for_steps) did not
+#   help (max 258); eight positions at a time cost more again. Prompt speed,
+#   tokens per second, 3 rounds, fp16 and fp32 scores in turn, every run
+#   starting at 73 C or below: 0.6B at 1732 tokens +5%, elsewhere -3..+2%
+#   (medians); not merged, the scores stay fp32.
+#   qwen3-0.6b-q8_0    227 4xA76 | fp16 1384.57 1358.72 1405.26 | fp32 1386.51 1323.85 1390.59
+#   qwen3-1.7b-q8_0    227 4xA76 | fp16 580.47 631.92 631.85 | fp32 627.22 629.20 611.66
+#   qwen3-4b-q4_k      227 4xA76 | fp16 246.88 248.52 266.53 | fp32 266.19 263.03 262.27
+#   qwen3-0.6b-q8_0    872 4xA76 | fp16 1286.13 1253.89 1291.17 | fp32 1281.23 1284.49 1242.40
+#   qwen3-1.7b-q8_0    872 4xA76 | fp16 578.17 585.76 606.14 | fp32 597.68 604.28 596.58
+#   qwen3-4b-q4_k      872 4xA76 | fp16 250.77 250.93 249.94 | fp32 249.26 250.28 249.69
+#   qwen3-0.6b-q8_0   1732 4xA76 | fp16 1125.38 1123.97 1132.73 | fp32 1058.61 1070.85 1092.86
+#   qwen3-1.7b-q8_0   1732 4xA76 | fp16 591.32 592.44 589.48 | fp32 583.40 573.78 578.69
+#   qwen3-4b-q4_k     1732 4xA76 | fp16 235.11 242.07 239.50 | fp32 238.39 237.55 238.75
+#   qwen3-0.6b-q8_0    227 1xA76 | fp16 822.28 820.64 794.60 | fp32 821.43 751.48 754.12
+#   qwen3-1.7b-q8_0    227 1xA76 | fp16 446.21 446.40 447.41 | fp32 461.88 463.53 447.65
+#   qwen3-4b-q4_k      227 1xA76 | fp16 207.22 215.19 198.98 | fp32 205.71 206.43 179.65
+#   qwen3-0.6b-q8_0    227 4xA55 | fp16 751.38 750.59 751.33 | fp32 743.87 745.20 755.76
+#   qwen3-1.7b-q8_0    227 4xA55 | fp16 383.40 379.50 381.15 | fp32 382.88 382.79 380.67
+#   qwen3-4b-q4_k      227 4xA55 | fp16 177.33 177.08 173.28 | fp32 178.19 176.60 176.09
+#   qwen3-0.6b-q8_0     34 4xA76 | fp16 592.19 456.73 615.13 | fp32 606.57 610.08 505.34
+#   qwen3-1.7b-q8_0     34 4xA76 | fp16 254.12 253.97 252.02 | fp32 254.11 254.57 247.55
+#   qwen3-4b-q4_k       34 4xA76 | fp16 108.56 104.86 110.03 | fp32 109.04 106.07 109.22
+# - Qwen3-8B Q4_K (the x86-64 series' file of results/qwen3-8b.txt, 5.2 GB) with
+#   --npu as it is: 13248 MiB of fp16 weights in four IOMMU domains, ready
+#   in 16.5-25 s at start (convert and map; 4B: 3 s); a run peaked at 17.7
+#   GB (its repacked Q4_K copy for the CPU and the NPU's weights) with 19-21
+#   GB available next to the board's other services. Logits on the 227
+#   reference IDs against the NumPy reference on the exactly decoded weights
+#   (scripts/ref_logits_q4.py, now with its untied lm_head):
+#     CPU    cosine 0.999759, max |d| 0.327, mean |d| 0.0564, KL 1.87e-03
+#     --npu  cosine 0.999933, max |d| 0.178, mean |d| 0.0295, KL 4.53e-05
+#   the same top token; three runs the same, one A76 = four. Prompt speed,
+#   tokens per second, 3 runs (--npu, then the CPU), every run starting at
+#   73 C or below:
+#   34   4xA76 | --npu 52.36 56.44 55.77 | CPU 16.62 17.71 17.08
+#   227  4xA76 | --npu 146.10 144.07 142.96 | CPU 18.98 18.84 17.75
+#   872  4xA76 | --npu 152.28 147.19 150.74 | CPU 16.51 16.38 15.86
+#   1732 4xA76 | --npu 148.09 150.44 148.02 | CPU 13.99 14.18 14.04
+#   227  1xA76 | --npu 132.73 128.46 140.14 | CPU 4.92 4.94 4.94
+#   227  4xA55 | --npu 94.69 95.40 90.50 | CPU 5.32 5.32 5.35
