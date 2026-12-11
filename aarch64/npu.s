@@ -1525,10 +1525,12 @@ npu_gather4:
         lsr     x1, x1, #1
         lsr     x2, x2, #1
         madd    x6, x1, x13, x6         // plane p0 / 2, rows of the four tokens
+        lsl     x15, x13, #2            // the line 4 planes on, prefetched
         add     x11, x3, x4             // dst of tokens 1, 2, 3
         add     x12, x11, x4
         add     x14, x12, x4
-1:      ld1     {v16.8h, v17.8h, v18.8h, v19.8h}, [x6]
+1:      prfm    pldl1keep, [x6, x15]    // (planes are Mt * 16 bytes apart)
+        ld1     {v16.8h, v17.8h, v18.8h, v19.8h}, [x6]
         fcvtl   v0.4s, v16.4h
         fcvtl2  v1.4s, v16.8h
         fcvtl   v2.4s, v17.4h
