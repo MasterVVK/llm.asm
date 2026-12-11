@@ -197,6 +197,112 @@
         .endif
         .endm
 
+        // npa_smax_item: one step of EXP (constants.s) on v<a>, with EXP's
+        // bits wherever x <= 0, the only inputs that count there (the lanes
+        // past their positions are masked after): no clamping; y = x log2e
+        // rounds to even as frintn does in (y + 1.5 2^23) - 1.5 2^23, and the
+        // low bits of that sum, shifted into the exponent and added to the
+        // bits of 1.0, make 2^k; the polynomial's constants come from memory
+        // (x15: c5, c4, c3, c2, 1.0 by 16 bytes), so that the vector pipes
+        // only compute. Constants: v19 lo, v20 log2e, ln2 hi, ln2 lo, c6 (by
+        // element), v21 1.5 2^23, v25 1.0. Temporaries: mask m, 2^k t, k /
+        // polynomial k, q.
+        .macro  NEXP_STEP a, m, t, k, q, s
+        .if \s == 0
+        fcmge   v\m\().4s, v\a\().4s, v19.4s
+        .elseif \s == 1
+        fmul    v\k\().4s, v\a\().4s, v20.s[0]
+        .elseif \s == 2
+        fadd    v\t\().4s, v\k\().4s, v21.4s
+        .elseif \s == 3
+        fsub    v\k\().4s, v\t\().4s, v21.4s
+        .elseif \s == 4
+        fmls    v\a\().4s, v\k\().4s, v20.s[1]
+        .elseif \s == 5
+        shl     v\t\().4s, v\t\().4s, #23
+        .elseif \s == 6
+        fmls    v\a\().4s, v\k\().4s, v20.s[2]
+        .elseif \s == 7
+        add     v\t\().4s, v\t\().4s, v25.4s
+        .elseif \s == 8
+        ldr     q\k, [x15]
+        .elseif \s == 9
+        fmla    v\k\().4s, v\a\().4s, v20.s[3]
+        .elseif \s == 10
+        ldr     q\q, [x15, #16]
+        .elseif \s == 11
+        fmla    v\q\().4s, v\k\().4s, v\a\().4s
+        .elseif \s == 12
+        ldr     q\k, [x15, #32]
+        .elseif \s == 13
+        fmla    v\k\().4s, v\q\().4s, v\a\().4s
+        .elseif \s == 14
+        ldr     q\q, [x15, #48]
+        .elseif \s == 15
+        fmla    v\q\().4s, v\k\().4s, v\a\().4s
+        .elseif \s == 16
+        ldr     q\k, [x15, #64]
+        .elseif \s == 17
+        fmla    v\k\().4s, v\q\().4s, v\a\().4s
+        .elseif \s == 18
+        ldr     q\q, [x15, #64]
+        .elseif \s == 19
+        fmla    v\q\().4s, v\k\().4s, v\a\().4s
+        .elseif \s == 20
+        fmul    v\a\().4s, v\q\().4s, v\t\().4s
+        .else
+        and     v\a\().16b, v\a\().16b, v\m\().16b
+        .endif
+        .endm
+
+        // four vectors step by step: v0, v5, v10, v15
+        .macro  NEXP4
+        .irp    s, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21
+        NEXP_STEP 0, 1, 2, 3, 4, \s
+        NEXP_STEP 5, 6, 7, 8, 9, \s
+        NEXP_STEP 10, 11, 12, 13, 14, \s
+        NEXP_STEP 15, 26, 27, 28, 29, \s
+        .endr
+        .endm
+
+        .macro  NEXP1
+        .irp    s, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21
+        NEXP_STEP 0, 1, 2, 3, 4, \s
+        .endr
+        .endm
+
+        // npa_smax_item: e of 8 positions (x12, 4 tokens each) times 1 / sum
+        // (v31) into fp16, transposed: the 8 of token 0, 1, 2, 3 into v<r0>,
+        // v<r1>, v<r2>, v<r3> (v0-v11 clobbered)
+        .macro  PBLK8 r0, r1, r2, r3
+        ld1     {v0.4s, v1.4s, v2.4s, v3.4s}, [x12], #64
+        ld1     {v4.4s, v5.4s, v6.4s, v7.4s}, [x12], #64
+        fmul    v0.4s, v0.4s, v31.4s
+        fmul    v1.4s, v1.4s, v31.4s
+        fmul    v2.4s, v2.4s, v31.4s
+        fmul    v3.4s, v3.4s, v31.4s
+        fmul    v4.4s, v4.4s, v31.4s
+        fmul    v5.4s, v5.4s, v31.4s
+        fmul    v6.4s, v6.4s, v31.4s
+        fmul    v7.4s, v7.4s, v31.4s
+        fcvtn   v8.4h, v0.4s            // positions q, q + 1: 4 tokens each
+        fcvtn2  v8.8h, v1.4s
+        fcvtn   v9.4h, v2.4s
+        fcvtn2  v9.8h, v3.4s
+        fcvtn   v10.4h, v4.4s
+        fcvtn2  v10.8h, v5.4s
+        fcvtn   v11.4h, v6.4s
+        fcvtn2  v11.8h, v7.4s
+        uzp1    v0.8h, v8.8h, v9.8h     // tokens 0, 2 of q .. q + 3
+        uzp2    v1.8h, v8.8h, v9.8h     // tokens 1, 3
+        uzp1    v2.8h, v10.8h, v11.8h   // q + 4 .. q + 7
+        uzp2    v3.8h, v10.8h, v11.8h
+        uzp1    v\r0\().8h, v0.8h, v2.8h
+        uzp1    v\r1\().8h, v1.8h, v3.8h
+        uzp2    v\r2\().8h, v0.8h, v2.8h
+        uzp2    v\r3\().8h, v1.8h, v3.8h
+        .endm
+
         .text
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
@@ -2839,14 +2945,15 @@ npa_out:
 // the half (npa_cur; item = head * groups of 4 + group): their scores, one
 // plane of 4 lanes per position, scaled by tp_scale; lane l counts positions
 // 0 .. L0 + l - 1, L0 = a0 + 4 group + 1 (at most Npad). Max per lane, then
-// exp(scale (s - max)) into a copy on the stack (the threads write nothing
-// into the scores, which the NPU writes) and its sum per lane, position by
-// position from 0, so that a token's sum does not depend on its lane (the
-// masked lanes add zeros) nor on the passes of the prompt; then the
-// probabilities in fp16, 32 positions of the four tokens at a time, into
-// their rows of the P weights of the part of P V, zero past each token's
-// positions; their lines are cleaned for the NPU. Leaf (EXP_CONSTS clobbers
-// x9).
+// exp(scale (s - max)) (NEXP4: the bits of EXP, four positions at a time)
+// into a copy on the stack (the threads write nothing into the scores, which
+// the NPU writes) and its sum per lane, position by position from 0, so that
+// a token's sum does not depend on its lane (the masked lanes add zeros) nor
+// on the passes of the prompt; then the probabilities in fp16, 32 positions
+// of the four tokens at a time, into their rows of the P weights of the part
+// of P V, zero past each token's positions: each row's 64 bytes written as
+// one line, then the four lines cleaned for the NPU (a clean right behind
+// its line's store would hold up an A55). Leaf.
 npa_smax_item:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -2884,7 +2991,8 @@ npa_smax_item:
         ldr     x9, [x19, #NC_PW]
         add     x25, x9, x10, lsl #1    // x25 = the P weights of the kv head
         lsl     x9, x22, #4
-        sub     sp, sp, x9
+        add     x9, x9, #80             // [x29 - 80, x29): the constants of
+        sub     sp, sp, x9              // NEXP_STEP
         mov     x26, sp                 // x26 = e: Npad * 16 bytes
         // the max per lane
         mvni    v16.4s, #0x7f, msl #16  // -inf
@@ -2922,50 +3030,77 @@ npa_smax_item:
 5:      fmax    v16.4s, v16.4s, v17.4s
         fmax    v18.4s, v18.4s, v19.4s
         fmax    v16.4s, v16.4s, v18.4s  // v16 = max
-        // e = exp(scale (s - max)), their sums
-        EXP_CONSTS                      // v20-v31
+        // e = exp(scale (s - max)) (NEXP_STEP: EXP's bits), their sums
+        ADR_L   x9, expf_consts
+        ld1r    {v19.4s}, [x9]          // lo
+        ldr     q20, [x9, #8]           // log2e, ln2 hi, ln2 lo, c6
+        add     x10, x9, #24
+        ld1r    {v0.4s}, [x10], #4      // c5
+        ld1r    {v1.4s}, [x10], #4      // c4
+        ld1r    {v2.4s}, [x10], #4      // c3
+        ld1r    {v3.4s}, [x10], #4      // c2
+        ld1r    {v25.4s}, [x10]         // 1.0
+        movz    w11, #0x4b40, lsl #16
+        dup     v21.4s, w11             // 1.5 2^23
+        sub     x15, x29, #80
+        stp     q0, q1, [x15]
+        stp     q2, q3, [x15, #32]
+        str     q25, [x15, #64]
         ADR_L   x12, tp_scale
         ld1r    {v17.4s}, [x12]
         movi    v18.4s, #0              // the sums, position by position
         mov     x9, x21
         mov     x12, x26
         mov     x10, #0
-6:      add     x13, x10, #2
+        lsl     x16, x22, #6            // the plane of item i + 4 (the next
+6:      add     x13, x10, #4            // claim of a thread, mostly) into L2
         cmp     x13, x23
         b.hi    7f
-        ldp     q0, q6, [x9], #32
+        ldp     q0, q5, [x9]
+        ldp     q10, q15, [x9, #32]
+        prfm    pldl2keep, [x9, x16]
+        add     x9, x9, #64
         fsub    v0.4s, v0.4s, v16.4s
-        fsub    v6.4s, v6.4s, v16.4s
+        fsub    v5.4s, v5.4s, v16.4s
+        fsub    v10.4s, v10.4s, v16.4s
+        fsub    v15.4s, v15.4s, v16.4s
         fmul    v0.4s, v0.4s, v17.4s
-        fmul    v6.4s, v6.4s, v17.4s
-        EXP2    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11
+        fmul    v5.4s, v5.4s, v17.4s
+        fmul    v10.4s, v10.4s, v17.4s
+        fmul    v15.4s, v15.4s, v17.4s
+        NEXP4
         fadd    v18.4s, v18.4s, v0.4s
-        fadd    v18.4s, v18.4s, v6.4s
-        stp     q0, q6, [x12], #32
+        fadd    v18.4s, v18.4s, v5.4s
+        fadd    v18.4s, v18.4s, v10.4s
+        fadd    v18.4s, v18.4s, v15.4s
+        stp     q0, q5, [x12]
+        stp     q10, q15, [x12, #32]
+        add     x12, x12, #64
         mov     x10, x13
         b       6b
-7:      ADR_L   x14, npa_masks
-        cmp     x10, x23                // one more of all four lanes, then the
+7:      cmp     x10, x23                // the rest of all four lanes, then the
         b.hs    8f                      // masked ones
         ldr     q0, [x9], #16
         fsub    v0.4s, v0.4s, v16.4s
         fmul    v0.4s, v0.4s, v17.4s
-        EXP1    v0, v1, v2, v3, v4, v5
+        NEXP1
         fadd    v18.4s, v18.4s, v0.4s
         str     q0, [x12], #16
         add     x10, x10, #1
-8:      cmp     x10, x24
+        b       7b
+8:      ADR_L   x14, npa_masks
+17:     cmp     x10, x24
         b.hs    9f
         ldr     q0, [x9], #16
-        ldr     q12, [x14], #16
+        ldr     q30, [x14], #16
         fsub    v0.4s, v0.4s, v16.4s
         fmul    v0.4s, v0.4s, v17.4s
-        EXP1    v0, v1, v2, v3, v4, v5
-        and     v0.16b, v0.16b, v12.16b
+        NEXP1
+        and     v0.16b, v0.16b, v30.16b
         fadd    v18.4s, v18.4s, v0.4s
         str     q0, [x12], #16
         add     x10, x10, #1
-        b       8b
+        b       17b
 9:      add     x13, x24, #31           // zeros to the end of the 32 positions
         and     x13, x13, #~31
         movi    v0.4s, #0
@@ -3006,44 +3141,17 @@ npa_smax_item:
         add     x3, x25, x3, lsl #1
         cmp     x10, x24
         b.hs    15f
-        mov     x4, #4                  // 8 positions at a time
-13:     ld1     {v0.4s, v1.4s, v2.4s, v3.4s}, [x12], #64
-        ld1     {v4.4s, v5.4s, v6.4s, v7.4s}, [x12], #64
-        .irp    r, 0, 1, 2, 3, 4, 5, 6, 7
-        fmul    v\r\().4s, v\r\().4s, v31.4s
-        .endr
-        trn1    v8.4s, v0.4s, v1.4s     // positions q .. q + 3: lanes -> rows
-        trn2    v9.4s, v0.4s, v1.4s
-        trn1    v10.4s, v2.4s, v3.4s
-        trn2    v11.4s, v2.4s, v3.4s
-        trn1    v0.2d, v8.2d, v10.2d
-        trn1    v1.2d, v9.2d, v11.2d
-        trn2    v2.2d, v8.2d, v10.2d
-        trn2    v3.2d, v9.2d, v11.2d
-        trn1    v8.4s, v4.4s, v5.4s     // q + 4 .. q + 7
-        trn2    v9.4s, v4.4s, v5.4s
-        trn1    v10.4s, v6.4s, v7.4s
-        trn2    v11.4s, v6.4s, v7.4s
-        trn1    v4.2d, v8.2d, v10.2d
-        trn1    v5.2d, v9.2d, v11.2d
-        trn2    v6.2d, v8.2d, v10.2d
-        trn2    v7.2d, v9.2d, v11.2d
-        fcvtn   v8.4h, v0.4s
-        fcvtn2  v8.8h, v4.4s
-        fcvtn   v9.4h, v1.4s
-        fcvtn2  v9.8h, v5.4s
-        fcvtn   v10.4h, v2.4s
-        fcvtn2  v10.8h, v6.4s
-        fcvtn   v11.4h, v3.4s
-        fcvtn2  v11.8h, v7.4s
-        str     q8, [x3]
-        str     q9, [x3, #64]
-        str     q10, [x3, #128]
-        str     q11, [x3, #192]
-        add     x3, x3, #16
-        subs    x4, x4, #1
-        b.ne    13b
-        sub     x3, x3, #64
+        PBLK8   12, 16, 20, 24          // 8 positions at a time: the pieces
+        PBLK8   13, 17, 21, 25          // of rows 0 .. 3, then each row's line
+        PBLK8   14, 18, 22, 26          // whole and out of the cache
+        PBLK8   15, 19, 23, 27
+        st1     {v12.8h, v13.8h, v14.8h, v15.8h}, [x3]
+        add     x4, x3, #64
+        st1     {v16.8h, v17.8h, v18.8h, v19.8h}, [x4]
+        add     x4, x3, #128
+        st1     {v20.8h, v21.8h, v22.8h, v23.8h}, [x4]
+        add     x4, x3, #192
+        st1     {v24.8h, v25.8h, v26.8h, v27.8h}, [x4]
         b       16f
 15:     movi    v0.4s, #0               // past every token's positions
         stp     q0, q0, [x3]
