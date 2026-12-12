@@ -261,16 +261,16 @@ _start:
 .Lnpu_setup:
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_CAP]
-        ldr     x0, [x25, #CTX_IS_MOE]  // experts: the prompt on the CPU, layer
-        cbz     x0, 37f                 // by layer (moe_prefill); --batch 1:
-        ldr     x0, [x24, #O_BATCH]     // token by token
-        cbnz    x0, 34f
+        ldr     x0, [x24, #O_NPU]
+        cbnz    x0, 37f
+        ldr     x0, [x25, #CTX_IS_MOE]  // experts: the prompt layer by layer
+        cbz     x0, 34f                 // (moe_prefill), on the CPU in passes of
+32:     ldr     x0, [x24, #O_BATCH]     // MAX_BATCH tokens; --batch 1: token by
+        cbnz    x0, 34f                 // token
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_BATCH]
         b       34f
-37:     ldr     x0, [x24, #O_NPU]
-        cbz     x0, 34f
-        ldr     x0, [x24, #O_BATCH]     // --npu: the prompt's matmuls on the NPU,
+37:     ldr     x0, [x24, #O_BATCH]     // --npu: the prompt's matmuls on the NPU,
         cmp     x0, #0                  // NPU_BATCH tokens per pass by default;
         mov     x1, #NPU_BATCH          // its largest pass sets how finely K is
         csel    x0, x1, x0, eq          // split (npu_init): the first of the
@@ -291,8 +291,11 @@ _start:
         cmp     x1, x2
         csel    x1, x1, x2, ls
 36:     bl      npu_init
-        cbnz    x0, 34f
-        mov     x0, #NPU_BATCH
+        cbz     x0, 31f
+        ldr     x0, [x25, #CTX_IS_MOE]  // no NPU: experts as without --npu
+        cbnz    x0, 32b
+        b       34f
+31:     mov     x0, #NPU_BATCH
         str     x0, [x24, #O_CAP]
         ldr     x1, [x24, #O_BATCH]
         cbnz    x1, 34f
@@ -324,6 +327,7 @@ _start:
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         mov     x1, x23
         mov     x2, #1
+        ldr     x3, [x24, #O_BATCH]     // passes on the NPU: at most these
         bl      moe_prefill
         mov     x26, x23
         b       5f

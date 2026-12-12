@@ -1250,7 +1250,8 @@ norm_item:
 // into four rows on the stack (they stay in this core's caches, where rows
 // of BXB would go to memory and back), and their fp16 into the input of the
 // next matmul (Q/K/V or gate/up). Four tokens share the 64-byte lines of the
-// NPU's planes.
+// NPU's planes. With fb_post (the experts' input, moe_prefill) the norms go
+// into their rows of BXB in f32 instead.
 npu_norm_item:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -1266,6 +1267,14 @@ npu_norm_item:
         ADR_L   x9, fb_t0
         ldr     x23, [x9]
         add     x23, x23, x20           // x23 = its row
+        ADR_L   x9, fb_post
+        ldr     x9, [x9]
+        cbz     x9, 5f
+        ldr     x9, [x19, #CTX_DIM]     // fb_post: the rows of BXB
+        mul     x9, x9, x23
+        ldr     x10, [x19, #CTX_BUF_BXB]
+        add     x24, x10, x9, lsl #2
+5:
         ADR_L   x9, tp_ab_b
         ldr     x21, [x9]
         sub     x21, x21, x20
@@ -1317,6 +1326,9 @@ npu_norm_item:
         add     x22, x22, #1
         cmp     x22, x21
         b.lo    21b
+        ADR_L   x9, fb_post
+        ldr     x9, [x9]
+        cbnz    x9, 9f
         ldr     x3, [x19, #CTX_DIM]
         mov     x1, x24
         cmp     x21, #4
@@ -2333,16 +2345,23 @@ transformer_forward_batch:
         mov     x0, #1
         b       sys_exit_group
 
-// void moe_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2)
+// void moe_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2,
+//                  uint64 pass x3)
 // The prompt of a model with experts (.asmbin v5), layer by layer: each
-// layer's attention in passes of up to MAX_BATCH tokens with the items of
-// transformer_forward_batch (norm, Q/K/V with QK-norm, RoPE and the KV cache,
-// the attention, O, the residual and the post-attention norm), its rows in
-// windows of buf_mbx (residual) and buf_mbxb (the experts' input); then the
-// layer's experts for all n tokens at once (moe_layer_batch: each expert's
-// matrices once per group of up to MAX_BATCH of its tokens), which add their
-// outputs to buf_mbx in each token's order of choice. Bit-identical to n
-// transformer_forward calls; the logits of the last token when asked.
+// layer's attention in passes with the items of transformer_forward_batch
+// (norm, Q/K/V with QK-norm, RoPE and the KV cache, the attention, O, the
+// residual and the post-attention norm), its rows in windows of buf_mbx
+// (residual) and buf_mbxb (the experts' input); then the layer's experts for
+// all n tokens at once (moe_layer_batch: each expert's matrices once per
+// group of up to MAX_BATCH of its tokens), which add their outputs to
+// buf_mbx in each token's order of choice. On the CPU, passes of MAX_BATCH
+// tokens: bit-identical to n transformer_forward calls. With the NPU
+// (g_npu_on, n >= NPU_MIN_B) passes of equal size, at most `pass` tokens (the
+// split of K in npu_init assumes those): Q/K/V and O there in fp16, the
+// attention too where npa_pass puts it (each layer's passes from position 0
+// into that layer's K and V layouts, npa_rewind), the norms' f32 rows for the
+// experts (fb_post); the experts stay on the threads. The logits of the last
+// token when asked.
         .equ MP_TOKS,     96
         .equ MP_LOGITS,   104
         .equ MP_SAVE_BX,  112
@@ -2354,6 +2373,7 @@ transformer_forward_batch:
         .equ MP_QKV,      160
         .equ MP_O,        168
         .equ MP_ROUTER,   176
+        .equ MP_PASS,     184             // NPU: tokens per pass; 0: the CPU
         .equ MP_SZ,       192
 moe_prefill:
         stp     x29, x30, [sp, #-MP_SZ]!
@@ -2366,6 +2386,23 @@ moe_prefill:
         str     x0, [sp, #MP_TOKS]
         mov     x20, x1                 // n
         str     x2, [sp, #MP_LOGITS]
+        mov     x9, #0                  // the NPU: passes of equal size up to
+        ADR_L   x10, g_npu_on           // `pass` tokens
+        ldr     x10, [x10]
+        cbz     x10, 1f
+        cmp     x1, #NPU_MIN_B
+        b.lo    1f
+        mov     x10, #NPU_BATCH
+        cmp     x3, x10
+        csel    x3, x3, x10, ls
+        cbz     x3, 1f
+        add     x9, x1, x3
+        sub     x9, x9, #1
+        udiv    x9, x9, x3              // passes
+        add     x10, x1, x9
+        sub     x10, x10, #1
+        udiv    x9, x10, x9             // tokens of each
+1:      str     x9, [sp, #MP_PASS]
         ldr     x21, [x19, #CTX_DIM]
         ldr     x22, [x19, #CTX_HEAD_DIM]
         ucvtf   s0, x22
@@ -2437,13 +2474,19 @@ moe_prefill:
         ldr     x2, [x9, x24, lsl #3]
         ADR_L   x9, tp_kv_base
         str     x2, [x9]
-        mov     x25, #0                 // pos0 of the pass
+        ldr     x9, [sp, #MP_PASS]      // NPU: this layer's K and V layouts from
+        cbz     x9, 1f                  // position 0
+        bl      npa_rewind
+1:      mov     x25, #0                 // pos0 of the pass
 .Lmp_pass:
         cmp     x25, x20
         b.hs    .Lmp_experts
         sub     x26, x20, x25
-        cmp     x26, #MAX_BATCH
-        mov     x9, #MAX_BATCH
+        ldr     x9, [sp, #MP_PASS]
+        cmp     x9, #0
+        mov     x10, #MAX_BATCH
+        csel    x9, x9, x10, ne
+        cmp     x26, x9
         csel    x26, x26, x9, ls        // B
         mul     x0, x25, x21            // the pass's windows of the prompt's rows
         lsl     x0, x0, #2
@@ -2474,6 +2517,11 @@ moe_prefill:
         str     x26, [x9]
         ADR_L   x9, tp_pos
         str     x25, [x9]
+        ldr     x9, [sp, #MP_PASS]
+        cbz     x9, .Lmp_cpu
+        cmp     x26, #NPU_MIN_B
+        b.hs    .Lmp_npu
+.Lmp_cpu:
         ldr     x0, [sp, #MP_IN_NORM]   // input norm (the experts added their
         ADR_L   x9, fb_norm             // outputs to buf_mbx already)
         str     x0, [x9]
@@ -2533,6 +2581,129 @@ moe_prefill:
         ADR_L   x0, norm_item
         mov     x1, x26
         bl      tp_for
+        add     x25, x25, x26
+        b       .Lmp_pass
+.Lmp_npu:
+        ADR_L   x9, fb_npu              // the pass on the NPU, as in
+        mov     x10, #1                 // transformer_forward_batch
+        str     x10, [x9]
+        mov     x0, x25                 // its K and V into the NPU's layouts, its
+        mov     x1, x26                 // attention there?
+        mov     x2, #0
+        bl      npa_pass
+        ldr     x0, [sp, #MP_IN_NORM]   // input norm into the input of Q/K/V
+        ADR_L   x9, fb_norm
+        str     x0, [x9]
+        ADR_L   x9, fb_res
+        str     xzr, [x9]
+        mov     x0, #0
+        mov     x1, x26
+        mov     x2, x24
+        mov     x3, #0
+        bl      npu_mm_in
+        ADR_L   x0, npu_norm_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        ldr     x0, [sp, #MP_QKV]       // Q, K, V (qkv_item reads the planes)
+        ldr     x1, [x19, #CTX_BUF_BQKV]
+        ldr     x2, [x19, #CTX_Q_DIM]
+        ldr     x3, [x19, #CTX_KV_DIM]
+        add     x2, x2, x3, lsl #1
+        mov     x3, x21
+        mov     x4, #0
+        bl      fb_mm
+        mov     x0, x24
+        bl      npu_mm_run
+        cbnz    x0, .Lfb_npu_err
+        ldr     x0, [sp, #MP_Q_NORM]
+        ADR_L   x9, fb_qnorm
+        str     x0, [x9]
+        ldr     x0, [sp, #MP_K_NORM]
+        ADR_L   x9, fb_knorm
+        str     x0, [x9]
+        ADR_L   x9, npa_wr
+        ldr     x9, [x9]
+        cbz     x9, 5f
+        mov     x0, #0
+        bl      npa_half
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_use
+5:      ADR_L   x0, qkv_item
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        ldr     x2, [x19, #CTX_N_HEADS]
+        add     x1, x2, x1, lsl #1
+        bl      tp_for
+        ADR_L   x9, npa_act
+        ldr     x9, [x9]
+        cbz     x9, 6f
+        mov     x0, x24                 // scores, softmax, P V, the input of O
+        mov     x1, #0
+        bl      npa_qk_submit
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        mov     x0, #0
+        bl      npu_mm_post
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_smax
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_pv_submit
+        bl      npu_mm_wait
+        cbnz    x0, .Lfb_npu_err
+        mov     x0, #0
+        bl      npu_mm_post
+        mov     x0, x24
+        mov     x1, #0
+        bl      npa_out
+        b       7f
+6:      ADR_L   x9, tp_att_shift        // the threads' attention (outputs f32 in
+        ldr     x3, [x9]                // buf_batt), the input of O from them
+        mov     x4, #1
+        lsl     x4, x4, x3
+        sub     x4, x4, #1
+        add     x2, x26, x4
+        lsr     x2, x2, x3
+        ldr     x1, [x19, #CTX_N_HEADS]
+        lsr     x1, x1, #1
+        mul     x1, x1, x2
+        ADR_L   x0, attn_pair_item
+        bl      tp_for
+        mov     x0, #1
+        mov     x1, x26
+        mov     x2, x24
+        mov     x3, #0
+        bl      npu_mm_in
+        ldr     x0, [x19, #CTX_BUF_BATT]
+        ldr     x1, [x19, #CTX_Q_DIM]
+        lsl     x1, x1, #2
+        mov     x2, x26
+        bl      npu_pack_rows
+7:      mov     x0, x24                 // O
+        bl      npu_mm_run
+        cbnz    x0, .Lfb_npu_err
+        ldr     x0, [sp, #MP_POST_NORM] // residual and post-attention norm: the
+        ADR_L   x9, fb_norm             // experts' input, f32 rows of buf_mbxb
+        str     x0, [x9]
+        mov     x0, #1
+        ADR_L   x9, fb_res
+        str     x0, [x9]
+        ADR_L   x9, fb_post
+        str     x0, [x9]
+        ADR_L   x0, npu_norm_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        ADR_L   x9, fb_post
+        str     xzr, [x9]
+        ADR_L   x9, fb_npu
+        str     xzr, [x9]
+        ADR_L   x9, npa_act
+        str     xzr, [x9]
+        ADR_L   x9, npa_wr
+        str     xzr, [x9]
         add     x25, x25, x26
         b       .Lmp_pass
 .Lmp_experts:
@@ -4789,6 +4960,7 @@ fb_t0:    .skip 8                       // first token of the items with the NPU
 fbp_n:    .skip 32                      // pipelined pass: tokens, first token of each half
 fb_norm:  .skip 8                       // RMSNorm weights of norm_item
 fb_res:   .skip 8                       // 1 = norm_item adds the residual first
+fb_post:  .skip 8                       // 1 = npu_norm_item writes f32 rows of BXB
 fb_qnorm: .skip 8                       // QK-norm weights of qkv_item
 fb_knorm: .skip 8
 fb_w:     .skip 8                       // repacked weights of the matmul items

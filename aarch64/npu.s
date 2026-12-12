@@ -68,6 +68,10 @@
 //   them (and the q rows of the half) next to the f32 cache that generation
 //   reads. A short pass in one piece keeps its attention on the threads
 //   (npa_pass).
+// - A model with experts (moe_prefill) has two matmuls a layer there, Q/K/V
+//   and O (npu_nmm), and the attention; its experts stay on the threads. Its
+//   passes run in one piece, layer by layer, each layer's from position 0
+//   (npa_rewind).
 // Register names follow the register map of Mesa's Rocket driver (MIT); the
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
@@ -307,7 +311,7 @@
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
-        .global npu_finite, npu_prompt_save, npu_prompt_reset
+        .global npu_finite, npu_prompt_save, npu_prompt_reset, npa_rewind
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .ifdef NPU_PROF
@@ -640,6 +644,13 @@ npu_init:
         mov     x1, x0
         mov     x0, #1
         cbnz    x1, .Lni_fail
+        ldr     x0, [x19, #CTX_IS_MOE]  // matmuls of a layer: Q/K/V, O, gate/up
+        cmp     x0, #0                  // and down, or with experts Q/K/V and O
+        mov     x0, #4                  // (the experts stay on the threads)
+        mov     x1, #2
+        csel    x0, x0, x1, eq
+        ADR_L   x9, npu_nmm
+        str     x0, [x9]
         ADR_L   x20, npu_kinds
 .Lni_kinds:
         mov     x0, x20                 // fused Q/K/V: K = dim
@@ -658,6 +669,10 @@ npu_init:
         mov     x4, x22
         bl      npu_kind
         orr     x21, x21, x0
+        ADR_L   x9, npu_nmm
+        ldr     x9, [x9]
+        cmp     x9, #4
+        b.lo    1f
         add     x0, x20, #(2 * NK_SZ)   // fused gate/up
         ldr     x1, [x19, #CTX_DIM]
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
@@ -673,7 +688,7 @@ npu_init:
         mov     x4, x22
         bl      npu_kind
         orr     x21, x21, x0
-        mov     x0, #2
+1:      mov     x0, #2
         cbnz    x21, .Lni_fail
         ldr     x0, [sp, #96]           // a pass that runs as two halves
         cmp     x0, #(2 * NPU_MIN_B)    // (transformer.s: npu_pipe_ok with
@@ -691,7 +706,7 @@ npu_init:
         b       .Lni_kinds
 .Lni_tiled:
         // a layer's block of weights; for a pass of NPU_BATCH tokens the most
-        // input bytes, output bytes and tasks of the four matmuls
+        // input bytes, output bytes and tasks of its matmuls (npu_nmm)
         mov     x21, #0                 // offset of the matmul in the block
         mov     x26, #0                 // matmul
 1:      mov     x9, #NK_SZ
@@ -701,7 +716,9 @@ npu_init:
         mul     x3, x1, x2
         add     x21, x21, x3, lsl #1
         add     x26, x26, #1
-        cmp     x26, #4
+        ADR_L   x9, npu_nmm
+        ldr     x9, [x9]
+        cmp     x26, x9
         b.lo    1b
         // buffers: per IOMMU domain those of a pass in two slots (NPU_BATCH
         // tokens, and NPU_BATCH / 2 for the second half of a pipelined pass);
@@ -902,7 +919,9 @@ npu_init:
         lsr     x1, x1, #4
         bl      tp_for
         add     x23, x23, #1
-        cmp     x23, #4
+        ADR_L   x9, npu_nmm
+        ldr     x9, [x9]
+        cmp     x23, x9
         b.lo    3b
         ADR_L   x0, npu_wbufs           // the layer's weights to memory
         mov     x9, #NB_SZ
@@ -1015,14 +1034,15 @@ npu_init:
         ret
 
 // void npu_sizes(uint64 B x0, uint64 *io x1): the bytes of the buffers of a
-// pass of B tokens, for the four matmuls the most: input, outputs, register
-// lists, task table. Leaf.
+// pass of B tokens, for the matmuls of a layer (npu_nmm) the most: input,
+// outputs, register lists, task table. Leaf.
 npu_sizes:
         ADR_L   x9, npu_kinds
         mov     x2, #0                  // input bytes
         mov     x3, #0                  // output bytes
         mov     x4, #0                  // tasks
-        mov     x5, #4
+        ADR_L   x5, npu_nmm
+        ldr     x5, [x5]
 1:      ldp     x10, x11, [x9, #NK_K]   // K, N
         ldr     x12, [x9, #NK_MT]
         ldr     x13, [x9, #NK_SPLIT]
@@ -1168,6 +1188,14 @@ npu_prompt_reset:
         ldr     x0, [x9]
         ADR_L   x9, npa_on
         str     x0, [x9]
+        ADR_L   x9, npa_pos
+        str     xzr, [x9]
+        ret
+
+// void npa_rewind(void): the next pass at position 0 again, into the K and V
+// layouts of another layer: the prompt of a model with experts runs layer by
+// layer, each layer's passes from position 0 (moe_prefill). Leaf.
+npa_rewind:
         ADR_L   x9, npa_pos
         str     xzr, [x9]
         ret
@@ -1740,8 +1768,13 @@ npu_mm_in:
 // of a pass that fits in few tiles read them more often. Up to 35 % more
 // reads pay off, since a CPU step of the other half runs meanwhile
 // (Qwen3-1.7B, 227 tokens: +33 %, 15 % faster); more do not (Qwen3-0.6B, 100
-// tokens: +76 %, slower; 34 tokens: twice the reads). Leaf.
+// tokens: +76 %, slower; 34 tokens: twice the reads). A model with experts
+// runs its passes in one piece (moe_prefill): 0. Leaf.
 npu_pipe_ok:
+        ADR_L   x9, npu_nmm
+        ldr     x9, [x9]
+        cmp     x9, #4
+        b.ne    8f
         add     x1, x0, #1
         lsr     x1, x1, #1
         add     x1, x1, #3
@@ -3596,6 +3629,7 @@ npu_wbufs: .skip MAX_LAYERS * NB_SZ      // weights, one buffer per layer (follo
                                         // npu_bufs: npu_release)
         .balign 8
 npu_kinds: .skip 4 * NK_SZ
+npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with experts
 npu_io:    .skip 2 * NB_N * 8           // sizes of the buffers of slot 0, 1 (as NB_IN ..)
 npu_ndom:  .skip 8                      // domains in use
 npu_ldom:  .skip MAX_LAYERS             // domain of each layer
