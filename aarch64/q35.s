@@ -1,0 +1,1642 @@
+// ============================================================================
+// q35.s — Qwen3.5/3.6 with experts (.asmbin v6, scripts/export_gguf_q35.py):
+// the layers of Gated DeltaNet, the output gate and the partial RoPE of the
+// full attention layers, and the shared expert beside the mixture of experts.
+//
+// Gated DeltaNet, per token (as Hugging Face's Qwen3_5Moe and llama.cpp run
+// it): the fused projection gives q, k, v (the convolution's channels) and
+// z; a causal depthwise convolution of 4 taps and SiLU run over the
+// channels; q and k are L2-normalized per head, q scaled by 1/sqrt(128);
+// beta = sigmoid(b), g = A softplus(a + dt_bias) from two F32 rows per value
+// head. Each value head j keeps a state S (128 x 128, f32, rows of the key
+// dims) and reads key head j mod (key heads) (the GGUF's order of the value
+// heads): S <- exp(g) S; delta = (v - S^T k) beta; S <- S + k delta^T; the
+// output is S^T q, then RMSNorm of the head times its weight and silu(z).
+// The state is read and written once per token: by blocks of 32 columns,
+// whose 16 KiB stay in the core's cache between the two passes (S^T k and
+// S^T q from the old state, then the update; o = exp(g) S^T q + delta k.q).
+// ============================================================================
+        .include "constants.s"
+
+        .equ    DP_S, 0
+        .equ    DP_Q, 8
+        .equ    DP_K, 16
+        .equ    DP_V, 24
+        .equ    DP_Z, 32
+        .equ    DP_OUT, 40
+        .equ    DP_NW, 48
+        .equ    DP_NKH, 56
+        .equ    QP_S, 0                         // q35_prefill's layer and pass (qp)
+        .equ    QP_DNB, 8
+        .equ    QP_B, 16
+        .equ    QP_POS0, 24
+        .equ    QP_ROW, 32
+        .equ    QP_M, 40
+        .equ    QP_BA, 48
+        .equ    QP_CONV, 56
+        .equ    QP_QN, 64
+        .equ    QP_KN, 72
+        .equ    QP_SHG, 80
+        .equ    QP_GATE, 88
+        .equ    QP_NKH, 96
+
+        .text
+        .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
+        .global g_dn_off, rope_any, q35_prefill
+
+        .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
+        ADR_L   x9, g_wt
+        ldr     w10, [x9]
+        mov     x9, #40
+        mul     x10, x10, x9
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
+        .endm
+
+// uint32 q35_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
+// the fields of an .asmbin v6 after moe_validate: the shapes the kernels
+// below assume (key and value head dims 128, 4 taps, value heads a multiple
+// of the key heads, value heads x 128 = n_heads x head_dim, the rotary dims
+// a multiple of 8 up to head_dim, the shared expert a multiple of 32 within
+// the MLP buffers), each layer's descriptor (kind 0 or 1, its tensors
+// 64-byte aligned and inside the file); into g_ctx (CTX_IS_HYB = 1), the
+// chat tokens into g_chat, the tokenizer flags into g_tok_marks. Leaf.
+q35_validate:
+        cmp     x1, #256
+        b.lo    9f
+        ldr     w2, [x0, #HDR6_KD]
+        cmp     w2, #128
+        b.ne    9f
+        ldr     w2, [x0, #HDR6_VD]
+        cmp     w2, #128
+        b.ne    9f
+        ldr     w2, [x0, #HDR6_TAPS]
+        cmp     w2, #4
+        b.ne    9f
+        ldr     w2, [x0, #HDR6_NKH]
+        ldr     w3, [x0, #HDR6_NVH]
+        cbz     w2, 9f
+        cbz     w3, 9f
+        cmp     w3, #64
+        b.hi    9f
+        udiv    w4, w3, w2
+        msub    w4, w4, w2, w3
+        cbnz    w4, 9f
+        ldr     w4, [x0, #HDR_N_HEADS]
+        ldr     w5, [x0, #HDR_HEAD_DIM]
+        mul     w4, w4, w5
+        lsl     w6, w3, #7
+        cmp     w4, w6                          // value dims = q dims
+        b.ne    9f
+        ldr     w6, [x0, #HDR6_ROT]
+        cbz     w6, 9f
+        tst     w6, #7
+        b.ne    9f
+        cmp     w6, w5
+        b.hi    9f
+        ldr     w6, [x0, #HDR6_SH_DIM]
+        cbz     w6, 9f
+        tst     w6, #31
+        b.ne    9f
+        ldr     w7, [x0, #HDR_HIDDEN_DIM]
+        cmp     w6, w7
+        b.hi    9f
+        // descriptors: x2 = pointer, x3 = layers left
+        ldr     x2, [x0, #HDR_OFF_LAYERS]
+        ldr     x3, [x0, #HDR_LAYER_STRIDE]
+        cmp     x3, #DESC_SZ
+        b.ne    9f
+        ldr     w3, [x0, #HDR_N_LAYERS]
+        mov     x4, #DESC_SZ
+        madd    x4, x3, x4, x2
+        cmp     x4, x1
+        b.hi    9f
+        add     x2, x2, x0
+1:      cbz     x3, 8f
+        ldr     x4, [x2, #D_KIND]
+        cmp     x4, #1
+        b.hi    9f
+        mov     x5, #8                          // fields 1 .. 13
+2:      ldr     x6, [x2, x5]
+        lsr     x7, x5, #3                      // 0 = none: the k norm, b/a, the
+        mov     x8, #0x2D0                      // taps, dt/A (fields 4, 6, 7, 9)
+        lsr     x8, x8, x7                      // may be absent
+        tbz     x8, #0, 3f
+        cbz     x6, 4f
+3:      cbz     x6, 9f
+        tst     x6, #63
+        b.ne    9f
+        cmp     x6, x1
+        b.hs    9f
+4:      add     x5, x5, #8
+        cmp     x5, #D_SHG
+        b.ls    2b
+        cbnz    x4, 5f                          // DeltaNet: all four present
+        ldr     x6, [x2, #D_BA]
+        cbz     x6, 9f
+        ldr     x6, [x2, #D_CONV]
+        cbz     x6, 9f
+        ldr     x6, [x2, #D_DTA]
+        cbz     x6, 9f
+        b       6f
+5:      ldr     x6, [x2, #D_KN]                 // attention: the k norm
+        cbz     x6, 9f
+6:      // the large matrices inside the file: the fused projection
+        ldr     w6, [x0, #HDR_DIM]
+        add     x7, x6, x6, lsr #4              // Q8_0 row bytes of dim
+        ldr     w8, [x0, #HDR_N_HEADS]
+        ldr     w9, [x0, #HDR_HEAD_DIM]
+        mul     w8, w8, w9                      // q_dim
+        ldr     w9, [x0, #HDR_N_KV_HEADS]
+        ldr     w10, [x0, #HDR_HEAD_DIM]
+        mul     w9, w9, w10                     // kv_dim
+        add     w10, w8, w9
+        lsl     w10, w10, #1                    // attention: 2 q_dim + 2 kv_dim rows
+        cbnz    x4, 7f
+        ldr     w10, [x0, #HDR6_NKH]            // DeltaNet: 2 nkh 128 + 2 nvh 128
+        ldr     w11, [x0, #HDR6_NVH]
+        add     w10, w10, w11
+        lsl     w10, w10, #8
+7:      ldr     x11, [x2, #D_PROJ]
+        madd    x11, x10, x7, x11
+        cmp     x11, x1
+        b.hi    9f
+        add     x11, x8, x8, lsr #4             // o: dim rows of q_dim
+        ldr     x12, [x2, #D_O]
+        madd    x11, x11, x6, x12
+        cmp     x11, x1
+        b.hi    9f
+        ldr     w11, [x0, #HDR6_SH_DIM]         // shared gate/up and down
+        lsl     x12, x11, #1
+        ldr     x13, [x2, #D_SHGU]
+        madd    x12, x12, x7, x13
+        cmp     x12, x1
+        b.hi    9f
+        add     x12, x11, x11, lsr #4
+        ldr     x13, [x2, #D_SHD]
+        madd    x12, x12, x6, x13
+        cmp     x12, x1
+        b.hi    9f
+        add     x2, x2, #DESC_SZ
+        sub     x3, x3, #1
+        b       1b
+8:      ADR_L   x10, g_ctx
+        mov     x11, #1
+        str     x11, [x10, #CTX_IS_HYB]
+        .irp    f, ROT, SH_DIM, NKH, NVH, KD, VD, TAPS
+        ldr     w11, [x0, #HDR6_\f]
+        str     x11, [x10, #CTX_\f]
+        .endr
+        ADR_L   x10, g_chat
+        add     x11, x0, #HDR6_CHAT
+        ldp     q0, q1, [x11]
+        stp     q0, q1, [x10]
+        ldr     w11, [x0, #HDR6_TOKF]
+        and     w11, w11, #1
+        ADR_L   x10, g_tok_marks
+        str     w11, [x10]
+        mov     w0, #0
+        ret
+9:      mov     w0, #1
+        ret
+
+// uint64 dn_alloc(uint64 offset x0) -> x0 = the next free offset: the
+// DeltaNet slots of the arena from offset x0 on (g_dn_off[l] for every layer
+// of kind 0, relative to CTX_BUF_DN); each slot holds the state of the value
+// heads (nvh x 128 x 128 f32) and the convolution's history (3 planes of the
+// channels). Called by model_init with CTX_BUF_DN = x0.
+dn_alloc:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_NVH]
+        lsl     x10, x10, #16                   // states: nvh x 64 KiB
+        ldr     x11, [x9, #CTX_NKH]
+        ldr     x12, [x9, #CTX_NVH]
+        add     x11, x12, x11, lsl #1
+        lsl     x11, x11, #7                    // channels: 2 nkh 128 + nvh 128
+        add     x11, x11, x11, lsl #1
+        add     x10, x10, x11, lsl #2           // + 3 history planes
+        add     x10, x10, #63
+        and     x10, x10, #~63
+        ldr     x11, [x9, #CTX_N_LAYERS]
+        ldr     x12, [x9, #CTX_LAYERS_PTR]
+        ADR_L   x13, g_dn_off
+        mov     x14, #0                         // layer
+        mov     x15, x0                         // start of the slots
+        mov     x16, #0                         // offset of the next slot
+1:      cmp     x14, x11
+        b.hs    2f
+        str     x16, [x13, x14, lsl #3]
+        ldr     x17, [x12, #D_KIND]
+        cbnz    x17, 3f
+        add     x16, x16, x10
+3:      add     x12, x12, #DESC_SZ
+        add     x14, x14, #1
+        b       1b
+2:      add     x0, x15, x16
+        ret
+
+// void dn_step(uint64 l x0, const uint64 *desc x1): DeltaNet layer l for the
+// token at tp_pos (transformer_forward): buf_xb in, the heads' gated outputs
+// [nvh][128] into buf_att_out (the output projection follows there). At
+// position 0 the layer's state and history are zeroed first.
+        .equ DS_SZ,     112
+dn_step:
+        stp     x29, x30, [sp, #-DS_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        stp     d8, d9, [sp, #96]
+        ADR_L   x19, g_ctx
+        mov     x20, x0
+        mov     x21, x1
+        ldr     x22, [x19, #CTX_MMAP_BASE]
+        ADR_L   x9, g_dn_off
+        ldr     x23, [x9, x20, lsl #3]
+        ldr     x9, [x19, #CTX_BUF_DN]
+        add     x23, x23, x9                    // the layer's slot: states, history
+        ldr     x24, [x19, #CTX_NKH]
+        lsl     x24, x24, #9                    // bytes of q (= of k): nkh 128 f32
+        ldr     x25, [x19, #CTX_NVH]            // value heads
+        ldr     x26, [x19, #CTX_BUF_Q]          // q | k | v | z
+        ADR_L   x9, tp_pos
+        ldr     x9, [x9]
+        cbnz    x9, 2f
+        mov     x0, x23                         // position 0: zero the slot
+        lsl     x1, x25, #16
+        add     x2, x25, x24, lsr #8            // channels / 128
+        lsl     x2, x2, #7
+        add     x2, x2, x2, lsl #1
+        add     x1, x1, x2, lsl #2
+        movi    v0.4s, #0
+1:      stp     q0, q0, [x0], #32
+        subs    x1, x1, #32
+        b.hi    1b
+2:      // the fused projection: q, k, v (2 nkh + nvh heads of 128) and z (nvh)
+        ldr     x0, [x21, #D_PROJ]
+        add     x0, x0, x22
+        ldr     x1, [x19, #CTX_BUF_XB]
+        mov     x2, x26
+        lsl     x3, x25, #1                     // rows: 2 nkh 128 + 2 nvh 128
+        add     x3, x3, x24, lsr #8
+        lsl     x3, x3, #7
+        ldr     x4, [x19, #CTX_DIM]
+        SET_KTAB0
+        bl      tp_matmul
+        // b and a: 2 nvh F32 rows of dim, four at a time
+        ldr     x27, [x21, #D_BA]
+        add     x27, x27, x22
+        ADR_L   x28, dn_ba
+        lsl     x20, x25, #1                    // rows left
+3:      ldr     x0, [x19, #CTX_BUF_XB]
+        ldr     x5, [x19, #CTX_DIM]
+        lsl     x9, x5, #2
+        mov     x1, x27
+        add     x2, x1, x9
+        add     x3, x2, x9
+        add     x4, x3, x9
+        add     x27, x4, x9
+        mov     x6, x28
+        mov     x7, #4
+        bl      moe_dot4
+        add     x28, x28, #16
+        subs    x20, x20, #4
+        b.hi    3b
+        // the convolution over the channels, in place, and its history
+        mov     x0, x26
+        ldr     x2, [x19, #CTX_NVH]
+        lsl     x1, x2, #16
+        add     x1, x1, x23                     // history after the states
+        ldr     x2, [x21, #D_CONV]
+        add     x2, x2, x22
+        add     x3, x25, x24, lsr #8
+        lsl     x3, x3, #7                      // channels: 2 nkh 128 + nvh 128
+        lsl     x4, x3, #2
+        bl      dn_conv
+        // L2 norms: q scaled by 1/sqrt(128), k
+        mov     x0, x26
+        lsr     x1, x24, #9
+        ADR_L   x9, dn_consts
+        ldr     s0, [x9]                        // 1/sqrt(128)
+        bl      dn_l2norm
+        add     x0, x26, x24
+        lsr     x1, x24, #9
+        fmov    s0, #1.0
+        bl      dn_l2norm
+        // the gates: beta = sigmoid(b), decay = exp(A softplus(a + dt))
+        ADR_L   x0, dn_ba
+        ldr     x1, [x21, #D_DTA]
+        add     x1, x1, x22
+        ADR_L   x2, dn_beta
+        ADR_L   x3, dn_decay
+        mov     x4, x25
+        bl      dn_gates
+6:      // the heads, a job of the pool
+        ADR_L   x9, dn_par
+        str     x23, [x9, #DP_S]
+        str     x26, [x9, #DP_Q]
+        add     x0, x26, x24
+        str     x0, [x9, #DP_K]
+        add     x0, x0, x24
+        str     x0, [x9, #DP_V]
+        add     x0, x0, x25, lsl #9
+        str     x0, [x9, #DP_Z]
+        ldr     x0, [x19, #CTX_BUF_ATT_OUT]
+        str     x0, [x9, #DP_OUT]
+        ldr     x0, [x21, #D_QN]
+        add     x0, x0, x22
+        str     x0, [x9, #DP_NW]
+        lsr     x0, x24, #9
+        str     x0, [x9, #DP_NKH]
+        ADR_L   x0, dn_head_item
+        mov     x1, x25
+        bl      tp_for
+        ldp     d8, d9, [sp, #96]
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #DS_SZ
+        ret
+
+// void dn_gates(const float *ba x0, const float *dta x1, float *beta x2,
+// float *decay x3, uint64 nvh x4): per value head h, from b = ba[h], a =
+// ba[nvh + h], dt = dta[h], A = dta[nvh + h]: beta[h] = sigmoid(b), decay[h]
+// = exp(A softplus(a + dt)) (softplus with the threshold 20 of torch), in
+// double precision.
+dn_gates:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        str     d8, [sp, #64]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        mov     x23, x4
+        mov     x24, #0
+1:      cmp     x24, x23
+        b.hs    3f
+        ldr     s0, [x19, x24, lsl #2]          // b
+        fcvt    d0, s0
+        fneg    d0, d0
+        ADR_L   x9, dn_consts
+        ldr     d1, [x9, #24]                   // 700
+        fmin    d0, d0, d1
+        bl      exp_f64
+        fmov    d1, #1.0
+        fadd    d0, d0, d1
+        fdiv    d0, d1, d0
+        fcvt    s0, d0
+        str     s0, [x21, x24, lsl #2]
+        add     x9, x19, x23, lsl #2
+        ldr     s0, [x9, x24, lsl #2]           // a
+        ldr     s1, [x20, x24, lsl #2]          // dt
+        fadd    s0, s0, s1
+        fcvt    d8, s0
+        fmov    d1, #20.0
+        fcmp    d8, d1
+        b.gt    2f
+        ADR_L   x9, dn_consts
+        ldr     d1, [x9, #8]                    // -700
+        fmax    d0, d8, d1
+        bl      exp_f64
+        fmov    d1, #1.0
+        fadd    d0, d0, d1
+        bl      log_f64
+        fmov    d8, d0
+2:      add     x9, x20, x23, lsl #2
+        ldr     s0, [x9, x24, lsl #2]           // A
+        fcvt    d0, s0
+        fmul    d0, d0, d8                      // g
+        ADR_L   x9, dn_consts
+        ldr     d1, [x9, #8]
+        fmax    d0, d0, d1
+        bl      exp_f64
+        fcvt    s0, d0
+        str     s0, [x22, x24, lsl #2]
+        add     x24, x24, #1
+        b       1b
+3:      ldr     d8, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+
+// void dn_conv(float *x x0, float *hist x1, const float *taps x2, uint64 n x3,
+// uint64 plane x4): x[c] = silu(t0 h0 + t1 h1 + t2 h2 + t3 x) for n channels
+// (a multiple of 4), the taps tap-major [4][channels], the history planes h0
+// (oldest) .. h2 [3][channels], plane = channels * 4 bytes apart; then h0 <-
+// h1, h1 <- h2, h2 <- x (before the update). Leaf, clobbers x0-x9, v0-v31.
+dn_conv:
+        EXP_CONSTS
+        add     x5, x1, x4                      // h1
+        add     x6, x5, x4                      // h2
+        add     x7, x2, x4                      // t1
+        add     x8, x7, x4                      // t2
+        add     x4, x8, x4                      // t3
+1:      ldr     q16, [x1]                       // h0
+        ldr     q17, [x5]                       // h1
+        ldr     q18, [x6]                       // h2
+        ldr     q19, [x0]                       // x
+        ldr     q0, [x2], #16
+        ldr     q1, [x7], #16
+        ldr     q2, [x8], #16
+        ldr     q3, [x4], #16
+        fmul    v0.4s, v0.4s, v16.4s
+        fmla    v0.4s, v1.4s, v17.4s
+        fmla    v0.4s, v2.4s, v18.4s
+        fmla    v0.4s, v3.4s, v19.4s            // a
+        str     q17, [x1], #16
+        str     q18, [x5], #16
+        str     q19, [x6], #16
+        mov     v16.16b, v0.16b
+        fabs    v1.4s, v0.4s
+        fneg    v1.4s, v1.4s
+        EXP1    v1, v2, v3, v4, v5, v6          // e = exp(-|a|)
+        cmlt    v7.4s, v16.4s, #0
+        bsl     v7.16b, v1.16b, v30.16b         // a < 0 ? e : 1
+        fadd    v1.4s, v1.4s, v30.4s
+        fmul    v7.4s, v7.4s, v16.4s
+        fdiv    v7.4s, v7.4s, v1.4s             // silu(a)
+        str     q7, [x0], #16
+        subs    x3, x3, #4
+        b.ne    1b
+        ret
+
+// void dn_l2norm(float *x x0, uint64 heads x1, float scale s0): each head
+// of 128 values times scale / sqrt(sum x^2 + 1e-6). Leaf.
+dn_l2norm:
+        fmov    s6, s0                          // the scale (v0 holds data below)
+        ADR_L   x9, dn_consts
+        ldr     s7, [x9, #16]                   // 1e-6
+1:      cbz     x1, 3f
+        mov     x2, x0
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        mov     x3, #8
+2:      ldp     q0, q1, [x2], #32
+        ldp     q2, q3, [x2], #32
+        fmla    v16.4s, v0.4s, v0.4s
+        fmla    v17.4s, v1.4s, v1.4s
+        fmla    v16.4s, v2.4s, v2.4s
+        fmla    v17.4s, v3.4s, v3.4s
+        subs    x3, x3, #1
+        b.ne    2b
+        fadd    v16.4s, v16.4s, v17.4s
+        faddp   v16.4s, v16.4s, v16.4s
+        faddp   s16, v16.2s
+        fadd    s16, s16, s7
+        fsqrt   s16, s16
+        fdiv    s16, s6, s16
+        mov     x3, #32
+2:      ldr     q0, [x0]
+        fmul    v0.4s, v0.4s, v16.s[0]
+        str     q0, [x0], #16
+        subs    x3, x3, #1
+        b.ne    2b
+        sub     x1, x1, #1
+        b       1b
+3:      ret
+
+// void dn_head_item(uint64 j x0, uint64 variant x1, uint64 n x2): value
+// head j of dn_par's layer (tp_for item): its state, the output of the head
+// (S^T q of the updated state), RMSNorm of it by the gated norm's weight
+// times silu(z) into out[j]. See the top of the file.
+dn_head_item:
+        ADR_L   x9, dn_par
+        ldr     x10, [x9, #DP_NKH]
+        udiv    x11, x0, x10
+        msub    x11, x11, x10, x0               // key head j mod nkh
+        ldr     x2, [x9, #DP_Q]
+        add     x2, x2, x11, lsl #9             // q
+        ldr     x3, [x9, #DP_K]
+        add     x3, x3, x11, lsl #9             // k
+        ldr     x4, [x9, #DP_V]
+        add     x4, x4, x0, lsl #9              // v
+        ldr     x5, [x9, #DP_S]
+        add     x5, x5, x0, lsl #16             // S [128][128]
+        ldr     x6, [x9, #DP_OUT]
+        add     x6, x6, x0, lsl #9              // o
+        ldr     x12, [x9, #DP_Z]
+        add     x12, x12, x0, lsl #9            // z
+        ldr     x13, [x9, #DP_NW]               // the gated norm's weight
+        ADR_L   x10, dn_decay
+        ldr     s26, [x10, x0, lsl #2]
+        ADR_L   x10, dn_beta
+        ldr     s27, [x10, x0, lsl #2]
+// dn_head_core: one value head for one token. x2 = q, x3 = k (128 f32 each),
+// x4 = v, x5 = S [128][128], x6 = o (out), x12 = z, x13 = the gated norm's
+// weight, s26 = decay, s27 = beta. Leaf, clobbers x7-x11, v0-v31.
+dn_head_core:
+        // k . q
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        mov     x10, #0
+1:      ldr     q16, [x3, x10]
+        ldr     q17, [x2, x10]
+        fmla    v0.4s, v16.4s, v17.4s
+        add     x10, x10, #16
+        ldr     q16, [x3, x10]
+        ldr     q17, [x2, x10]
+        fmla    v1.4s, v16.4s, v17.4s
+        add     x10, x10, #16
+        cmp     x10, #512
+        b.lo    1b
+        fadd    v0.4s, v0.4s, v1.4s
+        faddp   v0.4s, v0.4s, v0.4s
+        faddp   s28, v0.2s                      // k . q
+        mov     x7, #0                          // column block (bytes)
+2:      // pass 1: S^T k (v0-v7) and S^T q (v8-v15) of the 32 columns
+        .irp    r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        movi    v\r\().4s, #0
+        .endr
+        add     x8, x5, x7                      // row 0 of the block
+        mov     x10, #0                         // key dim i (bytes)
+3:      ldr     q24, [x3, x10]                  // k[i .. i+3]
+        ldr     q25, [x2, x10]                  // q[i .. i+3]
+        .irp    lane, 0, 1, 2, 3
+        ldp     q16, q17, [x8]
+        ldp     q18, q19, [x8, #32]
+        ldp     q20, q21, [x8, #64]
+        ldp     q22, q23, [x8, #96]
+        add     x8, x8, #512
+        fmla    v0.4s, v16.4s, v24.s[\lane]
+        fmla    v1.4s, v17.4s, v24.s[\lane]
+        fmla    v2.4s, v18.4s, v24.s[\lane]
+        fmla    v3.4s, v19.4s, v24.s[\lane]
+        fmla    v4.4s, v20.4s, v24.s[\lane]
+        fmla    v5.4s, v21.4s, v24.s[\lane]
+        fmla    v6.4s, v22.4s, v24.s[\lane]
+        fmla    v7.4s, v23.4s, v24.s[\lane]
+        fmla    v8.4s, v16.4s, v25.s[\lane]
+        fmla    v9.4s, v17.4s, v25.s[\lane]
+        fmla    v10.4s, v18.4s, v25.s[\lane]
+        fmla    v11.4s, v19.4s, v25.s[\lane]
+        fmla    v12.4s, v20.4s, v25.s[\lane]
+        fmla    v13.4s, v21.4s, v25.s[\lane]
+        fmla    v14.4s, v22.4s, v25.s[\lane]
+        fmla    v15.4s, v23.4s, v25.s[\lane]
+        .endr
+        add     x10, x10, #16
+        cmp     x10, #512
+        b.lo    3b
+        // delta = (v - decay S^T k) beta; o = decay S^T q + delta (k . q)
+        add     x8, x4, x7
+        ldp     q16, q17, [x8]
+        ldp     q18, q19, [x8, #32]
+        ldp     q20, q21, [x8, #64]
+        ldp     q22, q23, [x8, #96]
+        fmls    v16.4s, v0.4s, v26.s[0]
+        fmls    v17.4s, v1.4s, v26.s[0]
+        fmls    v18.4s, v2.4s, v26.s[0]
+        fmls    v19.4s, v3.4s, v26.s[0]
+        fmls    v20.4s, v4.4s, v26.s[0]
+        fmls    v21.4s, v5.4s, v26.s[0]
+        fmls    v22.4s, v6.4s, v26.s[0]
+        fmls    v23.4s, v7.4s, v26.s[0]
+        fmul    v0.4s, v16.4s, v27.s[0]
+        fmul    v1.4s, v17.4s, v27.s[0]
+        fmul    v2.4s, v18.4s, v27.s[0]
+        fmul    v3.4s, v19.4s, v27.s[0]
+        fmul    v4.4s, v20.4s, v27.s[0]
+        fmul    v5.4s, v21.4s, v27.s[0]
+        fmul    v6.4s, v22.4s, v27.s[0]
+        fmul    v7.4s, v23.4s, v27.s[0]
+        fmul    v8.4s, v8.4s, v26.s[0]
+        fmul    v9.4s, v9.4s, v26.s[0]
+        fmul    v10.4s, v10.4s, v26.s[0]
+        fmul    v11.4s, v11.4s, v26.s[0]
+        fmul    v12.4s, v12.4s, v26.s[0]
+        fmul    v13.4s, v13.4s, v26.s[0]
+        fmul    v14.4s, v14.4s, v26.s[0]
+        fmul    v15.4s, v15.4s, v26.s[0]
+        fmla    v8.4s, v0.4s, v28.s[0]
+        fmla    v9.4s, v1.4s, v28.s[0]
+        fmla    v10.4s, v2.4s, v28.s[0]
+        fmla    v11.4s, v3.4s, v28.s[0]
+        fmla    v12.4s, v4.4s, v28.s[0]
+        fmla    v13.4s, v5.4s, v28.s[0]
+        fmla    v14.4s, v6.4s, v28.s[0]
+        fmla    v15.4s, v7.4s, v28.s[0]
+        add     x8, x6, x7
+        stp     q8, q9, [x8]
+        stp     q10, q11, [x8, #32]
+        stp     q12, q13, [x8, #64]
+        stp     q14, q15, [x8, #96]
+        // pass 2: S = decay S + k delta^T on the block
+        add     x8, x5, x7
+        mov     x10, #0
+4:      ldr     q24, [x3, x10]
+        .irp    lane, 0, 1, 2, 3
+        ldp     q16, q17, [x8]
+        ldp     q18, q19, [x8, #32]
+        ldp     q20, q21, [x8, #64]
+        ldp     q22, q23, [x8, #96]
+        fmul    v16.4s, v16.4s, v26.s[0]
+        fmul    v17.4s, v17.4s, v26.s[0]
+        fmul    v18.4s, v18.4s, v26.s[0]
+        fmul    v19.4s, v19.4s, v26.s[0]
+        fmul    v20.4s, v20.4s, v26.s[0]
+        fmul    v21.4s, v21.4s, v26.s[0]
+        fmul    v22.4s, v22.4s, v26.s[0]
+        fmul    v23.4s, v23.4s, v26.s[0]
+        fmla    v16.4s, v0.4s, v24.s[\lane]
+        fmla    v17.4s, v1.4s, v24.s[\lane]
+        fmla    v18.4s, v2.4s, v24.s[\lane]
+        fmla    v19.4s, v3.4s, v24.s[\lane]
+        fmla    v20.4s, v4.4s, v24.s[\lane]
+        fmla    v21.4s, v5.4s, v24.s[\lane]
+        fmla    v22.4s, v6.4s, v24.s[\lane]
+        fmla    v23.4s, v7.4s, v24.s[\lane]
+        stp     q16, q17, [x8]
+        stp     q18, q19, [x8, #32]
+        stp     q20, q21, [x8, #64]
+        stp     q22, q23, [x8, #96]
+        add     x8, x8, #512
+        .endr
+        add     x10, x10, #16
+        cmp     x10, #512
+        b.lo    4b
+        add     x7, x7, #128
+        cmp     x7, #512
+        b.lo    2b
+        // gated RMSNorm: o * w / sqrt(mean o^2 + eps) * silu(z)
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        mov     x10, #0
+5:      add     x9, x6, x10
+        ldp     q16, q17, [x9]
+        fmla    v0.4s, v16.4s, v16.4s
+        fmla    v1.4s, v17.4s, v17.4s
+        add     x10, x10, #32
+        cmp     x10, #512
+        b.lo    5b
+        fadd    v0.4s, v0.4s, v1.4s
+        faddp   v0.4s, v0.4s, v0.4s
+        faddp   s0, v0.2s
+        ADR_L   x10, dn_consts
+        ldr     s1, [x10, #20]                  // 1/128
+        fmul    s0, s0, s1
+        ADR_L   x10, g_ctx
+        ldr     s1, [x10, #CTX_RMS_EPS]
+        fadd    s0, s0, s1
+        fsqrt   s0, s0
+        fmov    s1, #1.0
+        fdiv    s19, s1, s0                     // 1 / rms
+        mov     x7, x13
+        mov     x8, x12
+        EXP_CONSTS
+        mov     x10, #0
+6:      ldr     q16, [x8, x10]                  // z
+        fabs    v1.4s, v16.4s
+        fneg    v1.4s, v1.4s
+        EXP1    v1, v2, v3, v4, v5, v6          // e = exp(-|z|)
+        cmlt    v7.4s, v16.4s, #0
+        bsl     v7.16b, v1.16b, v30.16b
+        fadd    v1.4s, v1.4s, v30.4s
+        fmul    v7.4s, v7.4s, v16.4s
+        fdiv    v7.4s, v7.4s, v1.4s             // silu(z)
+        ldr     q17, [x6, x10]                  // o
+        ldr     q18, [x7, x10]                  // w
+        fmul    v17.4s, v17.4s, v19.s[0]
+        fmul    v17.4s, v17.4s, v18.4s
+        fmul    v17.4s, v17.4s, v7.4s
+        str     q17, [x6, x10]
+        add     x10, x10, #16
+        cmp     x10, #512
+        b.lo    6b
+        ret
+
+// void q35_gate(float *out x0, const float *gate x1, uint64 n x2): out *=
+// sigmoid(gate) (n a multiple of 4), the output gate of the attention.
+// Leaf, clobbers x0-x2, x9, v0-v31.
+q35_gate:
+        EXP_CONSTS
+1:      ldr     q16, [x1], #16
+        fabs    v1.4s, v16.4s
+        fneg    v1.4s, v1.4s
+        EXP1    v1, v2, v3, v4, v5, v6          // e = exp(-|g|)
+        cmlt    v7.4s, v16.4s, #0
+        bsl     v7.16b, v1.16b, v30.16b         // g < 0 ? e : 1
+        fadd    v1.4s, v1.4s, v30.4s
+        fdiv    v7.4s, v7.4s, v1.4s             // sigmoid(g)
+        ldr     q17, [x0]
+        fmul    v17.4s, v17.4s, v7.4s
+        str     q17, [x0], #16
+        subs    x2, x2, #4
+        b.ne    1b
+        ret
+
+// void rope_any(float *vec x0, const float *cos x1, const float *sin x2,
+// uint64 heads x3, uint64 head_dim x4): rope_apply, or in v6 q35_rope on the
+// first rot dims of each head
+rope_any:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_IS_HYB]
+        cbnz    x10, 1f
+        b       rope_apply
+1:      ldr     x5, [x9, #CTX_ROT]
+        b       q35_rope
+
+// void q35_rope(float *x x0, const float *cos x1, const float *sin x2,
+// uint64 heads x3, uint64 head_dim x4, uint64 rot x5): split-half RoPE
+// (rope_apply) on the first rot dims of each head of head_dim.
+q35_rope:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        lsl     x23, x4, #2
+        mov     x24, x5
+1:      cbz     x22, 2f
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        mov     x3, #1
+        mov     x4, x24
+        bl      rope_apply
+        add     x19, x19, x23
+        sub     x22, x22, #1
+        b       1b
+2:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void q35_shared(const uint64 *desc x0): the shared expert of the layer for
+// the token (transformer_forward, before moe_ffn): gate/up of buf_xb into
+// buf_gate, SwiGLU, down into buf_att_out; buf_x += sigmoid(w . buf_xb)
+// times it.
+q35_shared:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        mov     x20, x0
+        ldr     x21, [x19, #CTX_MMAP_BASE]
+        ldr     x22, [x19, #CTX_SH_DIM]
+        ldr     x0, [x20, #D_SHGU]
+        add     x0, x0, x21
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_BUF_GATE]
+        lsl     x3, x22, #1
+        ldr     x4, [x19, #CTX_DIM]
+        SET_KTAB0
+        bl      tp_matmul
+        ldr     x0, [x19, #CTX_BUF_GATE]
+        add     x1, x0, x22, lsl #2
+        mov     x2, x22
+        bl      silu_mul
+        ldr     x0, [x20, #D_SHD]
+        add     x0, x0, x21
+        ldr     x1, [x19, #CTX_BUF_GATE]
+        ldr     x2, [x19, #CTX_BUF_ATT_OUT]
+        ldr     x3, [x19, #CTX_DIM]
+        mov     x4, x22
+        SET_KTAB0
+        bl      tp_matmul
+        ldr     x0, [x20, #D_SHG]
+        add     x0, x0, x21
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_DIM]
+        bl      moe_dot
+        fcvt    d0, s0                          // sigmoid of the gate's logit
+        fneg    d0, d0
+        ADR_L   x9, dn_consts
+        ldr     d1, [x9, #24]                   // 700
+        fmin    d0, d0, d1
+        bl      exp_f64
+        fmov    d1, #1.0
+        fadd    d0, d0, d1
+        fdiv    d0, d1, d0
+        fcvt    s0, d0
+        ldr     x0, [x19, #CTX_BUF_X]
+        ldr     x1, [x19, #CTX_BUF_ATT_OUT]
+        ldr     x2, [x19, #CTX_DIM]
+        bl      moe_axpy
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 dn_slot_bytes(void) -> x0: bytes of a DeltaNet slot (dn_alloc).
+// Leaf, clobbers x9-x11.
+dn_slot_bytes:
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_NVH]
+        lsl     x0, x0, #16                     // states: nvh x 64 KiB
+        ldr     x10, [x9, #CTX_NKH]
+        ldr     x11, [x9, #CTX_NVH]
+        add     x10, x11, x10, lsl #1
+        lsl     x10, x10, #7                    // channels
+        add     x10, x10, x10, lsl #1
+        add     x0, x0, x10, lsl #2             // + 3 history planes
+        add     x0, x0, #63
+        and     x0, x0, #~63
+        ret
+
+// void q35_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2)
+// The prompt of an .asmbin v6 from position 0, layer by layer, in passes of
+// up to MAX_BATCH tokens with the items of the batched prefill (norm_item,
+// the batch kernels by mm_item): the input norm, the fused projection of the
+// pass into buf_dnb [B][rows]; DeltaNet: b and a (dnb_ba_item), the
+// convolution by blocks of 128 channels over the tokens in turn
+// (dnb_conv_item), the L2 norms (dnb_norm_item), the gates, the heads, each
+// over the tokens in turn with its state in the core's cache (dnb_head_item);
+// attention: QK-norm, RoPE and the KV cache per token (qa_item), then each
+// token's attention over the cache up to its position (tp_attn), the output
+// gate; the output projection of buf_batt, the residual and the
+// post-attention norm into buf_mbxb. Then the layer's shared expert for all
+// tokens (in passes) and its experts (moe_layer_batch). The DeltaNet states
+// and histories end as after n transformer_forward calls; the logits of the
+// last token when asked.
+        .equ QF_TOKS,     96
+        .equ QF_LOGITS,   104
+        .equ QF_SAVE_BX,  112
+        .equ QF_SAVE_BXB, 120
+        .equ QF_SAVE_Q,   128
+        .equ QF_SAVE_ATT, 136
+        .equ QF_SZ,       144
+q35_prefill:
+        stp     x29, x30, [sp, #-QF_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        str     x0, [sp, #QF_TOKS]
+        mov     x20, x1                         // n
+        str     x2, [sp, #QF_LOGITS]
+        ldr     x21, [x19, #CTX_DIM]
+        ldr     x22, [x19, #CTX_MMAP_BASE]
+        ADR_L   x28, qp
+        ldr     x0, [x19, #CTX_HEAD_DIM]        // the attention's constants
+        ucvtf   s0, x0
+        fsqrt   s0, s0
+        fmov    s1, #1.0
+        fdiv    s0, s1, s0
+        ADR_L   x9, tp_scale
+        str     s0, [x9]
+        ldr     x0, [x19, #CTX_N_HEADS]
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        udiv    x0, x0, x1
+        ADR_L   x9, tp_gqa
+        str     w0, [x9]
+        ADR_L   x9, fb_npu                      // the CPU only
+        str     xzr, [x9]
+        ADR_L   x9, npa_act
+        str     xzr, [x9]
+        ADR_L   x9, npa_wr
+        str     xzr, [x9]
+        ADR_L   x9, fb_t0
+        str     xzr, [x9]
+        ldr     x0, [x19, #CTX_BUF_BX]
+        str     x0, [sp, #QF_SAVE_BX]
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        str     x0, [sp, #QF_SAVE_BXB]
+        ldr     x0, [x19, #CTX_BUF_Q]
+        str     x0, [sp, #QF_SAVE_Q]
+        ldr     x0, [x19, #CTX_BUF_ATT_OUT]
+        str     x0, [sp, #QF_SAVE_ATT]
+        ldr     x0, [x19, #CTX_BUF_DNB]
+        str     x0, [x28, #QP_DNB]
+        ldr     x0, [x19, #CTX_NKH]
+        str     x0, [x28, #QP_NKH]
+        bl      dn_slot_bytes                   // the DeltaNet slots from zero
+        mov     x23, x0
+        mov     x24, #0
+1:      ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x24, x0
+        b.hs    3f
+        ldr     x0, [x19, #CTX_LAYERS_PTR]
+        add     x0, x0, x24, lsl #7
+        ldr     x0, [x0, #D_KIND]
+        cbnz    x0, 2f
+        ADR_L   x9, g_dn_off
+        ldr     x0, [x9, x24, lsl #3]
+        ldr     x9, [x19, #CTX_BUF_DN]
+        add     x0, x0, x9
+        mov     x1, x23
+        movi    v0.4s, #0
+4:      stp     q0, q0, [x0], #32
+        subs    x1, x1, #32
+        b.hi    4b
+2:      add     x24, x24, #1
+        b       1b
+3:      mov     x23, #0                         // embeddings into buf_mbx
+5:      cmp     x23, x20
+        b.hs    6f
+        ldr     x0, [sp, #QF_TOKS]
+        ldr     w0, [x0, x23, lsl #2]
+        ADR_L   x2, g_emb_rs
+        ldr     x2, [x2]
+        ldr     x1, [x19, #CTX_EMB_PTR]
+        madd    x0, x0, x2, x1
+        mul     x1, x23, x21
+        ldr     x2, [x19, #CTX_BUF_MBX]
+        add     x1, x2, x1, lsl #2
+        mov     x2, x21
+        bl      emb_row
+        add     x23, x23, #1
+        b       5b
+6:      mov     x24, #0                         // layer
+.Lqp_layer:
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x24, x0
+        b.hs    .Lqp_done
+        ldr     x27, [x19, #CTX_LAYERS_PTR]
+        add     x27, x27, x24, lsl #7           // descriptor
+        ADR_L   x9, g_kv_off
+        ldr     x0, [x9, x24, lsl #3]
+        ADR_L   x9, tp_kv_base
+        str     x0, [x9]
+        ADR_L   x9, g_dn_off
+        ldr     x0, [x9, x24, lsl #3]
+        ldr     x9, [x19, #CTX_BUF_DN]
+        add     x0, x0, x9
+        str     x0, [x28, #QP_S]
+        .irp    f, BA, CONV, QN, KN, SHG
+        ldr     x0, [x27, #D_\f]
+        add     x0, x0, x22
+        str     x0, [x28, #QP_\f]
+        .endr
+        ldr     x0, [x27, #D_KIND]
+        str     x0, [x28, #QP_GATE]
+        ldr     x1, [x19, #CTX_Q_DIM]           // rows of the fused projection
+        ldr     x2, [x19, #CTX_KV_DIM]
+        add     x1, x1, x2
+        lsl     x1, x1, #1
+        ldr     x2, [x19, #CTX_NKH]
+        ldr     x3, [x19, #CTX_NVH]
+        add     x2, x2, x3
+        lsl     x2, x2, #8
+        cmp     x0, #0
+        csel    x1, x1, x2, ne
+        str     x1, [x28, #QP_M]
+        lsl     x1, x1, #2
+        str     x1, [x28, #QP_ROW]
+        mov     x25, #0                         // pos0 of the pass
+.Lqp_pass:
+        cmp     x25, x20
+        b.hs    .Lqp_ffn
+        sub     x26, x20, x25
+        mov     x9, #MAX_BATCH
+        cmp     x26, x9
+        csel    x26, x26, x9, ls                // B
+        str     x26, [x28, #QP_B]
+        str     x25, [x28, #QP_POS0]
+        mul     x0, x25, x21
+        lsl     x0, x0, #2
+        ldr     x1, [x19, #CTX_BUF_MBX]
+        add     x1, x1, x0
+        str     x1, [x19, #CTX_BUF_BX]
+        ldr     x1, [x19, #CTX_BUF_MBXB]
+        add     x1, x1, x0
+        str     x1, [x19, #CTX_BUF_BXB]
+        ADR_L   x9, g_mm_b
+        str     x26, [x9]
+        ADR_L   x9, tp_ab_b
+        str     x26, [x9]
+        ADR_L   x9, tp_pos
+        str     x25, [x9]
+        ldr     x0, [x27, #D_IN]                // the input norm (and the q8b slots)
+        add     x0, x0, x22
+        ADR_L   x9, fb_norm
+        str     x0, [x9]
+        ADR_L   x9, fb_res
+        str     xzr, [x9]
+        ADR_L   x0, norm_item
+        mov     x1, x26
+        bl      tp_for
+        ldr     x0, [x27, #D_PROJ]              // the fused projection
+        add     x0, x0, x22
+        ldr     x1, [x28, #QP_DNB]
+        ldr     x2, [x28, #QP_M]
+        mov     x3, x21
+        mov     x4, #0
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        ldr     x0, [x27, #D_KIND]
+        cbnz    x0, .Lqp_attn
+        ADR_L   x0, dnb_ba_item                 // DeltaNet
+        mov     x1, x26
+        bl      tp_for
+        ADR_L   x0, dnb_conv_item
+        ldr     x1, [x19, #CTX_NKH]
+        ldr     x2, [x19, #CTX_NVH]
+        add     x1, x2, x1, lsl #1              // channels / 128
+        bl      tp_for
+        ADR_L   x0, dnb_norm_item
+        mov     x1, x26
+        bl      tp_for
+        mov     x23, #0                         // the gates of each token
+7:      cmp     x23, x26
+        b.hs    8f
+        ADR_L   x0, qp_ba
+        add     x0, x0, x23, lsl #9
+        ldr     x1, [x27, #D_DTA]
+        add     x1, x1, x22
+        ADR_L   x2, qp_gates
+        add     x2, x2, x23, lsl #9
+        add     x3, x2, #256
+        ldr     x4, [x19, #CTX_NVH]
+        bl      dn_gates
+        add     x23, x23, #1
+        b       7b
+8:      ADR_L   x0, dnb_head_item
+        ldr     x1, [x19, #CTX_NVH]
+        bl      tp_for
+        b       .Lqp_out
+.Lqp_attn:
+        ADR_L   x0, qa_item                     // QK-norm, RoPE, the cache
+        mov     x1, x26
+        bl      tp_for
+        mov     x23, #0                         // each token's attention
+9:      cmp     x23, x26
+        b.hs    10f
+        add     x0, x25, x23
+        ADR_L   x9, tp_pos
+        str     x0, [x9]
+        ldr     x0, [x28, #QP_DNB]
+        ldr     x1, [x28, #QP_ROW]
+        madd    x0, x23, x1, x0
+        str     x0, [x19, #CTX_BUF_Q]
+        ldr     x0, [x19, #CTX_BUF_BATT]
+        ldr     x1, [x19, #CTX_Q_DIM]
+        mul     x1, x1, x23
+        add     x0, x0, x1, lsl #2
+        str     x0, [x19, #CTX_BUF_ATT_OUT]
+        ldr     x0, [x19, #CTX_N_HEADS]
+        bl      tp_attn
+        add     x23, x23, #1
+        b       9b
+10:     ldr     x0, [sp, #QF_SAVE_Q]
+        str     x0, [x19, #CTX_BUF_Q]
+        ldr     x0, [sp, #QF_SAVE_ATT]
+        str     x0, [x19, #CTX_BUF_ATT_OUT]
+        ADR_L   x9, tp_pos
+        str     x25, [x9]
+.Lqp_out:
+        ADR_L   x0, dnb_q_item                  // buf_batt (gated) into the slots
+        mov     x1, x26
+        bl      tp_for
+        ldr     x0, [x27, #D_O]                 // the output projection
+        add     x0, x0, x22
+        ldr     x1, [x19, #CTX_BUF_BXB]
+        mov     x2, x21
+        ldr     x3, [x19, #CTX_Q_DIM]
+        mov     x4, #0
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        ldr     x0, [x27, #D_POST]              // residual, post-attention norm
+        add     x0, x0, x22
+        ADR_L   x9, fb_norm
+        str     x0, [x9]
+        mov     x0, #1
+        ADR_L   x9, fb_res
+        str     x0, [x9]
+        ADR_L   x0, norm_item
+        mov     x1, x26
+        bl      tp_for
+        add     x25, x25, x26
+        b       .Lqp_pass
+.Lqp_ffn:
+        mov     x25, #0                         // the shared expert, in passes
+11:     cmp     x25, x20
+        b.hs    12f
+        sub     x26, x20, x25
+        mov     x9, #MAX_BATCH
+        cmp     x26, x9
+        csel    x26, x26, x9, ls
+        str     x26, [x28, #QP_B]
+        mul     x0, x25, x21
+        lsl     x0, x0, #2
+        ldr     x1, [x19, #CTX_BUF_MBX]
+        add     x1, x1, x0
+        str     x1, [x19, #CTX_BUF_BX]
+        ldr     x1, [x19, #CTX_BUF_MBXB]
+        add     x1, x1, x0
+        str     x1, [x19, #CTX_BUF_BXB]
+        ADR_L   x9, g_mm_b
+        str     x26, [x9]
+        ADR_L   x9, tp_ab_b
+        str     x26, [x9]
+        ADR_L   x0, sh_in_item
+        mov     x1, x26
+        bl      tp_for
+        ldr     x0, [x27, #D_SHGU]
+        add     x0, x0, x22
+        ldr     x1, [x28, #QP_DNB]
+        ldr     x2, [x19, #CTX_SH_DIM]
+        lsl     x2, x2, #1
+        mov     x3, x21
+        mov     x4, #0
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        ADR_L   x0, sh_silu_item
+        mov     x1, x26
+        bl      tp_for
+        ldr     x0, [x27, #D_SHD]
+        add     x0, x0, x22
+        ldr     x1, [x19, #CTX_BUF_BATT]
+        mov     x2, x21
+        ldr     x3, [x19, #CTX_SH_DIM]
+        mov     x4, #0
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        ADR_L   x0, sh_add_item
+        mov     x1, x26
+        bl      tp_for
+        add     x25, x25, x26
+        b       11b
+12:     mov     x0, x24                         // the experts of every token
+        ldr     x1, [x27, #D_ROUTER]
+        add     x1, x1, x22
+        mov     x2, x20
+        bl      moe_layer_batch
+        add     x24, x24, #1
+        b       .Lqp_layer
+.Lqp_done:
+        ldr     x0, [sp, #QF_SAVE_BX]
+        str     x0, [x19, #CTX_BUF_BX]
+        ldr     x0, [sp, #QF_SAVE_BXB]
+        str     x0, [x19, #CTX_BUF_BXB]
+        ldr     x0, [sp, #QF_LOGITS]
+        cbz     x0, 13f
+        sub     x1, x20, #1                     // final norm of the last token,
+        mul     x1, x1, x21                     // the LM head
+        ldr     x2, [x19, #CTX_BUF_MBX]
+        add     x1, x2, x1, lsl #2
+        ldr     x0, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_FINAL_NORM_PTR]
+        mov     x3, x21
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
+        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_BUF_LOGITS]
+        ldr     x3, [x19, #CTX_VOCAB_SIZE]
+        mov     x4, x21
+        SET_KTAB0
+        bl      tp_matmul
+13:     ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #QF_SZ
+        ret
+
+// void dnb_ba_item(uint64 t x0): b and a of token t (its row of buf_bxb)
+// into qp_ba[t].
+dnb_ba_item:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x9, g_ctx
+        ldr     x21, [x9, #CTX_DIM]
+        ldr     x10, [x9, #CTX_NVH]
+        lsl     x22, x10, #1                    // rows left
+        ldr     x19, [x9, #CTX_BUF_BXB]
+        mul     x10, x0, x21
+        add     x19, x19, x10, lsl #2
+        ADR_L   x20, qp_ba
+        add     x20, x20, x0, lsl #9
+        ADR_L   x9, qp
+        ldr     x23, [x9, #QP_BA]
+        lsl     x24, x21, #2
+1:      mov     x0, x19
+        mov     x1, x23
+        add     x2, x1, x24
+        add     x3, x2, x24
+        add     x4, x3, x24
+        add     x23, x4, x24
+        mov     x5, x21
+        mov     x6, x20
+        mov     x7, #4
+        bl      moe_dot4
+        add     x20, x20, #16
+        subs    x22, x22, #4
+        b.hi    1b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void dnb_conv_item(uint64 i x0): the convolution of channels 128 i ..
+// 128 i + 127 for the pass's tokens in turn (their rows of buf_dnb).
+dnb_conv_item:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_NKH]
+        ldr     x11, [x9, #CTX_NVH]
+        add     x10, x11, x10, lsl #1
+        lsl     x19, x10, #9                    // plane bytes: channels * 4
+        lsl     x20, x0, #9                     // the block's byte offset
+        ADR_L   x9, qp
+        ldr     x21, [x9, #QP_S]
+        ADR_L   x10, g_ctx
+        ldr     x10, [x10, #CTX_NVH]
+        add     x21, x21, x10, lsl #16          // the history
+        add     x21, x21, x20
+        ldr     x22, [x9, #QP_CONV]
+        add     x22, x22, x20
+        ldr     x23, [x9, #QP_DNB]
+        add     x23, x23, x20
+        ldr     x24, [x9, #QP_B]
+1:      cbz     x24, 2f
+        mov     x0, x23
+        mov     x1, x21
+        mov     x2, x22
+        mov     x3, #128
+        mov     x4, x19
+        bl      dn_conv
+        ADR_L   x9, qp
+        ldr     x9, [x9, #QP_ROW]
+        add     x23, x23, x9
+        sub     x24, x24, #1
+        b       1b
+2:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void dnb_norm_item(uint64 t x0): the L2 norms of q (scaled) and k of
+// token t.
+dnb_norm_item:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, qp
+        ldr     x19, [x9, #QP_DNB]
+        ldr     x10, [x9, #QP_ROW]
+        madd    x19, x0, x10, x19
+        ldr     x20, [x9, #QP_NKH]
+        mov     x0, x19
+        mov     x1, x20
+        ADR_L   x9, dn_consts
+        ldr     s0, [x9]
+        bl      dn_l2norm
+        add     x0, x19, x20, lsl #9
+        mov     x1, x20
+        fmov    s0, #1.0
+        bl      dn_l2norm
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void dnb_head_item(uint64 j x0): value head j over the pass's tokens in
+// turn (dn_head_core), the outputs into the tokens' rows of buf_batt.
+dnb_head_item:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x19, x0                         // j
+        ADR_L   x20, qp
+        ldr     x28, [x20, #QP_NKH]
+        udiv    x10, x19, x28
+        msub    x21, x10, x28, x19              // its key head
+        ldr     x22, [x20, #QP_DNB]             // the token's row
+        ldr     x23, [x20, #QP_B]
+        ldr     x24, [x20, #QP_S]
+        add     x24, x24, x19, lsl #16          // S of head j
+        ADR_L   x9, g_ctx
+        ldr     x25, [x9, #CTX_BUF_BATT]
+        add     x25, x25, x19, lsl #9           // its output in the token's row
+        ldr     x26, [x9, #CTX_Q_DIM]
+        lsl     x26, x26, #2
+        ADR_L   x27, qp_gates
+        add     x27, x27, x19, lsl #2
+1:      cbz     x23, 2f
+        add     x2, x22, x21, lsl #9            // q
+        add     x9, x21, x28
+        add     x3, x22, x9, lsl #9             // k
+        add     x9, x19, x28, lsl #1
+        add     x4, x22, x9, lsl #9             // v
+        mov     x5, x24
+        mov     x6, x25
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_NVH]
+        add     x9, x9, x28, lsl #1
+        add     x9, x9, x19
+        add     x12, x22, x9, lsl #9            // z
+        ldr     x13, [x20, #QP_QN]              // the gated norm's weight
+        ldr     s27, [x27]                      // beta
+        ldr     s26, [x27, #256]                // decay
+        bl      dn_head_core
+        ldr     x9, [x20, #QP_ROW]
+        add     x22, x22, x9
+        add     x25, x25, x26
+        add     x27, x27, #512
+        sub     x23, x23, #1
+        b       1b
+2:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
+// void qa_item(uint64 t x0): token t of an attention pass: QK-norm of its q
+// and k heads, RoPE at pos0 + t (its cos and sin into its rows of buf_bcos,
+// buf_bsin), its K and V into the cache.
+qa_item:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        mov     x19, x0
+        ADR_L   x20, g_ctx
+        ADR_L   x21, qp
+        ldr     x22, [x21, #QP_DNB]
+        ldr     x9, [x21, #QP_ROW]
+        madd    x22, x19, x9, x22               // q, k, v, gate of the token
+        ldr     x23, [x20, #CTX_HEAD_DIM]
+        ldr     x24, [x20, #CTX_N_HEADS]
+        mov     x25, x22
+1:      mov     x0, x25
+        mov     x1, x25
+        ldr     x2, [x21, #QP_QN]
+        mov     x3, x23
+        ldr     s0, [x20, #CTX_RMS_EPS]
+        bl      rmsnorm
+        add     x25, x25, x23, lsl #2
+        subs    x24, x24, #1
+        b.ne    1b
+        ldr     x24, [x20, #CTX_N_KV_HEADS]     // x25: k
+2:      mov     x0, x25
+        mov     x1, x25
+        ldr     x2, [x21, #QP_KN]
+        mov     x3, x23
+        ldr     s0, [x20, #CTX_RMS_EPS]
+        bl      rmsnorm
+        add     x25, x25, x23, lsl #2
+        subs    x24, x24, #1
+        b.ne    2b
+        lsl     x9, x23, #1                     // (head_dim / 2) floats a token
+        mul     x9, x9, x19
+        ldr     x24, [x20, #CTX_BUF_BCOS]
+        add     x24, x24, x9
+        ldr     x26, [x20, #CTX_BUF_BSIN]
+        add     x26, x26, x9
+        mov     x0, x24
+        mov     x1, x26
+        ldr     x2, [x20, #CTX_BUF_INV_FREQ]
+        ldr     x3, [x20, #CTX_ROT]
+        lsr     x3, x3, #1
+        ldr     x4, [x21, #QP_POS0]
+        add     x4, x4, x19
+        bl      compute_rope_cs
+        mov     x0, x22
+        mov     x1, x24
+        mov     x2, x26
+        ldr     x3, [x20, #CTX_N_HEADS]
+        mov     x4, x23
+        ldr     x5, [x20, #CTX_ROT]
+        bl      q35_rope
+        ldr     x0, [x20, #CTX_Q_DIM]
+        add     x0, x22, x0, lsl #2
+        mov     x1, x24
+        mov     x2, x26
+        ldr     x3, [x20, #CTX_N_KV_HEADS]
+        mov     x4, x23
+        ldr     x5, [x20, #CTX_ROT]
+        bl      q35_rope
+        ldr     x0, [x20, #CTX_Q_DIM]
+        add     x0, x22, x0, lsl #2             // k
+        ldr     x1, [x20, #CTX_KV_DIM]
+        add     x1, x0, x1, lsl #2              // v
+        ldr     x2, [x21, #QP_POS0]
+        add     x2, x2, x19
+        bl      kv_store
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+
+// void kv_store(const float *k x0, const float *v x1, uint64 pos x2): the kv
+// heads into the cache of the layer at tp_kv_base, row pos (f32, or f16 with
+// g_kv16), as transformer_forward stores them. Leaf.
+kv_store:
+        ADR_L   x9, g_ctx
+        ldr     x3, [x9, #CTX_HEAD_DIM]
+        lsl     x3, x3, #2                      // head bytes
+        ADR_L   x10, g_kv16
+        ldr     x10, [x10]
+        lsr     x4, x3, x10                     // bytes of a cache row
+        ldr     x5, [x9, #CTX_MAX_SEQ]
+        mul     x5, x5, x4                      // kv head stride
+        ADR_L   x11, tp_kv_base
+        ldr     x11, [x11]
+        madd    x11, x2, x4, x11
+        ldr     x6, [x9, #CTX_BUF_K_CACHE]
+        add     x6, x6, x11
+        ldr     x7, [x9, #CTX_BUF_V_CACHE]
+        add     x7, x7, x11
+        ldr     x12, [x9, #CTX_N_KV_HEADS]
+1:      mov     x13, #0
+        cbnz    x10, 3f
+2:      add     x14, x0, x13
+        ldp     q0, q1, [x14]
+        add     x14, x1, x13
+        ldp     q2, q3, [x14]
+        add     x14, x6, x13
+        stp     q0, q1, [x14]
+        add     x14, x7, x13
+        stp     q2, q3, [x14]
+        add     x13, x13, #32
+        cmp     x13, x3
+        b.lo    2b
+        b       4f
+3:      add     x14, x0, x13
+        ldp     q0, q1, [x14]
+        add     x14, x1, x13
+        ldp     q2, q3, [x14]
+        fcvtn   v0.4h, v0.4s
+        fcvtn2  v0.8h, v1.4s
+        fcvtn   v2.4h, v2.4s
+        fcvtn2  v2.8h, v3.4s
+        add     x14, x6, x13, lsr #1
+        str     q0, [x14]
+        add     x14, x7, x13, lsr #1
+        str     q2, [x14]
+        add     x13, x13, #32
+        cmp     x13, x3
+        b.lo    3b
+4:      add     x0, x0, x3
+        add     x1, x1, x3
+        add     x6, x6, x5
+        add     x7, x7, x5
+        subs    x12, x12, #1
+        b.ne    1b
+        ret
+
+// void dnb_q_item(uint64 t x0): token t's row of buf_batt (times sigmoid of
+// its gate rows in an attention layer) into its q8b slot.
+dnb_q_item:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_Q_DIM]
+        ldr     x20, [x9, #CTX_BUF_BATT]
+        mul     x11, x19, x10
+        add     x20, x20, x11, lsl #2
+        ADR_L   x9, qp
+        ldr     x11, [x9, #QP_GATE]
+        cbz     x11, 1f
+        ldr     x1, [x9, #QP_DNB]
+        ldr     x11, [x9, #QP_ROW]
+        madd    x1, x19, x11, x1
+        ADR_L   x9, g_ctx
+        ldr     x11, [x9, #CTX_KV_DIM]
+        add     x11, x10, x11, lsl #1           // the gate rows after q, k, v
+        add     x1, x1, x11, lsl #2
+        mov     x0, x20
+        mov     x2, x10
+        bl      q35_gate
+1:      mov     x0, x20
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_Q_DIM]
+        mov     x2, x19
+        mov     x3, #0
+        bl      quantize_x_slot
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void sh_in_item(uint64 t x0): token t's row of buf_bxb into its q8b slot.
+sh_in_item:
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_DIM]
+        ldr     x10, [x9, #CTX_BUF_BXB]
+        mul     x11, x0, x1
+        mov     x2, x0
+        add     x0, x10, x11, lsl #2
+        mov     x3, #0
+        b       quantize_x_slot
+
+// void sh_silu_item(uint64 t x0): SwiGLU of token t's gate/up row of the
+// shared expert (buf_dnb), the result into its q8b slot.
+sh_silu_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        ADR_L   x9, g_ctx
+        ldr     x20, [x9, #CTX_SH_DIM]
+        ADR_L   x9, qp
+        ldr     x21, [x9, #QP_DNB]
+        mul     x11, x19, x20
+        add     x21, x21, x11, lsl #3
+        mov     x0, x21
+        add     x1, x21, x20, lsl #2
+        mov     x2, x20
+        bl      silu_mul
+        mov     x0, x21
+        mov     x1, x20
+        mov     x2, x19
+        mov     x3, #0
+        bl      quantize_x_slot
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void sh_add_item(uint64 t x0): token t's row of buf_bx += sigmoid(w .
+// its row of buf_bxb) times its row of the shared expert's outputs
+// (buf_batt, rows of dim).
+sh_add_item:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, g_ctx
+        ldr     x19, [x9, #CTX_DIM]
+        mul     x20, x0, x19
+        lsl     x20, x20, #2
+        ADR_L   x10, qp
+        ldr     x0, [x10, #QP_SHG]
+        ldr     x1, [x9, #CTX_BUF_BXB]
+        add     x1, x1, x20
+        mov     x2, x19
+        bl      moe_dot
+        fcvt    d0, s0
+        fneg    d0, d0
+        ADR_L   x9, dn_consts
+        ldr     d1, [x9, #24]
+        fmin    d0, d0, d1
+        bl      exp_f64
+        fmov    d1, #1.0
+        fadd    d0, d0, d1
+        fdiv    d0, d1, d0
+        fcvt    s0, d0
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_BUF_BX]
+        add     x0, x0, x20
+        ldr     x1, [x9, #CTX_BUF_BATT]
+        add     x1, x1, x20
+        mov     x2, x19
+        bl      moe_axpy
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+        .data
+        .p2align 3
+dn_consts:
+        .single 0.08838834764831845             // 1/sqrt(128)
+        .single 0
+        .double -700.0
+        .single 1e-6
+        .single 0.0078125                       // 1/128
+        .double 700.0
+
+        .bss
+        .p2align 6
+g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
+dn_ba:    .skip 4 * 128                         // b [nvh], a [nvh]
+dn_beta:  .skip 4 * 64
+dn_decay: .skip 4 * 64
+dn_par:   .skip 64                              // the heads' job (dn_head_item)
+qp:       .skip 128                             // q35_prefill's layer and pass
+qp_ba:    .skip 512 * MAX_BATCH                 // b, a [token][128]
+qp_gates: .skip 512 * MAX_BATCH                 // beta [64], decay [64] a token

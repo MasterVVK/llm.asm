@@ -261,7 +261,14 @@ _start:
 .Lnpu_setup:
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_CAP]
-        ldr     x0, [x24, #O_NPU]
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6: the prompt layer by layer
+        cbz     x0, 29f                 // (q35_prefill) on the CPU in passes
+        ldr     x0, [x24, #O_BATCH]     // of MAX_BATCH tokens; --batch 1:
+        cbnz    x0, 33f                 // token by token
+        mov     x0, #MAX_BATCH
+        str     x0, [x24, #O_BATCH]
+        b       33f
+29:     ldr     x0, [x24, #O_NPU]
         cbnz    x0, 37f
         ldr     x0, [x25, #CTX_IS_MOE]  // experts: the prompt layer by layer
         cbz     x0, 34f                 // (moe_prefill), on the CPU in passes of
@@ -324,7 +331,15 @@ _start:
         ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
         cmp     x0, #1
         b.ls    4f
-        ldr     x0, [x25, #CTX_IS_MOE]  // experts: layer by layer
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6: q35_prefill
+        cbz     x0, 44f
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        mov     x1, x23
+        mov     x2, #1
+        bl      q35_prefill
+        mov     x26, x23
+        b       5f
+44:     ldr     x0, [x25, #CTX_IS_MOE]  // experts: layer by layer
         cbz     x0, 38f
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         mov     x1, x23

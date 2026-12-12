@@ -69,6 +69,34 @@
         .equ MOE_TAB_TDOWN,     20
         .equ MOE_TAB_SZ,        32
         .equ MOE_MAX_EXP,       512
+        .equ ASMBIN_VERSION_V6, 6               // v5 with layers of Gated DeltaNet
+        .equ HDR_FLAG_HYBRID,   128             // (scripts/export_gguf_q35.py)
+        .equ HDR6_ROT,          160             // v6: u32 rotary dims of a head
+        .equ HDR6_SH_DIM,       164             // u32 size of the shared expert
+        .equ HDR6_NKH,          168             // u32 DeltaNet key heads
+        .equ HDR6_NVH,          172             // u32 value heads
+        .equ HDR6_KD,           176             // u32 key head dim (128)
+        .equ HDR6_VD,           180             // u32 value head dim (128)
+        .equ HDR6_TAPS,         184             // u32 convolution taps (4)
+        .equ HDR6_CHAT,         192             // 8 u32 chat tokens (g_chat)
+        .equ HDR6_TOKF,         224             // u32 tokenizer flags: 1 = \p{M} as \p{L}
+        // v6 layer descriptor: kind (0 DeltaNet, 1 attention), then absolute
+        // file offsets
+        .equ D_KIND,    0
+        .equ D_IN,      8               // input norm
+        .equ D_POST,    16              // post-attention norm
+        .equ D_QN,      24              // q norm, or DeltaNet's gated norm
+        .equ D_KN,      32              // k norm
+        .equ D_PROJ,    40              // fused input projection (Q8_0)
+        .equ D_BA,      48              // DeltaNet b, a rows (F32)
+        .equ D_CONV,    56              // DeltaNet taps (F32 [4][channels])
+        .equ D_O,       64              // output projection (Q8_0)
+        .equ D_DTA,     72              // DeltaNet dt bias, A (F32)
+        .equ D_ROUTER,  80              // router (F32)
+        .equ D_SHGU,    88              // shared expert gate/up (Q8_0)
+        .equ D_SHD,     96              // its down (Q8_0)
+        .equ D_SHG,     104             // its gate vector (F32)
+        .equ DESC_SZ,   128
         .equ MOE_MAX_USED,      16
         .equ HDR_MAGIC,         0
         .equ HDR_VERSION,       4
@@ -282,7 +310,17 @@
         .equ CTX_BUF_MY,        488             // the outputs [token][choice][dim],
         .equ CTX_BUF_MSEL,      496             // choices and weights [token][MOE_MAX_USED],
         .equ CTX_BUF_MGRP,      504             // each expert's (token, choice) list
-        .equ CTX_SIZE,          512
+        .equ CTX_IS_HYB,        512             // 1 = .asmbin v6 (q35.s)
+        .equ CTX_ROT,           520
+        .equ CTX_SH_DIM,        528
+        .equ CTX_NKH,           536
+        .equ CTX_NVH,           544
+        .equ CTX_KD,            552
+        .equ CTX_VD,            560
+        .equ CTX_TAPS,          568
+        .equ CTX_BUF_DN,        576             // DeltaNet slots (g_dn_off)
+        .equ CTX_BUF_DNB,       584             // q35_prefill: the fused rows of a pass
+        .equ CTX_SIZE,          640
 
 // adrp + add for a symbol in a static executable
         .macro ADR_L reg, sym

@@ -22,6 +22,7 @@
 
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
+        .global moe_dot, moe_dot4, moe_axpy, moe_repack
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -30,7 +31,9 @@
 moe_validate:
         ldr     w2, [x0, #HDR_FLAGS]
         mov     w3, #(HDR_FLAG_MOE | HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4K | HDR_FLAG_FP16_SCALES)
-        and     w4, w2, w3
+        tbz     w2, #7, 0f                      // v6 (HDR_FLAG_HYBRID): Q8_0
+        mov     w3, #(HDR_FLAG_MOE | HDR_FLAG_HYBRID | HDR_FLAG_FP16_SCALES)
+0:      and     w4, w2, w3
         cmp     w4, w3
         b.ne    9f
         ldr     w3, [x0, #HDR_MOE_N_EXP]        // x3 = experts
@@ -66,8 +69,9 @@ moe_validate:
         b.hi    9f
         ldr     w10, [x0, #HDR_HEAD_DIM]        // the prompt's attention by pairs
         cmp     w10, #128                       // of query heads (moe_prefill):
-        b.ne    9f                              // head_dim 128, an even number of
-        ldr     w10, [x0, #HDR_N_HEADS]         // query heads per kv head
+        b.eq    0f                              // head_dim 128, an even number of
+        tbz     w2, #7, 9f                      // query heads per kv head (v6: its
+0:      ldr     w10, [x0, #HDR_N_HEADS]         // prompt runs token by token)
         ldr     w11, [x0, #HDR_N_KV_HEADS]
         cbz     w11, 9f
         udiv    w12, w10, w11

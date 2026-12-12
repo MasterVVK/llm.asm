@@ -7,11 +7,23 @@
 
         .section .rodata
         .include "unicode_table.s"      // uc_ranges, nfc_ccc, nfc_decomp, nfc_comp
+        .include "unicode_marks.s"      // uc_marks (\p{M}, the pre-split of v6)
         .equ NFC_SEG, 256               // code points of one starter + its marks
         .equ NFC_MAX_IN, 131072         // longest text NFC is applied to (an argv string)
         .balign 4
 added_qwen3: .word 151643, 151668       // <|endoftext|> .. </think>
+added_q35:   .word 248044, 248069       // the same of Qwen3.5/3.6 (v6)
 added_lfm2:  .word 0, 13, 16, 500, 64011, 64011, 64014, 64014, 64394, 64399
+
+        .data
+        .balign 4
+        .global g_chat, g_tok_marks
+// the chat tokens of tok_build_chat_prompt: im_start, im_end, <think>,
+// </think>, user, assistant, "\n", "\n\n" (Qwen3; an .asmbin v6 brings its own,
+// q35_validate), then the added tokens' first and last IDs
+g_chat:     .word TOK_IM_START, TOK_IM_END, TOK_THINK_START, TOK_THINK_END
+            .word TOK_USER, TOK_ASSISTANT, TOK_NL, TOK_NL2
+g_tok_marks: .word 0                    // 1: \p{M} counts as \p{L} in the pre-split
 
         .text
         .global tok_encode_bpe, tok_build_chat_prompt, tok_write_stdout, tok_full
@@ -735,7 +747,31 @@ char_info:
         cmp     w17, w16
         b.ls    8f
         mov     w12, #0
-8:      ret
+8:      cbnz    w12, 10f                // other: a mark counts as a letter in
+        ADR_L   x13, g_tok_marks        // the pre-split of v6 (uc_marks)
+        ldr     w13, [x13]
+        cbz     w13, 10f
+        ADR_L   x13, uc_marks
+        mov     w15, #0                 // the run with first <= cp <= last in [lo, hi)
+        mov     w16, #UC_N_MARKS
+11:     cmp     w15, w16
+        b.hs    10f
+        add     w17, w15, w16
+        lsr     w17, w17, #1
+        add     x14, x13, w17, uxtw #3
+        ldr     w14, [x14]              // first
+        cmp     w10, w14
+        b.lo    12f
+        add     x14, x13, w17, uxtw #3
+        ldr     w14, [x14, #4]          // last
+        cmp     w10, w14
+        b.ls    13f
+        add     w15, w17, #1
+        b       11b
+12:     mov     w16, w17
+        b       11b
+13:     mov     w12, #1
+10:     ret
 9:      mov     w10, #-1
         mov     x11, #1
         mov     w12, #0
@@ -748,6 +784,11 @@ added_ranges:
         ADR_L   x13, added_qwen3
         mov     x14, #1
         ADR_L   x15, g_ctx
+        ldr     x15, [x15, #CTX_IS_HYB]
+        cbz     x15, 2f
+        ADR_L   x13, added_q35
+        ret
+2:      ADR_L   x15, g_ctx
         ldr     x15, [x15, #CTX_IS_LFM2]
         cbz     x15, 1f
         ADR_L   x13, added_lfm2
@@ -922,11 +963,12 @@ tok_build_chat_prompt:
         mov     x3, x21
         bl      tok_encode_bpe
         b       9f
-1:      ldr     w5, =TOK_IM_START
+1:      ADR_L   x8, g_chat
+        ldr     w5, [x8, #0]            // im_start
         str     w5, [x20, #0]
-        mov     w5, #TOK_USER
+        ldr     w5, [x8, #16]           // user
         str     w5, [x20, #4]
-        mov     w5, #TOK_NL
+        ldr     w5, [x8, #24]           // "\n"
         str     w5, [x20, #8]
         mov     x0, x19
         add     x2, x20, #12
@@ -934,25 +976,26 @@ tok_build_chat_prompt:
         bl      tok_encode_bpe
         add     x6, x0, #3              // count so far
         add     x7, x20, x6, lsl #2
-        ldr     w5, =TOK_IM_END
+        ADR_L   x8, g_chat
+        ldr     w5, [x8, #4]            // im_end
         str     w5, [x7], #4
-        mov     w5, #TOK_NL
+        ldr     w5, [x8, #24]           // "\n"
         str     w5, [x7], #4
-        ldr     w5, =TOK_IM_START
+        ldr     w5, [x8, #0]            // im_start
         str     w5, [x7], #4
-        ldr     w5, =TOK_ASSISTANT
+        ldr     w5, [x8, #20]           // assistant
         str     w5, [x7], #4
-        mov     w5, #TOK_NL
+        ldr     w5, [x8, #24]
         str     w5, [x7], #4
         add     x6, x6, #5
         cbnz    x23, 2f
-        ldr     w5, =TOK_THINK_START    // empty think block (default no-think mode)
+        ldr     w5, [x8, #8]            // empty think block (default no-think mode)
         str     w5, [x7], #4
-        mov     w5, #TOK_NL2
+        ldr     w5, [x8, #28]           // "\n\n"
         str     w5, [x7], #4
-        ldr     w5, =TOK_THINK_END
+        ldr     w5, [x8, #12]
         str     w5, [x7], #4
-        mov     w5, #TOK_NL2
+        ldr     w5, [x8, #28]
         str     w5, [x7], #4
         add     x6, x6, #4
 2:      mov     x0, x6
