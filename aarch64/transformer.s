@@ -79,6 +79,7 @@ model_init:
         b.ne    41f
         ldr     w0, [sp, #HDR_VERSION]
         cmp     w0, #ASMBIN_VERSION_V4
+        ccmp    w0, #ASMBIN_VERSION_V5, #4, ne
         b.ne    41f
         ldr     w0, [sp, #HDR_FLAGS]
         tst     w0, #(HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED)
@@ -140,8 +141,18 @@ model_init:
 5:      ldr     w1, =ASMBIN_MAGIC
         cmp     w0, w1
         b.ne    .Lerr_hdr
+        str     xzr, [x19, #CTX_IS_MOE]
         ldr     w0, [x23, #HDR_VERSION]
-        cmp     w0, #2                  // v2, or v4 with Q4_0 tensors
+        cmp     w0, #ASMBIN_VERSION_V5  // v5: experts in place of the MLP
+        b.ne    55f
+        cmp     x21, #192
+        b.lo    .Lerr_hdr
+        mov     x0, x23
+        mov     x1, x21
+        bl      moe_validate
+        cbnz    w0, .Lerr_hdr
+        b       6f
+55:     cmp     w0, #2                  // v2, or v4 with Q4_0 tensors
         ccmp    w0, #ASMBIN_VERSION_V4, #4, ne
         b.ne    .Lerr_hdr
 6:      str     x23, [x19, #CTX_MMAP_BASE]
@@ -325,6 +336,17 @@ model_init:
         lsl     x1, x1, #2              // scores of every head of every token
         mul     x1, x1, x2
         ALLOC   CTX_BUF_BSCR, x1
+        mov     x1, #0                  // experts (moe.s): router logits, the
+        ldr     x2, [x19, #CTX_IS_MOE]  // choices and their weights, the
+        cbz     x2, 57f                 // aligned outputs of the used ones
+        ldr     x1, [x19, #CTX_N_USED]
+        ldr     x2, [x19, #CTX_DIM]
+        mul     x1, x1, x2
+        ldr     x2, [x19, #CTX_N_EXP]
+        add     x1, x1, x2
+        lsl     x1, x1, #2
+        add     x1, x1, #(8 * MOE_MAX_USED + 64)
+57:     ALLOC   CTX_BUF_MOE, x1
         ALIGN64 x20
         str     x20, [x19, #CTX_ARENA_SIZE]
         mov     x0, x20
@@ -339,6 +361,9 @@ model_init:
         str     x3, [x1], #8
         subs    x2, x2, #1
         b.ne    2b
+        ldr     x3, [x19, #CTX_BUF_MOE]
+        add     x3, x3, x0
+        str     x3, [x19, #CTX_BUF_MOE]
         ldr     x0, [x19, #CTX_BUF_INV_FREQ]
         ldr     x1, [x19, #CTX_HEAD_DIM]
         ldr     s0, [x19, #CTX_ROPE_THETA]
@@ -420,6 +445,7 @@ layer_layout:
         b.hi    9f
 11:     ldr     w1, [x0, #HDR_VERSION]
         cmp     w1, #ASMBIN_VERSION_V4
+        ccmp    w1, #ASMBIN_VERSION_V5, #4, ne
         b.ne    2f
         ldr     w2, [x0, #HDR_FLAGS]
         tbz     w2, #2, 9f              // FP16 scales
@@ -446,7 +472,11 @@ layer_layout:
         add     x12, x12, x1
         lsl     x12, x12, #3            // the four norm vectors come first
         mov     x13, #0                 // projection i
-        ADR_L   x14, proj_dims
+        mov     x7, #7                  // of seven, or q, k, v, o with experts
+        ldr     x1, [x8, #CTX_IS_MOE]
+        cbz     x1, 23f
+        mov     x7, #4
+23:     ADR_L   x14, proj_dims
 3:      add     x1, x14, x13, lsl #1
         ldrb    w2, [x1]
         ldrb    w3, [x1, #1]
@@ -482,10 +512,21 @@ layer_layout:
         str     x5, [x6, x13, lsl #3]
         madd    x12, x2, x3, x5
         add     x13, x13, #1
-        cmp     x13, #7
+        cmp     x13, x7
         b.lo    3b
         add     x12, x12, #63
         and     x12, x12, #~63
+        ldr     x1, [x8, #CTX_IS_MOE]   // experts: the router, F32 [experts][dim],
+        cbz     x1, 52f                 // follows o
+        ADR_L   x6, g_router_off
+        str     x12, [x6]
+        ldr     x1, [x8, #CTX_N_EXP]
+        ldr     x2, [x8, #CTX_DIM]
+        mul     x1, x1, x2
+        add     x12, x12, x1, lsl #2
+        add     x12, x12, #63
+        and     x12, x12, #~63
+52:
         ldr     x1, [x0, #HDR_LAYER_STRIDE]
         cmp     x12, x1
         b.ne    9f
@@ -594,7 +635,14 @@ repack_model:
         ldr     x3, [x19, #CTX_Q_DIM]
         mov     x4, #3
         bl      repack_proj
-        ADR_L   x9, g_proj_off          // gate + up
+        ldr     x0, [x19, #CTX_IS_MOE]  // experts in place of gate/up and down
+        cbz     x0, 21f
+        mov     x0, x23
+        mov     x1, x20
+        bl      moe_repack_layer
+        add     x23, x23, #1
+        b       2b
+21:     ADR_L   x9, g_proj_off          // gate + up
         ldr     x0, [x9, #32]
         add     x0, x0, x25
         add     x1, x0, x20
@@ -779,6 +827,12 @@ transformer_forward:
         ldr     x1, [x9, #48]
         add     x1, x1, x0
         str     x1, [sp, #F_DOWN]
+        ldr     x1, [x19, #CTX_IS_MOE]  // experts: F_GATE_UP holds the router
+        cbz     x1, .Lin_norm
+        ADR_L   x9, g_router_off
+        ldr     x1, [x9]
+        add     x1, x1, x0
+        str     x1, [sp, #F_GATE_UP]
         b       .Lin_norm
 .Ldesc: // LFM2: absolute file offsets of the validated ALF2 descriptor;
         // nonzero taps select the short convolution instead of attention
@@ -1001,7 +1055,14 @@ transformer_forward:
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
-        ldr     x0, [sp, #F_GATE_UP]
+        ldr     x0, [x19, #CTX_IS_MOE]  // experts (moe.s): buf_x += their sum
+        cbz     x0, 96f
+        mov     x0, x24
+        ldr     x1, [sp, #F_GATE_UP]
+        bl      moe_ffn
+        add     x24, x24, #1
+        b       .Llayer
+96:     ldr     x0, [sp, #F_GATE_UP]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_GATE]
         ldr     x3, [x19, #CTX_HIDDEN_DIM]
@@ -4465,6 +4526,7 @@ fb_taps:  .skip 8                       // LFM2 convolution kernel of conv_item
 fb_hist:  .skip 8                       // its history planes
 g_kv_off: .skip 8 * MAX_LAYERS          // KV cache byte offset of each layer
 g_proj_off: .skip 8 * 7                 // q, k, v, o, gate, up, down: offset in a layer
+g_router_off: .skip 8                   // experts (.asmbin v5): the router's offset
 g_emb_rs: .skip 8                       // row stride of the embedding
 g_wt:     .skip 4 * 7                   // their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
 g_kv16:   .skip 8                       // 1: K/V cache in f16 (--kv f16), set before model_init

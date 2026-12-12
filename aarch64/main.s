@@ -261,7 +261,12 @@ _start:
 .Lnpu_setup:
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_CAP]
-        ldr     x0, [x24, #O_NPU]
+        ldr     x0, [x25, #CTX_IS_MOE]  // experts: the prompt token by token, on
+        cbz     x0, 37f                 // the CPU (moe.s runs one token)
+        mov     x0, #1
+        str     x0, [x24, #O_BATCH]
+        b       34f
+37:     ldr     x0, [x24, #O_NPU]
         cbz     x0, 34f
         ldr     x0, [x24, #O_BATCH]     // --npu: the prompt's matmuls on the NPU,
         cmp     x0, #0                  // NPU_BATCH tokens per pass by default;

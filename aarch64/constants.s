@@ -53,6 +53,21 @@
         .equ HDR_OFF_LM_HEAD,   112             // v4: u64 offset of an untied LM head (0 = tied)
         .equ HDR_Q4_MASK,       120             // v4: u32, bit i = projection i (q, k, v, o,
                                                 // gate, up, down) is Q4; 0 = all seven
+        .equ ASMBIN_VERSION_V5, 5               // v4 with a mixture of experts in place of
+                                                // the MLP (scripts/export_gguf_moe.py)
+        .equ HDR_FLAG_MOE,      64
+        .equ HDR_MOE_N_EXP,     128             // v5: u32 experts
+        .equ HDR_MOE_N_USED,    132             // u32 experts per token
+        .equ HDR_MOE_EXP_DIM,   136             // u32 hidden size of an expert
+        .equ HDR_MOE_RENORM,    140             // u32 1: the chosen ones' weights renormalized
+        .equ HDR_MOE_TABLE,     144             // u64 offset of the per-layer expert table
+        .equ MOE_TAB_GU,        0               // entry: u64 offset of gate/up (experts in
+        .equ MOE_TAB_DOWN,      8               // turn), u64 of down, u32 type of gate/up,
+        .equ MOE_TAB_TGU,       16              // u32 of down (0 Q8_0, 2 Q4_K), u64 0
+        .equ MOE_TAB_TDOWN,     20
+        .equ MOE_TAB_SZ,        32
+        .equ MOE_MAX_EXP,       512
+        .equ MOE_MAX_USED,      16
         .equ HDR_MAGIC,         0
         .equ HDR_VERSION,       4
         .equ HDR_DIM,           8
@@ -254,7 +269,13 @@
         .equ CTX_BUF_CONV,      408             // LFM2: two f32 history planes per layer
         .equ CTX_N_BUFS,        26
         .equ CTX_IS_LFM2,       416             // 1 = ALF2 descriptors (LFM2-700M)
-        .equ CTX_SIZE,          448
+        .equ CTX_IS_MOE,        424             // 1 = .asmbin v5: experts in place of the MLP
+        .equ CTX_BUF_MOE,       432             // router logits, choices, weights, outputs
+        .equ CTX_N_EXP,         440
+        .equ CTX_N_USED,        448
+        .equ CTX_EXP_DIM,       456
+        .equ CTX_MOE_TAB,       464             // the expert table (in the file's mapping)
+        .equ CTX_SIZE,          512
 
 // adrp + add for a symbol in a static executable
         .macro ADR_L reg, sym
