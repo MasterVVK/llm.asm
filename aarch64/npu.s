@@ -307,7 +307,7 @@
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
-        .global npu_finite
+        .global npu_finite, npu_prompt_save, npu_prompt_reset
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .ifdef NPU_PROF
@@ -1147,6 +1147,29 @@ npu_release:
 3:      bl      npu_heap_close
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 npu_prompt_save(void) -> npa_on: after npu_init, the state each
+// prompt of --serve starts from (main.s): the prompt's attention on the NPU
+// or on the threads. Leaf.
+npu_prompt_save:
+        ADR_L   x9, npa_on
+        ldr     x0, [x9]
+        ADR_L   x9, npa_on0
+        str     x0, [x9]
+        ret
+
+// void npu_prompt_reset(void): a new prompt of --serve from position 0: the
+// NPU's K and V layouts empty, and its attention as after npu_init (npa_pass
+// keeps it on the threads for the rest of a prompt that does not fit the
+// layouts or the slots). Leaf.
+npu_prompt_reset:
+        ADR_L   x9, npa_on0
+        ldr     x0, [x9]
+        ADR_L   x9, npa_on
+        str     x0, [x9]
+        ADR_L   x9, npa_pos
+        str     xzr, [x9]
         ret
 
 // void npu_heap_close(void): the dma-heap closed, if open (its buffers stay)
@@ -3601,6 +3624,7 @@ npu_cv:    .skip 56                     // conversion job: rows, K, fp16 block, 
                                         // K of the last part
 g_npu_on:  .skip 8                      // the NPU takes the prompt's matmuls
 npa_on:    .skip 8                      // and the attention of this prompt
+npa_on0:   .skip 8                      // as after npu_init (--serve)
 npa_act:   .skip 8                      // of this pass
 npa_wr:    .skip 8                      // its K and V into the NPU's layouts
 npa_pos:   .skip 8                      // positions in the NPU's K and V so far

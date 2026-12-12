@@ -25,6 +25,13 @@
         .equ O_MERGE,   144
         .equ O_NPU,     152
         .equ O_CAP,     160
+        .equ O_SERVE,   168
+        .equ O_NPUANY,  176
+        .equ O_SIZE,    184
+
+        .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
+        .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
+        .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
 
 
         .text
@@ -89,6 +96,8 @@ _start:
         FLAG    flg_tokenize, .Lopt_tokenize
         FLAG    flg_kv, .Lopt_kv
         FLAG    flg_npu, .Lopt_npu
+        FLAG    flg_npuany, .Lopt_npuany
+        FLAG    flg_serve, .Lopt_serve
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -139,6 +148,14 @@ _start:
         ADR_L   x1, g_batch_cap         // passes of up to NPU_BATCH tokens
         mov     x0, #NPU_BATCH
         str     x0, [x1]
+        b       .Lnext
+.Lopt_npuany:
+        mov     x0, #1
+        str     x0, [x24, #O_NPUANY]
+        b       .Lnext
+.Lopt_serve:
+        mov     x0, #1
+        str     x0, [x24, #O_SERVE]
         b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
@@ -206,6 +223,8 @@ _start:
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
         ADR_L   x25, g_ctx
+        ldr     x0, [x24, #O_SERVE]
+        cbnz    x0, .Lsrv_init
         ldr     x0, [x24, #O_TOKENS]
         cbnz    x0, 30f
         ldr     x0, [x24, #O_PROMPT]
@@ -238,7 +257,9 @@ _start:
         mov     x2, x23
         mov     x3, #2
         bl      write_tok_csv
-3:      mov     x0, #MAX_BATCH
+3:
+.Lnpu_setup:
+        mov     x0, #MAX_BATCH
         str     x0, [x24, #O_CAP]
         ldr     x0, [x24, #O_NPU]
         cbz     x0, 34f
@@ -248,14 +269,21 @@ _start:
         csel    x0, x1, x0, eq          // split (npu_init): the first of the
         cmp     x0, x1                  // passes of equal size below
         csel    x0, x0, x1, ls
-        add     x2, x23, x0
+        ldr     x1, [x24, #O_NPUANY]    // --npu-any, --serve: the split of a full
+        cbnz    x1, 35f                 // pass, the attention of a prompt up to
+        add     x2, x23, x0             // the KV length
         sub     x2, x2, #1
         udiv    x2, x2, x0              // passes
         add     x0, x23, x2
         sub     x0, x0, #1
         udiv    x0, x0, x2              // tokens of the first
         mov     x1, x23                 // and of the prompt (its attention)
-        bl      npu_init
+        b       36f
+35:     ldr     x1, [x25, #CTX_MAX_SEQ]
+        mov     x2, #MAX_PROMPT_TOKENS
+        cmp     x1, x2
+        csel    x1, x1, x2, ls
+36:     bl      npu_init
         cbnz    x0, 34f
         mov     x0, #NPU_BATCH
         str     x0, [x24, #O_CAP]
@@ -274,7 +302,10 @@ _start:
         cmp     x0, x1
         csel    x0, x0, x1, ls
         str     x0, [x24, #O_BATCH]
+        ldr     x0, [x24, #O_SERVE]
+        cbnz    x0, .Lsrv_ready
         // ---------------- prefill ----------------
+.Lprefill:
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
 39:     mov     x26, #0
@@ -373,9 +404,11 @@ _start:
         str     x0, [x24, #O_T2]
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
-7:      ldr     x0, [x24, #O_MAX_TOK]
+7:      ldr     x0, [x24, #O_MAX_TOK]   // x21: why it stops (the end frame of
+        mov     x21, #1                 // --serve)
         cmp     x28, x0
         b.hs    8f
+        mov     x21, #0
         ldr     x0, [x25, #CTX_EOS_1]
         cmp     x27, x0
         b.eq    8f
@@ -386,11 +419,20 @@ _start:
         str     w27, [x0, x28, lsl #2]
         add     x28, x28, #1
         mov     w0, w27
+        ldr     x1, [x24, #O_SERVE]
+        cbnz    x1, 72f
         bl      tok_write_stdout
-        ldr     x0, [x24, #O_MAX_TOK]
+        b       73f
+72:     bl      srv_emit
+        bl      srv_stopped
+        mov     x21, #3
+        cbnz    x0, 8f
+73:     ldr     x0, [x24, #O_MAX_TOK]
+        mov     x21, #1
         cmp     x28, x0
         b.hs    8f
         ldr     x0, [x25, #CTX_MAX_SEQ]
+        mov     x21, #2
         cmp     x26, x0
         b.hs    8f
         mov     w0, w27
@@ -405,6 +447,8 @@ _start:
         b       7b
 8:      bl      sys_clock_ns
         str     x0, [x24, #O_T3]
+        ldr     x0, [x24, #O_SERVE]
+        cbnz    x0, .Lsrv_done
         mov     x0, #1
         ADR_L   x1, msg_nl
         mov     x2, #1
@@ -452,6 +496,232 @@ _start:
         bl      write_cstr
         mov     x0, #0
         b       sys_exit_group
+
+        // ---------------- --serve ----------------
+        // One process for many prompts: the model, the thread pool and the
+        // NPU's fp16 weights are made once (npu_init as with --npu-any: K
+        // split for a full pass, the NPU's K and V for a prompt up to the KV
+        // length); then each request read from stdin runs from position 0
+        // through the prefill and decode above, its tokens streamed to
+        // stdout, until stdin closes. Frames of little-endian u32 (fields
+        // in the order given; scripts/serve.py):
+        //   request  "REQ1", text bytes, max tokens (0: MAX_GEN_TOKENS),
+        //            flags (0), the text: chat template applied, special
+        //            tokens as text (tok_encode_bpe takes them out)
+        //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
+        //            attention on the NPU, threads: once, after start
+        //   token    ID, byte count, the bytes (maybe part of a character)
+        //   end      0xffffffff, stop (0 end token, 1 max tokens, 2 KV
+        //            cache full, 3 stopped), prompt tokens, generated tokens,
+        //            prefill and decode ns (u64 each), NPU in the prompt, 0
+        //   error    0xfffffffe, code (1 no tokens, 2 more than the KV cache
+        //            holds, 3 text over SRV_TEXT_MAX bytes), prompt tokens, 0
+        // A byte written to stdin during decode stops it after that token
+        // (any byte but 'R': one that comes after the end is skipped).
+.Lsrv_init:
+        mov     x0, #1
+        str     x0, [x24, #O_NPUANY]
+        mov     x23, #0
+        b       .Lnpu_setup
+.Lsrv_ready:
+        ADR_L   x9, srv_save            // the state each prompt starts from
+        ldr     x0, [x24, #O_BATCH]
+        ldr     x1, [x24, #O_MERGE]
+        stp     x0, x1, [x9]
+        ldr     x0, [x24, #O_CAP]
+        ADR_L   x10, g_npu_on
+        ldr     x1, [x10]
+        stp     x0, x1, [x9, #16]
+        mov     x0, #0
+        cbz     x1, 1f
+        bl      npu_prompt_save         // x0: the attention on the NPU
+1:      ADR_L   x9, srv_rec
+        movn    w10, #2
+        ldr     x11, [x25, #CTX_VOCAB_SIZE]
+        stp     w10, w11, [x9]
+        ldr     x11, [x25, #CTX_MAX_SEQ]
+        ADR_L   x12, g_npu_on
+        ldr     x12, [x12]
+        stp     w11, w12, [x9, #8]
+        ADR_L   x12, tp_n_threads
+        ldr     x12, [x12]
+        stp     w0, w12, [x9, #16]
+        mov     x0, #1
+        mov     x1, x9
+        mov     x2, #24
+        bl      sys_write_all
+.Lsrv_loop:
+        mov     x0, #0                  // up to the 'R' of a header (a stop
+        ADR_L   x1, srv_hdr             // byte that came after the end is
+        mov     x2, #1                  // dropped here)
+        bl      sys_read_all
+        cmp     x0, #1
+        b.ne    .Lsrv_exit              // stdin closed
+        ADR_L   x9, srv_hdr
+        ldrb    w10, [x9]
+        cmp     w10, #'R'
+        b.ne    .Lsrv_loop
+        mov     x0, #0
+        add     x1, x9, #1
+        mov     x2, #15
+        bl      sys_read_all
+        cmp     x0, #15
+        b.ne    .Lsrv_exit
+        ADR_L   x9, srv_hdr
+        ldr     w10, [x9]
+        movz    w11, #(SRV_MAGIC & 0xffff)
+        movk    w11, #(SRV_MAGIC >> 16), lsl #16
+        cmp     w10, w11
+        b.ne    .Lsrv_exit              // out of step with the client
+        ldr     w19, [x9, #4]           // text bytes
+        ldr     w0, [x9, #8]            // max tokens
+        mov     x1, #MAX_GEN_TOKENS
+        cmp     x0, #0
+        csel    x0, x1, x0, eq
+        cmp     x0, x1
+        csel    x0, x0, x1, ls
+        str     x0, [x24, #O_MAX_TOK]
+        mov     x23, #0
+        mov     x0, #SRV_TEXT_MAX
+        cmp     x19, x0
+        b.hi    .Lsrv_drain
+        mov     x0, #0
+        ADR_L   x1, srv_text
+        mov     x2, x19
+        bl      sys_read_all
+        cmp     x0, x19
+        b.ne    .Lsrv_exit
+        ADR_L   x0, srv_text
+        mov     x1, x19
+        ldr     x2, [x25, #CTX_BUF_PROMPT]
+        mov     x3, #MAX_PROMPT_TOKENS
+        bl      tok_encode_bpe
+        mov     x23, x0
+        mov     x1, #1
+        cbz     x23, .Lsrv_err          // no tokens
+        mov     x1, #2
+        ADR_L   x9, tok_full            // cut short, or no position left to
+        ldr     x9, [x9]                // generate in
+        cbnz    x9, .Lsrv_err
+        ldr     x0, [x25, #CTX_MAX_SEQ]
+        cmp     x23, x0
+        b.hs    .Lsrv_err
+        ADR_L   x9, srv_save            // the state after start: the passes,
+        ldp     x0, x1, [x9]            // the NPU and its attention (a prompt
+        str     x0, [x24, #O_BATCH]     // with outputs beyond fp16 ran on the
+        str     x1, [x24, #O_MERGE]     // CPU, one that outgrew the NPU's
+        ldp     x0, x1, [x9, #16]       // slots kept its attention on the
+        str     x0, [x24, #O_CAP]       // threads)
+        ADR_L   x9, g_npu_on
+        str     x1, [x9]
+        cbz     x1, .Lprefill
+        bl      npu_prompt_reset
+        b       .Lprefill
+.Lsrv_drain:                            // a text over SRV_TEXT_MAX: read and
+        mov     x2, #SRV_TEXT_MAX       // dropped
+        cmp     x19, x2
+        csel    x20, x19, x2, lo
+        sub     x19, x19, x20
+        mov     x0, #0
+        ADR_L   x1, srv_text
+        mov     x2, x20
+        bl      sys_read_all
+        cmp     x0, x20
+        b.ne    .Lsrv_exit
+        cbnz    x19, .Lsrv_drain
+        mov     x1, #3
+.Lsrv_err:
+        ADR_L   x9, srv_rec
+        movn    w10, #1
+        stp     w10, w1, [x9]
+        stp     w23, wzr, [x9, #8]
+        mov     x0, #1
+        mov     x1, x9
+        mov     x2, #16
+        bl      sys_write_all
+        b       .Lsrv_loop
+.Lsrv_done:
+        ADR_L   x9, srv_rec
+        movn    w10, #0
+        stp     w10, w21, [x9]
+        stp     w23, w28, [x9, #8]
+        ldp     x0, x1, [x24, #O_T0]    // O_T0, O_T1
+        sub     x0, x1, x0
+        ldp     x1, x2, [x24, #O_T2]    // O_T2, O_T3
+        sub     x1, x2, x1
+        stp     x0, x1, [x9, #16]
+        ADR_L   x10, g_npu_on
+        ldr     x10, [x10]
+        stp     w10, wzr, [x9, #32]
+        mov     x0, #1
+        mov     x1, x9
+        mov     x2, #40
+        bl      sys_write_all
+        b       .Lsrv_loop
+.Lsrv_exit:
+        mov     x0, #0
+        b       sys_exit_group
+
+// void srv_emit(uint32 token w0): a token frame of --serve to stdout in one
+// write: the ID, the byte count and the bytes
+srv_emit:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, g_ctx
+        mov     w0, w0
+        ADR_L   x3, srv_out
+        mov     x2, #0
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        cmp     x0, x10
+        b.hs    2f
+        ldr     x10, [x9, #CTX_TOK_OFFS_PTR]
+        add     x10, x10, x0, lsl #2
+        ldp     w11, w12, [x10]         // start, end
+        sub     x2, x12, x11
+        mov     x4, #(SRV_OUT - 8)      // (no token is that long)
+        cmp     x2, x4
+        csel    x2, x2, x4, ls
+        ldr     x1, [x9, #CTX_TOK_BYTES_PTR]
+        add     x1, x1, x11
+        mov     x5, #0
+1:      cmp     x5, x2
+        b.hs    2f
+        ldrb    w6, [x1, x5]
+        add     x7, x3, x5
+        strb    w6, [x7, #8]
+        add     x5, x5, #1
+        b       1b
+2:      stp     w0, w2, [x3]
+        mov     x0, #1
+        mov     x1, x3
+        add     x2, x2, #8
+        bl      sys_write_all
+        ldp     x29, x30, [sp], #16
+        ret
+
+// uint64 srv_stopped(void) -> 1 when a byte came on stdin during decode (the
+// client left, or a stop string of serve.py came out), which is read; 0 else
+srv_stopped:
+        stp     x29, x30, [sp, #-32]!
+        str     xzr, [sp, #16]          // struct pollfd: fd 0, POLLIN
+        mov     w0, #1
+        strh    w0, [sp, #20]
+        add     x0, sp, #16
+        mov     x1, #1
+        ADR_L   x2, srv_ts0             // timeout 0
+        mov     x3, #0
+        mov     x4, #0
+        SYSCALL SYS_ppoll
+        cmp     x0, #1
+        b.lt    8f
+        mov     x0, #0
+        ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
+        mov     x2, #1
+        SYSCALL SYS_read
+        mov     x0, #1
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x29, x30, [sp], #32
+        ret
 
 // uint64 parse_tokens(const char *csv x0) — comma-separated token IDs into
 // buf_prompt, at most MAX_PROMPT_TOKENS; 0 if an ID is outside the vocabulary
@@ -580,6 +850,8 @@ flg_tokens: .asciz "--tokens"
 flg_tokenize: .asciz "--tokenize"
 flg_kv: .asciz "--kv"
 flg_npu: .asciz "--npu"
+flg_npuany: .asciz "--npu-any"
+flg_serve: .asciz "--serve"
 val_f16: .asciz "f16"
 val_f32: .asciz "f32"
 msg_empty: .asciz ""
@@ -619,8 +891,17 @@ msg_usage:
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved (Q8_0 only)\n"
         .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default: by core type and thread count)\n"
         .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
-        .asciz "  --npu                Prompt matmuls on the RK3588 NPU in fp16 (Qwen3; passes of 256 tokens)\n"
+        .ascii "  --npu                Prompt matmuls on the RK3588 NPU in fp16 (Qwen3; passes of 256 tokens)\n"
+        .ascii "  --npu-any            NPU layout for any prompt up to the KV length (as --serve)\n"
+        .asciz "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
 
         .bss
         .balign 8
-opts:   .skip   168
+opts:   .skip   O_SIZE
+srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
+srv_hdr:  .skip 16                      // a request's header
+srv_rec:  .skip 48                      // ready, end and error frames
+srv_ts0:  .skip 16                      // timeout 0 of srv_stopped
+srv_byte: .skip 8
+srv_out:  .skip SRV_OUT                 // a token frame
+srv_text: .skip SRV_TEXT_MAX            // a request's text

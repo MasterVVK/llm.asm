@@ -12,6 +12,7 @@
         .equ SYS_pread64,       67
         .equ SYS_write,         64
         .equ SYS_fstat,         80
+        .equ SYS_ppoll,         73
         .equ SYS_exit,          93
         .equ SYS_exit_group,    94
         .equ SYS_clock_gettime, 113

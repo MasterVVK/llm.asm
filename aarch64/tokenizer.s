@@ -14,7 +14,7 @@ added_qwen3: .word 151643, 151668       // <|endoftext|> .. </think>
 added_lfm2:  .word 0, 13, 16, 500, 64011, 64011, 64014, 64014, 64394, 64399
 
         .text
-        .global tok_encode_bpe, tok_build_chat_prompt, tok_write_stdout
+        .global tok_encode_bpe, tok_build_chat_prompt, tok_write_stdout, tok_full
 
 // uint64 tok_encode_bpe(const uint8 *text x0, uint64 len x1, uint32 *out x2, uint64 max x3)
 // The pipeline of the model's tokenizer.json, as the Hugging Face tokenizer
@@ -22,8 +22,9 @@ added_lfm2:  .word 0, 13, 16, 500, 64011, 64011, 64014, 64014, 64394, 64399
 // LFM2) are taken from the text first, the longest one at the leftmost
 // position; the text between them is cut into pre-tokenizer pieces
 // (pretok_len) and every piece is BPE-encoded on its own. Encoding stops
-// before a piece that does not fit. Not done: the NFC normalization of
-// Qwen3, which leaves NFC text (nearly all text) unchanged.
+// before a piece that does not fit, and then tok_full is 1 (else 0). Not
+// done: the NFC normalization of Qwen3, which leaves NFC text (nearly all
+// text) unchanged.
 tok_encode_bpe:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -75,7 +76,11 @@ tok_encode_bpe:
         mov     x4, x22
         bl      plain_encode
         mov     x23, x0
-5:      mov     x0, x23
+        b       6f                      // x1: 1 when out is full
+5:      mov     x1, #1                  // stopped before the text's end
+6:      ADR_L   x9, tok_full
+        str     x1, [x9]
+        mov     x0, x23
         ldr     x27, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
@@ -1013,6 +1018,8 @@ tok_write_stdout:
 
         .bss
 tok_first: .skip 256
+        .balign 8
+tok_full: .skip 8                       // the last tok_encode_bpe stopped early
         .balign 4
 nfc_seg: .skip 4 * NFC_SEG
 nfc_buf: .skip 3 * NFC_MAX_IN

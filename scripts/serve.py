@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""
+OpenAI-compatible HTTP server in front of `asm-llm --serve` (Python standard
+library only).
+
+The engine keeps the model, its thread pool and, with --npu, the NPU's fp16
+weights in memory, and takes one prompt at a time over a pipe (frames
+described in aarch64/main.s, "--serve"). This script renders the Qwen3 chat
+template, lets the requests take turns, streams the tokens as server-sent
+events and stops the engine when a client goes away or a stop string comes
+out.
+
+  python3 scripts/serve.py --engine build/asm-llm-arm64 \\
+      --model models/qwen3-4b-q4_k.asmbin --npu --cpus 4-7 --port 8095
+
+Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions and
+POST /v1/completions (prompt without template). Decoding is greedy:
+temperature, top_p, seed and the like are accepted and ignored. Thinking
+(Qwen3's <think> block) is off unless the request sets "think": true or
+"chat_template_kwargs": {"enable_thinking": true} (or --think); its text then
+comes as "reasoning_content".
+"""
+
+import argparse
+import codecs
+import json
+import os
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MAGIC_READY, MAGIC_END, MAGIC_ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
+REQ = b"REQ1"
+STOP_BYTE = b"S"
+STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
+ERRORS = {1: "the prompt has no tokens",
+          2: "the prompt does not fit the context",
+          3: "the prompt text is too long"}
+THINK_START, THINK_END = 151667, 151668        # Qwen3's <think>, </think>
+
+
+class EngineGone(Exception):
+    pass
+
+
+class Engine:
+    """One `asm-llm --serve` process; requests take turns (self.lock)."""
+
+    def __init__(self, argv, cpus):
+        pre = (lambda: os.sched_setaffinity(0, cpus)) if cpus else None
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=pre)
+        magic, self.vocab, self.ctx, self.npu, self.npu_attention, self.threads = \
+            struct.unpack("<6I", self.read(24))
+        if magic != MAGIC_READY:
+            raise EngineGone("no ready frame from the engine")
+        self.lock = threading.Lock()
+        self.waiting = 0
+        self.served = 0
+
+    def read(self, n):
+        b = self.p.stdout.read(n)
+        if len(b) != n:
+            raise EngineGone("the engine closed its output")
+        return b
+
+    def run(self, text, max_tokens):
+        """Yields ("token", id, bytes) and then ("end", stats) or
+        ("error", code, prompt_tokens). The caller holds self.lock."""
+        data = text.encode("utf-8")
+        try:
+            self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, 0) + data)
+            self.p.stdin.flush()
+        except (BrokenPipeError, OSError) as e:
+            raise EngineGone(str(e))
+        while True:
+            a, b = struct.unpack("<II", self.read(8))
+            if a == MAGIC_END:
+                n_prompt, n_gen, t_prompt, t_gen, npu, _ = struct.unpack("<IIQQII", self.read(32))
+                self.served += 1
+                yield ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
+                               "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu})
+                return
+            if a == MAGIC_ERROR:
+                n_prompt, _ = struct.unpack("<II", self.read(8))
+                yield ("error", b, n_prompt)
+                return
+            yield ("token", a, self.read(b))
+
+    def stop(self):
+        """Stops the request in progress after its current token."""
+        try:
+            self.p.stdin.write(STOP_BYTE)
+            self.p.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+
+
+def text_of(content):
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return str(content)
+
+
+def chat_prompt(messages, think):
+    """Qwen3's chat template without tools: earlier answers lose their
+    <think> blocks, and without thinking the answer starts after an empty
+    one (as the model's template with enable_thinking=False)."""
+    out = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = text_of(m.get("content"))
+        if role == "assistant" and "</think>" in content:
+            content = content.split("</think>")[-1].lstrip("\n")
+        if role == "tool":
+            out.append(f"<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n")
+            continue
+        if role not in ("system", "user", "assistant"):
+            role = "user"
+        out.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+    out.append("<|im_start|>assistant\n")
+    if not think:
+        out.append("<think>\n\n</think>\n\n")
+    return "".join(out)
+
+
+class Output:
+    """Token bytes to text: whole UTF-8 characters, the <think> block apart,
+    stop strings cut (the text is held back while it could still begin one)."""
+
+    def __init__(self, stops):
+        self.dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self.stops = [s for s in stops if s]
+        self.hold = max((len(s) for s in self.stops), default=1) - 1
+        self.thinking = False
+        self.lstrip = False             # the newlines after </think>
+        self.pending = ""
+        self.content = []
+        self.reasoning = []
+        self.hit = False
+
+    def add(self, tid, raw):
+        """-> (reasoning, content) to send now."""
+        if self.hit:                    # tokens after a stop string
+            return "", ""
+        if tid == THINK_START:
+            self.thinking = True
+            return "", ""
+        if tid == THINK_END:
+            self.thinking, self.lstrip = False, True
+            return "", ""
+        s = self.dec.decode(raw)
+        if self.thinking:
+            self.reasoning.append(s)
+            return s, ""
+        if self.lstrip:
+            s = s.lstrip("\n")
+            self.lstrip = not s
+        self.pending += s
+        if self.stops:
+            cut = min((i for i in (self.pending.find(x) for x in self.stops) if i >= 0), default=-1)
+            if cut >= 0:
+                send, self.pending, self.hit = self.pending[:cut], "", True
+                self.content.append(send)
+                return "", send
+            if len(self.pending) <= self.hold:
+                return "", ""
+            send, self.pending = self.pending[:len(self.pending) - self.hold], self.pending[len(self.pending) - self.hold:]
+        else:
+            send, self.pending = self.pending, ""
+        self.content.append(send)
+        return "", send
+
+    def flush(self):
+        # a character cut by max_tokens is dropped, not shown as U+FFFD
+        s = "" if self.hit else self.pending + self.dec.decode(b"", final=True).rstrip("�")
+        self.pending = ""
+        if self.thinking:
+            self.reasoning.append(s)
+            return s, ""
+        self.content.append(s)
+        return "", s
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "asm-llm-serve"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def error(self, code, message, kind="invalid_request_error", ecode=None):
+        self.send_json(code, {"error": {"message": message, "type": kind, "code": ecode}})
+
+    def authorized(self):
+        key = self.server.cfg.api_key
+        if not key or self.headers.get("Authorization", "") == "Bearer " + key:
+            return True
+        self.error(401, "invalid API key", "authentication_error")
+        return False
+
+    def do_GET(self):
+        eng, cfg = self.server.engine, self.server.cfg
+        if self.path == "/health":
+            self.send_json(200, {"status": "ok", "model": cfg.name, "ctx": eng.ctx, "npu": bool(eng.npu),
+                                 "npu_attention": bool(eng.npu_attention), "threads": eng.threads,
+                                 "busy": eng.lock.locked(), "waiting": eng.waiting, "served": eng.served})
+        elif self.path == "/v1/models":
+            if self.authorized():
+                self.send_json(200, {"object": "list", "data": [
+                    {"id": cfg.name, "object": "model", "created": cfg.started, "owned_by": "llm-asm"}]})
+        else:
+            self.error(404, "no such endpoint")
+
+    def do_POST(self):
+        if self.path not in ("/v1/chat/completions", "/v1/completions"):
+            return self.error(404, "no such endpoint")
+        if not self.authorized():
+            return
+        try:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return self.error(400, "the body is not JSON")
+        chat = self.path == "/v1/chat/completions"
+        cfg = self.server.cfg
+        kw = req.get("chat_template_kwargs") or {}
+        think = bool(req.get("think", kw.get("enable_thinking", cfg.think)))
+        if chat:
+            if not isinstance(req.get("messages"), list) or not req["messages"]:
+                return self.error(400, "messages: a non-empty list is required")
+            text = chat_prompt(req["messages"], think)
+        else:
+            prompt = req.get("prompt", "")
+            text = prompt[0] if isinstance(prompt, list) and prompt else prompt
+            if not isinstance(text, str) or not text:
+                return self.error(400, "prompt: a non-empty string is required")
+            think = False
+        stops = req.get("stop") or []
+        stops = [stops] if isinstance(stops, str) else list(stops)
+        max_tokens = req.get("max_completion_tokens", req.get("max_tokens")) or 0
+        if not isinstance(max_tokens, int) or max_tokens < 0:
+            return self.error(400, "max_tokens: a non-negative integer is required")
+        stream = bool(req.get("stream"))
+        opts = req.get("stream_options") or {}
+        self.generate(chat, text, min(max_tokens, 0xFFFFFFFF), stops, stream, bool(opts.get("include_usage")))
+
+    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk):
+        eng, cfg = self.server.engine, self.server.cfg
+        rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
+        created = int(time.time())
+        kind = "chat.completion" if chat else "text_completion"
+        out = Output(stops)
+        t0 = time.time()
+        eng.waiting += 1
+        with eng.lock:
+            eng.waiting -= 1
+            t_start = time.time()
+            first, end, client = None, None, True
+            try:
+                for ev in eng.run(text, max_tokens):
+                    if ev[0] == "error":
+                        msg = ERRORS.get(ev[1], "engine error %d" % ev[1])
+                        if ev[1] == 2:
+                            msg += " (%d tokens, %d positions)" % (ev[2], eng.ctx)
+                        return self.error(400, msg, ecode="context_length_exceeded" if ev[1] == 2 else None)
+                    if ev[0] == "end":
+                        end = ev[1]
+                        break
+                    if first is None:
+                        first = time.time()
+                        if stream:
+                            self.start_stream()
+                            if chat:
+                                self.chunk(rid, created, kind, {"role": "assistant", "content": ""}, None)
+                    hit = out.hit
+                    r, c = out.add(ev[1], ev[2])
+                    if out.hit and not hit:
+                        eng.stop()
+                    if stream and client and (r or c):
+                        client = self.delta(rid, created, kind, chat, r, c)
+                        if not client:
+                            eng.stop()
+            except EngineGone as e:
+                sys.stderr.write("engine gone: %s\n" % e)
+                os._exit(1)
+        r, c = out.flush()
+        finish = "stop" if out.hit else STOPS.get(end["stop"], "stop")
+        usage = {"prompt_tokens": end["prompt_tokens"], "completion_tokens": end["completion_tokens"],
+                 "total_tokens": end["prompt_tokens"] + end["completion_tokens"]}
+        n_dec = max(end["completion_tokens"] - 1, 0)
+        timings = {"prompt_n": end["prompt_tokens"], "prompt_ms": round(end["prompt_s"] * 1e3, 2),
+                   "prompt_per_second": round(end["prompt_tokens"] / end["prompt_s"], 2) if end["prompt_s"] else None,
+                   "predicted_n": end["completion_tokens"], "predicted_ms": round(end["decode_s"] * 1e3, 2),
+                   "predicted_per_second": round(n_dec / end["decode_s"], 2) if end["decode_s"] and n_dec else None,
+                   "first_token_ms": round(((first or time.time()) - t_start) * 1e3, 2),
+                   "queued_ms": round((t_start - t0) * 1e3, 2), "npu": bool(end["npu"])}
+        sys.stderr.write("%s %d+%d tokens, first token %.0f ms, %s\n" % (
+            rid, usage["prompt_tokens"], usage["completion_tokens"], timings["first_token_ms"], finish))
+        if stream:
+            if not client:
+                return
+            if first is None:
+                self.start_stream()
+                if chat:
+                    self.chunk(rid, created, kind, {"role": "assistant", "content": ""}, None)
+            if (r or c) and not self.delta(rid, created, kind, chat, r, c):
+                return
+            last = {"id": rid, "object": kind + ".chunk" if chat else kind, "created": created, "model": cfg.name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish} if chat else
+                                {"index": 0, "text": "", "finish_reason": finish}], "timings": timings}
+            if usage_chunk:
+                last["usage"] = usage
+            self.event(last)
+            self.event_raw(b"data: [DONE]\n\n")
+            return
+        content = "".join(out.content)
+        if chat:
+            msg = {"role": "assistant", "content": content}
+            if out.reasoning:
+                msg["reasoning_content"] = "".join(out.reasoning).strip("\n")
+            choice = {"index": 0, "message": msg, "finish_reason": finish}
+        else:
+            choice = {"index": 0, "text": content, "finish_reason": finish}
+        self.send_json(200, {"id": rid, "object": kind, "created": created, "model": cfg.name,
+                             "choices": [choice], "usage": usage, "timings": timings})
+
+    def start_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def event_raw(self, b):
+        try:
+            self.wfile.write(b)
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    def event(self, obj):
+        return self.event_raw(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
+
+    def chunk(self, rid, created, kind, delta, finish):
+        return self.event({"id": rid, "object": kind + ".chunk", "created": created, "model": self.server.cfg.name,
+                           "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+
+    def delta(self, rid, created, kind, chat, reasoning, content):
+        if not chat:
+            return self.event({"id": rid, "object": kind, "created": created, "model": self.server.cfg.name,
+                               "choices": [{"index": 0, "text": content, "finish_reason": None}]})
+        d = {}
+        if reasoning:
+            d["reasoning_content"] = reasoning
+        if content:
+            d["content"] = content
+        return self.chunk(rid, created, kind, d, None)
+
+
+def cpu_list(s):
+    cpus = set()
+    for part in s.split(","):
+        a, _, b = part.partition("-")
+        cpus.update(range(int(a), int(b or a) + 1))
+    return cpus
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--engine", required=True, help="the asm-llm binary")
+    ap.add_argument("--model", required=True, help="the .asmbin file")
+    ap.add_argument("--name", help="model name in the API (default: the file's name)")
+    ap.add_argument("--ctx", type=int, default=4096, help="KV cache length (default 4096)")
+    ap.add_argument("--npu", action="store_true", help="prompts on the RK3588 NPU")
+    ap.add_argument("--cpus", default="", help="CPU list of the engine, e.g. 4-7 (the A76 of the RK3588)")
+    ap.add_argument("--think", action="store_true", help="Qwen3 thinking on by default")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--api-key", default=os.environ.get("ASM_LLM_API_KEY", ""),
+                    help="require 'Authorization: Bearer KEY' (default: $ASM_LLM_API_KEY)")
+    ap.add_argument("engine_args", nargs="*", help="more options for asm-llm after --")
+    cfg = ap.parse_args()
+    cfg.name = cfg.name or os.path.splitext(os.path.basename(cfg.model))[0]
+    cfg.started = int(time.time())
+    argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + cfg.engine_args
+    t0 = time.time()
+    cpus = cpu_list(cfg.cpus) if cfg.cpus else None
+    engine = Engine(argv, cpus)
+    others = set(range(os.cpu_count() or 1)) - (cpus or set())
+    if cpus and others:                 # this process (a few wakeups per token)
+        os.sched_setaffinity(0, others) # off the engine's cores: a preempted
+                                        # thread of a decode job holds up all
+    sys.stderr.write("%s ready in %.1f s: ctx %d, npu %d, npu attention %d, %d threads; http://%s:%d/v1\n" % (
+        cfg.name, time.time() - t0, engine.ctx, engine.npu, engine.npu_attention, engine.threads, cfg.host, cfg.port))
+    httpd = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
+    httpd.daemon_threads = True
+    httpd.engine, httpd.cfg = engine, cfg
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    engine.p.stdin.close()
+    engine.p.wait()
+
+
+if __name__ == "__main__":
+    main()
