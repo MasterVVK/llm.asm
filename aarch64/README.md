@@ -45,6 +45,7 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 - **DDR frequency.** With the default governor, work on A55 cores alone keeps the memory at 534 MHz, while any A76 at work raises it to 2400 MHz. A55-only workloads were therefore memory-starved by default: on one A55 the first version gained 49% when DDR was fixed. The governor raises the clock once the DDR load passes 40%, which one A55 now reaches (1320–2400 MHz).
 - **Mixing.** Adding A55 cores to the four A76 slows decode down in both engines, because memory bandwidth is already saturated. Prefill gains since mixed sets run 24-token passes and give the A55 smaller items ([A76 and A55 together](#a76-and-a55-together)): with `-t 6` (two A55 left free) 327 instead of 297 tok/s on a 227-token prompt. With all 8 cores busy, single runs drop to 150–220 tok/s whenever another process takes one of the cores that every job waits for (`results/mixed-cores.txt`, `results/thread-start.txt`). A plain run uses the four A76; with all cores allowed, `-t 4` picks them too.
 - **NPU.** With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU in fp16: on four A76 prompts of Qwen3-0.6B are 2.1–6.1 times faster (227 tokens: 1237–1385 instead of 283–300 tok/s, 1732 tokens: 1035–1105 instead of 182), of Qwen3-1.7B 2.5–7.2 times, of Qwen3-4B Q4_K 3.2–9.2 times (227 tokens: 265–266 instead of 35–36 tok/s, 1732 tokens: 239–242 instead of 26.3) and of Qwen3-8B Q4_K 2.9–10.7 times (227 tokens: 143–146 instead of 17.8–19.0, 1732 tokens: 148–150 instead of 14.0–14.2), with logits closer to the reference; the NPU and the CPU work at once on the two halves of a pass, the NPU adds the parts of a split product itself, its weights get the banks they need to stream at full speed, and the threads keep the softmax ([Prompt on the NPU](#prompt-on-the-npu)).
+- **Server.** `--serve` keeps the model and the NPU's weights between prompts, and `scripts/serve.py` puts an OpenAI-compatible HTTP API in front of it: Qwen3-4B with `--npu` gives the first token of a 34-token prompt after 0.36–0.39 s instead of the 4.2 s of a single run, which loads the model and makes the NPU's fp16 weights first ([Server](#server)).
 - **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 45% faster than llama.cpp on a 227-token prompt (297–300 vs 206 tok/s), 34% on a 34-token one (286 vs 213) and 52% on a 1732-token one (185 vs 122, [Long prompts](#long-prompts)), on one A76 29% faster and on four A55 62–77% faster (84–94 vs 52–53; token by token, llama.cpp is 1.6–4.3× faster).
 
 ## Ollama and two OSes at once
@@ -570,12 +571,31 @@ At 34 tokens this port's prompt is 1.1–1.4 times as fast, at 872 tokens 2.5–
 
 **Qwen3-8B.** Its fp16 weights, 13 GiB, take four IOMMU domains, and the engine needed nothing new for them. Next to services that keep 10 GB pinned on this board 19–21 GB were available, and a run peaked at 17.7 GB: the Q4_K copy the CPU kernels read (5.2 GB) and the NPU's weights. Those take 17–25 s to convert and map at start (4B: 3 s). On four A76 the prompt runs 2.9–10.7 times faster than on the CPU, 148–150 tok/s at 1732 tokens against 14.0–14.2, one A76 with the NPU 7.2 times faster than four alone, and the logits come closer to the NumPy reference than those of the CPU path (table above; `scripts/ref_logits_q4.py` now reads its untied `lm_head`).
 
+## Server
+
+Each run of the program loads the model and, with `--npu`, makes the NPU's fp16 weights before its first token: on this board 0.2 s for Qwen3-0.6B, 0.4 s for 1.7B, 3.2 s for 4B and 7.5–8 s for 8B, longer than a prompt of a few hundred tokens takes. A server pays that once. With `--serve` the program takes one prompt after another over a pipe and ends when its input closes; `scripts/serve.py` (Python's standard library only) puts an OpenAI-compatible HTTP API in front of it: `/v1/chat/completions`, also streamed, `/v1/completions`, `/v1/models` and `/health`. It renders Qwen3's chat template, lets the requests take turns, stops the engine after the next token when a client goes away or a stop string comes out, and reports the times of each request (`timings`). Decoding stays greedy.
+
+A server gets prompts of any length, so `npu_init` cannot fit the split of K to the first one: it takes the split of a full pass of 256 tokens and keeps the NPU's K and V for the whole KV cache (`--npu-any` does the same in a single run), and before each prompt the NPU and its attention are put back as they were after start. The server's tokens are those of single runs with `--npu-any`, also when a short prompt follows a long one, and the single runs of this build give the previous build's logits bit for bit (`results/serve.txt`). The split of a full pass costs a short prompt about 15 % (34 tokens: 93 instead of 106–110 tok/s); from 227 tokens on it is level.
+
+Qwen3-4B Q4_K with `--npu` on four A76 and a KV cache of 4096 positions: the server is ready after 4.5–4.7 s and holds 10.9 GB. Through HTTP, 64 tokens generated, the board at 73 °C or below before each request (a single run takes 4.21 s to the first token of the 34-token prompt and 11.23 s to that of the 1732-token one):
+
+| Prompt, tokens | First token | Prompt, tok/s | Decode, tok/s |
+|---:|---:|---:|---:|
+| 34 | 0.36–0.39 s | 87–93 | 9.3–9.4 |
+| 227 | 0.89–0.90 s | 252–255 | 8.8–9.0 |
+| 872 | 3.53–3.59 s | 243–247 | 7.7–7.8 |
+| 1732 | 7.26–7.41 s | 234–239 | 6.4 |
+
+The wrapper runs on the cores the engine does not use and costs nothing measurable: through the pipe alone and through HTTP in turn, decode after the 1732-token prompt was 6.71 / 6.36 and 6.26 / 6.25 tok/s.
+
 ## Build and run
 
 ```bash
 aarch64/build.sh                     # on an AArch64 Linux machine (GNU as + ld)
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." -n 64 -t 4
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." --npu   # prompt on the NPU (rknpu driver)
+python3 scripts/serve.py --engine build/asm-llm-arm64 --model models/qwen3-4b-q4_k.asmbin --npu --cpus 4-7   # server, 127.0.0.1:8095
+curl -s 127.0.0.1:8095/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":64}'
 python3 scripts/export_lfm2.py --model-dir <LFM2-700M checkpoint> --out models/lfm2-q8.bin
 taskset -c 4-7 build/asm-llm-arm64 -m models/lfm2-q8.bin -p "..." -n 64
 aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.gguf> 3 out.csv

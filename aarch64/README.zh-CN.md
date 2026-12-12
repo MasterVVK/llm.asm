@@ -45,6 +45,7 @@ DDR 固定时的预填充速度（token/秒）：本移植版在 1 / 2 / 4 个 A
 - **内存频率。** 在默认调频策略下，只有 A55 工作时内存停留在 534 MHz；只要有一个 A76 工作，内存就升到 2400 MHz。因此默认情况下只用 A55 的任务曾经内存带宽不足：固定 DDR 后，第一版在单个 A55 上提速 49%。调频策略在 DDR 负载超过 40% 时提高频率，现在单个 A55 也能达到这一负载（1320–2400 MHz）。
 - **大小核混用。** 在 4 个 A76 之外再加上 A55，两个引擎的生成都会变慢，因为内存带宽已经饱和。预填充则有提升：混合核心组合每批 24 个 token，并给 A55 分配更小的任务块（[A76 与 A55 同时工作](#a76-与-a55-同时工作)）：`-t 6`（留出两个 A55 空闲）时，227 个 token 的提示词为 327 token/秒，单独四个 A76 为 297。全部 8 个核心繁忙时，只要有别的进程占用某个核心（每个任务都要等它），单次运行就会跌到 150–220 token/秒（`results/mixed-cores.txt`、`results/thread-start.txt`）。不带 `-t` 运行时使用四个 A76；在允许使用全部核心时，`-t 4` 也会选择它们。
 - **NPU。** 使用 `--npu` 时，提示词的矩阵乘法和注意力以 fp16 在 RK3588 的 NPU 上计算：在四个 A76 上，Qwen3-0.6B 的提示词快 2.1–6.1 倍（227 个 token：1237–1385 对 283–300 token/秒，1732 个 token：1035–1105 对 182），Qwen3-1.7B 快 2.5–7.2 倍，Qwen3-4B Q4_K 快 3.2–9.2 倍（227 个 token：265–266 对 35–36 token/秒，1732 个 token：239–242 对 26.3），Qwen3-8B Q4_K 快 2.9–10.7 倍（227 个 token：143–146 对 17.8–19.0，1732 个 token：148–150 对 14.0–14.2），logits 也更接近参考实现；NPU 和 CPU 同时处理一遍的两半，被拆分的矩阵乘法的各份由 NPU 自己相加，权重得到全速流动所需的存储体，线程只做 softmax（见 [NPU 上的提示词](#npu-上的提示词)）。
+- **服务器。** `--serve` 在多个提示词之间保留模型和 NPU 的权重，`scripts/serve.py` 在它前面提供与 OpenAI 兼容的 HTTP API：Qwen3-4B 使用 `--npu` 时，34 个 token 的提示词在 0.36–0.39 秒后给出第一个 token，而单次运行需要 4.2 秒，因为它要先加载模型并生成 NPU 的 fp16 权重（[服务器](#服务器)）。
 - **预填充**改为批处理：矩阵乘法使用寄存器分块内核，注意力每层只派发一次任务，逐 token 步骤分配到各线程。在 4×A76 上，227 个 token 的提示词比 llama.cpp 快 45%（297–300 对 206 token/秒），34 个 token 的快 34%（286 对 213），1732 个 token 的快 52%（185 对 122，见[长提示词](#长提示词)），在单个 A76 上快 29%，在四个 A55 上快 62–77%（84–94 对 52–53；逐 token 预填充时 llama.cpp 快 1.6–4.3 倍）。
 
 ## Ollama 与两个操作系统同时运行
@@ -570,12 +571,31 @@ RK3588 还带有一个三核神经网络处理器（NPU）。使用 `--npu` 时�
 
 **Qwen3-8B。** 它的 fp16 权重为 13 GiB，占用四个 IOMMU 域，引擎不需要为此做任何新改动。在这块板子上，其他服务锁定了 10 GB 内存，可用的有 19–21 GB，一次运行最多占用 17.7 GB：CPU 内核读取的 Q4_K 副本（5.2 GB）加上 NPU 的权重。这些权重在启动时转换和映射需要 17–25 秒（4B 为 3 秒）。在四个 A76 上，提示词比 CPU 快 2.9–10.7 倍，1732 个 token 达到 148–150 token/秒，CPU 为 14.0–14.2；一个 A76 加 NPU 比单独四个 A76 快 7.2 倍；logits 比 CPU 路径更接近 NumPy 参考实现（见上表；`scripts/ref_logits_q4.py` 现在能读取它独立的 `lm_head`）。
 
+## 服务器
+
+程序每次运行都要加载模型，使用 `--npu` 时还要在第一个 token 之前生成 NPU 的 fp16 权重：在这块板子上，Qwen3-0.6B 需要 0.2 秒，1.7B 需要 0.4 秒，4B 需要 3.2 秒，8B 需要 7.5–8 秒，比处理几百个 token 的提示词还久。服务器只付一次这个代价。使用 `--serve` 时，程序通过管道一个接一个地接收提示词，输入关闭时退出；`scripts/serve.py`（只用 Python 标准库）在它前面提供与 OpenAI 兼容的 HTTP API：`/v1/chat/completions`（也支持流式）、`/v1/completions`、`/v1/models` 和 `/health`。它套用 Qwen3 的对话模板，让请求排队，在客户端离开或出现停止字符串时让引擎在下一个 token 后停止，并报告每个请求的时间（`timings`）。解码仍然是贪心的。
+
+服务器会收到任意长度的提示词，所以 `npu_init` 无法按第一个提示词来切分 K：它采用完整一遍 256 个 token 的切分，并为整个 KV 缓存保留 NPU 的 K 和 V（`--npu-any` 在单次运行中也这样做）；每个提示词之前，NPU 及其注意力恢复到启动后的状态。服务器生成的 token 与使用 `--npu-any` 的单次运行相同，短提示词排在长提示词之后时也是如此；这一版本的单次运行与上一版本的 logits 逐位相同（`results/serve.txt`）。完整一遍的切分会让短提示词慢约 15%（34 个 token：93 而不是 106–110 tok/s）；从 227 个 token 起没有差别。
+
+Qwen3-4B Q4_K，`--npu`，四个 A76，KV 缓存 4096 个位置：服务器在 4.5–4.7 秒后就绪，占用 10.9 GB。通过 HTTP，每次生成 64 个 token，每个请求之前板子降温到 73 °C 或以下（单次运行时，34 个 token 的提示词在 4.21 秒后给出第一个 token，1732 个 token 的在 11.23 秒后）：
+
+| 提示词 token 数 | 第一个 token | 提示词 tok/s | 生成 tok/s |
+|---:|---:|---:|---:|
+| 34 | 0.36–0.39 秒 | 87–93 | 9.3–9.4 |
+| 227 | 0.89–0.90 秒 | 252–255 | 8.8–9.0 |
+| 872 | 3.53–3.59 秒 | 243–247 | 7.7–7.8 |
+| 1732 | 7.26–7.41 秒 | 234–239 | 6.4 |
+
+包装程序运行在引擎不用的核心上，没有可测量的开销：直接通过管道与通过 HTTP 交替运行，1732 个 token 提示词之后的生成速度为 6.71 / 6.36 和 6.26 / 6.25 tok/s。
+
 ## 构建与运行
 
 ```bash
 aarch64/build.sh                     # 在 AArch64 Linux 机器上（GNU as + ld）
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." -n 64 -t 4
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." --npu   # 提示词在 NPU 上（rknpu 驱动）
+python3 scripts/serve.py --engine build/asm-llm-arm64 --model models/qwen3-4b-q4_k.asmbin --npu --cpus 4-7   # 服务器，127.0.0.1:8095
+curl -s 127.0.0.1:8095/v1/chat/completions -d '{"messages":[{"role":"user","content":"你好！"}],"max_tokens":64}'
 python3 scripts/export_lfm2.py --model-dir <LFM2-700M 检查点> --out models/lfm2-q8.bin
 taskset -c 4-7 build/asm-llm-arm64 -m models/lfm2-q8.bin -p "..." -n 64
 aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.gguf> 3 out.csv

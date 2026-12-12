@@ -1,0 +1,66 @@
+# One process for many prompts (--serve, aarch64/main.s; scripts/serve.py),
+# 12 December 2026. CM3588 Plus (RK3588, 32 GB), Debian 12, kernel 6.1.118,
+# rknpu 0.9.8, default DDR governor (dmc_ondemand); Qwen3-4B Q4_K with --npu
+# on four A76 (taskset 4-7), KV cache of 4096 positions, the board at 73 C or
+# below before each timed request; the board's other services kept running.
+#
+# 1. Start: load 0.65-0.74 s, the NPU's fp16 weights (6930 MiB in three IOMMU
+# domains) 3.1-4.0 s, the ready frame after 4.5-4.7 s. Resident 10.9 GB
+# (VmHWM 10 920 948 kB): the Q4_K weights, the NPU's fp16 weights, the NPU's K
+# and V for 4096 positions and the f32 KV cache. The process ends when its
+# input closes (also when serve.py is killed) and frees the NPU's memory in a
+# few seconds.
+#
+# 2. Tokens. Four prompts (the CLI's chat template, rendered as text for the
+# server; 34, 227, 872 and 1732 tokens), 64 tokens generated after each: first
+# single runs with --npu-any (the server's NPU layout), then one server
+# process with the four prompts in turn and the first two once more after the
+# long ones. 6 of 6 requests give the single runs' token IDs.
+#   prompt     single run --npu-any     server (direct pipe)
+#              prefill   decode         first token  prefill  decode  (tok/s)
+#   34          93.2     9.70           0.33 s       104.3    9.66
+#   227        265.3     9.35           0.90 s       252.5    9.38
+#   872        255.5     8.51           3.48 s       250.4    8.45
+#   1732       242.0     7.33           7.29 s       237.7    7.38
+#   34 again                            0.37 s        92.3    9.54
+#   227 again                           0.89 s       254.0    9.20
+# First token: from writing the request to reading the first token's frame.
+#
+# 3. The single runs of this build against the previous one: the logits after
+# the prompt are the same bit for bit for Qwen3-4B Q4_K --npu on 34 and 227
+# tokens, its CPU path on 227 and Qwen3-0.6B Q4_K --npu on 1732.
+#
+# 4. Frames at their edges (KV cache of 512 positions): a stop byte after 5 of
+# 200 tokens ends the request after the 6th (stop 3); stop bytes that come
+# after an end are skipped; an empty text gives error 1, a prompt of 713
+# tokens error 2, a text of 1.5 MiB error 3 (read and dropped in 0.01 s); the
+# request after each of these gives the same tokens as before them.
+#
+# 5. HTTP, scripts/serve.py through curl: chat; streamed chat (the same text
+# in 16 chunks, then the finish reason, the timings, the usage and [DONE]); a
+# stop string (the text before it, the engine stopped after the next token);
+# completions; thinking (the <think> block as reasoning_content); several
+# turns with a system message; two clients at once (the second waited for the
+# first, 7.4-8.9 s); a client that left 2 s into a 400-token stream (the
+# engine stopped, the next request waited 0.3 s); a prompt of 5013 tokens (400,
+# context_length_exceeded); a character cut by max_tokens is dropped, not shown
+# as U+FFFD. The wrapper runs on the CPUs the engine does not use (0-3).
+# 64 tokens per prompt, plain JSON / streamed:
+#   prompt   first token      prefill tok/s   decode tok/s
+#   34       0.39 / 0.36 s     87.2 / 93.3    9.44 / 9.29
+#   227      0.89 / 0.90 s    255.4 / 252.4   9.04 / 8.83
+#   872      3.53 / 3.59 s    247.4 / 242.6   7.83 / 7.69
+#   1732     7.41 / 7.26 s    233.9 / 238.6   6.38 / 6.42
+# A single run takes 4.21 s to the first token on 34 tokens and 11.23 s on
+# 1732 (load 0.66-0.67 s, the NPU's weights 3.2-3.3 s, then the prompt).
+#
+# 6. Direct pipe against HTTP, 1732 tokens, two rounds in turn: prefill 235.2 /
+# 233.9 and 235.8 / 236.2 tok/s, decode 6.71 / 6.36 and 6.26 / 6.25 tok/s: the
+# wrapper costs nothing measurable; decode after a long prompt varies with the
+# board (7.38 in section 2, an hour earlier).
+#
+# 7. The NPU layout of any prompt costs short prompts: 34 tokens 93 tok/s with
+# --npu-any against 106-110 with the layout of that prompt (K split for a full
+# pass of 256 tokens instead of fewer parts); from 227 tokens on it is level
+# (227: 265 against 261-267, 872: 255 against 247-250, 1732: 242 against
+# 239-241).
