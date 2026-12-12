@@ -176,11 +176,43 @@ moe_repack_layer:
         ldp     x29, x30, [sp], #48
         ret
 
-// moe_repack(src x0, dst x1, M x2, K x3, type w4): the repack of the type
+// moe_repack(src x0, dst x1, M x2, K x3, type w4): the repack of the type,
+// then the source rows' pages out of the process (the copies of the first
+// layers went to swap while the file's pages of the later ones filled the
+// memory: 20 GB of a 20 GB model and as much of its copy)
 moe_repack:
-        cmp     w4, #2
-        b.eq    repack_q4k_4x4
-        b       repack_q8_0_4x4
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0                         // src
+        mov     x20, x1                         // dst
+        mov     x21, x2                         // M
+        mov     x22, x3                         // K
+        mov     w23, w4                         // type
+        mov     x0, x3
+        mov     w1, w4
+        bl      moe_rowbytes
+        mul     x24, x21, x0                    // bytes of the source rows
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        mov     x3, x22
+        cmp     w23, #2
+        b.eq    1f
+        bl      repack_q8_0_4x4
+        b       2f
+1:      bl      repack_q4k_4x4
+2:      and     x0, x19, #~4095                 // from the page of the first row
+        sub     x1, x19, x0
+        add     x1, x1, x24
+        mov     x2, #MADV_DONTNEED
+        bl      sys_madvise
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
 
 // void moe_ffn(uint64 l x0, const float *router x1): layer l's experts for
 // the token (transformer_forward): logits of buf_xb, the n_used largest (the
