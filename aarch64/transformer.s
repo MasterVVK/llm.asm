@@ -2403,6 +2403,7 @@ moe_prefill:
         sub     x10, x10, #1
         udiv    x9, x10, x9             // tokens of each
 1:      str     x9, [sp, #MP_PASS]
+        MPROF   15
         ldr     x21, [x19, #CTX_DIM]
         ldr     x22, [x19, #CTX_HEAD_DIM]
         ucvtf   s0, x22
@@ -2477,7 +2478,8 @@ moe_prefill:
         ldr     x9, [sp, #MP_PASS]      // NPU: this layer's K and V layouts from
         cbz     x9, 1f                  // position 0
         bl      npa_rewind
-1:      mov     x25, #0                 // pos0 of the pass
+1:      MPROF   15
+        mov     x25, #0                 // pos0 of the pass
 .Lmp_pass:
         cmp     x25, x20
         b.hs    .Lmp_experts
@@ -2707,6 +2709,7 @@ moe_prefill:
         add     x25, x25, x26
         b       .Lmp_pass
 .Lmp_experts:
+        MPROF   7
         mov     x0, x24
         ldr     x1, [sp, #MP_ROUTER]
         mov     x2, x20
@@ -2737,7 +2740,12 @@ moe_prefill:
         mov     x4, x21
         SET_KTAB_LMH
         bl      tp_matmul
-9:      ldp     x27, x28, [sp, #80]
+9:
+        .ifdef MOE_PROF
+        MPROF   8
+        bl      moe_prof_print
+        .endif
+        ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
