@@ -1063,19 +1063,30 @@ transformer_forward:
         cmp     x0, #2
         b.eq    74f
 .Ldec_pairs:
-        ADR_L   x0, attn_pair_dec
-        ldr     x1, [x19, #CTX_N_HEADS]
+        ADR_L   x9, tp_little_off       // the attention of a long context is
+        ldr     x27, [x9]               // work for every core: the A55 of a
+        str     xzr, [x9]               // mixed pool take part in it while
+        ADR_L   x0, attn_pair_dec       // generation keeps them out of the
+        ldr     x1, [x19, #CTX_N_HEADS] // matrices (main.s)
         lsr     x1, x1, #1
         bl      tp_for
         ADR_L   x9, ap_prep
         str     xzr, [x9]
-        b       .Lo_proj
-74:     ADR_L   x0, attn_tri_dec
+        b       77f
+74:     ADR_L   x9, tp_little_off
+        ldr     x27, [x9]
+        str     xzr, [x9]
+        ADR_L   x0, attn_tri_dec
         ldr     x1, [x19, #CTX_N_KV_HEADS]
         bl      tp_for
-        b       .Lo_proj
-73:     ldr     x0, [x19, #CTX_N_HEADS]
+        b       77f
+73:     ADR_L   x9, tp_little_off
+        ldr     x27, [x9]
+        str     xzr, [x9]
+        ldr     x0, [x19, #CTX_N_HEADS]
         bl      tp_attn
+77:     ADR_L   x9, tp_little_off
+        str     x27, [x9]
 .Lo_proj:
         // output projection + residual (K = q_dim = dim for LFM2)
         ldr     x0, [sp, #F_O]
