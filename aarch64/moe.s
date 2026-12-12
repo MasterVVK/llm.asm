@@ -12,6 +12,14 @@
 // ============================================================================
         .include "constants.s"
 
+        .equ MG_W,      0                       // mg: the chosen experts' repacked
+        .equ MG_ROWS,   128                     // gate/up rows, their count, K,
+        .equ MG_K,      136                     // buf_gate, rows per chunk, chunks
+        .equ MG_OUT,    144                     // per expert
+        .equ MG_CHUNK,  152
+        .equ MG_CPE,    160
+        .equ MG_SZ,     168
+
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
 
@@ -229,10 +237,12 @@ moe_ffn:
         ldr     x9, [x19, #CTX_MOE_TAB]
         add     x9, x9, x20, lsl #5
         str     x9, [sp, #ME_ENTRY]
-        mov     x25, #0                         // j
-3:      ldr     x9, [sp, #ME_ENTRY]             // gate/up of expert choices[j]:
-        ldr     w10, [x9, #MOE_TAB_TGU]         // 2 expert_dim rows of dim at
-        mov     x11, #40                        // off_gu + e * rows * row bytes
+        ldr     x0, [x19, #CTX_BUF_XB]          // gate/up of the chosen experts:
+        mov     x1, x24                         // x quantized once, one job over
+        bl      quantize_x_q8_0                 // their rows (moe_gu_item), each
+        ldr     x9, [sp, #ME_ENTRY]             // expert's 2 expert_dim rows of
+        ldr     w10, [x9, #MOE_TAB_TGU]         // dim into slot j of buf_gate
+        mov     x11, #40
         mul     x11, x10, x11
         ADR_L   x12, g_ktab
         str     x11, [x12]
@@ -241,25 +251,47 @@ moe_ffn:
         bl      moe_rowbytes
         ldr     x13, [x19, #CTX_EXP_DIM]
         lsl     x14, x13, #1                    // rows
-        mul     x0, x0, x14
-        ldr     w12, [x27, x25, lsl #2]
-        mul     x0, x0, x12
-        ldr     x9, [sp, #ME_ENTRY]
-        ldr     x1, [x9, #MOE_TAB_GU]
-        add     x0, x0, x1
-        ldr     x1, [x19, #CTX_MMAP_BASE]
-        add     x0, x0, x1
-        ldr     x1, [x19, #CTX_BUF_XB]
+        mul     x15, x0, x14                    // bytes of an expert
+        ADR_L   x9, mg
+        str     x14, [x9, #MG_ROWS]
+        str     x24, [x9, #MG_K]
+        ldr     x10, [x19, #CTX_BUF_GATE]
+        str     x10, [x9, #MG_OUT]
+        lsr     x10, x14, #3                    // chunks: an eighth of the rows,
+        add     x10, x10, #3                    // whole 4-row groups
+        and     x10, x10, #~3
+        str     x10, [x9, #MG_CHUNK]
+        add     x11, x14, x10
+        sub     x11, x11, #1
+        udiv    x11, x11, x10
+        str     x11, [x9, #MG_CPE]
+        ldr     x10, [sp, #ME_ENTRY]
+        ldr     x10, [x10, #MOE_TAB_GU]
+        ldr     x12, [x19, #CTX_MMAP_BASE]
+        add     x10, x10, x12
+        ADR_L   x12, g_mm_delta
+        ldr     x12, [x12]
+        add     x10, x10, x12                   // repacked gate/up of expert 0
+        add     x13, x9, #MG_W
+        mov     x25, #0
+5:      ldr     w12, [x27, x25, lsl #2]
+        madd    x12, x12, x15, x10
+        str     x12, [x13, x25, lsl #3]
+        add     x25, x25, #1
+        cmp     x25, x26
+        b.lo    5b
+        ADR_L   x0, moe_gu_item
+        mul     x1, x11, x26
+        bl      tp_for
+        mov     x25, #0                         // j: SwiGLU and down
+3:      ldr     x13, [x19, #CTX_EXP_DIM]
+        lsl     x14, x13, #1
         ldr     x2, [x19, #CTX_BUF_GATE]
         mul     x3, x25, x14
-        add     x2, x2, x3, lsl #2
-        str     x2, [sp, #ME_SLOT]
-        mov     x3, x14
-        mov     x4, x24
-        bl      tp_matmul
-        ldr     x0, [sp, #ME_SLOT]              // gate = silu(gate) * up
-        ldr     x2, [x19, #CTX_EXP_DIM]
-        add     x1, x0, x2, lsl #2
+        add     x0, x2, x3, lsl #2
+        str     x0, [sp, #ME_SLOT]              // gate = silu(gate) * up
+        add     x1, x0, x13, lsl #2
+        mov     x2, x13
         bl      silu_mul
         ldr     x9, [sp, #ME_ENTRY]             // down: dim rows of expert_dim
         ldr     w10, [x9, #MOE_TAB_TDOWN]
@@ -639,6 +671,37 @@ moe_copy:
         b.ne    1b
         ret
 
+// void moe_gu_item(uint64 i x0, uint64 variant x1): rows of chunk i % mg_cpe
+// of the gate/up of chosen expert i / mg_cpe (moe_ffn) by the GEMV kernel of
+// the calling core, on the x quantized for all of them
+moe_gu_item:
+        stp     x29, x30, [sp, #-16]!
+        mov     x17, x1                         // kernel variant
+        ADR_L   x9, mg
+        ldr     x10, [x9, #MG_CPE]
+        udiv    x11, x0, x10                    // j
+        msub    x12, x11, x10, x0               // chunk
+        ldr     x13, [x9, #MG_CHUNK]
+        mul     x3, x12, x13                    // r0
+        add     x4, x3, x13
+        ldr     x14, [x9, #MG_ROWS]
+        cmp     x4, x14
+        csel    x4, x4, x14, lo                 // r1
+        add     x15, x9, #MG_W
+        ldr     x0, [x15, x11, lsl #3]
+        ldr     x1, [x9, #MG_OUT]
+        mul     x16, x11, x14
+        add     x1, x1, x16, lsl #2             // slot j of buf_gate
+        ldr     x2, [x9, #MG_K]
+        ADR_L   x10, g_ktab
+        ldr     x10, [x10]
+        ADR_L   x9, gemv_kernels
+        add     x9, x9, x10
+        ldr     x9, [x9, x17, lsl #3]
+        blr     x9
+        ldp     x29, x30, [sp], #16
+        ret
+
 // moe_outputs -> x2 = the outputs in buf_moe (x22 = buf_moe, x23 =
 // experts, as in moe_ffn). Leaf; x0, x1, x3, x4 kept.
 moe_outputs:
@@ -697,3 +760,4 @@ moe_axpy:
         .bss
         .balign 8
 mr_router: .skip 8                      // the router of moe_layer_batch's layer
+mg:        .skip MG_SZ                  // moe_ffn's gate/up job (moe_gu_item)

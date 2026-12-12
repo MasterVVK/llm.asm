@@ -75,7 +75,7 @@
         .global tp_big_count
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
         .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
-        .global tp_mixed, g_ktab
+        .global tp_mixed, g_ktab, gemv_kernels
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
