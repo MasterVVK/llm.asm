@@ -1,0 +1,85 @@
+# Qwen3-30B-A3B (mixture of experts, .asmbin v5 of scripts/export_gguf_moe.py),
+# 12 December 2026. CM3588 Plus (RK3588, 32 GB), Debian 12, kernel 6.1.118,
+# rknpu 0.9.8, default DDR governor (dmc_ondemand); four A76 (taskset 4-7).
+# The board's services that hold memory were stopped for the runs of the full
+# model; the board at 73 C or below before each timed request. Source: the
+# Q4_K_M GGUF of the 2507 Thinking release (llama.cpp's qwen3moe), as Ollama
+# keeps it.
+#
+# 1. Conversion: 18.58 GiB, 48 layers, layer stride 11 682 816 bytes, 617 s on
+# four A55. Q4_K repacked byte for byte (its decode equals ggml's and gguf-py's
+# bit for bit); Q6_K -> Q8_0 (down of 24 layers, the LM head); attn_v Q6_K ->
+# Q4_K (24 layers); the embedding Q4_K -> Q8_0; norms and routers F32.
+#
+# 2. Accuracy. 2 layers (--layers 2) against scripts/ref_moe.py (NumPy,
+# float64, the weights decoded from the file), logits after the prompt:
+#   prompt           path      cosine     KL        top 5
+#   23 tokens (raw)  CPU       0.999882   8.9e-4    (top 1 same)
+#   34 tokens        CPU       0.999894   8.3e-4    same
+#   34 tokens        --npu     0.999916   6.4e-4    same
+#   227 tokens       CPU       0.999888   8.1e-4    same
+#   227 tokens       --npu     0.999920   5.9e-4    same
+# The prompt layer by layer (moe_prefill) gives the logits of the token-by-
+# token path (--batch 1) bit for bit. Full model: 48 tokens generated greedily
+# for a raw chat prompt ("Explain in one sentence why the sky is blue.") are
+# llama.cpp's (3797e3c, the same GGUF) byte for byte, on the CPU and with
+# --npu. CPU against --npu, greedy, 48 or 64 tokens: the same 48 (raw), 7
+# (34), 16 (227), 64 (872) and 59 (1732) first tokens; then another word,
+# both texts coherent.
+#
+# 3. Server (--serve, KV cache of 4096 positions), 64 tokens generated after
+# each prompt (the CLI's template, rendered as text), times from writing the
+# request to the first token's frame; the requests in this order.
+#   --npu, the first run after the file was written:
+#     ready after 117.9 s (load 117.3 s; the NPU's weights, 1728 MiB in one
+#     IOMMU domain, 0.6 s); resident 19.6 GiB (VmRSS 20 504 460 kB), VmSwap 0
+#     raw chat, 21 tokens       first token 1.22 s, decode 9.74 tok/s
+#     34 tokens   run 1 / 2     first token 1.11 / 1.11 s, prompt 31.00 / 30.65 tok/s, decode 10.10 / 10.14
+#     227 tokens  run 1 / 2     first token 4.29 / 4.17 s, prompt 53.12 / 54.44 tok/s, decode 9.66 / 9.64
+#     872 tokens                first token 16.03 s, prompt 54.39 tok/s, decode 7.84
+#     1732 tokens               first token 33.96 s, prompt 51.01 tok/s, decode 5.98
+#   CPU, next:
+#     ready after 108.5 s; resident 18.8 GiB (VmRSS 19 729 792 kB), VmSwap 0
+#     raw chat, 21 tokens       first token 0.96 s, decode 10.02 tok/s
+#     34 tokens   run 1 / 2     first token 1.23 / 1.22 s, prompt 27.71 / 27.85 tok/s, decode 9.78 / 9.89
+#     227 tokens  run 1 / 2     first token 5.71 / 5.63 s, prompt 39.78 / 40.34 tok/s, decode 8.87 / 8.90
+#     872 tokens                first token 25.39 s, prompt 34.34 tok/s, decode 7.13
+#     1732 tokens               first token 59.99 s, prompt 28.87 tok/s, decode 5.72
+# Prompts of 872 and 1732 tokens take the SoC to 85 C, where it runs the A76
+# at 1800-2208 MHz instead of 2304, in every engine.
+#
+# 4. The same session, Ollama 0.32.5 (qwen3:30b-a3b, the same GGUF; its flash
+# attention and q8_0 KV cache, 4 threads), loaded once; "Run r." in front of
+# each prompt, so nothing comes from its prompt cache; 128 tokens generated;
+# its own prompt_eval and eval times, the first token timed from outside:
+#     34 tokens   run 1 / 2     first token 2.30 / 2.23 s, prompt 23.02 / 24.66 tok/s, decode 8.11 / 8.23
+#     227 tokens  run 1 / 2     first token 12.78 / 12.67 s, prompt 19.07 / 19.21 tok/s, decode 7.49 / 7.42
+#     872 tokens                first token 48.11 s, prompt 18.42 tok/s, decode 5.37
+#     1732 tokens               first token 95.84 s, prompt 18.25 tok/s, decode 4.25
+# llama.cpp 3797e3c (llama-bench, 4 threads, the same GGUF, earlier the same
+# day): prompt 10.9 (34 tokens), 16.1 (227), 16.0 (872), 13.9 (1732) tok/s;
+# decode 8.9 tok/s (tg64).
+#
+# 5. The first request after the load. With MADV_DONTNEED only on the file's
+# pages after each matrix of experts, the file (written just before) stayed in
+# the page cache while the repacked copy grew; at the end of the load swap use
+# rose from 4.05 to 7.08 GB with 13 GB available (swap on NVMe, swappiness
+# 10, no cgroup limit), and the first request took 14.62 s to its first token
+# and decoded at 4.63 tok/s; the next ones 2.94 s, then 1.29 s. With
+# MADV_PAGEOUT the swap use stayed at 4.26 GB through the load, and the first
+# request took 1.22 s (above).
+#
+# 6. 2 layers, 4xA76, the board's services running (prompt with --npu, ms):
+#   phase               before    after (the steps by rows and the router as jobs of the pool)
+#   router               56        27
+#   quantization         72        30
+#   gate/up             622       612
+#   SwiGLU               77        21
+#   down                300       289
+#   copies               91        31
+#   sums of experts      38        40
+#   attention (NPU)     227       214
+#   prompt, 1732 tok   1515      1289
+# (as --defsym MOE_PROF=1 builds a binary that prints the phases.) The logits
+# are those of the build before bit for bit on the CPU, with --npu and token
+# by token.

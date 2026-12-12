@@ -2,7 +2,7 @@
 
 [English](README.md) · [Русский](README.ru.md) · **简体中文**
 
-本项目用 GNU `as` 和 `ld` 从零编写，把 [llm.asm](https://github.com/alesha-pro/llm.asm) 的 Linux 推理引擎（Qwen3-0.6B Q8_0）移植到 AArch64 汇编：不使用 C，不依赖 libc，生成 130 KB 的静态 ELF（`build/asm-llm-arm64`）。模型文件（`.asmbin` v2、带 [Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)的 v4，以及 [LFM2-700M](#lfm2-700m) 使用的 ALF2）、对话模板、分词器和输出格式与 x86-64 版本相同。使用 `--npu` 时，提示词的矩阵乘法和注意力在 RK3588 的 NPU 上计算（见 [NPU 上的提示词](#npu-上的提示词)）。
+本项目用 GNU `as` 和 `ld` 从零编写，把 [llm.asm](https://github.com/alesha-pro/llm.asm) 的 Linux 推理引擎（Qwen3-0.6B Q8_0）移植到 AArch64 汇编：不使用 C，不依赖 libc，生成 130 KB 的静态 ELF（`build/asm-llm-arm64`）。模型文件（`.asmbin` v2、带 [Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)的 v4，以及 [LFM2-700M](#lfm2-700m) 使用的 ALF2）、对话模板、分词器和输出格式与 x86-64 版本相同。混合专家模型 Qwen3-30B-A3B 使用由 GGUF 生成的 `.asmbin` v5（见 [Qwen3-30B-A3B](#qwen3-30b-a3b-混合专家模型)）。使用 `--npu` 时，提示词的矩阵乘法和注意力在 RK3588 的 NPU 上计算（见 [NPU 上的提示词](#npu-上的提示词)）。
 
 ## 与 x86-64 代码的区别
 
@@ -46,6 +46,7 @@ DDR 固定时的预填充速度（token/秒）：本移植版在 1 / 2 / 4 个 A
 - **大小核混用。** 在 4 个 A76 之外再加上 A55，两个引擎的生成都会变慢，因为内存带宽已经饱和。预填充则有提升：混合核心组合每批 24 个 token，并给 A55 分配更小的任务块（[A76 与 A55 同时工作](#a76-与-a55-同时工作)）：`-t 6`（留出两个 A55 空闲）时，227 个 token 的提示词为 327 token/秒，单独四个 A76 为 297。全部 8 个核心繁忙时，只要有别的进程占用某个核心（每个任务都要等它），单次运行就会跌到 150–220 token/秒（`results/mixed-cores.txt`、`results/thread-start.txt`）。不带 `-t` 运行时使用四个 A76；在允许使用全部核心时，`-t 4` 也会选择它们。
 - **NPU。** 使用 `--npu` 时，提示词的矩阵乘法和注意力以 fp16 在 RK3588 的 NPU 上计算：在四个 A76 上，Qwen3-0.6B 的提示词快 2.1–6.1 倍（227 个 token：1237–1385 对 283–300 token/秒，1732 个 token：1035–1105 对 182），Qwen3-1.7B 快 2.5–7.2 倍，Qwen3-4B Q4_K 快 3.2–9.2 倍（227 个 token：265–266 对 35–36 token/秒，1732 个 token：239–242 对 26.3），Qwen3-8B Q4_K 快 2.9–10.7 倍（227 个 token：143–146 对 17.8–19.0，1732 个 token：148–150 对 14.0–14.2），logits 也更接近参考实现；NPU 和 CPU 同时处理一遍的两半，被拆分的矩阵乘法的各份由 NPU 自己相加，权重得到全速流动所需的存储体，线程只做 softmax（见 [NPU 上的提示词](#npu-上的提示词)）。
 - **服务器。** `--serve` 在多个提示词之间保留模型和 NPU 的权重，`scripts/serve.py` 在它前面提供与 OpenAI 兼容的 HTTP API：Qwen3-4B 使用 `--npu` 时，34 个 token 的提示词在 0.36–0.39 秒后给出第一个 token，而单次运行需要 4.2 秒，因为它要先加载模型并生成 NPU 的 fp16 权重（[服务器](#服务器)）。
+- **混合专家。** Qwen3-30B-A3B（305 亿参数，每个 token 用到 33 亿）直接使用其 Q4_K_M GGUF，转换无损。在四个 A76 上使用 `--npu` 时，227 到 1732 个 token 的提示词速度为 51–54 tok/s，是 Ollama 的 2.8–3.0 倍、llama.cpp 的 2.8–3.7 倍；生成速度为 6.0–10.1 tok/s，比 Ollama 快 23–46%。贪心生成的文本与 llama.cpp 逐字节相同（见 [Qwen3-30B-A3B](#qwen3-30b-a3b-混合专家模型)）。
 - **预填充**改为批处理：矩阵乘法使用寄存器分块内核，注意力每层只派发一次任务，逐 token 步骤分配到各线程。在 4×A76 上，227 个 token 的提示词比 llama.cpp 快 45%（297–300 对 206 token/秒），34 个 token 的快 34%（286 对 213），1732 个 token 的快 52%（185 对 122，见[长提示词](#长提示词)），在单个 A76 上快 29%，在四个 A55 上快 62–77%（84–94 对 52–53；逐 token 预填充时 llama.cpp 快 1.6–4.3 倍）。
 
 ## Ollama 与两个操作系统同时运行
@@ -588,6 +589,39 @@ Qwen3-4B Q4_K，`--npu`，四个 A76，KV 缓存 4096 个位置：服务器在 4
 
 包装程序运行在引擎不用的核心上，没有可测量的开销：直接通过管道与通过 HTTP 交替运行，1732 个 token 提示词之后的生成速度为 6.71 / 6.36 和 6.26 / 6.25 tok/s。
 
+## Qwen3-30B-A3B 混合专家模型
+
+Qwen3-30B-A3B（2507 版）有 48 层，每层的 MLP 是由 128 个专家组成的混合专家，每个专家的内部维度为 768；路由器为每个 token 选出其中 8 个。总共 305 亿参数，每个 token 用到其中 33 亿。`scripts/export_gguf_moe.py` 把 llama.cpp 的 `qwen3moe` 架构 GGUF（例如 Ollama 保存的 Q4_K_M 文件）转换为 `.asmbin` v5：
+
+- Q4_K 张量逐字节重排为引擎的 Q4_K 行，没有任何损失；
+- Q6_K 张量（一半层的专家 down、LM head）转为 Q8_0；
+- Q6_K 的 `attn_v` 重新量化为 Q4_K，使合并的 Q/K/V 只有一种类型；
+- 嵌入层转为 Q8_0；
+- 归一化权重和路由器保持 F32。
+
+文件大小为 18.58 GiB，在四个 A55 上转换需要 10 分钟。各层的专家放在所有层之后，并附有一张偏移和类型表。
+
+**生成**（`moe.s`）。每一层先以 F32 计算路由器的 128 个 logits，选出最大的 8 个，再用它们的 softmax 作为权重，与 Hugging Face 的 Qwen3MoE 对前 8 个重新归一化的做法相同。8 个专家的 gate/up 作为线程池的一个任务运行，然后是 SwiGLU 和 down；输出按选择顺序相加。
+
+**提示词**（`moe_prefill`）。逐层进行：一层的注意力用批量预填充的工作项分遍处理整个提示词，然后该层的专家一次处理所有 token。每个专家对其 token 每组最多 32 个读取一次自己的矩阵（`moe_layer_batch`），按行的步骤也作为线程池的任务运行。logits 与逐 token 路径逐位相同。使用 `--npu` 时，Q/K/V、O 和注意力在 NPU 上以 fp16 计算（1.7 GiB 权重，一个 IOMMU 域），专家仍由 CPU 线程计算。每层的各遍都从该层 K 和 V 布局的位置 0 开始（`npa_rewind`）。
+
+**内存。** 引擎保留一份重排后的权重副本。每重排完一个专家矩阵，其源数据行的页面就移出进程和页缓存（`MADV_PAGEOUT`）。在这一改动之前，副本增长时文件仍留在缓存中，加载结束时内核即使还有 13 GB 可用内存也会把约 3 GB 副本换出到交换区，于是第一个请求要等 14.6 秒才出第一个 token。服务器占用 18.8 GiB，使用 `--npu` 时为 19.6 GiB。
+
+**正确性。** 在完整模型上，对一个原始聊天提示词贪心生成的 48 个 token 与 llama.cpp 在同一 GGUF 上的输出逐字节相同，CPU 和 `--npu` 都是如此。截取为 2 层的副本（`--layers 2`）与在精确解码的权重上以 float64 运行的 NumPy 参考实现（`scripts/ref_moe.py`）进行了比对。CPU 路径在 34 个 token 的提示词后余弦为 0.99989、KL 散度为 8.3·10⁻⁴，在 227 个 token 的提示词后为 0.99989 和 8.1·10⁻⁴；`--npu` 分别为 0.99992 / 6.4·10⁻⁴ 和 0.99992 / 5.9·10⁻⁴：fp16 输入的舍入比 CPU 的 int8 激活更小。四种情况下前 5 个 token 都相同。
+
+使用服务器模式（`--serve`，KV 缓存 4096 个位置）在四个 A76 上的速度，每次生成 64 个 token，请求按表中顺序进行：提示词速度（token/秒，括号内为第一个 token 的时间），然后是生成速度。同一次测试中，Ollama 0.32.5 使用同一个 GGUF，开启它自己的 flash attention 和 q8_0 KV 缓存，4 个线程，生成 128 个 token；每个提示词都以 `Run r.` 开头，因此不会用到它的提示词缓存。llama.cpp 3797e3c 是同一天早些时候在同一文件上运行的 `llama-bench`（`results/moe.txt`）：
+
+| 提示词 token 数 | `--npu` | CPU | Ollama | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 34 | **30.7–31.0**（1.11 秒）/ **10.1** | 27.7–27.9（1.22 秒）/ 9.8–9.9 | 23.0–24.7（2.2–2.3 秒）/ 8.1–8.2 | 10.9 / 8.9 |
+| 227 | **53.1–54.4**（4.2–4.3 秒）/ **9.6–9.7** | 39.8–40.3（5.6–5.7 秒）/ 8.9 | 19.1–19.2（12.7–12.8 秒）/ 7.4–7.5 | 16.1 |
+| 872 | **54.4**（16.0 秒）/ **7.8** | 34.3（25.4 秒）/ 7.1 | 18.4（48.1 秒）/ 5.4 | 16.0 |
+| 1732 | **51.0**（34.0 秒）/ **6.0** | 28.9（60.0 秒）/ 5.7 | 18.3（95.8 秒）/ 4.3 | 13.9 |
+
+使用 NPU 时，从 227 个 token 起提示词速度是 Ollama 的 2.8–3.0 倍（34 个 token 时为 1.2–1.3 倍），是 llama.cpp 的 2.8–3.7 倍；1732 个 token 的提示词在 34 秒后给出第一个 token，而不是 96 秒。生成比 Ollama 快 23–46%，比 llama.cpp 快 13%。与本引擎的 CPU 路径相比，NPU 让提示词快 1.1–1.8 倍；现在长提示词中约 70% 的时间花在 CPU 上的专家矩阵（`results/moe.txt` 第 6 节）。Ollama 会保留上一个请求的 KV，对新提示词只计算共同前缀之后的 token。这个缓存对多轮对话有帮助；本次比较让每个提示词都是新的，从而排除了它。加载后的第一个请求与后面的请求一样快。
+
+板子在 85 °C 时会降低 A76 的频率，872 和 1732 个 token 的提示词会让每个引擎都达到这个温度；每次运行都在 73 °C 或以下开始。
+
 ## 构建与运行
 
 ```bash
@@ -605,9 +639,11 @@ taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # A76 上的内核周期
 taskset -c 4 python3 aarch64/kbench.py build/kbench_q4 1   # Q4_0 内核的同样测量
 python3 scripts/gen_a55_kernels.py   # 重新生成 aarch64/kernels_a55.s：A55 上 Q4_K 与 Q4_0 的 GEMV 及其 Q4_K 预填充内核
 python3 scripts/export_weights.py --model-dir <Qwen3 检查点> --out models/qwen3-0.6b-q4_k.asmbin --quant q4_k --imatrix <上游的 scripts/imatrix/qwen3-0.6b.npz>
+python3 scripts/export_gguf_moe.py <qwen3moe 的 .gguf> <Qwen3 的 tokenizer.json> models/qwen3-30b-a3b.asmbin   # 混合专家，.asmbin v5
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-30b-a3b.asmbin -p "..." -n 64 --npu
 ```
 
-模型文件与 x86-64 版本相同，都是 `.asmbin` v2 或 v4（`scripts/export_weights.py`，v4 用 `--quant q4_0` / `q4_k`）。LFM2-700M 使用 `scripts/export_lfm2.py` 生成的 ALF2 文件，同样与 x86-64 通用。`--tokens <csv>` 可直接传入 token ID，`--tokenize` 输出提示词的 token ID 后退出。
+模型文件与 x86-64 版本相同，都是 `.asmbin` v2 或 v4（`scripts/export_weights.py`，v4 用 `--quant q4_0` / `q4_k`）。Qwen3-30B-A3B 使用 `scripts/export_gguf_moe.py` 由 GGUF 生成的 `.asmbin` v5（见 [Qwen3-30B-A3B](#qwen3-30b-a3b-混合专家模型)）。LFM2-700M 使用 `scripts/export_lfm2.py` 生成的 ALF2 文件，同样与 x86-64 通用。`--tokens <csv>` 可直接传入 token ID，`--tokenize` 输出提示词的 token ID 后退出。
 
 ## 许可证
 

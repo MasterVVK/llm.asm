@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 130 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build. With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU ([Prompt on the NPU](#prompt-on-the-npu)).
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 130 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build. Qwen3-30B-A3B, a mixture of experts, runs from an `.asmbin` v5 made from a GGUF ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)). With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU ([Prompt on the NPU](#prompt-on-the-npu)).
 
 ## What differs from the x86-64 code
 
@@ -46,6 +46,7 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 - **Mixing.** Adding A55 cores to the four A76 slows decode down in both engines, because memory bandwidth is already saturated. Prefill gains since mixed sets run 24-token passes and give the A55 smaller items ([A76 and A55 together](#a76-and-a55-together)): with `-t 6` (two A55 left free) 327 instead of 297 tok/s on a 227-token prompt. With all 8 cores busy, single runs drop to 150–220 tok/s whenever another process takes one of the cores that every job waits for (`results/mixed-cores.txt`, `results/thread-start.txt`). A plain run uses the four A76; with all cores allowed, `-t 4` picks them too.
 - **NPU.** With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU in fp16: on four A76 prompts of Qwen3-0.6B are 2.1–6.1 times faster (227 tokens: 1237–1385 instead of 283–300 tok/s, 1732 tokens: 1035–1105 instead of 182), of Qwen3-1.7B 2.5–7.2 times, of Qwen3-4B Q4_K 3.2–9.2 times (227 tokens: 265–266 instead of 35–36 tok/s, 1732 tokens: 239–242 instead of 26.3) and of Qwen3-8B Q4_K 2.9–10.7 times (227 tokens: 143–146 instead of 17.8–19.0, 1732 tokens: 148–150 instead of 14.0–14.2), with logits closer to the reference; the NPU and the CPU work at once on the two halves of a pass, the NPU adds the parts of a split product itself, its weights get the banks they need to stream at full speed, and the threads keep the softmax ([Prompt on the NPU](#prompt-on-the-npu)).
 - **Server.** `--serve` keeps the model and the NPU's weights between prompts, and `scripts/serve.py` puts an OpenAI-compatible HTTP API in front of it: Qwen3-4B with `--npu` gives the first token of a 34-token prompt after 0.36–0.39 s instead of the 4.2 s of a single run, which loads the model and makes the NPU's fp16 weights first ([Server](#server)).
+- **Mixture of experts.** Qwen3-30B-A3B (30.5 B parameters, 3.3 B per token) runs from its Q4_K_M GGUF, converted without loss. With `--npu` on four A76 its prompt takes 51–54 tok/s from 227 to 1732 tokens, 2.8–3.0 times as fast as Ollama and 2.8–3.7 times as fast as llama.cpp, and it decodes at 6.0–10.1 tok/s, 23–46% faster than Ollama. The greedy text is llama.cpp's byte for byte ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)).
 - **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 45% faster than llama.cpp on a 227-token prompt (297–300 vs 206 tok/s), 34% on a 34-token one (286 vs 213) and 52% on a 1732-token one (185 vs 122, [Long prompts](#long-prompts)), on one A76 29% faster and on four A55 62–77% faster (84–94 vs 52–53; token by token, llama.cpp is 1.6–4.3× faster).
 
 ## Ollama and two OSes at once
@@ -588,6 +589,39 @@ Qwen3-4B Q4_K with `--npu` on four A76 and a KV cache of 4096 positions: the ser
 
 The wrapper runs on the cores the engine does not use and costs nothing measurable: through the pipe alone and through HTTP in turn, decode after the 1732-token prompt was 6.71 / 6.36 and 6.26 / 6.25 tok/s.
 
+## Qwen3-30B-A3B: a mixture of experts
+
+Qwen3-30B-A3B (the 2507 release) has 48 layers whose MLP is a mixture of 128 experts with an inner size of 768; a router picks 8 of them per token. That is 30.5 billion parameters, 3.3 billion of them used per token. `scripts/export_gguf_moe.py` turns a GGUF of llama.cpp's `qwen3moe`, such as the Q4_K_M file Ollama keeps, into an `.asmbin` v5:
+
+- Q4_K tensors are repacked into the engine's Q4_K rows byte for byte, so nothing is lost;
+- Q6_K tensors (down of half the layers' experts, the LM head) become Q8_0;
+- a Q6_K `attn_v` is quantized again to Q4_K, so that the fused Q/K/V has one type;
+- the embedding becomes Q8_0;
+- the norms and the routers stay F32.
+
+The file has 18.58 GiB, and the conversion takes 10 minutes on the four A55. Each layer's experts follow the layers, with a table of their offsets and types.
+
+**Generation** (`moe.s`). Per layer the router's 128 logits are computed in F32, the 8 largest are chosen, and the softmax of theirs weighs them, as Hugging Face's Qwen3MoE renormalizes its top 8. gate/up of the 8 experts runs as one job of the pool, then SwiGLU and down; the outputs are added in the order of choice.
+
+**Prompt** (`moe_prefill`). Layer by layer: a layer's attention runs in passes over the whole prompt with the items of the batched prefill, then its experts take all tokens at once. Each expert reads its matrices once per group of up to 32 of its tokens (`moe_layer_batch`), and the steps by rows run as jobs of the pool. The logits are those of the token-by-token path bit for bit. With `--npu`, Q/K/V, O and the attention run on the NPU in fp16 (1.7 GiB of weights, one IOMMU domain), and the experts stay on the CPU threads. Each layer's passes start at position 0 of that layer's K and V layouts (`npa_rewind`).
+
+**Memory.** The engine keeps a repacked copy of the weights. After each matrix of experts, the pages of its source rows leave the process and the page cache (`MADV_PAGEOUT`). Before that change the file stayed in the cache while the copy grew, and at the end of the load the kernel swapped out about 3 GB of the copy even with 13 GB available, so the first request waited 14.6 s for its first token. The server then holds 18.8 GiB, or 19.6 GiB with `--npu`.
+
+**Correctness.** On the full model, the 48 tokens generated greedily for a raw chat prompt are those of llama.cpp on the same GGUF, byte for byte, both on the CPU and with `--npu`. A copy cut to 2 layers (`--layers 2`) was checked against a NumPy reference in float64 on the exactly decoded weights (`scripts/ref_moe.py`). The CPU path gives a cosine of 0.99989 and a KL divergence of 8.3·10⁻⁴ after the 34-token prompt, and 0.99989 and 8.1·10⁻⁴ after the 227-token one. With `--npu` these are 0.99992 / 6.4·10⁻⁴ and 0.99992 / 5.9·10⁻⁴: fp16 inputs round less than the CPU's int8 activations. The top 5 tokens are the same in all four cases.
+
+Speed with the server (`--serve`, a KV cache of 4096 positions) on four A76, 64 tokens generated, the requests in the table's order: the prompt in tokens per second (the first token in brackets), then decode. In the same session Ollama 0.32.5 took the same GGUF with its flash attention and q8_0 KV cache, 4 threads and 128 tokens generated; each prompt started with `Run r.`, so nothing came from its prompt cache. llama.cpp 3797e3c is `llama-bench` on the same file earlier that day (`results/moe.txt`):
+
+| Prompt, tokens | `--npu` | CPU | Ollama | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 34 | **30.7–31.0** (1.11 s) / **10.1** | 27.7–27.9 (1.22 s) / 9.8–9.9 | 23.0–24.7 (2.2–2.3 s) / 8.1–8.2 | 10.9 / 8.9 |
+| 227 | **53.1–54.4** (4.2–4.3 s) / **9.6–9.7** | 39.8–40.3 (5.6–5.7 s) / 8.9 | 19.1–19.2 (12.7–12.8 s) / 7.4–7.5 | 16.1 |
+| 872 | **54.4** (16.0 s) / **7.8** | 34.3 (25.4 s) / 7.1 | 18.4 (48.1 s) / 5.4 | 16.0 |
+| 1732 | **51.0** (34.0 s) / **6.0** | 28.9 (60.0 s) / 5.7 | 18.3 (95.8 s) / 4.3 | 13.9 |
+
+With the NPU the prompt runs 2.8–3.0 times as fast as Ollama's from 227 tokens on (1.2–1.3 times at 34) and 2.8–3.7 times as fast as llama.cpp's; the first token of the 1732-token prompt comes after 34 s instead of 96. Decode is 23–46% faster than Ollama's and 13% faster than llama.cpp's. The NPU gives the prompt 1.1–1.8 times over this engine's CPU path, and the experts' matrices on the CPU now take about 70% of a long prompt (`results/moe.txt`, section 6). Ollama keeps the KV of the previous request and computes only the tokens of a new prompt past the prefix they share. That cache helps a conversation; this comparison leaves it out by making every prompt new. The first request right after the load is as fast as the next ones.
+
+The board slows its A76 at 85 °C, and prompts of 872 and 1732 tokens reach it in every engine; the runs start at 73 °C or below.
+
 ## Build and run
 
 ```bash
@@ -605,9 +639,11 @@ taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # kernel cycles on an A7
 taskset -c 4 python3 aarch64/kbench.py build/kbench_q4 1   # the same for the Q4_0 kernels
 python3 scripts/gen_a55_kernels.py   # rewrites aarch64/kernels_a55.s: the A55 GEMVs for Q4_K and Q4_0, its Q4_K prefill kernel
 python3 scripts/export_weights.py --model-dir <Qwen3 checkpoint> --out models/qwen3-0.6b-q4_k.asmbin --quant q4_k --imatrix <upstream scripts/imatrix/qwen3-0.6b.npz>
+python3 scripts/export_gguf_moe.py <qwen3moe .gguf> <Qwen3 tokenizer.json> models/qwen3-30b-a3b.asmbin   # mixture of experts, .asmbin v5
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-30b-a3b.asmbin -p "..." -n 64 --npu
 ```
 
-The model file is the same `.asmbin` v2 or v4 as for x86-64 (`scripts/export_weights.py`, `--quant q4_0` / `q4_k` for v4). LFM2-700M uses the ALF2 file of `scripts/export_lfm2.py`, also shared with x86-64. `--tokens <csv>` passes exact token IDs; `--tokenize` prints the prompt IDs and exits.
+The model file is the same `.asmbin` v2 or v4 as for x86-64 (`scripts/export_weights.py`, `--quant q4_0` / `q4_k` for v4). Qwen3-30B-A3B uses the `.asmbin` v5 of `scripts/export_gguf_moe.py`, made from a GGUF ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)). LFM2-700M uses the ALF2 file of `scripts/export_lfm2.py`, also shared with x86-64. `--tokens <csv>` passes exact token IDs; `--tokenize` prints the prompt IDs and exits.
 
 ## License
 
