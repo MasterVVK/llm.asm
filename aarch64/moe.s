@@ -177,9 +177,10 @@ moe_repack_layer:
         ret
 
 // moe_repack(src x0, dst x1, M x2, K x3, type w4): the repack of the type,
-// then the source rows' pages out of the process (the copies of the first
-// layers went to swap while the file's pages of the later ones filled the
-// memory: 20 GB of a 20 GB model and as much of its copy)
+// then the source rows' pages out of the process and out of the page cache
+// (MADV_PAGEOUT): a 20 GB file in the cache (just written, or read for the
+// copy) and the 20 GB copy filled the memory, and reclaim swapped out GBs of
+// the copy even with the cache left; the first request then waited for them
 moe_repack:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -206,8 +207,17 @@ moe_repack:
 2:      and     x0, x19, #~4095                 // from the page of the first row
         sub     x1, x19, x0
         add     x1, x1, x24
+        stp     x0, x1, [sp, #-16]!
+        mov     x2, #MADV_PAGEOUT               // out of the page cache too
+        bl      sys_madvise
+        ldp     x9, x10, [sp], #16
+        cmp     x0, #0
+        b.ge    3f
+        mov     x0, x9                          // (a kernel before 5.4: only out
+        mov     x1, x10                         // of this process)
         mov     x2, #MADV_DONTNEED
         bl      sys_madvise
+3:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]

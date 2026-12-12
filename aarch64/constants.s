@@ -36,6 +36,7 @@
         .equ MAP_PRIV_ANON,     0x22
         .equ MADV_HUGEPAGE,     14
         .equ MADV_DONTNEED,     4
+        .equ MADV_PAGEOUT,      21
         .equ CLOCK_MONOTONIC,   1
         // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
         .equ CLONE_THREAD_FLAGS, 0x00010F00
