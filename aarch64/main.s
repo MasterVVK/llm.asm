@@ -316,6 +316,8 @@ _start:
         cbnz    x0, .Lsrv_ready
         // ---------------- prefill ----------------
 .Lprefill:
+        ADR_L   x9, tp_little_off       // the prompt on every thread of the pool
+        str     xzr, [x9]
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
 39:     mov     x26, #0
@@ -420,6 +422,10 @@ _start:
         bl      argmax_f32
         mov     x27, x0                 // next token
         // ---------------- decode ----------------
+        ADR_L   x9, tp_mixed            // generation reads memory: on a pool of
+        ldr     x9, [x9]                // A76 and A55 the A55 threads sit it out
+        ADR_L   x10, tp_little_off      // (they took each token longer than the
+        str     x9, [x10]               // A76 alone)
         bl      sys_clock_ns
         str     x0, [x24, #O_T2]
         mov     x28, #0                 // n_gen
@@ -467,6 +473,11 @@ _start:
         b       7b
 8:      bl      sys_clock_ns
         str     x0, [x24, #O_T3]
+        .ifdef MOE_PROF
+        mov     x0, #9                  // the phases of generation
+        mov     x1, #6
+        bl      moe_prof_print
+        .endif
         ldr     x0, [x24, #O_SERVE]
         cbnz    x0, .Lsrv_done
         mov     x0, #1

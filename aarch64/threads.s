@@ -75,7 +75,7 @@
         .global tp_big_count
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
         .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
-        .global tp_mixed, g_ktab, gemv_kernels
+        .global tp_mixed, g_ktab, gemv_kernels, tp_little_off
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
@@ -463,7 +463,11 @@ tp_run_chunks:
         mov     x21, x0                 // kernel variant
         mov     x23, x1                 // this thread's total
         mov     x24, #0                 // items run
-        ADR_L   x19, tp_job
+        cbnz    x21, 11f                // an A55 while tp_little_off: no items
+        ADR_L   x9, tp_little_off       // (generation, which reads memory, on
+        ldr     x9, [x9]                // the A76 alone)
+        cbnz    x9, 10f
+11:     ADR_L   x19, tp_job
         ADR_L   x20, tp_claim
         ldr     x2, [x20]
 1:      ubfx    x3, x2, #32, #24        // item count
@@ -855,6 +859,8 @@ tp_pchunk_shift: .skip 8                // the same for the prefill items
 tp_pchunk_even: .skip 8
 tp_n_little: .skip 8
 tp_mixed:   .skip 8                     // 1: the threads run on A76 and A55 together
+tp_little_off: .skip 8                  // 1: the A55 threads take no items (main.s:
+                                        // generation on a mixed pool)
 tp_cpu_list: .skip 64
 tp_little_tmp: .skip 64
         .balign 8
