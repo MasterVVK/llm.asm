@@ -13,7 +13,7 @@
         .include "constants.s"
 
         .text
-        .global moe_validate, moe_repack_layer, moe_ffn
+        .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -56,6 +56,16 @@ moe_validate:
         ldr     w8, [x0, #HDR_N_LAYERS]         // x8 = layers
         cmp     w8, #MAX_LAYERS
         b.hi    9f
+        ldr     w10, [x0, #HDR_HEAD_DIM]        // the prompt's attention by pairs
+        cmp     w10, #128                       // of query heads (moe_prefill):
+        b.ne    9f                              // head_dim 128, an even number of
+        ldr     w10, [x0, #HDR_N_HEADS]         // query heads per kv head
+        ldr     w11, [x0, #HDR_N_KV_HEADS]
+        cbz     w11, 9f
+        udiv    w12, w10, w11
+        msub    w13, w12, w11, w10
+        cbnz    w13, 9f
+        tbnz    w12, #0, 9f
         ldr     x9, [x0, #HDR_MOE_TABLE]        // x9 = offset of the table
         tst     x9, #7
         b.ne    9f
@@ -297,6 +307,338 @@ moe_ffn:
         ldp     x29, x30, [sp], #ME_SZ
         ret
 
+// void moe_layer_batch(uint64 l x0, const float *router x1, uint64 n x2):
+// layer l's experts for the n prompt rows of buf_mbxb (moe_prefill). Router
+// items choose and weigh each token's experts as moe_ffn does; a counting
+// sort lists each expert's (token, choice) pairs in token order; each expert
+// runs over groups of up to MAX_BATCH of its tokens: their rows quantized into
+// the q8b slots, gate/up as a batch job (mm_item), SwiGLU and its
+// quantization, down as a batch job into buf_bqkv, each token's row to
+// buf_my[t][j]. Then items add w_tj buf_my[t][j] to buf_mbx[t] for j = 0, 1,
+// .. in turn, as moe_ffn adds them, so the sums are its own bit for bit.
+// buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
+        .equ ML_ENTRY,  96
+        .equ ML_G,      104
+        .equ ML_SZ,     112
+moe_layer_batch:
+        stp     x29, x30, [sp, #-ML_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        mov     x20, x0                         // layer
+        mov     x21, x2                         // n
+        ADR_L   x9, mr_router
+        str     x1, [x9]
+        ADR_L   x0, moe_router_item             // each token's choices and weights
+        mov     x1, x21
+        bl      tp_for
+        ldr     x22, [x19, #CTX_BUF_MGRP]       // start
+        ldr     x23, [x19, #CTX_N_EXP]
+        add     x24, x22, x23, lsl #2
+        add     x24, x24, #4                    // counts, then cursors
+        add     x25, x24, x23, lsl #2
+        add     x25, x25, #15
+        and     x25, x25, #~15                  // list
+        ldr     x26, [x19, #CTX_BUF_MSEL]       // choices [t][16]
+        ldr     x27, [x19, #CTX_N_USED]
+        mov     x0, #0
+1:      str     wzr, [x24, x0, lsl #2]
+        add     x0, x0, #1
+        cmp     x0, x23
+        b.lo    1b
+        mov     x0, #0                          // t
+2:      cmp     x0, x21
+        b.hs    4f
+        mov     x1, #0                          // j
+3:      add     x2, x1, x0, lsl #4
+        ldr     w3, [x26, x2, lsl #2]
+        ldr     w4, [x24, x3, lsl #2]
+        add     w4, w4, #1
+        str     w4, [x24, x3, lsl #2]
+        add     x1, x1, #1
+        cmp     x1, x27
+        b.lo    3b
+        add     x0, x0, #1
+        b       2b
+4:      mov     w5, #0                          // start[e]: the counts before e
+        mov     x0, #0
+5:      str     w5, [x22, x0, lsl #2]
+        ldr     w4, [x24, x0, lsl #2]
+        str     w5, [x24, x0, lsl #2]           // cursor
+        add     w5, w5, w4
+        add     x0, x0, #1
+        cmp     x0, x23
+        b.lo    5b
+        str     w5, [x22, x23, lsl #2]
+        mov     x0, #0                          // the list, tokens in order
+6:      cmp     x0, x21
+        b.hs    8f
+        mov     x1, #0
+7:      add     x2, x1, x0, lsl #4              // t << 4 | j
+        ldr     w3, [x26, x2, lsl #2]
+        ldr     w4, [x24, x3, lsl #2]
+        str     w2, [x25, x4, lsl #2]
+        add     w4, w4, #1
+        str     w4, [x24, x3, lsl #2]
+        add     x1, x1, #1
+        cmp     x1, x27
+        b.lo    7b
+        add     x0, x0, #1
+        b       6b
+8:      ldr     x9, [x19, #CTX_MOE_TAB]         // the layer's entry; the types of
+        add     x9, x9, x20, lsl #5             // its matrices for fb_mm (as
+        str     x9, [sp, #ML_ENTRY]             // projections 4 and 6)
+        ldr     w10, [x9, #MOE_TAB_TGU]
+        ldr     w11, [x9, #MOE_TAB_TDOWN]
+        ADR_L   x12, g_wt
+        str     w10, [x12, #16]
+        str     w11, [x12, #24]
+        mov     x26, #0                         // expert e
+.Lml_exp:
+        cmp     x26, x23
+        b.hs    .Lml_acc
+        ldr     w27, [x22, x26, lsl #2]         // its first pair
+        add     x9, x26, #1
+        ldr     w28, [x22, x9, lsl #2]          // its end
+.Lml_group:
+        cmp     x27, x28
+        b.hs    .Lml_next
+        sub     x9, x28, x27
+        mov     x10, #MAX_BATCH
+        cmp     x9, x10
+        csel    x9, x9, x10, ls
+        str     x9, [sp, #ML_G]
+        ADR_L   x10, g_mm_b
+        str     x9, [x10]
+        mov     x24, #0                         // their rows into the q8b slots
+10:     add     x9, x27, x24
+        ldr     w9, [x25, x9, lsl #2]
+        lsr     x9, x9, #4                      // t
+        ldr     x1, [x19, #CTX_DIM]
+        mul     x9, x9, x1
+        ldr     x0, [x19, #CTX_BUF_MBXB]
+        add     x0, x0, x9, lsl #2
+        mov     x2, x24
+        mov     x3, #0
+        bl      quantize_x_slot
+        add     x24, x24, #1
+        ldr     x9, [sp, #ML_G]
+        cmp     x24, x9
+        b.lo    10b
+        ldr     x9, [sp, #ML_ENTRY]             // gate/up: 2 expert_dim rows of dim
+        ldr     x0, [x19, #CTX_DIM]
+        ldr     w1, [x9, #MOE_TAB_TGU]
+        bl      moe_rowbytes
+        ldr     x1, [x19, #CTX_EXP_DIM]
+        lsl     x1, x1, #1
+        mul     x0, x0, x1
+        mul     x0, x0, x26
+        ldr     x9, [sp, #ML_ENTRY]
+        ldr     x1, [x9, #MOE_TAB_GU]
+        add     x0, x0, x1
+        ldr     x1, [x19, #CTX_MMAP_BASE]
+        add     x0, x0, x1
+        ldr     x1, [x19, #CTX_BUF_BGU]
+        ldr     x2, [x19, #CTX_EXP_DIM]
+        lsl     x2, x2, #1
+        ldr     x3, [x19, #CTX_DIM]
+        mov     x4, #4
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        mov     x24, #0                         // SwiGLU and its quantization
+11:     ldr     x2, [x19, #CTX_EXP_DIM]
+        lsl     x9, x2, #3
+        mul     x9, x9, x24
+        ldr     x0, [x19, #CTX_BUF_BGU]
+        add     x0, x0, x9
+        add     x1, x0, x2, lsl #2
+        bl      silu_mul
+        ldr     x1, [x19, #CTX_EXP_DIM]
+        lsl     x9, x1, #3
+        mul     x9, x9, x24
+        ldr     x0, [x19, #CTX_BUF_BGU]
+        add     x0, x0, x9
+        mov     x2, x24
+        mov     x3, #0
+        bl      quantize_x_slot
+        add     x24, x24, #1
+        ldr     x9, [sp, #ML_G]
+        cmp     x24, x9
+        b.lo    11b
+        ldr     x9, [sp, #ML_ENTRY]             // down: dim rows of expert_dim
+        ldr     x0, [x19, #CTX_EXP_DIM]
+        ldr     w1, [x9, #MOE_TAB_TDOWN]
+        bl      moe_rowbytes
+        ldr     x1, [x19, #CTX_DIM]
+        mul     x0, x0, x1
+        mul     x0, x0, x26
+        ldr     x9, [sp, #ML_ENTRY]
+        ldr     x1, [x9, #MOE_TAB_DOWN]
+        add     x0, x0, x1
+        ldr     x1, [x19, #CTX_MMAP_BASE]
+        add     x0, x0, x1
+        ldr     x1, [x19, #CTX_BUF_BQKV]
+        ldr     x2, [x19, #CTX_DIM]
+        ldr     x3, [x19, #CTX_EXP_DIM]
+        mov     x4, #6
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        mov     x24, #0                         // each token's row to buf_my[t][j]
+12:     add     x9, x27, x24
+        ldr     w9, [x25, x9, lsl #2]
+        lsr     x10, x9, #4                     // t
+        and     x11, x9, #15                    // j
+        ldr     x12, [x19, #CTX_N_USED]
+        madd    x10, x10, x12, x11
+        ldr     x2, [x19, #CTX_DIM]
+        mul     x10, x10, x2
+        ldr     x0, [x19, #CTX_BUF_MY]
+        add     x0, x0, x10, lsl #2
+        mul     x9, x24, x2
+        ldr     x1, [x19, #CTX_BUF_BQKV]
+        add     x1, x1, x9, lsl #2
+        lsl     x2, x2, #2
+        bl      moe_copy
+        add     x24, x24, #1
+        ldr     x9, [sp, #ML_G]
+        cmp     x24, x9
+        b.lo    12b
+        add     x27, x27, x9
+        b       .Lml_group
+.Lml_next:
+        add     x26, x26, #1
+        b       .Lml_exp
+.Lml_acc:
+        ADR_L   x0, moe_acc_item
+        mov     x1, x21
+        bl      tp_for
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #ML_SZ
+        ret
+
+// void moe_router_item(uint64 t x0): token t of moe_layer_batch: its router
+// logits of buf_mbxb[t] (on the stack), its n_used largest (the first on ties)
+// and the softmax of theirs into buf_msel, as moe_ffn chooses. buf_msel:
+// choices [max_seq][MOE_MAX_USED] u32, then weights [max_seq][MOE_MAX_USED]
+moe_router_item:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        mov     x29, sp
+        ADR_L   x19, g_ctx
+        mov     x20, x0                         // t
+        ldr     x21, [x19, #CTX_N_EXP]
+        lsl     x9, x21, #2
+        add     x9, x9, #15
+        and     x9, x9, #~15
+        sub     sp, sp, x9
+        mov     x22, sp                         // logits
+        ldr     x23, [x19, #CTX_DIM]
+        mul     x24, x20, x23
+        ldr     x9, [x19, #CTX_BUF_MBXB]
+        add     x24, x9, x24, lsl #2            // the token's row
+        mov     x25, #0
+1:      ADR_L   x9, mr_router
+        ldr     x0, [x9]
+        mul     x1, x25, x23
+        add     x0, x0, x1, lsl #2
+        mov     x1, x24
+        mov     x2, x23
+        bl      moe_dot
+        str     s0, [x22, x25, lsl #2]
+        add     x25, x25, #1
+        cmp     x25, x21
+        b.lo    1b
+        ldr     x26, [x19, #CTX_N_USED]
+        ldr     x9, [x19, #CTX_BUF_MSEL]
+        add     x23, x9, x20, lsl #6            // its choices
+        ldr     x10, [x19, #CTX_MAX_SEQ]
+        add     x24, x9, x10, lsl #6
+        add     x24, x24, x20, lsl #6           // its weights
+        mov     x25, #0
+2:      mov     x0, x22
+        mov     x1, x21
+        bl      argmax_f32
+        str     w0, [x23, x25, lsl #2]
+        ldr     s0, [x22, x0, lsl #2]
+        str     s0, [x24, x25, lsl #2]
+        movz    w1, #0xff80, lsl #16
+        str     w1, [x22, x0, lsl #2]
+        add     x25, x25, #1
+        cmp     x25, x26
+        b.lo    2b
+        mov     x0, x24
+        mov     x1, x26
+        bl      softmax
+        mov     sp, x29
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+
+// void moe_acc_item(uint64 t x0): buf_mbx[t] += w_tj buf_my[t][j] for j = 0,
+// 1, .. n_used - 1 in turn (moe_ffn's order)
+moe_acc_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        mov     x20, x0
+        mov     x21, #0
+1:      ldr     x9, [x19, #CTX_N_USED]
+        cmp     x21, x9
+        b.hs    2f
+        ldr     x2, [x19, #CTX_DIM]
+        mul     x3, x20, x2
+        ldr     x0, [x19, #CTX_BUF_MBX]
+        add     x0, x0, x3, lsl #2
+        madd    x4, x20, x9, x21
+        mul     x4, x4, x2
+        ldr     x1, [x19, #CTX_BUF_MY]
+        add     x1, x1, x4, lsl #2
+        ldr     x5, [x19, #CTX_BUF_MSEL]
+        ldr     x6, [x19, #CTX_MAX_SEQ]
+        add     x5, x5, x6, lsl #6
+        add     x5, x5, x20, lsl #6
+        ldr     s0, [x5, x21, lsl #2]
+        bl      moe_axpy
+        add     x21, x21, #1
+        b       1b
+2:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void moe_copy(void *dst x0, const void *src x1, uint64 bytes x2) (a
+// multiple of 64). Leaf.
+moe_copy:
+1:      ldp     q0, q1, [x1], #32
+        ldp     q2, q3, [x1], #32
+        stp     q0, q1, [x0], #32
+        stp     q2, q3, [x0], #32
+        subs    x2, x2, #64
+        b.ne    1b
+        ret
+
 // moe_outputs -> x2 = the outputs in buf_moe (x22 = buf_moe, x23 =
 // experts, as in moe_ffn). Leaf; x0, x1, x3, x4 kept.
 moe_outputs:
@@ -351,3 +693,7 @@ moe_axpy:
         subs    x2, x2, #8
         b.ne    1b
         ret
+
+        .bss
+        .balign 8
+mr_router: .skip 8                      // the router of moe_layer_batch's layer

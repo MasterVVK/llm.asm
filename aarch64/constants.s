@@ -35,6 +35,7 @@
         .equ MAP_PRIVATE,       2
         .equ MAP_PRIV_ANON,     0x22
         .equ MADV_HUGEPAGE,     14
+        .equ MADV_DONTNEED,     4
         .equ CLOCK_MONOTONIC,   1
         // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
         .equ CLONE_THREAD_FLAGS, 0x00010F00
@@ -275,6 +276,11 @@
         .equ CTX_N_USED,        448
         .equ CTX_EXP_DIM,       456
         .equ CTX_MOE_TAB,       464             // the expert table (in the file's mapping)
+        .equ CTX_BUF_MBX,       472             // moe_prefill: the prompt's residual rows,
+        .equ CTX_BUF_MBXB,      480             // the experts' normalized input rows,
+        .equ CTX_BUF_MY,        488             // the outputs [token][choice][dim],
+        .equ CTX_BUF_MSEL,      496             // choices and weights [token][MOE_MAX_USED],
+        .equ CTX_BUF_MGRP,      504             // each expert's (token, choice) list
         .equ CTX_SIZE,          512
 
 // adrp + add for a symbol in a static executable

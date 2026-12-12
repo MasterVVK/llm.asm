@@ -12,6 +12,7 @@
         .text
         .global g_ctx, model_init, transformer_forward, gqa_attn_head, transformer_forward_batch
         .global g_wt, g_kv16, g_proj_off, g_q4_on, g_batch_cap
+        .global moe_prefill, fb_mm, mm_item
         .global fb_t0
 
         .macro ALIGN64 reg
@@ -347,6 +348,37 @@ model_init:
         lsl     x1, x1, #2
         add     x1, x1, #(8 * MOE_MAX_USED + 64)
 57:     ALLOC   CTX_BUF_MOE, x1
+        // the prompt of a model with experts (moe_prefill): max_seq rows of
+        // the residual, of the experts' input and of their n_used outputs,
+        // the choices and weights, the experts' lists (none without experts)
+        ldr     x2, [x19, #CTX_IS_MOE]
+        ldr     x3, [x19, #CTX_MAX_SEQ]
+        ldr     x4, [x19, #CTX_DIM]
+        mul     x1, x3, x4
+        lsl     x1, x1, #2
+        cmp     x2, #0
+        csel    x1, x1, xzr, ne
+        ALLOC   CTX_BUF_MBX, x1
+        ALLOC   CTX_BUF_MBXB, x1
+        ldr     x5, [x19, #CTX_N_USED]
+        mul     x1, x1, x5
+        cmp     x2, #0
+        csel    x1, x1, xzr, ne
+        ALLOC   CTX_BUF_MY, x1
+        mov     x1, #(8 * MOE_MAX_USED)
+        mul     x1, x1, x3
+        cmp     x2, #0
+        csel    x1, x1, xzr, ne
+        ALLOC   CTX_BUF_MSEL, x1
+        ldr     x5, [x19, #CTX_N_USED]
+        mul     x1, x3, x5
+        ldr     x5, [x19, #CTX_N_EXP]
+        add     x1, x1, x5, lsl #1
+        add     x1, x1, #17
+        lsl     x1, x1, #2
+        cmp     x2, #0
+        csel    x1, x1, xzr, ne
+        ALLOC   CTX_BUF_MGRP, x1
         ALIGN64 x20
         str     x20, [x19, #CTX_ARENA_SIZE]
         mov     x0, x20
@@ -361,9 +393,11 @@ model_init:
         str     x3, [x1], #8
         subs    x2, x2, #1
         b.ne    2b
-        ldr     x3, [x19, #CTX_BUF_MOE]
+        .irp f, MOE, MBX, MBXB, MY, MSEL, MGRP
+        ldr     x3, [x19, #CTX_BUF_\f]
         add     x3, x3, x0
-        str     x3, [x19, #CTX_BUF_MOE]
+        str     x3, [x19, #CTX_BUF_\f]
+        .endr
         ldr     x0, [x19, #CTX_BUF_INV_FREQ]
         ldr     x1, [x19, #CTX_HEAD_DIM]
         ldr     s0, [x19, #CTX_ROPE_THETA]
@@ -716,7 +750,13 @@ repack_model:
 32:
         ADR_L   x0, g_mm_delta
         str     x20, [x0]
-        mov     x0, #0
+        ldr     x0, [x19, #CTX_IS_MOE]  // experts: the file's pages out of this
+        cbz     x0, 33f                 // process (a 20 GB file and its copy
+        ldr     x0, [x19, #CTX_MMAP_BASE] // would fill the memory; the norms,
+        ldr     x1, [x19, #CTX_MMAP_SIZE] // routers and embedding rows come back
+        mov     x2, #MADV_DONTNEED      // on demand)
+        bl      sys_madvise
+33:     mov     x0, #0
         b       9f
 8:      mov     x0, #-5
 9:      ldr     x27, [sp, #80]
@@ -2292,6 +2332,247 @@ transformer_forward_batch:
         bl      write_cstr
         mov     x0, #1
         b       sys_exit_group
+
+// void moe_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2)
+// The prompt of a model with experts (.asmbin v5), layer by layer: each
+// layer's attention in passes of up to MAX_BATCH tokens with the items of
+// transformer_forward_batch (norm, Q/K/V with QK-norm, RoPE and the KV cache,
+// the attention, O, the residual and the post-attention norm), its rows in
+// windows of buf_mbx (residual) and buf_mbxb (the experts' input); then the
+// layer's experts for all n tokens at once (moe_layer_batch: each expert's
+// matrices once per group of up to MAX_BATCH of its tokens), which add their
+// outputs to buf_mbx in each token's order of choice. Bit-identical to n
+// transformer_forward calls; the logits of the last token when asked.
+        .equ MP_TOKS,     96
+        .equ MP_LOGITS,   104
+        .equ MP_SAVE_BX,  112
+        .equ MP_SAVE_BXB, 120
+        .equ MP_IN_NORM,  128
+        .equ MP_Q_NORM,   136
+        .equ MP_K_NORM,   144
+        .equ MP_POST_NORM, 152
+        .equ MP_QKV,      160
+        .equ MP_O,        168
+        .equ MP_ROUTER,   176
+        .equ MP_SZ,       192
+moe_prefill:
+        stp     x29, x30, [sp, #-MP_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        str     x0, [sp, #MP_TOKS]
+        mov     x20, x1                 // n
+        str     x2, [sp, #MP_LOGITS]
+        ldr     x21, [x19, #CTX_DIM]
+        ldr     x22, [x19, #CTX_HEAD_DIM]
+        ucvtf   s0, x22
+        fsqrt   s0, s0
+        fmov    s1, #1.0
+        fdiv    s0, s1, s0
+        ADR_L   x9, tp_scale
+        str     s0, [x9]
+        ldr     x0, [x19, #CTX_N_HEADS]
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        udiv    x0, x0, x1
+        ADR_L   x9, tp_gqa
+        str     w0, [x9]
+        ADR_L   x9, fb_npu              // the CPU only
+        str     xzr, [x9]
+        ADR_L   x9, npa_act
+        str     xzr, [x9]
+        ADR_L   x9, npa_wr
+        str     xzr, [x9]
+        ADR_L   x9, fb_t0
+        str     xzr, [x9]
+        ldr     x0, [x19, #CTX_BUF_BX]
+        str     x0, [sp, #MP_SAVE_BX]
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        str     x0, [sp, #MP_SAVE_BXB]
+        mov     x23, #0                 // embeddings of every token into buf_mbx
+1:      cmp     x23, x20
+        b.hs    2f
+        ldr     x0, [sp, #MP_TOKS]
+        ldr     w0, [x0, x23, lsl #2]
+        ADR_L   x2, g_emb_rs
+        ldr     x2, [x2]
+        ldr     x1, [x19, #CTX_EMB_PTR]
+        madd    x0, x0, x2, x1
+        mul     x1, x23, x21
+        ldr     x2, [x19, #CTX_BUF_MBX]
+        add     x1, x2, x1, lsl #2
+        mov     x2, x21
+        bl      emb_row
+        add     x23, x23, #1
+        b       1b
+2:      mov     x24, #0                 // layer
+.Lmp_layer:
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x24, x0
+        b.hs    .Lmp_done
+        ldr     x0, [x19, #CTX_LAYER_STRIDE]
+        ldr     x1, [x19, #CTX_LAYERS_PTR]
+        madd    x0, x24, x0, x1
+        str     x0, [sp, #MP_IN_NORM]
+        add     x1, x0, x21, lsl #2
+        str     x1, [sp, #MP_Q_NORM]
+        add     x1, x1, x22, lsl #2
+        str     x1, [sp, #MP_K_NORM]
+        add     x1, x1, x22, lsl #2
+        str     x1, [sp, #MP_POST_NORM]
+        ADR_L   x9, g_proj_off
+        ldr     x1, [x9]
+        add     x1, x1, x0
+        str     x1, [sp, #MP_QKV]
+        ldr     x1, [x9, #24]
+        add     x1, x1, x0
+        str     x1, [sp, #MP_O]
+        ADR_L   x9, g_router_off
+        ldr     x1, [x9]
+        add     x1, x1, x0
+        str     x1, [sp, #MP_ROUTER]
+        ADR_L   x9, g_kv_off
+        ldr     x2, [x9, x24, lsl #3]
+        ADR_L   x9, tp_kv_base
+        str     x2, [x9]
+        mov     x25, #0                 // pos0 of the pass
+.Lmp_pass:
+        cmp     x25, x20
+        b.hs    .Lmp_experts
+        sub     x26, x20, x25
+        cmp     x26, #MAX_BATCH
+        mov     x9, #MAX_BATCH
+        csel    x26, x26, x9, ls        // B
+        mul     x0, x25, x21            // the pass's windows of the prompt's rows
+        lsl     x0, x0, #2
+        ldr     x1, [x19, #CTX_BUF_MBX]
+        add     x1, x1, x0
+        str     x1, [x19, #CTX_BUF_BX]
+        ldr     x1, [x19, #CTX_BUF_MBXB]
+        add     x1, x1, x0
+        str     x1, [x19, #CTX_BUF_BXB]
+        mov     x23, #0                 // RoPE tables of its tokens
+3:      cmp     x23, x26
+        b.hs    4f
+        lsl     x5, x22, #1
+        mul     x5, x5, x23
+        ldr     x0, [x19, #CTX_BUF_BCOS]
+        add     x0, x0, x5
+        ldr     x1, [x19, #CTX_BUF_BSIN]
+        add     x1, x1, x5
+        ldr     x2, [x19, #CTX_BUF_INV_FREQ]
+        lsr     x3, x22, #1
+        add     x4, x25, x23
+        bl      compute_rope_cs
+        add     x23, x23, #1
+        b       3b
+4:      ADR_L   x9, g_mm_b
+        str     x26, [x9]
+        ADR_L   x9, tp_ab_b
+        str     x26, [x9]
+        ADR_L   x9, tp_pos
+        str     x25, [x9]
+        ldr     x0, [sp, #MP_IN_NORM]   // input norm (the experts added their
+        ADR_L   x9, fb_norm             // outputs to buf_mbx already)
+        str     x0, [x9]
+        ADR_L   x9, fb_res
+        str     xzr, [x9]
+        ADR_L   x0, norm_item
+        mov     x1, x26
+        bl      tp_for
+        ldr     x0, [sp, #MP_QKV]       // Q, K, V by heads with QK-norm, RoPE
+        ldr     x1, [x19, #CTX_BUF_BQKV] // and the KV cache at pos0 + t
+        ldr     x2, [x19, #CTX_Q_DIM]
+        ldr     x3, [x19, #CTX_KV_DIM]
+        add     x2, x2, x3, lsl #1
+        mov     x3, x21
+        mov     x4, #0
+        bl      fb_mm
+        ldr     x0, [sp, #MP_Q_NORM]
+        ADR_L   x9, fb_qnorm
+        str     x0, [x9]
+        ldr     x0, [sp, #MP_K_NORM]
+        ADR_L   x9, fb_knorm
+        str     x0, [x9]
+        ADR_L   x0, qkv_item
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        ldr     x2, [x19, #CTX_N_HEADS]
+        add     x1, x2, x1, lsl #1
+        bl      tp_for
+        ADR_L   x9, tp_att_shift        // the attention: pairs of query heads of
+        ldr     x3, [x9]                // groups of tokens (outputs quantized)
+        mov     x4, #1
+        lsl     x4, x4, x3
+        sub     x4, x4, #1
+        add     x2, x26, x4
+        lsr     x2, x2, x3
+        ldr     x1, [x19, #CTX_N_HEADS]
+        lsr     x1, x1, #1
+        mul     x1, x1, x2
+        ADR_L   x0, attn_pair_item
+        bl      tp_for
+        ldr     x0, [sp, #MP_O]         // output projection
+        ldr     x1, [x19, #CTX_BUF_BXB]
+        mov     x2, x21
+        ldr     x3, [x19, #CTX_Q_DIM]
+        mov     x4, #3
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        ldr     x0, [sp, #MP_POST_NORM] // residual and post-attention norm: the
+        ADR_L   x9, fb_norm             // experts' input in buf_mbxb
+        str     x0, [x9]
+        mov     x0, #1
+        ADR_L   x9, fb_res
+        str     x0, [x9]
+        ADR_L   x0, norm_item
+        mov     x1, x26
+        bl      tp_for
+        add     x25, x25, x26
+        b       .Lmp_pass
+.Lmp_experts:
+        mov     x0, x24
+        ldr     x1, [sp, #MP_ROUTER]
+        mov     x2, x20
+        bl      moe_layer_batch
+        add     x24, x24, #1
+        b       .Lmp_layer
+.Lmp_done:
+        ldr     x0, [sp, #MP_SAVE_BX]
+        str     x0, [x19, #CTX_BUF_BX]
+        ldr     x0, [sp, #MP_SAVE_BXB]
+        str     x0, [x19, #CTX_BUF_BXB]
+        ldr     x0, [sp, #MP_LOGITS]
+        cbz     x0, 9f
+        sub     x1, x20, #1             // final RMSNorm of the last token + LM head
+        mul     x1, x1, x21
+        ldr     x2, [x19, #CTX_BUF_MBX]
+        add     x1, x2, x1, lsl #2
+        ldr     x0, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_FINAL_NORM_PTR]
+        mov     x3, x21
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
+        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_BUF_LOGITS]
+        ldr     x3, [x19, #CTX_VOCAB_SIZE]
+        mov     x4, x21
+        SET_KTAB_LMH
+        bl      tp_matmul
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #MP_SZ
+        ret
 
         // NPU_PROF: the pipelined pass's time in submits, cache drops, CPU
         // steps and waits for the NPU (npu_prof_mark slots 0-3)

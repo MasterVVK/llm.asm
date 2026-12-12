@@ -261,9 +261,11 @@ _start:
 .Lnpu_setup:
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_CAP]
-        ldr     x0, [x25, #CTX_IS_MOE]  // experts: the prompt token by token, on
-        cbz     x0, 37f                 // the CPU (moe.s runs one token)
-        mov     x0, #1
+        ldr     x0, [x25, #CTX_IS_MOE]  // experts: the prompt on the CPU, layer
+        cbz     x0, 37f                 // by layer (moe_prefill); --batch 1:
+        ldr     x0, [x24, #O_BATCH]     // token by token
+        cbnz    x0, 34f
+        mov     x0, #MAX_BATCH
         str     x0, [x24, #O_BATCH]
         b       34f
 37:     ldr     x0, [x24, #O_NPU]
@@ -317,6 +319,15 @@ _start:
         ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
         cmp     x0, #1
         b.ls    4f
+        ldr     x0, [x25, #CTX_IS_MOE]  // experts: layer by layer
+        cbz     x0, 38f
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        mov     x1, x23
+        mov     x2, #1
+        bl      moe_prefill
+        mov     x26, x23
+        b       5f
+38:
         ADR_L   x0, g_mm_delta
         ldr     x0, [x0]
         cbz     x0, 4f
