@@ -83,3 +83,29 @@
 # (as --defsym MOE_PROF=1 builds a binary that prints the phases.) The logits
 # are those of the build before bit for bit on the CPU, with --npu and token
 # by token.
+#
+# 7. All eight cores against the four A76, the same session (the board's
+# services stopped), --npu, the server as in section 3, first on taskset 0-7
+# with -t 8 (the A55 take part in the prompt's jobs), then on taskset 4-7:
+#   prompt     8 cores: first token, prompt          4 A76: first token, prompt
+#   34         1.12 / 1.06 s, 30.79 / 32.18 tok/s     1.10 / 1.12 s, 30.92 / 30.38 tok/s
+#   227        4.00 / 3.88 s, 57.04 / 58.49           4.22 / 4.23 s, 53.77 / 53.70
+#   872        14.70 s, 59.31                         16.53 s, 52.74
+#   1732       32.77 s, 52.86                         34.80 s, 49.78
+# The token IDs of all 7 answers are the same on 8 and 4 cores. (That build
+# also let the A55 into the attention of generation: 8 cores decoded at
+# 10.09-10.33 / 9.57 / 7.87 / 6.15 tok/s against 9.95 / 8.92-8.94 / 7.58 /
+# 5.90 on the four A76; the build documented here keeps the A55 out of all
+# of generation, see section 8.)
+#
+# 8. Generation on a pool of A76 and A55 (CPU only, the board's services
+# running). The A55 sit out generation (tp_little_off), the prompt keeps them:
+#   Qwen3-0.6B Q4_K, 227 tokens, -t 8 on 0-7: decode 38.1 -> 45.9 tok/s,
+#     prefill 291.7 / 285.9 tok/s; the logits the same;
+#   Qwen3-30B-A3B cut to 2 layers, -t 8: decode 42-44 -> 56-59 tok/s, as on
+#     the four A76 (58-59); 34- and 227-token prompts, the same logits.
+# Letting the A55 into the attention of generation only (where a long context
+# is work for every core) was tried and dropped: Qwen3-0.6B Q4_K after 872
+# tokens, with the board's services on the A55, decoded at 19.9-25.0 tok/s
+# (-t 6, -t 8) against 25.9-26.8 with the A55 out of all of generation (the
+# build before both: 20.6-24.6).
