@@ -781,6 +781,7 @@ repack_model:
         .equ F_PAIR,      176             // attention: 1 attn_pair_dec, 2 attn_tri_dec
         .equ F_SIZE,      192
 transformer_forward:
+        MPROF   14
         stp     x29, x30, [sp, #-F_SIZE]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
@@ -2743,6 +2744,8 @@ moe_prefill:
 9:
         .ifdef MOE_PROF
         MPROF   8
+        mov     x0, #0
+        mov     x1, #9
         bl      moe_prof_print
         .endif
         ldp     x27, x28, [sp, #80]

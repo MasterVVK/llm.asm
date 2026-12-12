@@ -225,8 +225,9 @@ moe_repack:
         ret
 
 // void moe_ffn(uint64 l x0, const float *router x1): layer l's experts for
-// the token (transformer_forward): logits of buf_xb, the n_used largest (the
-// first on ties), the softmax of theirs as weights; for each chosen expert
+// the token (transformer_forward): logits of buf_xb (a job of the pool,
+// moe_rdot_item), the n_used largest (the first on ties), the softmax of
+// theirs as weights; for each chosen expert
 // its gate/up matmul into slot j of buf_gate (2 expert_dim floats; buf_up
 // follows buf_gate, together n_used of them), SwiGLU there, its down matmul
 // into slot j of the outputs; buf_x += the weighted outputs.
@@ -236,6 +237,7 @@ moe_repack:
         .equ ME_SLOT,   104
         .equ ME_SZ,     112
 moe_ffn:
+        MPROF   9
         stp     x29, x30, [sp, #-ME_SZ]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
@@ -248,16 +250,12 @@ moe_ffn:
         ldr     x22, [x19, #CTX_BUF_MOE]        // logits
         ldr     x23, [x19, #CTX_N_EXP]
         ldr     x24, [x19, #CTX_DIM]
-        mov     x25, #0
-1:      mul     x0, x25, x24
-        add     x0, x21, x0, lsl #2
-        ldr     x1, [x19, #CTX_BUF_XB]
-        mov     x2, x24
-        bl      moe_dot
-        str     s0, [x22, x25, lsl #2]
-        add     x25, x25, #1
-        cmp     x25, x23
-        b.lo    1b
+        ADR_L   x9, mrd                         // the router's dots, 8 experts an
+        str     x21, [x9]                       // item of the pool
+        ADR_L   x0, moe_rdot_item
+        add     x1, x23, #7
+        lsr     x1, x1, #3
+        bl      tp_for
         ldr     x26, [x19, #CTX_N_USED]
         add     x27, x22, x23, lsl #2           // choices
         add     x28, x27, #(4 * MOE_MAX_USED)   // their weights
@@ -276,6 +274,7 @@ moe_ffn:
         mov     x0, x28
         mov     x1, x26
         bl      softmax
+        MPROF   10
         ldr     x9, [x19, #CTX_MOE_TAB]
         add     x9, x9, x20, lsl #5
         str     x9, [sp, #ME_ENTRY]
@@ -325,6 +324,7 @@ moe_ffn:
         ADR_L   x0, moe_gu_item
         mul     x1, x11, x26
         bl      tp_for
+        MPROF   11
         mov     x25, #0                         // j: SwiGLU and down
 3:      ldr     x13, [x19, #CTX_EXP_DIM]
         lsl     x14, x13, #1
@@ -362,6 +362,7 @@ moe_ffn:
         add     x25, x25, #1
         cmp     x25, x26
         b.lo    3b
+        MPROF   12
         mov     x25, #0                         // buf_x += weight j * output j
 4:      bl      moe_outputs
         mul     x3, x25, x24
@@ -373,6 +374,7 @@ moe_ffn:
         add     x25, x25, #1
         cmp     x25, x26
         b.lo    4b
+        MPROF   13
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
@@ -838,6 +840,35 @@ moe_gu_item:
         ldp     x29, x30, [sp], #16
         ret
 
+// void moe_rdot_item(uint64 i x0): router logits of experts 8 i .. 8 i + 7
+// (fewer in the last item) for buf_xb into buf_moe, by moe_dot (moe_ffn)
+moe_rdot_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        lsl     x20, x0, #3                     // expert
+        add     x21, x20, #8
+        ldr     x9, [x19, #CTX_N_EXP]
+        cmp     x21, x9
+        csel    x21, x21, x9, lo                // end
+1:      ADR_L   x9, mrd
+        ldr     x0, [x9]
+        ldr     x2, [x19, #CTX_DIM]
+        mul     x1, x20, x2
+        add     x0, x0, x1, lsl #2
+        ldr     x1, [x19, #CTX_BUF_XB]
+        bl      moe_dot
+        ldr     x9, [x19, #CTX_BUF_MOE]
+        str     s0, [x9, x20, lsl #2]
+        add     x20, x20, #1
+        cmp     x20, x21
+        b.lo    1b
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
 // moe_outputs -> x2 = the outputs in buf_moe (x22 = buf_moe, x23 =
 // experts, as in moe_ffn). Leaf; x0, x1, x3, x4 kept.
 moe_outputs:
@@ -946,12 +977,14 @@ moe_axpy:
         ret
 
         .ifdef MOE_PROF
-// void moe_prof_print(void): ms of each slot of moe_prof (MPROF) to stderr
+// void moe_prof_print(uint64 first x0, uint64 n x1): ms of slots first ..
+// first + n - 1 of moe_prof (MPROF) to stderr
         .global moe_prof_print, moe_prof
 moe_prof_print:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
-        mov     x19, #0
+        mov     x19, x0
+        add     x20, x0, x1
 1:      mov     x0, #2
         ADR_L   x1, mp_names
         add     x1, x1, x19, lsl #3
@@ -968,7 +1001,7 @@ moe_prof_print:
         mov     x0, #2
         bl      write_f64_2dp
         add     x19, x19, #1
-        cmp     x19, #9
+        cmp     x19, x20
         b.lo    1b
         mov     x0, #2
         ADR_L   x1, mp_nl
@@ -978,6 +1011,7 @@ moe_prof_print:
         ret
         .section .rodata
 mp_names: .ascii " router\0 quant\0\0 gu\0\0\0\0\0 silu\0\0\0 down\0\0\0 copy\0\0\0 acc\0\0\0\0 attn\0\0\0 rest\0\0\0"
+        .ascii " dattn\0\0 route\0\0 dgu\0\0\0\0 ddown\0\0 axpy\0\0\0 head\0\0\0"
 mp_nl:  .asciz " ms\n"
         .text
         .endif
@@ -989,4 +1023,5 @@ moe_prof: .skip 8 * 17                  // MPROF: ticks per slot, the last mark
         .endif
 mr_router: .skip 16                     // the router of moe_layer_batch's layer, n
 mlb:       .skip 16                     // its group: the pairs' list entries, their count
+mrd:       .skip 8                      // moe_ffn's router (moe_rdot_item)
 mg:        .skip MG_SZ                  // moe_ffn's gate/up job (moe_gu_item)
