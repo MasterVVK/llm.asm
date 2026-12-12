@@ -1,0 +1,50 @@
+# Qwen3.6-35B-A3B (Gated DeltaNet and a mixture of experts, .asmbin v6 of
+# scripts/export_gguf_q35.py), 12 December 2026. CM3588 Plus (RK3588, 32 GB),
+# Debian 12, kernel 6.1.118, default DDR governor (dmc_ondemand). The board's
+# services that hold memory were stopped for the runs of the full model; the
+# board at 73 C or below before each timed request. Source: unsloth's
+# UD-Q4_K_S GGUF (llama.cpp's qwen35moe, 20 893 015 008 bytes, sha256
+# a8138f18...d47b949c). The CPU only (no --npu).
+#
+# 1. Conversion: 19.75 GiB, 40 layers, 176 s on one A76 with --consume-gguf
+# (each tensor's blocks of the GGUF freed after its conversion: the disk never
+# held both files). Q8_0 projections and Q4_K experts byte for byte; Q6_K
+# (down of the experts of layers 34, 38, 39, the LM head) -> Q8_0. The first 4
+# layers (--layers 4) give the same file as the converter on a GGUF cut to
+# those layers (md5).
+#
+# 2. Accuracy. The first 4 layers (3 of Gated DeltaNet, 1 of full attention):
+#   scripts/ref_q35.py (float64) against llama.cpp b12810 (x86-64, the same
+#   weights), the hidden state after the final norm:
+#     19 tokens: cosine 0.99955, KL 1.0e-3;  215 tokens: 0.99977, 4.6e-4
+#   asm-llm against scripts/ref_q35.py, the logits (the same on the board and
+#   under qemu-aarch64, bit for bit):
+#     19 tokens: cosine 0.999800, KL 8.2e-4;  215 tokens: 0.999839, 4.3e-4
+#   the top 5 tokens the same in every case. The prompt layer by layer
+#   (q35_prefill) gives the logits of the token-by-token path bit for bit.
+# Full model: for llama.cpp's prompt of 20 tokens (a raw chat ending with
+# <think>), the 39 tokens generated greedily up to <|im_end|> are llama.cpp's
+# (3797e3c, the same GGUF) byte for byte.
+#
+# 3. Server (--serve, KV cache of 4096 positions), 64 tokens generated after
+# each prompt (the CLI's template, rendered as text); first token timed from
+# writing the request; the requests in this order.
+#   all 8 cores (taskset 0-7, -t 8: the prompt's jobs on the A55 too, the
+#   generation on the A76), the first run after the conversion:
+#     ready after 14.1 s (the file in the page cache); VmRSS 20.6 GB, VmSwap 0
+#     34 tokens   run 1 / 2     first token 1.15 / 1.17 s, prompt 29.62 / 28.96 tok/s, decode 7.01 / 7.02
+#     227 tokens  run 1 / 2     first token 5.58 / 5.63 s, prompt 40.72 / 40.34 tok/s, decode 6.63 / 6.70
+#     875 tokens                first token 24.84 s, prompt 35.22 tok/s, decode 6.08
+#     1739 tokens               first token 62.97 s, prompt 27.62 tok/s, decode 5.00
+#   the four A76 (taskset 4-7), next:
+#     ready after 106.0 s (the file read again)
+#     34 tokens   run 1 / 2     first token 1.20 / 1.19 s, prompt 28.44 / 28.63 tok/s, decode 7.05 / 7.03
+#     227 tokens  run 1 / 2     first token 5.51 / 5.50 s, prompt 41.20 / 41.27 tok/s, decode 6.66 / 6.63
+#     875 tokens                first token 23.44 s, prompt 37.33 tok/s, decode 5.96
+#     1739 tokens               first token 59.40 s, prompt 29.28 tok/s, decode 4.94
+# (Qwen3.6's tokenizer makes 875 and 1739 tokens of the texts that are 872 and
+# 1732 tokens for Qwen3.)
+#
+# 4. llama.cpp 3797e3c on the GGUF, the same session, 4 threads on the A76
+# (llama-bench -r 1): prompt 14.17 (34 tokens), 22.33 (227), 23.27 (872),
+# 19.17 (1732) tok/s; decode 4.88 tok/s (tg64).
