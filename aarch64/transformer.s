@@ -147,24 +147,34 @@ model_init:
         b.ne    .Lerr_hdr
         str     xzr, [x19, #CTX_IS_MOE]
         str     xzr, [x19, #CTX_IS_HYB]
+        str     xzr, [x19, #CTX_IS_Q4]
+        str     xzr, [x19, #CTX_Q4F]
         ldr     w0, [x23, #HDR_VERSION]
         cmp     w0, #ASMBIN_VERSION_V5  // v5: experts in place of the MLP; v6:
-        ccmp    w0, #ASMBIN_VERSION_V6, #4, ne  // and layers of DeltaNet (q35.s)
+        ccmp    w0, #ASMBIN_VERSION_V6, #4, ne  // and layers of DeltaNet (q35.s);
+        ccmp    w0, #ASMBIN_VERSION_V7, #4, ne  // v7: and hyper-connections (q4.s)
         b.ne    55f
-        cmp     x21, #192
+        cmp     x21, #HEADER_V7
         b.lo    .Lerr_hdr
         mov     x0, x23
         mov     x1, x21
         bl      moe_validate
         cbnz    w0, .Lerr_hdr
         ldr     w0, [x23, #HDR_VERSION]
-        cmp     w0, #ASMBIN_VERSION_V6
-        b.ne    6f
+        cmp     w0, #ASMBIN_VERSION_V5
+        b.eq    6f
         ldr     w0, [x23, #HDR_FLAGS]
         tbz     w0, #7, .Lerr_hdr       // HDR_FLAG_HYBRID
         mov     x0, x23
         mov     x1, x21
         bl      q35_validate
+        cbnz    w0, .Lerr_hdr
+        ldr     w0, [x23, #HDR_VERSION]
+        cmp     w0, #ASMBIN_VERSION_V7
+        b.ne    6f
+        mov     x0, x23
+        mov     x1, x21
+        bl      q4_validate
         cbnz    w0, .Lerr_hdr
         b       6f
 55:     cmp     w0, #2                  // v2, or v4 with Q4_0 tensors
@@ -189,7 +199,12 @@ model_init:
         cbz     x22, 1f
         cmp     x22, x0
         csel    x0, x22, x0, ls
-1:      str     x0, [x19, #CTX_MAX_SEQ]
+1:      ldr     x1, [x19, #CTX_Q4F]     // v7 with QSA: its indexer selects
+        tst     x1, #Q4F_QSA            // every token up to 2048 positions,
+        mov     x1, #2048               // where it is the full attention;
+        ccmp    x0, x1, #0, ne          // the indexer itself is not here yet
+        csel    x0, x1, x0, hi
+        str     x0, [x19, #CTX_MAX_SEQ]
         ldr     x0, [x19, #CTX_N_HEADS]
         ldr     x1, [x19, #CTX_HEAD_DIM]
         mul     x0, x0, x1
@@ -438,6 +453,57 @@ model_init:
         cmp     x2, #0
         csel    x1, x1, xzr, ne
         ALLOC   CTX_BUF_MQ8, x1
+        // v7 (q4.s): the streams, the normalized streams, the gate's logits,
+        // r, PLE's e, value and g v, PLE's ring (none before v7)
+        ldr     x2, [x19, #CTX_IS_Q4]
+        ldr     x1, [x19, #CTX_DIM]
+        lsl     x1, x1, #4              // HC x dim floats
+        cmp     x2, #0
+        csel    x1, x1, xzr, ne
+        ALLOC   CTX_BUF_H, x1
+        ALLOC   CTX_BUF_HN, x1
+        ALLOC   CTX_BUF_HG, x1
+        mov     x3, #4096
+        csel    x3, x3, xzr, ne
+        ALLOC   CTX_BUF_HR, x3
+        add     x3, x1, x1, lsr #1      // e, value: 2 dim; g v: HC dim
+        ALLOC   CTX_BUF_PE, x3
+        ldr     x3, [x19, #CTX_Q4F]
+        tst     x3, #Q4F_PLE
+        mov     x3, #PLE_RING
+        mul     x3, x3, x1
+        csel    x3, x3, xzr, ne
+        ALLOC   CTX_BUF_RING, x3
+        // v7 prompt (q35_prefill): the streams and the MLP mixer's weights of
+        // every token, the rows of a pass (g_batch_cap tokens)
+        ldr     x2, [x19, #CTX_IS_Q4]
+        ldr     x3, [x19, #CTX_MAX_SEQ]
+        mul     x4, x1, x3
+        ALLOC   CTX_BUF_MH, x4
+        lsl     x4, x3, #4
+        cmp     x2, #0
+        csel    x4, x4, xzr, ne
+        ALLOC   CTX_BUF_INJF, x4
+        ADR_L   x3, g_batch_cap
+        ldr     x3, [x3]
+        mul     x4, x1, x3
+        ALLOC   CTX_BUF_BHN, x4
+        ALLOC   CTX_BUF_BHG, x4
+        ALLOC   CTX_BUF_BGN, x4
+        ALLOC   CTX_BUF_BGV, x4
+        mov     x4, #(Q4_RS * 4)
+        mul     x4, x4, x3
+        cmp     x2, #0
+        csel    x4, x4, xzr, ne
+        ALLOC   CTX_BUF_BHR, x4
+        lsl     x4, x3, #4
+        csel    x4, x4, xzr, ne
+        ALLOC   CTX_BUF_BINJ, x4
+        ALLOC   CTX_BUF_BPG, x4
+        lsr     x4, x1, #2              // dim floats (x1 = HC dim floats or 0)
+        mul     x4, x4, x3
+        ALLOC   CTX_BUF_BPE, x4
+        ALLOC   CTX_BUF_BPV, x4
         ALIGN64 x20
         str     x20, [x19, #CTX_ARENA_SIZE]
         mov     x0, x20
@@ -452,7 +518,7 @@ model_init:
         str     x3, [x1], #8
         subs    x2, x2, #1
         b.ne    2b
-        .irp f, MOE, MBX, MBXB, MY, MSEL, MGRP, MQ8, DN, DNB
+        .irp f, MOE, MBX, MBXB, MY, MSEL, MGRP, MQ8, DN, DNB, H, HN, HG, HR, PE, RING, MH, INJF, BHN, BHG, BGN, BGV, BHR, BINJ, BPG, BPE, BPV
         ldr     x3, [x19, #CTX_BUF_\f]
         add     x3, x3, x0
         str     x3, [x19, #CTX_BUF_\f]
@@ -856,9 +922,18 @@ repack_model:
         mov     x0, x23
         mov     x1, x20
         bl      moe_repack_layer
-        add     x23, x23, #1
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the layer's two mixers
+        cbz     x0, 26f
+        mov     x0, x23
+        mov     x1, x20
+        bl      q4_repack_layer
+26:     add     x23, x23, #1
         b       25b
-3:      ADR_L   x9, g_lmh_ptr       // LM head
+3:      ldr     x0, [x19, #CTX_IS_Q4]   // v7: the final mixer
+        cbz     x0, 34f
+        mov     x0, x20
+        bl      q4_repack_final
+34:     ADR_L   x9, g_lmh_ptr       // LM head
         ldr     x0, [x9]
         add     x1, x0, x20
         ldr     x2, [x19, #CTX_VOCAB_SIZE]
@@ -955,6 +1030,11 @@ transformer_forward:
         ldr     x1, [x19, #CTX_BUF_X]
         mov     x2, x21
         bl      emb_row
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the streams of the residual
+        cbz     x0, 1f
+        mov     x0, x20
+        bl      q4_streams
+1:
         // 2. RoPE cos/sin for this position (shared by all layers)
         ldr     x0, [x19, #CTX_BUF_COS]
         ldr     x1, [x19, #CTX_BUF_SIN]
@@ -1042,13 +1122,21 @@ transformer_forward:
         RESOLVE F_GATE_UP, 10
         str     xzr, [sp, #F_TAPS]
 .Lin_norm:
-        // input RMSNorm
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: PLE (on its layer) and the
+        cbz     x0, 64f                 // attention mixer of the streams
+        mov     x0, x24
+        mov     w1, w23
+        mov     x2, x20
+        bl      q4_pre
+        b       65f
+64:     // input RMSNorm
         ldr     x0, [x19, #CTX_BUF_XB]
         ldr     x1, [x19, #CTX_BUF_X]
         ldr     x2, [sp, #F_IN_NORM]
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
+65:
         ldr     x0, [x19, #CTX_IS_HYB]
         cbz     x0, 63f
         ldr     x1, [sp, #F_DESC]
@@ -1252,7 +1340,14 @@ transformer_forward:
         ldr     x4, [x19, #CTX_Q_DIM]
         SET_KTAB 3
         bl      tp_matmul
-        ldr     x0, [x19, #CTX_BUF_X]
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: into the streams by their weights,
+        cbz     x0, 66f                 // then the MLP mixer (buf_x = 0 for the
+        ldr     x0, [x19, #CTX_BUF_XB]  // experts' sum)
+        bl      q4_add
+        mov     x0, x24
+        bl      q4_pre_mlp
+        b       67f
+66:     ldr     x0, [x19, #CTX_BUF_X]
         ldr     x1, [x19, #CTX_BUF_XB]
         mov     x2, x21
         bl      vec_add
@@ -1263,6 +1358,7 @@ transformer_forward:
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
+67:
         ldr     x0, [x19, #CTX_IS_MOE]  // experts (moe.s): buf_x += their sum
         cbz     x0, 96f
         ldr     x0, [x19, #CTX_IS_HYB]  // v6: the shared expert first
@@ -1272,7 +1368,11 @@ transformer_forward:
 97:     mov     x0, x24
         ldr     x1, [sp, #F_GATE_UP]
         bl      moe_ffn
-        add     x24, x24, #1
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the MLP's output into the streams
+        cbz     x0, 98f
+        ldr     x0, [x19, #CTX_BUF_X]
+        bl      q4_add
+98:     add     x24, x24, #1
         b       .Llayer
 96:     ldr     x0, [sp, #F_GATE_UP]
         ldr     x1, [x19, #CTX_BUF_XB]
@@ -1302,12 +1402,17 @@ transformer_forward:
 .Llayers_done:
         ldr     x0, [sp, #F_LOGITS]
         cbz     x0, 9f
-        ldr     x0, [x19, #CTX_BUF_X]   // final RMSNorm + LM head
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the final mixer is the final norm
+        cbz     x0, 68f
+        bl      q4_final
+        b       69f
+68:     ldr     x0, [x19, #CTX_BUF_X]   // final RMSNorm + LM head
         mov     x1, x0
         ldr     x2, [x19, #CTX_FINAL_NORM_PTR]
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
+69:
         ADR_L   x0, g_lmh_ptr
         ldr     x0, [x0]
         ldr     x1, [x19, #CTX_BUF_X]

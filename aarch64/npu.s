@@ -643,6 +643,8 @@ npu_init:
         mov     x0, #2
         ldr     x1, [x19, #CTX_IS_LFM2]
         cbnz    x1, .Lni_fail
+        ldr     x1, [x19, #CTX_IS_Q4]   // not yet the hyper-connections of v7
+        cbnz    x1, .Lni_fail
         ldr     x1, [x19, #CTX_HEAD_DIM] // the batched attention by pairs of
         cmp     x1, #128                // query heads (attn_pair_item), whose
         b.eq    1f                      // outputs stay f32 for the NPU: heads

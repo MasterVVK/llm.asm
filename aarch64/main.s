@@ -27,7 +27,8 @@
         .equ O_CAP,     160
         .equ O_SERVE,   168
         .equ O_NPUANY,  176
-        .equ O_SIZE,    184
+        .equ O_PLE,     184             // v7: the n-gram table's file (--ple)
+        .equ O_SIZE,    192
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
@@ -98,6 +99,7 @@ _start:
         FLAG    flg_npu, .Lopt_npu
         FLAG    flg_npuany, .Lopt_npuany
         FLAG    flg_serve, .Lopt_serve
+        FLAG    flg_ple, .Lopt_ple
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -157,6 +159,9 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_SERVE]
         b       .Lnext
+.Lopt_ple: NEXT_ARG x0
+        str     x0, [x24, #O_PLE]
+        b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
         b       .Lnext
@@ -205,7 +210,16 @@ _start:
         cmp     x0, #0
         b.ge    1f
         ERR     msg_err_model
-1:      bl      sys_clock_ns
+1:      ADR_L   x9, g_ctx               // v7 with PLE: its n-gram table
+        ldr     x9, [x9, #CTX_Q4F]
+        tbz     x9, #1, 2f              // Q4F_PLE
+        ldr     x0, [x24, #O_PLE]
+        cbnz    x0, 3f
+        ERR     msg_err_ple
+3:      bl      q4_ple_open
+        cbz     x0, 2f
+        ERR     msg_err_ple
+2:      bl      sys_clock_ns
         ldr     x1, [x24, #O_T0]
         sub     x0, x0, x1
         ucvtf   d0, x0
@@ -324,7 +338,7 @@ _start:
         ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
         cmp     x0, #1
         b.ls    4f
-        ldr     x0, [x25, #CTX_IS_HYB]  // v6: q35_prefill
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill
         cbz     x0, 44f
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         mov     x1, x23
@@ -892,6 +906,7 @@ flg_kv: .asciz "--kv"
 flg_npu: .asciz "--npu"
 flg_npuany: .asciz "--npu-any"
 flg_serve: .asciz "--serve"
+flg_ple: .asciz "--ple"
 val_f16: .asciz "f16"
 val_f32: .asciz "f32"
 msg_empty: .asciz ""
@@ -913,6 +928,7 @@ msg_tps_thr: .asciz " tok/s, threads="
 msg_close_nl: .asciz ")\n"
 msg_err_model: .asciz "error: failed to load the model (.asmbin v2 / v4 or ALF2)\n"
 msg_err_prompt: .asciz "error: empty prompt or invalid token ID\n"
+msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_usage:
         .ascii "asm-llm (pure AArch64 NEON+SDOT Qwen3 Q8_0 / Q4_0 / Q4_K, LFM2-700M Q8_0, zero libc)\n"
         .ascii "Usage: asm-llm -m <model.asmbin or LFM2 ALF2 .bin> [options]\n"
@@ -933,7 +949,8 @@ msg_usage:
         .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
         .ascii "  --npu                Prompt matmuls on the RK3588 NPU in fp16 (Qwen3; passes of 256 tokens)\n"
         .ascii "  --npu-any            NPU layout for any prompt up to the KV length (as --serve)\n"
-        .asciz "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
+        .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
+        .asciz "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
 
         .bss
         .balign 8

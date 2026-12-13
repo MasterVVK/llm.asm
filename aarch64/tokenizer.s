@@ -13,17 +13,23 @@
         .balign 4
 added_qwen3: .word 151643, 151668       // <|endoftext|> .. </think>
 added_q35:   .word 248044, 248069       // the same of Qwen3.5/3.6 (v6)
+added_q4:    .word 248044, 248076       // and the audio ones of Qwen4 (v7)
+q4_sys:      .ascii "system\n"
+q4_eff_hi:   .ascii "Reasoning effort is set to high."
+q4_eff_off:  .ascii "Reasoning effort is set to off."
+q4_eff_end:
 added_lfm2:  .word 0, 13, 16, 500, 64011, 64011, 64014, 64014, 64394, 64399
 
         .data
         .balign 4
-        .global g_chat, g_tok_marks
+        .global g_chat, g_tok_marks, g_tok_flags
 // the chat tokens of tok_build_chat_prompt: im_start, im_end, <think>,
 // </think>, user, assistant, "\n", "\n\n" (Qwen3; an .asmbin v6 brings its own,
 // q35_validate), then the added tokens' first and last IDs
 g_chat:     .word TOK_IM_START, TOK_IM_END, TOK_THINK_START, TOK_THINK_END
             .word TOK_USER, TOK_ASSISTANT, TOK_NL, TOK_NL2
 g_tok_marks: .word 0                    // 1: \p{M} counts as \p{L} in the pre-split
+g_tok_flags: .word 0                    // v7: 2 = no NFC, 4 = merges ignored (q4_validate)
 
         .text
         .global tok_encode_bpe, tok_build_chat_prompt, tok_write_stdout, tok_full
@@ -118,7 +124,10 @@ plain_encode:
         mov     x23, x4
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_IS_LFM2]
-        cbnz    x9, 1f                  // LFM2 has no normalizer
+        cbnz    x9, 1f                  // LFM2 has no normalizer,
+        ADR_L   x9, g_tok_flags         // nor Qwen4 (v7)
+        ldr     w9, [x9]
+        tbnz    w9, #1, 1f
         mov     x9, #NFC_MAX_IN
         cmp     x20, x9
         b.hi    1f
@@ -787,7 +796,11 @@ added_ranges:
         ldr     x15, [x15, #CTX_IS_HYB]
         cbz     x15, 2f
         ADR_L   x13, added_q35
-        ret
+        ADR_L   x15, g_ctx
+        ldr     x15, [x15, #CTX_IS_Q4]
+        cbz     x15, 3f
+        ADR_L   x13, added_q4
+3:      ret
 2:      ADR_L   x15, g_ctx
         ldr     x15, [x15, #CTX_IS_LFM2]
         cbz     x15, 1f
@@ -871,9 +884,139 @@ added_match:
         ret
 
 // uint64 bpe_piece(const uint8 *piece x0, uint64 len x1, uint32 *out x2)
-// Byte -> base token, then repeatedly the lowest-rank merge (the first pair on
-// equal ranks), as the Hugging Face BPE model does within one piece.
+// With the merges ignored (Qwen4: tokenizer flag 4, Hugging Face's
+// ignore_merges) a piece whose bytes are a token is that token; else
+// bpe_merge.
 bpe_piece:
+        ADR_L   x9, g_tok_flags
+        ldr     w9, [x9]
+        tbz     w9, #2, bpe_merge
+        cmp     x1, #2
+        b.lo    bpe_merge
+        stp     x29, x30, [sp, #-48]!
+        stp     x0, x1, [sp, #16]
+        str     x2, [sp, #32]
+        bl      tok_whole
+        mov     w9, w0
+        ldp     x0, x1, [sp, #16]
+        ldr     x2, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        cmn     w9, #1
+        b.eq    bpe_merge
+        str     w9, [x2]
+        mov     x0, #1
+        ret
+
+        .equ    REV_BITS, 19
+// int32 tok_whole(const uint8 *p x0, uint64 len x1) -> w0: the token whose
+// text is these bytes (below the added tokens), or -1. The table (FNV-1a of
+// the text -> ID + 1, linear probing) is built on the first call.
+tok_whole:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x20, x1
+        ADR_L   x9, rev_ready
+        ldr     w9, [x9]
+        cbnz    w9, 1f
+        bl      rev_build
+1:      mov     x0, x19
+        mov     x1, x20
+        bl      fnv64
+        lsr     x3, x0, #(64 - REV_BITS)
+        ADR_L   x4, rev_ht
+        ADR_L   x5, g_ctx
+        ldr     x6, [x5, #CTX_TOK_OFFS_PTR]
+        ldr     x7, [x5, #CTX_TOK_BYTES_PTR]
+        mov     x8, #((1 << REV_BITS) - 1)
+2:      ldr     w9, [x4, x3, lsl #2]
+        cbz     w9, 8f                  // empty: not a token
+        sub     w9, w9, #1
+        add     x10, x6, x9, lsl #2
+        ldp     w11, w12, [x10]         // start, end of its text
+        sub     w12, w12, w11
+        cmp     x12, x20
+        b.ne    4f
+        add     x11, x7, x11
+        mov     x13, #0
+3:      cmp     x13, x20
+        b.hs    7f
+        ldrb    w14, [x11, x13]
+        ldrb    w15, [x19, x13]
+        cmp     w14, w15
+        b.ne    4f
+        add     x13, x13, #1
+        b       3b
+4:      add     x3, x3, #1
+        and     x3, x3, x8
+        b       2b
+7:      mov     w0, w9
+        b       9f
+8:      mov     w0, #-1
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void rev_build(void): tok_whole's table of the tokens below the first
+// added one
+rev_build:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        bl      added_ranges
+        ldr     w19, [x13]
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        cmp     x19, x10
+        csel    x19, x19, x10, ls
+        mov     x20, #0
+1:      cmp     x20, x19
+        b.hs    5f
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_TOK_OFFS_PTR]
+        add     x10, x10, x20, lsl #2
+        ldp     w11, w12, [x10]
+        subs    x1, x12, x11
+        b.eq    4f
+        ldr     x0, [x9, #CTX_TOK_BYTES_PTR]
+        add     x0, x0, x11
+        bl      fnv64
+        lsr     x3, x0, #(64 - REV_BITS)
+        ADR_L   x4, rev_ht
+        mov     x8, #((1 << REV_BITS) - 1)
+2:      ldr     w9, [x4, x3, lsl #2]
+        cbz     w9, 3f
+        add     x3, x3, #1
+        and     x3, x3, x8
+        b       2b
+3:      add     w9, w20, #1
+        str     w9, [x4, x3, lsl #2]
+4:      add     x20, x20, #1
+        b       1b
+5:      ADR_L   x9, rev_ready
+        mov     w10, #1
+        str     w10, [x9]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 fnv64(const uint8 *p x0, uint64 n x1) -> x0: FNV-1a 64. Leaf,
+// clobbers x1, x9-x11.
+fnv64:
+        ldr     x9, =0xcbf29ce484222325
+        ldr     x10, =0x100000001b3
+1:      cbz     x1, 2f
+        ldrb    w11, [x0], #1
+        eor     x9, x9, x11
+        mul     x9, x9, x10
+        sub     x1, x1, #1
+        b       1b
+2:      mov     x0, x9
+        ret
+
+// bpe_merge: byte -> base token, then repeatedly the lowest-rank merge (the
+// first pair on equal ranks), as the Hugging Face BPE model does within one
+// piece (bpe_piece's arguments and result).
+bpe_merge:
         cbz     x1, 9f
         ADR_L   x9, g_ctx
         ldr     x4, [x9, #CTX_B2T_PTR]
@@ -963,7 +1106,10 @@ tok_build_chat_prompt:
         mov     x3, x21
         bl      tok_encode_bpe
         b       9f
-1:      ADR_L   x8, g_chat
+1:      ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_IS_Q4]
+        cbnz    x9, 10f
+        ADR_L   x8, g_chat
         ldr     w5, [x8, #0]            // im_start
         str     w5, [x20, #0]
         ldr     w5, [x8, #16]           // user
@@ -999,6 +1145,72 @@ tok_build_chat_prompt:
         str     w5, [x7], #4
         add     x6, x6, #4
 2:      mov     x0, x6
+        b       9f
+10:     // v7 (Qwen4), segment by segment as its encoder does: <|im_start|>
+        // "system\n" "Reasoning effort is set to high." (off without
+        // thinking) <|im_end|> "\n" <|im_start|> "user\n" PROMPT (without
+        // added tokens: the encoder's data) <|im_end|> "\n" <|im_start|>
+        // "assistant\n" <think> (and </think> without thinking)
+        mov     x22, x1
+        mov     x0, #0
+        cmp     x21, #32
+        b.lo    9f
+        ADR_L   x8, g_chat
+        ldr     w5, [x8]
+        str     w5, [x20]
+        ADR_L   x0, q4_sys
+        mov     x1, #7
+        mov     x2, x20
+        mov     x3, #1
+        mov     x4, x21
+        bl      plain_encode
+        mov     x3, x0
+        ADR_L   x0, q4_eff_off
+        ADR_L   x1, q4_eff_end
+        cbz     x23, 11f
+        ADR_L   x0, q4_eff_hi
+        ADR_L   x1, q4_eff_off
+11:     sub     x1, x1, x0
+        mov     x2, x20
+        mov     x4, x21
+        bl      plain_encode
+        add     x7, x20, x0, lsl #2
+        ADR_L   x8, g_chat
+        ldr     w5, [x8, #4]            // im_end
+        str     w5, [x7], #4
+        ldr     w5, [x8, #24]           // "\n"
+        str     w5, [x7], #4
+        ldr     w5, [x8, #0]            // im_start
+        str     w5, [x7], #4
+        ldr     w5, [x8, #16]           // user
+        str     w5, [x7], #4
+        ldr     w5, [x8, #24]
+        str     w5, [x7], #4
+        add     x3, x0, #5
+        mov     x0, x19
+        mov     x1, x22
+        mov     x2, x20
+        sub     x4, x21, #8
+        bl      plain_encode
+        add     x7, x20, x0, lsl #2
+        ADR_L   x8, g_chat
+        ldr     w5, [x8, #4]            // im_end
+        str     w5, [x7], #4
+        ldr     w5, [x8, #24]
+        str     w5, [x7], #4
+        ldr     w5, [x8, #0]            // im_start
+        str     w5, [x7], #4
+        ldr     w5, [x8, #20]           // assistant
+        str     w5, [x7], #4
+        ldr     w5, [x8, #24]
+        str     w5, [x7], #4
+        ldr     w5, [x8, #8]            // <think>
+        str     w5, [x7], #4
+        add     x0, x0, #6
+        cbnz    x23, 9f
+        ldr     w5, [x8, #12]           // </think>
+        str     w5, [x7]
+        add     x0, x0, #1
         b       9f
 3:      mov     x0, #0                  // LFM2
         cmp     x21, #9
@@ -1061,6 +1273,9 @@ tok_write_stdout:
 
         .bss
 tok_first: .skip 256
+        .balign 4
+rev_ready: .skip 4                      // tok_whole's table is built
+rev_ht: .skip 4 << REV_BITS
         .balign 8
 tok_full: .skip 8                       // the last tok_encode_bpe stopped early
         .balign 4

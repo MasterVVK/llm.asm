@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""
+Logits of a NumPy reference for an .asmbin v7 (scripts/export_gguf_q4.py,
+Qwen4 with hyper-connections, PLE and QSA) after a prompt given as token IDs:
+the weights decoded exactly from the file and the n-gram table, the forward
+pass in float64 as Hugging Face's Qwen4Moe runs it, on ref_q35.py's mixers
+and experts:
+
+  - the residual: 4 streams of dim, each the token's embedding at first;
+  - a gated residual before each mixer and each MLP: the streams RMS-
+    normalized one by one (weights 1 + w); r = their 4 x dim values times
+    the down rows / 4; the block's input = the mean over the streams of
+    the normalized streams times sigmoid(up . silu(r[:256])); after the
+    block every stream gains the block's output times 2 sigmoid(r[256 + s]);
+    the final mixer (without those weights) is the final norm;
+  - DeltaNet's output gate is sigmoid(z) (Qwen3.6: silu(z));
+  - PLE at the start of its layer: for each token the n-gram context of
+    itself and the 2 tokens before it, cut at an eos token (the eos token of
+    the PLE, or the sequence start, reads as eos onwards); per n of 2 and 3
+    the 64-bit XOR of token * multiplier over the first n, and per head
+    (8 for each n) the row (that % head size) + head offset of the table;
+    16 rows of 128 make the token's 2048 values e; a key per stream (Wk e,
+    normalized per stream) and one value (Wv e); per stream the dot of the
+    key with the normalized stream / sqrt(dim), g = sigmoid(sign * sqrt|.|);
+    the streams gain g v + silu(conv(norm(g v))), conv being depthwise over
+    the 4 x dim channels with 4 taps at t - 9, t - 6, t - 3, t;
+  - QSA: up to 2048 positions the indexer selects every block, so the
+    attention is the full one (longer prompts are not handled here).
+
+Writes the float32 logits after the last token to OUT, for
+
+  asm-llm -m MODEL --ple TABLE --tokens "$(cat IDS)" -n 1 --dump-logits x.bin
+
+  python3 scripts/ref_q4.py MODEL.asmbin TABLE.gguf IDS OUT.bin [HIDDEN.bin]
+
+IDS: a file of comma-separated token IDs. HIDDEN: the last token's state
+after the final mixer (float32), as llama.cpp gives it for embeddings.
+"""
+
+import importlib.util
+import mmap
+import os
+import struct
+import sys
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rq = load("ref_q35")
+KVALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float64)
+
+
+class Model(rq.Model):
+    def __init__(self, path, table):
+        self.f = open(path, "rb")
+        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        h = struct.unpack_from(rq.HEADER, self.mm, 0)
+        (magic, version, self.dim, _, self.n_layers, self.n_heads, self.n_kv, self.hd, self.vocab, _, self.eps,
+         self.theta, _, _, _, flags, _, self.off_emb, self.off_desc, self.stride, _, _, self.off_lm, _, _) = h
+        if magic != b"ASML" or version != 7:
+            raise SystemExit(f"{path}: not an .asmbin v7")
+        self.n_exp, self.n_used, self.exp_dim, self.renorm, off_table = struct.unpack_from("<IIIIQ", self.mm, 128)
+        (self.rot, self.sh_dim, self.n_kh, self.n_vh, self.kd, self.vd, self.taps) = struct.unpack_from("<7I",
+                                                                                                         self.mm, 160)
+        self.hc, self.lr, self.flags7 = struct.unpack_from("<III", self.mm, 228)
+        (off_desc7,) = struct.unpack_from("<Q", self.mm, 240)
+        self.fin = struct.unpack_from("<3Q", self.mm, 256)
+        (self.ple_layer, self.ngram, self.per_gram, self.ple_taps, self.eos,
+         self.ple_hd) = struct.unpack_from("<6I", self.mm, 280)
+        n_ple = (self.ngram - 1) * self.per_gram
+        self.mult = struct.unpack_from(f"<{self.ngram}Q", self.mm, 304)
+        self.h_off = struct.unpack_from(f"<{n_ple}I", self.mm, 328)
+        self.h_size = struct.unpack_from(f"<{n_ple}I", self.mm, 392)
+        self.t_rows, self.t_off, t_size, t_type = struct.unpack_from("<QQQI", self.mm, 456)
+        self.table = [struct.unpack_from("<QQIIQ", self.mm, off_table + 32 * l) for l in range(self.n_layers)]
+        self.desc = [struct.unpack_from("<16Q", self.mm, self.off_desc + self.stride * l)
+                     for l in range(self.n_layers)]
+        self.desc7 = [struct.unpack_from("<16Q", self.mm, off_desc7 + 128 * l) for l in range(self.n_layers)]
+        self.tf = open(table, "rb")
+        if os.fstat(self.tf.fileno()).st_size != t_size or t_type != 20:
+            raise SystemExit(f"{table}: not the table this model was converted with")
+        self.tmm = mmap.mmap(self.tf.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def table_row(self, r):
+        """row r of the IQ4_NL table -> float64 [128]"""
+        b = np.frombuffer(self.tmm, np.uint8, self.ple_hd // 32 * 18, self.t_off + r * (self.ple_hd // 32 * 18))
+        b = b.reshape(-1, 18)
+        d = b[:, 0:2].copy().view("<f2").astype(np.float64)
+        codes = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], axis=-1)
+        return (KVALUES[codes] * d).reshape(-1)
+
+
+def group_norm(m, x, w):
+    """RMSNorm of each stream of x [n][hc x dim], weights w [hc x dim]"""
+    n = len(x)
+    s = x.reshape(n, m.hc, m.dim)
+    s = s / np.sqrt((s * s).mean(-1, keepdims=True) + m.eps)
+    return s.reshape(n, m.hc * m.dim) * w
+
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
+
+
+def hc_mix(m, H, off_norm, off_down, off_up, inject=True):
+    """-> (the block's input [n][dim], the streams' weights [n][hc] or None)"""
+    n, hcd = len(H), m.hc * m.dim
+    Hn = group_norm(m, H, m.f32(off_norm, hcd))
+    r = Hn @ m.q8(off_down, m.lr + m.hc * inject, hcd).T / m.hc
+    gate = sigmoid(rq.silu(r[:, :m.lr]) @ m.q8(off_up, hcd, m.lr).T)
+    mixed = (gate * Hn).reshape(n, m.hc, m.dim).mean(1)
+    return mixed, (2 * sigmoid(r[:, m.lr:]) if inject else None)
+
+
+def ple_rows(m, ids):
+    """the 16 table rows of each token -> int [n][16]"""
+    out = np.empty((len(ids), len(m.h_off)), np.int64)
+    for i, tok in enumerate(ids):
+        ctx, cut = [tok], False
+        for s in range(1, m.ngram):
+            t = ids[i - s] if i - s >= 0 else None
+            cut = cut or t is None or t == m.eos
+            ctx.append(m.eos if cut else t)
+        for ng in range(2, m.ngram + 1):
+            mixed = 0
+            for j in range(ng):
+                mixed ^= (ctx[j] * m.mult[j]) & (2**64 - 1)
+            for g in range(m.per_gram):
+                h = (ng - 2) * m.per_gram + g
+                out[i, h] = mixed % m.h_size[h] + m.h_off[h]
+    return out
+
+
+def ple(m, w7, H, ids):
+    n, d, hcd = len(H), m.dim, m.hc * m.dim
+    rows = ple_rows(m, ids)
+    e = np.stack([np.concatenate([m.table_row(r) for r in rr]) for rr in rows])
+    key = group_norm(m, e @ m.f32(w7[6], hcd * d).reshape(hcd, d).T, m.f32(w7[8], hcd))
+    val = e @ m.f32(w7[7], d * d).reshape(d, d).T
+    q = group_norm(m, H, m.f32(w7[9], hcd))
+    s = (key * q).reshape(n, m.hc, d).sum(-1) / np.sqrt(d)
+    g = sigmoid(np.sign(s) * np.sqrt(np.maximum(np.abs(s), 1e-6)))
+    gated = (g[:, :, None] * val[:, None, :]).reshape(n, hcd)
+    gn = group_norm(m, gated, m.f32(w7[10], hcd))
+    taps = m.f32(w7[11], m.ple_taps * hcd).reshape(m.ple_taps, hcd)
+    dil = m.ngram
+    conv = np.zeros_like(gn)
+    for k in range(m.ple_taps):
+        sh = (m.ple_taps - 1 - k) * dil
+        conv[sh:] += taps[k] * gn[:n - sh]
+    return H + gated + rq.silu(conv)
+
+
+def forward(m, ids, dump=None):
+    n, d = len(ids), m.dim
+    x = np.stack([m.q8(m.off_emb + t * (d + d // 16), 1, d)[0] for t in ids])
+    H = np.tile(x, (1, m.hc))
+    pos = np.arange(n, dtype=np.float64)
+    for l in range(m.n_layers):
+        w, w7 = m.desc[l], m.desc7[l]
+        if l == m.ple_layer and m.flags7 & 2:
+            H = ple(m, w7, H, ids)
+        h, inj = hc_mix(m, H, w7[0], w7[1], w7[2])
+        y = rq.attention(m, w, h, pos) if w[0] == 1 else rq.deltanet(m, w, h, sigmoid)
+        H = H + (inj[:, :, None] * y[:, None, :]).reshape(n, -1)
+        h, inj = hc_mix(m, H, w7[3], w7[4], w7[5])
+        y, ne = rq.moe(m, l, w, h)
+        H = H + (inj[:, :, None] * y[:, None, :]).reshape(n, -1)
+        if dump:
+            H.astype(np.float32).tofile(f"{dump}.{l}")
+        print(f"layer {l + 1}/{m.n_layers} ({'attention' if w[0] == 1 else 'DeltaNet'}): {ne} experts",
+              file=sys.stderr, flush=True)
+    xl, _ = hc_mix(m, H[-1:], *m.fin, inject=False)
+    xl = xl[0]
+    forward.hidden = xl
+    out = np.empty(m.vocab, np.float64)
+    for r in range(0, m.vocab, 8192):
+        nr = min(8192, m.vocab - r)
+        out[r:r + nr] = m.q8(m.off_lm + r * (d + d // 16), nr, d) @ xl
+    return out
+
+
+def main():
+    if len(sys.argv) not in (5, 6):
+        raise SystemExit(__doc__)
+    m = Model(sys.argv[1], sys.argv[2])
+    ids = [int(t) for t in open(sys.argv[3]).read().replace("\n", "").split(",") if t.strip()]
+    logits = forward(m, ids, os.environ.get("REF_DUMP"))
+    logits.astype(np.float32).tofile(sys.argv[4])
+    if len(sys.argv) == 6:
+        forward.hidden.astype(np.float32).tofile(sys.argv[5])
+    top = np.argsort(-logits)[:5]
+    print("top-5:", ", ".join(f"{t} {logits[t]:.3f}" for t in top))
+
+
+if __name__ == "__main__":
+    main()

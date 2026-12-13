@@ -113,6 +113,11 @@ q35_validate:
         cmp     x4, x1
         b.hi    9f
         add     x2, x2, x0
+        ldr     w14, [x0, #HDR_VERSION]         // v7: no input and post-attention
+        cmp     w14, #ASMBIN_VERSION_V7         // norms (fields 1, 2: the hyper-
+        mov     x14, #0x2D0                     // connections of q4.s instead)
+        mov     x15, #0x2D6
+        csel    x14, x15, x14, eq
 1:      cbz     x3, 8f
         ldr     x4, [x2, #D_KIND]
         cmp     x4, #1
@@ -120,7 +125,7 @@ q35_validate:
         mov     x5, #8                          // fields 1 .. 13
 2:      ldr     x6, [x2, x5]
         lsr     x7, x5, #3                      // 0 = none: the k norm, b/a, the
-        mov     x8, #0x2D0                      // taps, dt/A (fields 4, 6, 7, 9)
+        mov     x8, x14                         // taps, dt/A (fields 4, 6, 7, 9)
         lsr     x8, x8, x7                      // may be absent
         tbz     x8, #0, 3f
         cbz     x6, 4f
@@ -689,6 +694,10 @@ dn_head_core:
         fsqrt   s0, s0
         fmov    s1, #1.0
         fdiv    s19, s1, s0                     // 1 / rms
+        ldr     x11, [x10, #CTX_Q4F]            // v7 (Q4F_SIG): sigmoid(z)
+        and     x11, x11, #Q4F_SIG
+        neg     x11, x11
+        dup     v8.2d, x11
         mov     x7, x13
         mov     x8, x12
         EXP_CONSTS
@@ -700,8 +709,10 @@ dn_head_core:
         cmlt    v7.4s, v16.4s, #0
         bsl     v7.16b, v1.16b, v30.16b
         fadd    v1.4s, v1.4s, v30.4s
-        fmul    v7.4s, v7.4s, v16.4s
-        fdiv    v7.4s, v7.4s, v1.4s             // silu(z)
+        mov     v9.16b, v8.16b                  // z, or 1 for sigmoid
+        bsl     v9.16b, v30.16b, v16.16b
+        fmul    v7.4s, v7.4s, v9.4s
+        fdiv    v7.4s, v7.4s, v1.4s             // silu(z) (v7: sigmoid(z))
         ldr     q17, [x6, x10]                  // o
         ldr     q18, [x7, x10]                  // w
         fmul    v17.4s, v17.4s, v19.s[0]
@@ -869,7 +880,11 @@ dn_slot_bytes:
 // input of the next matmul, q35_rows_item its outputs into buf_dnb,
 // dnb_qn_item the gated buf_batt into the input of O, npu_silu_item and
 // q35_shadd_item the shared expert); DeltaNet, the attention and the
-// experts stay on the threads.
+// experts stay on the threads. In v7 (q4.s) gated residuals over the
+// streams of every token take the place of the norms (q4_pf_mix before the
+// mixer and the MLP, q4_pf_hadd and q4_pf_hy add their outputs to the
+// streams), PLE runs at the start of its layer (q4_pf_ple) and the final
+// mixer of the last token's streams is the final norm (q4_pf_final).
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
@@ -990,12 +1005,25 @@ q35_prefill:
         bl      emb_row
         add     x23, x23, #1
         b       5b
-6:      MPROF   15
+6:      ldr     x0, [x19, #CTX_IS_Q4]           // v7: the streams of every token
+        cbz     x0, 7f
+        mov     x0, x20
+        bl      q4_pf_streams
+7:      MPROF   15
         mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
         b.hs    .Lqp_done
+        ldr     x0, [x19, #CTX_Q4F]             // v7: PLE on its layer, first
+        tbz     x0, #1, 8f                      // (Q4F_PLE)
+        ldr     w0, [x22, #HDR7_PLE]
+        cmp     x24, x0
+        b.ne    8f
+        ldr     x0, [sp, #QF_TOKS]
+        mov     x1, x20
+        bl      q4_pf_ple
+8:
         ldr     x27, [x19, #CTX_LAYERS_PTR]
         add     x27, x27, x24, lsl #7           // descriptor
         ADR_L   x9, g_kv_off
@@ -1067,9 +1095,20 @@ q35_prefill:
         ADR_L   x10, fb_res
         str     xzr, [x10]
         cbnz    x9, .Lqp_npu_in
-        ADR_L   x0, norm_item                   // (and the q8b slots)
+        ldr     x0, [x19, #CTX_IS_Q4]           // v7: the attention mixer of the
+        cbz     x0, 11f                         // streams (and the q8b slots)
+        ldr     x0, [x19, #CTX_DESC7]
+        add     x0, x0, x24, lsl #7
+        mov     x1, x26
+        mov     x2, x25
+        ldr     x3, [x19, #CTX_BUF_BINJ]
+        mov     x4, #0
+        bl      q4_pf_mix
+        b       12f
+11:     ADR_L   x0, norm_item                   // (and the q8b slots)
         mov     x1, x26
         bl      tp_for
+12:
         ldr     x0, [x27, #D_PROJ]              // the fused projection
         add     x0, x0, x22
         ldr     x1, [x28, #QP_DNB]
@@ -1189,7 +1228,23 @@ q35_prefill:
         ADR_L   x2, tp_pstep
         ldr     x2, [x2]
         bl      tp_for_steps
-        ldr     x0, [x27, #D_POST]              // residual, post-attention norm
+        ldr     x0, [x19, #CTX_IS_Q4]           // v7: into the streams, then the
+        cbz     x0, 14f                         // MLP mixer (its weights per token
+        mov     x0, x26                         // in buf_injf, the rows of buf_bx
+        mov     x1, x25                         // = 0 for the MLP's sum)
+        ldr     x2, [x19, #CTX_BUF_BINJ]
+        bl      q4_pf_hadd
+        ldr     x0, [x19, #CTX_DESC7]
+        add     x0, x0, x24, lsl #7
+        add     x0, x0, #D7_FNORM
+        mov     x1, x26
+        mov     x2, x25
+        ldr     x3, [x19, #CTX_BUF_INJF]
+        add     x3, x3, x25, lsl #4
+        mov     x4, #1
+        bl      q4_pf_mix
+        b       15f
+14:     ldr     x0, [x27, #D_POST]              // residual, post-attention norm
         add     x0, x0, x22
         ADR_L   x9, fb_norm
         str     x0, [x9]
@@ -1199,7 +1254,7 @@ q35_prefill:
         ADR_L   x0, norm_item
         mov     x1, x26
         bl      tp_for
-        MPROF   21
+15:     MPROF   21
         ADR_L   x0, sh_in_item                  // the shared expert of the pass
         mov     x1, x26
         bl      tp_for
@@ -1244,7 +1299,11 @@ q35_prefill:
         add     x1, x1, x22
         mov     x2, x20
         bl      moe_layer_batch
-        add     x24, x24, #1
+        ldr     x0, [x19, #CTX_IS_Q4]           // v7: the MLP's output into the
+        cbz     x0, 16f                         // streams
+        mov     x0, x20
+        bl      q4_pf_hy
+16:     add     x24, x24, #1
         b       .Lqp_layer
 .Lqp_done:
         ldr     x0, [sp, #QF_SAVE_BX]
@@ -1253,7 +1312,12 @@ q35_prefill:
         str     x0, [x19, #CTX_BUF_BXB]
         ldr     x0, [sp, #QF_LOGITS]
         cbz     x0, 13f
-        sub     x1, x20, #1                     // final norm of the last token,
+        ldr     x0, [x19, #CTX_IS_Q4]           // v7: the final mixer of the last
+        cbz     x0, 17f                         // token's streams
+        mov     x0, x20
+        bl      q4_pf_final
+        b       18f
+17:     sub     x1, x20, #1                     // final norm of the last token,
         mul     x1, x1, x21                     // the LM head
         ldr     x2, [x19, #CTX_BUF_MBX]
         add     x1, x2, x1, lsl #2
@@ -1262,6 +1326,7 @@ q35_prefill:
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
+18:
         ADR_L   x0, g_lmh_ptr
         ldr     x0, [x0]
         ldr     x1, [x19, #CTX_BUF_X]

@@ -89,7 +89,7 @@ class Model:
     def expert(self, l, e):
         off_gu, off_down, t_gu, t_down, _ = self.table[l]
         d, f = self.dim, self.exp_dim
-        rb = d // 2 + d // 16
+        rb = d // 2 + d // 16 if t_gu == 2 else d + d // 16
         gu = self.rows(t_gu, off_gu + e * 2 * f * rb, 2 * f, d)
         rd = f // 2 + f // 16 if t_down == 2 else f + f // 16
         down = self.rows(t_down, off_down + e * d * rd, d, f)
@@ -137,7 +137,7 @@ def attention(m, w, h, pos):
     return o @ m.q8(w[8], m.dim, qd).T
 
 
-def deltanet(m, w, h):
+def deltanet(m, w, h, gate=None):
     n, nkh, nvh, kd, vd = len(h), m.n_kh, m.n_vh, m.kd, m.vd
     ch = 2 * nkh * kd + nvh * vd
     y = h @ m.q8(w[5], ch + nvh * vd, m.dim).T
@@ -168,7 +168,7 @@ def deltanet(m, w, h):
         delta = (v[t] - kv) * beta[t][:, None]
         S += kt[:, :, None] * delta[:, None, :]
         o[t] = np.einsum("hij,hi->hj", S, qt)
-    o = rmsnorm(o, m.f32(w[3], vd), m.eps) * silu(z)
+    o = rmsnorm(o, m.f32(w[3], vd), m.eps) * (gate or silu)(z)
     return o.reshape(n, nvh * vd) @ m.q8(w[8], m.dim, nvh * vd).T
 
 

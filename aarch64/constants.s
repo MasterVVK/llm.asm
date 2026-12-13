@@ -36,6 +36,7 @@
         .equ MAP_PRIV_ANON,     0x22
         .equ MADV_HUGEPAGE,     14
         .equ MADV_DONTNEED,     4
+        .equ MADV_RANDOM,       1
         .equ MADV_PAGEOUT,      21
         .equ CLOCK_MONOTONIC,   1
         // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
@@ -80,6 +81,40 @@
         .equ HDR6_TAPS,         184             // u32 convolution taps (4)
         .equ HDR6_CHAT,         192             // 8 u32 chat tokens (g_chat)
         .equ HDR6_TOKF,         224             // u32 tokenizer flags: 1 = \p{M} as \p{L}
+                                                // (v7: 2 = no NFC, 4 = merges ignored)
+        .equ ASMBIN_VERSION_V7, 7               // v6 with hyper-connections and PLE (q4.s,
+        .equ HEADER_V7,         512             // scripts/export_gguf_q4.py)
+        .equ HDR7_LR,           232             // u32 low rank of the mixers (4 streams at 228)
+        .equ HDR7_FLAGS,        236             // u32 Q4F_*
+        .equ HDR7_DESC,         240             // u64 offset of the v7 descriptors
+        .equ HDR7_FIN,          256             // u64 final mixer: norm, down, up
+        .equ HDR7_PLE,          280             // u32 PLE layer, n-gram size, rows per n,
+                                                // taps, eos, row dim
+        .equ HDR7_MULT,         304             // u64 [3] hash multipliers
+        .equ HDR7_HOFF,         328             // u32 [16] head offsets
+        .equ HDR7_HSIZE,        392             // u32 [16] head sizes
+        .equ HDR7_TROWS,        456             // u64 table rows
+        .equ HDR7_TOFF,         464             // u64 offset of the rows in the table file
+        .equ HDR7_TSIZE,        472             // u64 size of the table file
+        .equ HDR7_TTYPE,        480             // u32 20 = IQ4_NL
+        .equ Q4F_SIG,           1               // DeltaNet's output gate is sigmoid(z)
+        .equ Q4F_PLE,           2
+        .equ Q4F_QSA,           4
+        .equ HC,                4               // streams of the residual
+        .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
+        // v7 descriptor (16 u64 per layer, absolute file offsets)
+        .equ D7_ANORM,  0               // the attention mixer's norm (F32 [HC x dim])
+        .equ D7_ADI,    8               // its down + inject rows (Q8_0)
+        .equ D7_AUP,    16              // its up rows (Q8_0)
+        .equ D7_FNORM,  24              // the same of the MLP's mixer
+        .equ D7_FDI,    32
+        .equ D7_FUP,    40
+        .equ D7_PK,     48              // PLE key (F32 [HC x dim][dim])
+        .equ D7_PV,     56              // PLE value (F32 [dim][dim])
+        .equ D7_PNK,    64              // PLE norms: key, streams, gated value
+        .equ D7_PNQ,    72
+        .equ D7_PNC,    80
+        .equ D7_PTAPS,  88              // PLE taps (F32 [4][HC x dim])
         // v6 layer descriptor: kind (0 DeltaNet, 1 attention), then absolute
         // file offsets
         .equ D_KIND,    0
@@ -324,7 +359,31 @@
                                                 // rows quantized once a layer, [max_seq]
                                                 // of dim + dim / 4 bytes (int8, scales,
                                                 // Q4_K sums)
-        .equ CTX_SIZE,          640
+        .equ CTX_IS_Q4,         600             // 1 = .asmbin v7 (q4.s)
+        .equ CTX_HC_LR,         608             // the mixers' low rank
+        .equ CTX_Q4F,           616             // Q4F_* (0 before v7: DeltaNet's silu gate)
+        .equ CTX_DESC7,         624             // the v7 descriptors (in the mapping)
+        .equ CTX_BUF_H,         632             // [HC][dim] the residual's streams
+        .equ CTX_BUF_HN,        640             // [HC][dim] the normalized streams
+        .equ CTX_BUF_HG,        648             // [HC][dim] the mixer's gate, PLE's key
+        .equ CTX_BUF_HR,        656             // [low rank + HC] (+ PLE's gates)
+        .equ CTX_BUF_PE,        664             // PLE: e [dim], value [dim], g v [HC][dim]
+        .equ CTX_BUF_RING,      672             // PLE: [PLE_RING][HC][dim] normalized g v
+        .equ CTX_PLE_TAB,       680             // the table's rows (mapped by q4_ple_open)
+        .equ CTX_PLE_CTX,       688             // u32 x2: the next token's n-gram context
+        .equ CTX_BUF_MH,        696             // q35_prefill v7: [max_seq][HC][dim] streams
+        .equ CTX_BUF_INJF,      704             // [max_seq][HC] the MLP mixer's weights
+        .equ CTX_BUF_BHN,       712             // a pass: [cap][HC][dim] normalized streams,
+        .equ CTX_BUF_BHG,       720             // [cap][HC][dim] gate logits / PLE keys,
+        .equ CTX_BUF_BGN,       728             // [cap][HC][dim] PLE's normalized g v,
+        .equ CTX_BUF_BGV,       736             // [cap][HC][dim] PLE's g v,
+        .equ CTX_BUF_BHR,       744             // [cap][Q4_RS] r,
+        .equ CTX_BUF_BINJ,      752             // [cap][HC] the attention mixer's weights,
+        .equ CTX_BUF_BPG,       760             // [cap][HC] PLE's gates,
+        .equ CTX_BUF_BPE,       768             // [cap][dim] PLE's e,
+        .equ CTX_BUF_BPV,       776             // [cap][dim] PLE's values
+        .equ Q4_RS,             512             // floats of an r row (low rank + HC)
+        .equ CTX_SIZE,          832
 
 // adrp + add for a symbol in a static executable
         .macro ADR_L reg, sym
