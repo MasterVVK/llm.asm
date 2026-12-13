@@ -432,6 +432,12 @@ model_init:
         cmp     x2, #0
         csel    x1, x1, xzr, ne
         ALLOC   CTX_BUF_MGRP, x1
+        ldr     x1, [x19, #CTX_DIM]     // the experts' input rows quantized
+        add     x1, x1, x1, lsr #2      // once a layer
+        mul     x1, x1, x3
+        cmp     x2, #0
+        csel    x1, x1, xzr, ne
+        ALLOC   CTX_BUF_MQ8, x1
         ALIGN64 x20
         str     x20, [x19, #CTX_ARENA_SIZE]
         mov     x0, x20
@@ -446,7 +452,7 @@ model_init:
         str     x3, [x1], #8
         subs    x2, x2, #1
         b.ne    2b
-        .irp f, MOE, MBX, MBXB, MY, MSEL, MGRP, DN, DNB
+        .irp f, MOE, MBX, MBXB, MY, MSEL, MGRP, MQ8, DN, DNB
         ldr     x3, [x19, #CTX_BUF_\f]
         add     x3, x3, x0
         str     x3, [x19, #CTX_BUF_\f]

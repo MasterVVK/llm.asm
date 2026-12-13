@@ -391,11 +391,13 @@ moe_ffn:
 // layer l's experts for the n prompt rows of buf_mbxb (moe_prefill). Router
 // items choose and weigh each token's experts as moe_ffn does; a counting
 // sort lists each expert's (token, choice) pairs in token order; each expert
-// runs over groups of up to MAX_BATCH of its tokens: their rows quantized into
-// the q8b slots, gate/up as a batch job (mm_item), SwiGLU and its
-// quantization, down as a batch job into buf_bqkv, each token's row to
-// buf_my[t][j]; the steps by rows are jobs of the pool too (moe_items). Then items add w_tj buf_my[t][j] to buf_mbx[t] for j = 0, 1,
-// .. in turn, as moe_ffn adds them, so the sums are its own bit for bit.
+// runs over groups of up to MAX_BATCH of its tokens: their rows into the q8b
+// slots (each token's row quantized once a layer into buf_mq8, moe_q8_item,
+// and copied there, moe_slots), gate/up as a batch job (mm_item), SwiGLU and
+// its quantization, down as a batch job into buf_bqkv, each token's row to
+// buf_my[t][j]; the steps by rows are jobs of the pool too (moe_items). Then
+// items add w_tj buf_my[t][j] to buf_mbx[t] for j = 0, 1, .. in turn, as
+// moe_ffn adds them, so the sums are its own bit for bit.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
         .equ ML_ENTRY,  96
         .equ ML_G,      104
@@ -415,6 +417,9 @@ moe_layer_batch:
         ADR_L   x0, moe_router_item             // each token's choices and weights,
         add     x1, x21, #3                     // four tokens an item
         lsr     x1, x1, #2
+        bl      tp_for
+        ADR_L   x0, moe_q8_item                 // each token's row quantized once
+        mov     x1, x21
         bl      tp_for
         ldr     x22, [x19, #CTX_BUF_MGRP]       // start
         ldr     x23, [x19, #CTX_N_EXP]
@@ -498,9 +503,7 @@ moe_layer_batch:
         add     x10, x25, x27, lsl #2           // the group's pairs for the items
         ADR_L   x11, mlb
         stp     x10, x9, [x11]
-        ADR_L   x0, moe_qin_item                // their rows into the q8b slots
-        mov     x1, x9
-        bl      moe_items
+        bl      moe_slots                       // their rows into the q8b slots
         MPROF   1
         ldr     x9, [sp, #ML_ENTRY]             // gate/up: 2 expert_dim rows of dim
         ldr     x0, [x19, #CTX_DIM]
@@ -603,24 +606,63 @@ moe_items:
         ldp     x29, x30, [sp], #48
         ret
 
-// void moe_qin_item(uint64 i x0): pair i of the group (mlb): its token's row
-// of buf_mbxb into q8b slot i
-moe_qin_item:
-        stp     x29, x30, [sp, #-16]!
+// void moe_q8_item(uint64 t x0): token t's row of buf_mbxb quantized into
+// its row of buf_mq8 (int8, scales, Q4_K sums: the bytes quantize_x_slot
+// writes), once a layer for all its experts (moe_slots)
+moe_q8_item:
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_DIM]
+        ldr     x10, [x9, #CTX_BUF_MBXB]
+        mul     x11, x0, x1
+        add     x10, x10, x11, lsl #2           // the row
+        add     x12, x1, x1, lsr #2             // bytes of a quantized row
+        ldr     x13, [x9, #CTX_BUF_MQ8]
+        madd    x2, x0, x12, x13                // its int8
+        add     x3, x2, x1                      // its scales
+        add     x5, x3, x1, lsr #3              // its sums
+        mov     x0, x10
+        b       quantize_core
+
+// void moe_slots(void): the q8b slots of moe_layer_batch's group (mlb: its
+// pairs, their count) from buf_mq8: slot i the quantized row of pair i's
+// token, as quantize_x_slot would write it. Leaf.
+moe_slots:
         ADR_L   x9, mlb
-        ldr     x10, [x9]
-        ldr     w10, [x10, x0, lsl #2]
-        lsr     x10, x10, #4                    // t
-        mov     x2, x0
-        ADR_L   x11, g_ctx
-        ldr     x1, [x11, #CTX_DIM]
-        mul     x10, x10, x1
-        ldr     x0, [x11, #CTX_BUF_MBXB]
-        add     x0, x0, x10, lsl #2
-        mov     x3, #0
-        bl      quantize_x_slot
-        ldp     x29, x30, [sp], #16
-        ret
+        ldp     x10, x11, [x9]                  // the pairs, their count
+        ADR_L   x9, g_ctx
+        ldr     x12, [x9, #CTX_DIM]
+        ldr     x13, [x9, #CTX_BUF_MQ8]
+        add     x14, x12, x12, lsr #2           // bytes of a quantized row
+        ADR_L   x15, q8b_xq
+        ADR_L   x16, q8b_xs
+        ldr     x7, =Q8B_XF_OFF
+        mov     x17, #0                         // i
+1:      cmp     x17, x11
+        b.hs    9f
+        ldr     w0, [x10, x17, lsl #2]
+        lsr     x0, x0, #4                      // t
+        madd    x0, x0, x14, x13                // its row
+        mov     x1, #XQ_STRIDE
+        madd    x1, x17, x1, x15                // slot i: int8
+        mov     x2, x12
+2:      ldp     q0, q1, [x0], #32
+        stp     q0, q1, [x1], #32
+        subs    x2, x2, #32
+        b.ne    2b
+        mov     x1, #XS_STRIDE
+        madd    x1, x17, x1, x16                // its scales, its sums
+        add     x4, x1, x7
+        lsr     x2, x12, #5                     // blocks
+        add     x5, x0, x2, lsl #2              // the row's sums
+3:      ldr     w3, [x0], #4
+        str     w3, [x1], #4
+        ldr     w3, [x5], #4
+        str     w3, [x4], #4
+        subs    x2, x2, #1
+        b.ne    3b
+        add     x17, x17, #1
+        b       1b
+9:      ret
 
 // void moe_silu_item(uint64 i x0): SwiGLU of the group's row i of buf_bgu
 // (gate/up's outputs) and its quantization into q8b slot i

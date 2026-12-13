@@ -320,6 +320,10 @@
         .equ CTX_TAPS,          568
         .equ CTX_BUF_DN,        576             // DeltaNet slots (g_dn_off)
         .equ CTX_BUF_DNB,       584             // q35_prefill: the fused rows of a pass
+        .equ CTX_BUF_MQ8,       592             // moe_layer_batch: the experts' input
+                                                // rows quantized once a layer, [max_seq]
+                                                // of dim + dim / 4 bytes (int8, scales,
+                                                // Q4_K sums)
         .equ CTX_SIZE,          640
 
 // adrp + add for a symbol in a static executable

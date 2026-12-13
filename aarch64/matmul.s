@@ -17,7 +17,7 @@
         .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1
         .global matmul_q8_0_4x4b_pf2, matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
         .global matmul_q8_0_4x4b_pfx
-        .global g_mm_b, g_mm_m4, q8b_xq, q8b_xs, q8_xf, g_q4k_on
+        .global g_mm_b, g_mm_m4, q8b_xq, q8b_xs, q8_xf, g_q4k_on, quantize_core
 
 // void quantize_x_q8_0(const float *x x0, uint64 K x1)
 // q8_xs[b] = max|x| / 127, q8_xq = round-half-even(x * 127 / max|x|) in [-127, 127]
