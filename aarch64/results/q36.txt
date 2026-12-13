@@ -48,3 +48,33 @@
 # 4. llama.cpp 3797e3c on the GGUF, the same session, 4 threads on the A76
 # (llama-bench -r 1): prompt 14.17 (34 tokens), 22.33 (227), 23.27 (872),
 # 19.17 (1732) tok/s; decode 4.88 tok/s (tg64).
+#
+# 5. The attention of heads of 256 by pairs of query heads (13 December 2026):
+# attn_pair_item for the prompt's passes, attn_pair_dec for generation, instead
+# of one query head at a time. The same session for both engines, 8 cores:
+# the 215-token prompt's logits equal the per-token path's (gqa_attn_head) bit
+# for bit, in passes and token by token; the 2-layer Qwen3-30B-A3B file (heads
+# of 128) too; and the ids of all 7 answers of section 3 are the same.
+#   all 8 cores (taskset 0-7, -t 8):
+#     34 tokens   run 1 / 2     first token 1.22 / 1.12 s, prompt 27.87 / 30.30 tok/s, decode 7.04 / 7.26
+#     227 tokens  run 1 / 2     first token 5.04 / 4.92 s, prompt 45.08 / 46.10 tok/s, decode 7.19 / 7.14
+#     875 tokens                first token 18.00 s, prompt 48.62 tok/s, decode 6.93
+#     1739 tokens               first token 40.82 s, prompt 42.60 tok/s, decode 6.35
+#   the four A76 (taskset 4-7):
+#     34 tokens   run 1 / 2     first token 1.17 / 1.16 s, prompt 29.15 / 29.37 tok/s, decode 7.31 / 7.24
+#     227 tokens  run 1 / 2     first token 5.25 / 5.22 s, prompt 43.24 / 43.48 tok/s, decode 7.19 / 7.08
+#     875 tokens                first token 19.52 s, prompt 44.84 tok/s, decode 6.66
+#     1739 tokens               first token 42.62 s, prompt 40.81 tok/s, decode 6.21
+# Against section 3 on 8 cores: the prompt of 875 / 1739 tokens 35.2 / 27.6 ->
+# 48.6 / 42.6 tok/s, generation after it 6.08 / 5.00 -> 6.93 / 6.35. Against
+# llama.cpp on the four A76 (section 4): the prompt 1.9-2.1 times as fast,
+# generation 1.5 times.
+#   The profile of the 875-token prompt (--defsym MOE_PROF=1), ms, all 8 cores
+#   (48.57 tok/s) / the four A76 (45.73 tok/s):
+#     the fused projection with its norm  4325 / 5179   DeltaNet b/a, conv, norms, gates  840 / 747
+#     DeltaNet heads                      1655 / 1460   attention (with QK-norm, RoPE)   988 / 714
+#     output gate, projection, residual   1732 / 1939   shared expert                    878 / 957
+#     experts: router 543 / 649, quantization 275 / 232, gate/up 4132 / 4430,
+#     SwiGLU 162 / 151, down 2017 / 2273, copies 180 / 143, sums 225 / 194
+# The Q8_0 projections (fused, output, shared expert) take 38 % of the prompt,
+# the Q4_K experts 42 %, DeltaNet 14 %, the attention 5 %.
