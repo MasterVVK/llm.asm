@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 130 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build. Qwen3-30B-A3B, a mixture of experts, runs from an `.asmbin` v5 made from a GGUF ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)). With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU ([Prompt on the NPU](#prompt-on-the-npu)).
+A port of the [llm.asm](https://github.com/alesha-pro/llm.asm) Linux inference engine (Qwen3-0.6B Q8_0) to AArch64 assembly, written from scratch with GNU `as` and `ld`: no C, no libc, a 130 KB static ELF (`build/asm-llm-arm64`). It uses the same model files (`.asmbin` v2, v4 with [Q4_0 and Q4_K weights](#q4_0-and-q4_k-weights), and ALF2 for [LFM2-700M](#lfm2-700m)), chat templates, tokenizer and output format as the x86-64 build. Qwen3-30B-A3B, a mixture of experts, runs from an `.asmbin` v5 made from a GGUF ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)). Qwen3.6-35B-A3B, whose layers mix the tokens mostly with Gated DeltaNet, runs from an `.asmbin` v6 ([Qwen3.6-35B-A3B](#qwen36-35b-a3b-gated-deltanet)). With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU ([Prompt on the NPU](#prompt-on-the-npu)).
 
 ## What differs from the x86-64 code
 
@@ -47,6 +47,7 @@ Prefill with DDR fixed, tokens per second: this port 26.8 / 37.8 / 44.6 on 1 / 2
 - **NPU.** With `--npu` the matrix products and the attention of the prompt run on the RK3588's NPU in fp16: on four A76 prompts of Qwen3-0.6B are 2.1–6.1 times faster (227 tokens: 1237–1385 instead of 283–300 tok/s, 1732 tokens: 1035–1105 instead of 182), of Qwen3-1.7B 2.5–7.2 times, of Qwen3-4B Q4_K 3.2–9.2 times (227 tokens: 265–266 instead of 35–36 tok/s, 1732 tokens: 239–242 instead of 26.3) and of Qwen3-8B Q4_K 2.9–10.7 times (227 tokens: 143–146 instead of 17.8–19.0, 1732 tokens: 148–150 instead of 14.0–14.2), with logits closer to the reference; the NPU and the CPU work at once on the two halves of a pass, the NPU adds the parts of a split product itself, its weights get the banks they need to stream at full speed, and the threads keep the softmax ([Prompt on the NPU](#prompt-on-the-npu)).
 - **Server.** `--serve` keeps the model and the NPU's weights between prompts, and `scripts/serve.py` puts an OpenAI-compatible HTTP API in front of it: Qwen3-4B with `--npu` gives the first token of a 34-token prompt after 0.36–0.39 s instead of the 4.2 s of a single run, which loads the model and makes the NPU's fp16 weights first ([Server](#server)).
 - **Mixture of experts.** Qwen3-30B-A3B (30.5 B parameters, 3.3 B per token) runs from its Q4_K_M GGUF, converted without loss. With `--npu` on four A76 its prompt takes 51–54 tok/s from 227 to 1732 tokens (53–59 on all eight cores), 2.8–3.0 times as fast as Ollama and 2.8–3.7 times as fast as llama.cpp, and it decodes at 6.0–10.1 tok/s, 23–46% faster than Ollama. The greedy text is llama.cpp's byte for byte ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)).
+- **Gated DeltaNet.** Qwen3.6-35B-A3B (34.7 B parameters, 3 B per token; three layers in four with a linear attention, Gated DeltaNet) runs on the CPU from an `.asmbin` v6 made from its GGUF. On four A76 its prompt takes 29–45 tok/s from 34 to 1739 tokens (30–49 on all eight cores), about twice as fast as llama.cpp, and it decodes at 6.2–7.3 tok/s, 1.5 times as fast as llama.cpp. The greedy text is llama.cpp's byte for byte ([Qwen3.6-35B-A3B](#qwen36-35b-a3b-gated-deltanet)).
 - **Prefill** is batched, with a register-tiled matrix kernel, one attention job per layer and the per-token steps spread over the threads: on 4×A76 this port is 45% faster than llama.cpp on a 227-token prompt (297–300 vs 206 tok/s), 34% on a 34-token one (286 vs 213) and 52% on a 1732-token one (185 vs 122, [Long prompts](#long-prompts)), on one A76 29% faster and on four A55 62–77% faster (84–94 vs 52–53; token by token, llama.cpp is 1.6–4.3× faster).
 
 ## Ollama and two OSes at once
@@ -624,6 +625,27 @@ On all eight cores (`taskset -c 0-7`, `-t 8`) the A55 take part in the experts o
 
 The board slows its A76 at 85 °C, and prompts of 872 and 1732 tokens reach it in every engine; the runs start at 73 °C or below.
 
+## Qwen3.6-35B-A3B: Gated DeltaNet
+
+Qwen3.6-35B-A3B has 40 layers. Three of every four mix the tokens with Gated DeltaNet, a linear attention whose state is a 128 × 128 matrix per value head (32 heads), updated by a gated delta rule; every fourth layer has full attention over 16 query heads of 256 values and 2 kv heads, with an output gate. Each layer's MLP is a mixture of 256 experts with an inner size of 512, of which a router picks 8 per token, plus a shared expert. That is 34.7 billion parameters, 3 billion of them used per token, with a vocabulary of 248,320 tokens. `scripts/export_gguf_q35.py` turns a GGUF of llama.cpp's `qwen35moe` into an `.asmbin` v6: the projections stay Q8_0 (Q6_K becomes Q8_0) and the experts Q4_K, and each layer has a descriptor with its kind and the offsets of its tensors. With `--consume-gguf` the blocks of each tensor of the GGUF are freed once it is converted, so the disk never holds both files; the conversion of unsloth's UD-Q4_K_S file takes 176 s on one A76 and gives 19.75 GiB. `scripts/ref_q35.py` is a NumPy reference of the format in float64.
+
+**Generation** (`q35.s`). In a DeltaNet layer one projection gives q, k, v and the gate z; a causal convolution of 4 taps with SiLU runs over q, k and v; q and k get L2 norms; small F32 projections give each head's β and decay. Each value head then applies the delta rule to its state in blocks of 32 columns that stay in the cache: one pass reads Sᵀk and Sᵀq, the next updates the block. The output is the RMS norm of each head times SiLU(z). The attention layers use QK-norm, rotary embeddings on the first 64 of the 256 dimensions, and the sigmoid of their gate rows on the output; pairs of query heads read each K and V row once (`attn_pair_dec`). The tokenizer has Qwen3.6's 26 added tokens and its pre-split, where combining marks join letters.
+
+**Prompt** (`q35_prefill`). Layer by layer, in passes of 32 tokens: the fused projection as a batch job; DeltaNet's convolution by blocks of channels and its heads, each head over the tokens in turn with its state in the core's cache; the attention by pairs of query heads over groups of tokens (`attn_pair_item`); then the layer's shared expert and its experts for all tokens at once, as for Qwen3-30B-A3B. The logits are those of the token-by-token path bit for bit.
+
+**Correctness.** The first 4 layers (3 of DeltaNet, 1 of attention) against the float64 reference: a cosine of 0.99980–0.99984 of the logits with the same top 5 tokens; the reference against llama.cpp: 0.9995–0.9998. On the full model the 39 tokens generated greedily for a raw chat prompt are llama.cpp's byte for byte. The tokenizer gives Hugging Face's tokens for 7,129 of 7,131 texts; the other two are longer than the engine's 8,192 tokens.
+
+Speed with the server (`--serve`, a KV cache of 4096 positions), 64 tokens generated, the board at 73 °C or below before each request; llama.cpp 3797e3c is `llama-bench` on the same GGUF with 4 threads on the A76 (`results/q36.txt`): the prompt in tokens per second (the first token in brackets), then decode.
+
+| Prompt, tokens | all 8 cores | four A76 | llama.cpp, four A76 |
+|---:|---:|---:|---:|
+| 34 | 27.9–30.3 (1.12–1.22 s) / 7.0–7.3 | 29.2–29.4 (1.16–1.17 s) / 7.2–7.3 | 14.2 / 4.9 |
+| 227 | 45.1–46.1 (4.9–5.0 s) / 7.1–7.2 | 43.2–43.5 (5.2–5.3 s) / 7.1–7.2 | 22.3 |
+| 875 | 48.6 (18.0 s) / 6.9 | 44.8 (19.5 s) / 6.7 | 23.3 (872) |
+| 1739 | 42.6 (40.8 s) / 6.4 | 40.8 (42.6 s) / 6.2 | 19.2 (1732) |
+
+The prompt runs about twice as fast as llama.cpp's and decode 1.5 times as fast. The server holds 20.6 GB and does not swap; while llama.cpp ran, the board's swap grew from 4.4 to 8 GB. Grouping the query heads in pairs for the attention of heads of 256 took the 875- and 1739-token prompts from 35.2 and 27.6 tok/s to 48.6 and 42.6 on all eight cores, and decode after them from 6.1 and 5.0 to 6.9 and 6.4, with the same logits and tokens. In the profile of the 875-token prompt the Q8_0 projections take 38% of the time, the Q4_K experts 42%, DeltaNet 14% and the attention 5%. The prompt of this model does not run on the NPU yet.
+
 ## Build and run
 
 ```bash
@@ -643,9 +665,10 @@ python3 scripts/gen_a55_kernels.py   # rewrites aarch64/kernels_a55.s: the A55 G
 python3 scripts/export_weights.py --model-dir <Qwen3 checkpoint> --out models/qwen3-0.6b-q4_k.asmbin --quant q4_k --imatrix <upstream scripts/imatrix/qwen3-0.6b.npz>
 python3 scripts/export_gguf_moe.py <qwen3moe .gguf> <Qwen3 tokenizer.json> models/qwen3-30b-a3b.asmbin   # mixture of experts, .asmbin v5
 taskset -c 0-7 build/asm-llm-arm64 -m models/qwen3-30b-a3b.asmbin -p "..." -n 64 --npu -t 8   # the experts of the prompt on the A55 too
+python3 scripts/export_gguf_q35.py <qwen35moe .gguf> <Qwen3.6 tokenizer.json> models/qwen3.6-35b-a3b.asmbin --consume-gguf   # Gated DeltaNet, .asmbin v6; uses up the GGUF
 ```
 
-The model file is the same `.asmbin` v2 or v4 as for x86-64 (`scripts/export_weights.py`, `--quant q4_0` / `q4_k` for v4). Qwen3-30B-A3B uses the `.asmbin` v5 of `scripts/export_gguf_moe.py`, made from a GGUF ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)). LFM2-700M uses the ALF2 file of `scripts/export_lfm2.py`, also shared with x86-64. `--tokens <csv>` passes exact token IDs; `--tokenize` prints the prompt IDs and exits.
+The model file is the same `.asmbin` v2 or v4 as for x86-64 (`scripts/export_weights.py`, `--quant q4_0` / `q4_k` for v4). Qwen3-30B-A3B uses the `.asmbin` v5 of `scripts/export_gguf_moe.py`, made from a GGUF ([Qwen3-30B-A3B](#qwen3-30b-a3b-a-mixture-of-experts)). Qwen3.6-35B-A3B uses the `.asmbin` v6 of `scripts/export_gguf_q35.py` ([Qwen3.6-35B-A3B](#qwen36-35b-a3b-gated-deltanet)). LFM2-700M uses the ALF2 file of `scripts/export_lfm2.py`, also shared with x86-64. `--tokens <csv>` passes exact token IDs; `--tokenize` prints the prompt IDs and exits.
 
 ## License
 
