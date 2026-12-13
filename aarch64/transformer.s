@@ -15,7 +15,8 @@
         .global moe_prefill, fb_mm, mm_item
         .global fb_t0
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, emb_row, g_emb_rs
-        .global attn_pair_item, ap_qsrc
+        .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
+        .global msg_npu_err
 
         .macro ALIGN64 reg
         add     \reg, \reg, #63
@@ -1415,8 +1416,9 @@ norm_item:
 // into four rows on the stack (they stay in this core's caches, where rows
 // of BXB would go to memory and back), and their fp16 into the input of the
 // next matmul (Q/K/V or gate/up). Four tokens share the 64-byte lines of the
-// NPU's planes. With fb_post (the experts' input, moe_prefill) the norms go
-// into their rows of BXB in f32 instead.
+// NPU's planes. With fb_post = 1 (the experts' input, moe_prefill) the norms
+// go into their rows of BXB in f32 instead; with 2 into both (q35_prefill,
+// whose CPU items read those rows too).
 npu_norm_item:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -1493,7 +1495,8 @@ npu_norm_item:
         b.lo    21b
         ADR_L   x9, fb_post
         ldr     x9, [x9]
-        cbnz    x9, 9f
+        cmp     x9, #1
+        b.eq    9f
         ldr     x3, [x19, #CTX_DIM]
         mov     x1, x24
         cmp     x21, #4
@@ -1527,7 +1530,15 @@ npu_norm_item:
 // group), in pieces of up to 1024 channels: their gate and up from the
 // outputs of gate + up into rows on the stack (they stay in this core's
 // caches, where rows of BGU would go to memory and back), gate = silu(gate)
-// * up there, and its fp16 into the input of down
+// * up there, and its fp16 into the input of down. In v6 those of the shared
+// expert (its size for hidden_dim).
+        .macro  SILU_HID reg            // hidden_dim, or the shared expert's
+        ldr     \reg, [x19, #CTX_HIDDEN_DIM] // size in v6; clobbers x9, x10
+        ldr     x9, [x19, #CTX_IS_HYB]
+        ldr     x10, [x19, #CTX_SH_DIM]
+        cmp     x9, #0
+        csel    \reg, \reg, x10, eq
+        .endm
 npu_silu_item:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -1543,7 +1554,7 @@ npu_silu_item:
         lsr     x20, x0, #2
         lsl     x20, x20, #2            // x20 = t0
         and     x0, x0, #3              // quarter
-        ldr     x5, [x19, #CTX_HIDDEN_DIM]
+        SILU_HID x5
         lsr     x1, x5, #5              // blocks of 32
         mul     x2, x1, x0
         lsr     x2, x2, #2              // first block of the quarter
@@ -1570,7 +1581,7 @@ npu_silu_item:
         mov     x4, x25
         mov     x5, #0
         bl      npu_gather4
-        ldr     x5, [x19, #CTX_HIDDEN_DIM]
+        SILU_HID x5
         mov     x0, x20                 // up + k0: rows hidden_dim + k0 ..
         add     x1, x21, x5
         lsr     x1, x1, #2
@@ -1587,7 +1598,7 @@ npu_silu_item:
         madd    x3, x26, x25, x23
         mov     x4, #0
         bl      npu_gather
-        ldr     x5, [x19, #CTX_HIDDEN_DIM]
+        SILU_HID x5
         add     x0, x20, x26
         add     x1, x21, x5
         lsr     x1, x1, #2

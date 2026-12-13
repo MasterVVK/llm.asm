@@ -72,10 +72,20 @@
 //   and O (npu_nmm), and the attention; its experts stay on the threads. Its
 //   passes run in one piece, layer by layer, each layer's from position 0
 //   (npa_rewind).
+// - Qwen3.5/3.6 (.asmbin v6, q35_prefill) has four: the fused input
+//   projection (that of a DeltaNet layer, or of an attention layer: a fifth
+//   kind in the same place of the layer's block), the output projection, and
+//   the shared expert's gate/up and down, taken from each layer's
+//   descriptor. DeltaNet, the attention (heads of 256: npa_setup keeps it on
+//   the threads) and the experts stay on the threads; its passes run in one
+//   piece.
 // Register names follow the register map of Mesa's Rocket driver (MIT); the
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
         .include "constants.s"
+        .if     DESC_SZ != 128
+        .error  "npu_init addresses the v6 descriptors with lsl #7"
+        .endif
 
         .equ SYS_ioctl,         29
         .equ O_RDWR_CLOEXEC,    0x80002
@@ -598,8 +608,8 @@ npu_kind:
         ret
 
 // int npu_init(uint64 B x0, uint64 n x1) -> 0 when the NPU takes the batched
-// prompt's matmuls, else 1 (no rknpu device), 2 (not Qwen3, or sizes the
-// tiles do not fit), 3 (driver buffers) or 4 (the fp16 weights and
+// prompt's matmuls, else 1 (no rknpu device), 2 (not Qwen3 or v6, or sizes
+// the tiles do not fit), 3 (driver buffers) or 4 (the fp16 weights and
 // NPU_MEM_SPARE exceed the available memory). n: the prompt's tokens, whose
 // attention runs there too when its buffers fit the memory (npa_setup). B:
 // the tokens of the prompt's largest pass; K is split
@@ -635,8 +645,12 @@ npu_init:
         cbnz    x1, .Lni_fail
         ldr     x1, [x19, #CTX_HEAD_DIM] // the batched attention by pairs of
         cmp     x1, #128                // query heads (attn_pair_item), whose
-        b.ne    .Lni_fail               // outputs stay f32 for the NPU
-        ldr     x1, [x19, #CTX_N_HEADS]
+        b.eq    1f                      // outputs stay f32 for the NPU: heads
+        ldr     x2, [x19, #CTX_IS_HYB]  // of 128, or of 256 in v6
+        cmp     x1, #256
+        ccmp    x2, #0, #4, eq
+        b.eq    .Lni_fail
+1:      ldr     x1, [x19, #CTX_N_HEADS]
         ldr     x2, [x19, #CTX_N_KV_HEADS]
         udiv    x1, x1, x2
         tbnz    x1, #0, .Lni_fail
@@ -645,14 +659,18 @@ npu_init:
         mov     x0, #1
         cbnz    x1, .Lni_fail
         ldr     x0, [x19, #CTX_IS_MOE]  // matmuls of a layer: Q/K/V, O, gate/up
-        cmp     x0, #0                  // and down, or with experts Q/K/V and O
-        mov     x0, #4                  // (the experts stay on the threads)
-        mov     x1, #2
+        ldr     x2, [x19, #CTX_IS_HYB]  // and down, or with experts Q/K/V and O
+        cmp     x0, #0                  // (the experts stay on the threads); v6:
+        ccmp    x2, #0, #0, ne          // the fused projection, O, the shared
+        mov     x0, #2                  // expert's gate/up and down
+        mov     x1, #4
         csel    x0, x0, x1, eq
         ADR_L   x9, npu_nmm
         str     x0, [x9]
         ADR_L   x20, npu_kinds
 .Lni_kinds:
+        ldr     x9, [x19, #CTX_IS_HYB]
+        cbnz    x9, .Lni_kinds6
         mov     x0, x20                 // fused Q/K/V: K = dim
         ldr     x1, [x19, #CTX_DIM]
         ldr     x2, [x19, #CTX_Q_DIM]
@@ -688,7 +706,9 @@ npu_init:
         mov     x4, x22
         bl      npu_kind
         orr     x21, x21, x0
-1:      mov     x0, #2
+1:
+.Lni_kok:
+        mov     x0, #2
         cbnz    x21, .Lni_fail
         ldr     x0, [sp, #96]           // a pass that runs as two halves
         cmp     x0, #(2 * NPU_MIN_B)    // (transformer.s: npu_pipe_ok with
@@ -720,6 +740,11 @@ npu_init:
         ldr     x9, [x9]
         cmp     x26, x9
         b.lo    1b
+        ldr     x9, [x19, #CTX_IS_HYB]  // v6: the fused projection of an
+        cbz     x9, .Lni_koff           // attention layer where a DeltaNet
+        ldr     x10, [x20, #NK_KOFF]    // layer's is (it has no more rows:
+        str     x10, [x20, #(4 * NK_SZ + NK_KOFF)] // .Lni_kinds6)
+.Lni_koff:
         // buffers: per IOMMU domain those of a pass in two slots (NPU_BATCH
         // tokens, and NPU_BATCH / 2 for the second half of a pipelined pass);
         // the layers' weights fill the domains in order. First the memory:
@@ -890,6 +915,8 @@ npu_init:
         mov     x23, #0                 // matmul
 3:      mov     x9, #NK_SZ
         madd    x24, x23, x9, x20
+        ldr     x9, [x19, #CTX_IS_HYB]
+        cbnz    x9, 31f
         ldr     x1, [x19, #CTX_LAYER_STRIDE]
         ldr     x2, [x19, #CTX_LAYERS_PTR]
         madd    x1, x22, x1, x2
@@ -899,7 +926,20 @@ npu_init:
         add     x1, x1, x4              // its rows in the file
         ADR_L   x9, g_wt
         ldr     w5, [x9, x3, lsl #2]    // their type
-        ADR_L   x9, npu_wbufs
+        b       32f
+31:     ldr     x2, [x19, #CTX_LAYERS_PTR] // v6: the layer's descriptor; the
+        add     x2, x2, x22, lsl #7     // fused projection of an attention
+        ldr     x4, [x2, #D_KIND]       // layer is matmul 4; the rows at the
+        cmp     x23, #0                 // descriptor's offset in the file, Q8_0
+        ccmp    x4, #0, #4, eq
+        add     x9, x20, #(4 * NK_SZ)
+        csel    x24, x9, x24, ne
+        ldr     x3, [x24, #NK_PROJ]
+        ldr     x4, [x2, x3]
+        ldr     x1, [x19, #CTX_MMAP_BASE]
+        add     x1, x1, x4
+        mov     w5, #0
+32:     ADR_L   x9, npu_wbufs
         mov     x10, #NB_SZ
         madd    x9, x22, x10, x9
         ldr     x2, [x9, #NB_PTR]
@@ -932,7 +972,13 @@ npu_init:
         bl      npu_cm
         add     x22, x22, #1
         b       2b
-4:      bl      sys_clock_ns
+4:      ldr     x0, [x19, #CTX_IS_MOE]  // experts: the file's pages that the
+        cbz     x0, 44f                 // conversion read out of this process
+        ldr     x0, [x19, #CTX_MMAP_BASE] // again, as after model_init (the
+        ldr     x1, [x19, #CTX_MMAP_SIZE] // CPU reads the repacked copies)
+        mov     x2, #MADV_DONTNEED
+        bl      sys_madvise
+44:     bl      sys_clock_ns
         sub     x27, x0, x27
         mov     x0, #2
         ADR_L   x1, msg_npu_on
@@ -1004,6 +1050,59 @@ npu_init:
         str     x0, [x9]
         mov     x0, #0
         b       .Lni_ret
+.Lni_kinds6:
+        // v6, the matmuls of a layer from its descriptor's offsets (NK_PROJ):
+        // 0 the fused projection of a DeltaNet layer (q, k, v, z), 1 the
+        // output projection, 2 the shared expert's gate/up, 3 its down, and
+        // 4 the fused projection of an attention layer (q, k, v, gate), which
+        // takes the place of 0 in the layer's block: no more rows than it
+        mov     x0, x20
+        ldr     x1, [x19, #CTX_DIM]
+        ldr     x2, [x19, #CTX_NKH]
+        ldr     x3, [x19, #CTX_NVH]
+        add     x2, x2, x3
+        lsl     x2, x2, #8
+        mov     x3, #D_PROJ
+        mov     x4, x22
+        bl      npu_kind
+        mov     x21, x0
+        add     x0, x20, #NK_SZ
+        ldr     x1, [x19, #CTX_Q_DIM]
+        ldr     x2, [x19, #CTX_DIM]
+        mov     x3, #D_O
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        add     x0, x20, #(2 * NK_SZ)
+        ldr     x1, [x19, #CTX_DIM]
+        ldr     x2, [x19, #CTX_SH_DIM]
+        lsl     x2, x2, #1
+        mov     x3, #D_SHGU
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        add     x0, x20, #(3 * NK_SZ)
+        ldr     x1, [x19, #CTX_SH_DIM]
+        ldr     x2, [x19, #CTX_DIM]
+        mov     x3, #D_SHD
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        add     x0, x20, #(4 * NK_SZ)
+        ldr     x1, [x19, #CTX_DIM]
+        ldr     x2, [x19, #CTX_Q_DIM]
+        ldr     x3, [x19, #CTX_KV_DIM]
+        add     x2, x2, x3
+        lsl     x2, x2, #1
+        mov     x3, #D_PROJ
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        ldr     x9, [x20, #NK_N]        // rows of 4 <= rows of 0
+        ldr     x10, [x20, #(4 * NK_SZ + NK_N)]
+        cmp     x10, x9
+        cinc    x21, x21, hi
+        b       .Lni_kok
 .Lni_buf:
         mov     x0, #3
 .Lni_fail:
@@ -1769,12 +1868,15 @@ npu_mm_in:
 // reads pay off, since a CPU step of the other half runs meanwhile
 // (Qwen3-1.7B, 227 tokens: +33 %, 15 % faster); more do not (Qwen3-0.6B, 100
 // tokens: +76 %, slower; 34 tokens: twice the reads). A model with experts
-// runs its passes in one piece (moe_prefill): 0. Leaf.
+// runs its passes in one piece (moe_prefill, q35_prefill): 0. Leaf.
 npu_pipe_ok:
         ADR_L   x9, npu_nmm
         ldr     x9, [x9]
         cmp     x9, #4
         b.ne    8f
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_IS_HYB]
+        cbnz    x9, 8f
         add     x1, x0, #1
         lsr     x1, x1, #1
         add     x1, x1, #3
@@ -2230,7 +2332,7 @@ npu_helper_main:
 // of 16). Into npu_io: the size of each slot's attention buffer, and
 // register lists and task tables for the attention jobs where those of the
 // matmuls are fewer. A job needs a task on each core: three kv heads or
-// more. Leaf.
+// more; the layouts hold heads of 128 values. Leaf.
 npa_setup:
         ADR_L   x9, npa_on
         str     xzr, [x9]
@@ -2238,6 +2340,9 @@ npa_setup:
         cmp     x0, x10
         b.hi    8f
         ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_HEAD_DIM]
+        cmp     x11, #128
+        b.ne    8f
         ldr     x11, [x10, #CTX_N_HEADS]
         ldr     x12, [x10, #CTX_N_KV_HEADS]
         cmp     x12, #3
@@ -3390,8 +3495,8 @@ npu_prof_print:
         ADR_L   x1, msg_prof_nl
         bl      write_cstr
         add     x19, x19, #1
-        cmp     x19, #4
-        b.lo    1b
+        cmp     x19, #5                 // the 5th: v6's fused projection of
+        b.lo    1b                      // an attention layer
         mov     x0, #2
         ADR_L   x1, msg_profc
         bl      write_cstr
@@ -3628,8 +3733,8 @@ npu_bufs:  .skip NPU_MAX_DOM * 2 * NB_DSZ // the buffers of a pass, per domain
 npu_wbufs: .skip MAX_LAYERS * NB_SZ      // weights, one buffer per layer (follows
                                         // npu_bufs: npu_release)
         .balign 8
-npu_kinds: .skip 4 * NK_SZ
-npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with experts
+npu_kinds: .skip 5 * NK_SZ             // the 5th: v6 (.Lni_kinds6)
+npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with experts (v5)
 npu_io:    .skip 2 * NB_N * 8           // sizes of the buffers of slot 0, 1 (as NB_IN ..)
 npu_ndom:  .skip 8                      // domains in use
 npu_ldom:  .skip MAX_LAYERS             // domain of each layer
@@ -3671,7 +3776,7 @@ npa_g:     .skip 2 * NG_SZ              // per slot: its half
 npa_cur:   .skip NC_SZ                  // the half the items work on
 fb_npu:    .skip 8                      // this prompt pass runs them on the NPU
         .ifdef NPU_PROF
-npu_prof:  .skip 4 * 48
+npu_prof:  .skip 5 * 48
 npu_profc: .skip 9 * 8
 npu_profw: .skip 8                      // time the main thread waited for the NPU
         .endif

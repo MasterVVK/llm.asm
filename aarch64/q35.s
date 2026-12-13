@@ -845,7 +845,8 @@ dn_slot_bytes:
         and     x0, x0, #~63
         ret
 
-// void q35_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2)
+// void q35_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2,
+//                  uint64 pass x3)
 // The prompt of an .asmbin v6 from position 0, layer by layer, in passes of
 // up to MAX_BATCH tokens with the items of the batched prefill (norm_item,
 // the batch kernels by mm_item): the input norm, the fused projection of the
@@ -857,17 +858,25 @@ dn_slot_bytes:
 // attention of pairs of query heads over groups of tokens (attn_pair_item,
 // q from the rows of buf_dnb; token by token by tp_attn for other head
 // shapes), the output gate; the output projection of buf_batt, the
-// residual and the post-attention norm into buf_mbxb. Then the layer's
-// shared expert for all tokens (in passes) and its experts
-// (moe_layer_batch). The DeltaNet states and histories end as after n
-// transformer_forward calls; the logits of the last token when asked.
+// residual and the post-attention norm into buf_mbxb; the shared expert of
+// the pass. Then the layer's experts for all tokens (moe_layer_batch). The
+// DeltaNet states and histories end as after n transformer_forward calls;
+// the logits of the last token when asked. With the NPU (g_npu_on, n >=
+// NPU_MIN_B) passes of equal size, at most `pass` tokens (the split of K in
+// npu_init assumes those), whose fused projection, output projection and
+// shared expert run there in fp16 (npu_norm_item writes the norms into the
+// input of the next matmul, q35_rows_item its outputs into buf_dnb,
+// dnb_qn_item the gated buf_batt into the input of O, npu_silu_item and
+// q35_shadd_item the shared expert); DeltaNet, the attention and the
+// experts stay on the threads.
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
         .equ QF_SAVE_BXB, 120
         .equ QF_SAVE_Q,   128
         .equ QF_SAVE_ATT, 136
-        .equ QF_SZ,       144
+        .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU
+        .equ QF_SZ,       160
 q35_prefill:
         stp     x29, x30, [sp, #-QF_SZ]!
         stp     x19, x20, [sp, #16]
@@ -889,6 +898,23 @@ q35_prefill:
         str     x0, [sp, #QF_TOKS]
         mov     x20, x1                         // n
         str     x2, [sp, #QF_LOGITS]
+        mov     x9, #0                          // the NPU: passes of equal size
+        ADR_L   x10, g_npu_on                   // up to `pass` tokens
+        ldr     x10, [x10]
+        cbz     x10, 1f
+        cmp     x20, #NPU_MIN_B
+        b.lo    1f
+        mov     x10, #NPU_BATCH
+        cmp     x3, x10
+        csel    x3, x3, x10, ls
+        cbz     x3, 1f
+        add     x9, x20, x3
+        sub     x9, x9, #1
+        udiv    x9, x9, x3                      // passes
+        add     x10, x20, x9
+        sub     x10, x10, #1
+        udiv    x9, x10, x9                     // tokens of each
+1:      str     x9, [sp, #QF_PASS]
         ldr     x21, [x19, #CTX_DIM]
         ldr     x22, [x19, #CTX_MMAP_BASE]
         ADR_L   x28, qp
@@ -904,7 +930,9 @@ q35_prefill:
         udiv    x0, x0, x1
         ADR_L   x9, tp_gqa
         str     w0, [x9]
-        ADR_L   x9, fb_npu                      // the CPU only
+        ADR_L   x9, fb_npu                      // the CPU (per pass below)
+        str     xzr, [x9]
+        ADR_L   x9, fb_post
         str     xzr, [x9]
         ADR_L   x9, npa_act
         str     xzr, [x9]
@@ -1001,9 +1029,12 @@ q35_prefill:
         mov     x25, #0                         // pos0 of the pass
 .Lqp_pass:
         cmp     x25, x20
-        b.hs    .Lqp_ffn
+        b.hs    .Lqp_experts
         sub     x26, x20, x25
-        mov     x9, #MAX_BATCH
+        ldr     x9, [sp, #QF_PASS]
+        cmp     x9, #0
+        mov     x10, #MAX_BATCH
+        csel    x9, x9, x10, ne
         cmp     x26, x9
         csel    x26, x26, x9, ls                // B
         str     x26, [x28, #QP_B]
@@ -1022,13 +1053,20 @@ q35_prefill:
         str     x26, [x9]
         ADR_L   x9, tp_pos
         str     x25, [x9]
-        ldr     x0, [x27, #D_IN]                // the input norm (and the q8b slots)
+        ldr     x9, [sp, #QF_PASS]              // the pass on the NPU: one of
+        cmp     x9, #0                          // NPU_MIN_B tokens or more
+        ccmp    x26, #NPU_MIN_B, #0, ne
+        cset    x9, hs
+        ADR_L   x10, fb_npu
+        str     x9, [x10]
+        ldr     x0, [x27, #D_IN]                // the input norm
         add     x0, x0, x22
-        ADR_L   x9, fb_norm
-        str     x0, [x9]
-        ADR_L   x9, fb_res
-        str     xzr, [x9]
-        ADR_L   x0, norm_item
+        ADR_L   x10, fb_norm
+        str     x0, [x10]
+        ADR_L   x10, fb_res
+        str     xzr, [x10]
+        cbnz    x9, .Lqp_npu_in
+        ADR_L   x0, norm_item                   // (and the q8b slots)
         mov     x1, x26
         bl      tp_for
         ldr     x0, [x27, #D_PROJ]              // the fused projection
@@ -1043,6 +1081,7 @@ q35_prefill:
         ADR_L   x2, tp_pstep
         ldr     x2, [x2]
         bl      tp_for_steps
+.Lqp_mix:
         MPROF   16
         ldr     x0, [x27, #D_KIND]
         cbnz    x0, .Lqp_attn
@@ -1139,6 +1178,9 @@ q35_prefill:
         ADR_L   x9, tp_pos
         str     x25, [x9]
 .Lqp_out:
+        ADR_L   x9, fb_npu
+        ldr     x9, [x9]
+        cbnz    x9, .Lqp_npu_out
         ADR_L   x0, dnb_q_item                  // buf_batt (gated) into the slots
         mov     x1, x26
         bl      tp_for
@@ -1165,30 +1207,7 @@ q35_prefill:
         mov     x1, x26
         bl      tp_for
         MPROF   21
-        add     x25, x25, x26
-        b       .Lqp_pass
-.Lqp_ffn:
-        mov     x25, #0                         // the shared expert, in passes
-11:     cmp     x25, x20
-        b.hs    12f
-        sub     x26, x20, x25
-        mov     x9, #MAX_BATCH
-        cmp     x26, x9
-        csel    x26, x26, x9, ls
-        str     x26, [x28, #QP_B]
-        mul     x0, x25, x21
-        lsl     x0, x0, #2
-        ldr     x1, [x19, #CTX_BUF_MBX]
-        add     x1, x1, x0
-        str     x1, [x19, #CTX_BUF_BX]
-        ldr     x1, [x19, #CTX_BUF_MBXB]
-        add     x1, x1, x0
-        str     x1, [x19, #CTX_BUF_BXB]
-        ADR_L   x9, g_mm_b
-        str     x26, [x9]
-        ADR_L   x9, tp_ab_b
-        str     x26, [x9]
-        ADR_L   x0, sh_in_item
+        ADR_L   x0, sh_in_item                  // the shared expert of the pass
         mov     x1, x26
         bl      tp_for
         ldr     x0, [x27, #D_SHGU]
@@ -1222,9 +1241,11 @@ q35_prefill:
         ADR_L   x0, sh_add_item
         mov     x1, x26
         bl      tp_for
+.Lqp_next:
+        MPROF   22
         add     x25, x25, x26
-        b       11b
-12:     MPROF   22
+        b       .Lqp_pass
+.Lqp_experts:
         mov     x0, x24                         // the experts of every token
         ldr     x1, [x27, #D_ROUTER]
         add     x1, x1, x22
@@ -1272,6 +1293,141 @@ q35_prefill:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #QF_SZ
+        ret
+.Lqp_npu_in:                                    // the NPU: the input norm into
+        ldr     x0, [x27, #D_KIND]              // the input of the fused
+        cmp     x0, #0                          // projection (matmul 4 in an
+        mov     x0, #4                          // attention layer: npu_init),
+        csel    x0, xzr, x0, eq                 // and into the f32 rows of
+        mov     x1, x26                         // buf_bxb (dnb_ba_item reads
+        mov     x2, x24                         // them); its outputs into the
+        mov     x3, #0                          // rows of buf_dnb
+        bl      npu_mm_in
+        mov     x0, #2
+        ADR_L   x9, fb_post
+        str     x0, [x9]
+        ADR_L   x0, npu_norm_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        ADR_L   x9, fb_post
+        str     xzr, [x9]
+        mov     x0, x24
+        bl      npu_mm_run
+        cbnz    x0, .Lqp_npu_err
+        ADR_L   x0, q35_rows_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        b       .Lqp_mix
+.Lqp_npu_out:                                   // the NPU: buf_batt (gated) into
+        mov     x0, #1                          // the input of O, O
+        mov     x1, x26
+        mov     x2, x24
+        mov     x3, #0
+        bl      npu_mm_in
+        ADR_L   x0, dnb_qn_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        mov     x0, x24
+        bl      npu_mm_run
+        cbnz    x0, .Lqp_npu_err
+        ldr     x0, [x27, #D_POST]              // the residual, the post-attention
+        add     x0, x0, x22                     // norm: f32 rows of buf_mbxb (the
+        ADR_L   x9, fb_norm                     // experts' input) and the input
+        str     x0, [x9]                        // of the shared expert's gate/up
+        mov     x0, #1
+        ADR_L   x9, fb_res
+        str     x0, [x9]
+        mov     x0, #2
+        ADR_L   x9, fb_post
+        str     x0, [x9]
+        mov     x0, #2
+        mov     x1, x26
+        mov     x2, x24
+        mov     x3, #0
+        bl      npu_mm_in
+        ADR_L   x0, npu_norm_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        ADR_L   x9, fb_post
+        str     xzr, [x9]
+        MPROF   21
+        mov     x0, x24                         // the shared expert: gate/up,
+        bl      npu_mm_run                      // SwiGLU into the input of down,
+        cbnz    x0, .Lqp_npu_err                // down, its outputs times the
+        mov     x0, #3                          // gate onto the residual
+        mov     x1, x26
+        mov     x2, x24
+        mov     x3, #0
+        bl      npu_mm_in
+        ADR_L   x0, npu_silu_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        lsl     x1, x1, #2
+        bl      tp_for
+        mov     x0, x24
+        bl      npu_mm_run
+        cbnz    x0, .Lqp_npu_err
+        ADR_L   x0, q35_shadd_item
+        mov     x1, x26
+        bl      tp_for
+        ADR_L   x9, fb_npu
+        str     xzr, [x9]
+        b       .Lqp_next
+.Lqp_npu_err:
+        mov     x0, #2
+        ADR_L   x1, msg_npu_err
+        bl      write_cstr
+        mov     x0, #1
+        b       sys_exit_group
+
+// void q35_rows_item(uint64 g x0): the NPU's outputs of the fused projection
+// for tokens 4 g .. 4 g + 3 of the pass (fewer in the last group) into
+// their f32 rows of buf_dnb, which the CPU's items of the pass read.
+q35_rows_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        lsl     x19, x0, #2                     // t0
+        ADR_L   x9, tp_ab_b
+        ldr     x20, [x9]
+        sub     x20, x20, x19
+        cmp     x20, #4
+        mov     x9, #4
+        csel    x20, x20, x9, lo                // tokens of the group
+        mov     x21, #0
+        cmp     x20, #4
+        b.lo    1f
+        mov     x0, x19                         // four tokens: one 64-byte line
+        ADR_L   x9, qp                          // of each plane
+        ldr     x3, [x9, #QP_DNB]
+        ldr     x4, [x9, #QP_ROW]
+        madd    x3, x19, x4, x3
+        ldr     x2, [x9, #QP_M]
+        lsr     x2, x2, #2
+        mov     x1, #0
+        mov     x5, #0
+        bl      npu_gather4
+        b       9f
+1:      add     x0, x19, x21                    // the last group: one token at
+        ADR_L   x9, qp                          // a time
+        ldr     x3, [x9, #QP_DNB]
+        ldr     x4, [x9, #QP_ROW]
+        madd    x3, x0, x4, x3
+        ldr     x2, [x9, #QP_M]
+        lsr     x2, x2, #2
+        mov     x1, #0
+        mov     x4, #0
+        bl      npu_gather
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.lo    1b
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void dnb_ba_item(uint64 t x0): b and a of token t (its row of buf_bxb)
@@ -1574,6 +1730,74 @@ kv_store:
 // its gate rows in an attention layer) into its q8b slot.
 dnb_q_item:
         stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        bl      dnb_gate
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_Q_DIM]
+        mov     x2, x19
+        mov     x3, #0
+        bl      quantize_x_slot
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void dnb_qn_item(uint64 g x0): dnb_q_item for the NPU, tokens 4 g ..
+// 4 g + 3 of the pass (fewer in the last group): their rows of buf_batt
+// (gated in an attention layer) in fp16 into the input of O, four tokens
+// in one 64-byte line of each plane.
+dnb_qn_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        lsl     x19, x0, #2                     // t0
+        ADR_L   x9, tp_ab_b
+        ldr     x20, [x9]
+        sub     x20, x20, x19
+        cmp     x20, #4
+        mov     x9, #4
+        csel    x20, x20, x9, lo                // tokens of the group
+        mov     x21, #0
+1:      add     x0, x19, x21
+        bl      dnb_gate
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.lo    1b
+        ADR_L   x9, g_ctx
+        ldr     x3, [x9, #CTX_Q_DIM]
+        ldr     x1, [x9, #CTX_BUF_BATT]
+        mul     x10, x19, x3
+        add     x1, x1, x10, lsl #2             // row t0
+        cmp     x20, #4
+        b.lo    2f
+        mov     x0, x19
+        lsl     x2, x3, #2
+        lsr     x4, x3, #3
+        mov     x3, #0
+        bl      npu_scatter4
+        b       9f
+2:      mov     x21, #0                         // the last group: one token at
+3:      add     x0, x19, x21                    // a time
+        ADR_L   x9, g_ctx
+        ldr     x3, [x9, #CTX_Q_DIM]
+        ldr     x1, [x9, #CTX_BUF_BATT]
+        mul     x10, x0, x3
+        add     x1, x1, x10, lsl #2
+        mov     x2, #0
+        lsr     x3, x3, #3
+        bl      npu_scatter
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.lo    3b
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// float *dnb_gate(uint64 t x0) -> x0: token t's row of buf_batt, times
+// sigmoid of its gate rows (buf_dnb) in an attention layer.
+dnb_gate:
+        stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
         mov     x19, x0
         ADR_L   x9, g_ctx
@@ -1595,11 +1819,6 @@ dnb_q_item:
         mov     x2, x10
         bl      q35_gate
 1:      mov     x0, x20
-        ADR_L   x9, g_ctx
-        ldr     x1, [x9, #CTX_Q_DIM]
-        mov     x2, x19
-        mov     x3, #0
-        bl      quantize_x_slot
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -1652,11 +1871,64 @@ sh_add_item:
         ldr     x19, [x9, #CTX_DIM]
         mul     x20, x0, x19
         lsl     x20, x20, #2
-        ADR_L   x10, qp
-        ldr     x0, [x10, #QP_SHG]
-        ldr     x1, [x9, #CTX_BUF_BXB]
+        mov     x0, x20
+        bl      sh_gate
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_BUF_BX]
+        add     x0, x0, x20
+        ldr     x1, [x9, #CTX_BUF_BATT]
         add     x1, x1, x20
         mov     x2, x19
+        bl      moe_axpy
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void q35_shadd_item(uint64 t x0): sh_add_item for the NPU: the outputs of
+// the shared expert's down there (token t of the pass) through a row on the
+// stack.
+q35_shadd_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x29, sp
+        mov     x21, x0                         // t
+        ADR_L   x9, g_ctx
+        ldr     x19, [x9, #CTX_DIM]
+        lsl     x20, x19, #2
+        sub     sp, sp, x20
+        mov     x22, sp                         // the row
+        mul     x20, x21, x20                   // the token's offset in the rows
+        mov     x0, x21
+        mov     x1, #0
+        lsr     x2, x19, #2
+        mov     x3, x22
+        mov     x4, #0
+        bl      npu_gather
+        mov     x0, x20
+        bl      sh_gate
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_BUF_BX]
+        add     x0, x0, x20
+        mov     x1, x22
+        mov     x2, x19
+        bl      moe_axpy
+        mov     sp, x29
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// float sh_gate(uint64 off x0) -> s0: sigmoid(w . the row of buf_bxb at
+// byte offset off), the shared expert's gate (w: qp's QP_SHG).
+sh_gate:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_BUF_BXB]
+        add     x1, x1, x0
+        ldr     x2, [x9, #CTX_DIM]
+        ADR_L   x10, qp
+        ldr     x0, [x10, #QP_SHG]
         bl      moe_dot
         fcvt    d0, s0
         fneg    d0, d0
@@ -1668,15 +1940,7 @@ sh_add_item:
         fadd    d0, d0, d1
         fdiv    d0, d1, d0
         fcvt    s0, d0
-        ADR_L   x9, g_ctx
-        ldr     x0, [x9, #CTX_BUF_BX]
-        add     x0, x0, x20
-        ldr     x1, [x9, #CTX_BUF_BATT]
-        add     x1, x1, x20
-        mov     x2, x19
-        bl      moe_axpy
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #32
+        ldp     x29, x30, [sp], #16
         ret
 
         .data
@@ -1697,5 +1961,6 @@ dn_beta:  .skip 4 * 64
 dn_decay: .skip 4 * 64
 dn_par:   .skip 64                              // the heads' job (dn_head_item)
 qp:       .skip 128                             // q35_prefill's layer and pass
-qp_ba:    .skip 512 * MAX_BATCH                 // b, a [token][128]
-qp_gates: .skip 512 * MAX_BATCH                 // beta [64], decay [64] a token
+qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
+qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),
+                                                // beta [64], decay [64] a token

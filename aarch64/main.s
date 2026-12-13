@@ -261,19 +261,12 @@ _start:
 .Lnpu_setup:
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_CAP]
-        ldr     x0, [x25, #CTX_IS_HYB]  // v6: the prompt layer by layer
-        cbz     x0, 29f                 // (q35_prefill) on the CPU in passes
-        ldr     x0, [x24, #O_BATCH]     // of MAX_BATCH tokens; --batch 1:
-        cbnz    x0, 33f                 // token by token
-        mov     x0, #MAX_BATCH
-        str     x0, [x24, #O_BATCH]
-        b       33f
-29:     ldr     x0, [x24, #O_NPU]
+        ldr     x0, [x24, #O_NPU]
         cbnz    x0, 37f
         ldr     x0, [x25, #CTX_IS_MOE]  // experts: the prompt layer by layer
-        cbz     x0, 34f                 // (moe_prefill), on the CPU in passes of
-32:     ldr     x0, [x24, #O_BATCH]     // MAX_BATCH tokens; --batch 1: token by
-        cbnz    x0, 34f                 // token
+        cbz     x0, 34f                 // (moe_prefill, q35_prefill in v6), on
+32:     ldr     x0, [x24, #O_BATCH]     // the CPU in passes of MAX_BATCH
+        cbnz    x0, 34f                 // tokens; --batch 1: token by token
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_BATCH]
         b       34f
@@ -336,6 +329,7 @@ _start:
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         mov     x1, x23
         mov     x2, #1
+        ldr     x3, [x24, #O_BATCH]     // passes on the NPU: at most these
         bl      q35_prefill
         mov     x26, x23
         b       5f
