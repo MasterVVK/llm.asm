@@ -39,6 +39,7 @@
         .equ    QP_SHG, 80
         .equ    QP_GATE, 88
         .equ    QP_NKH, 96
+        .equ    QP_DTA, 104                     // the layer's dt bias and A
 
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
@@ -1096,21 +1097,13 @@ q35_prefill:
         ADR_L   x0, dnb_norm_item
         mov     x1, x26
         bl      tp_for
-        mov     x23, #0                         // the gates of each token
-7:      cmp     x23, x26
-        b.hs    8f
-        ADR_L   x0, qp_ba
-        add     x0, x0, x23, lsl #9
-        ldr     x1, [x27, #D_DTA]
-        add     x1, x1, x22
-        ADR_L   x2, qp_gates
-        add     x2, x2, x23, lsl #9
-        add     x3, x2, #256
-        ldr     x4, [x19, #CTX_NVH]
-        bl      dn_gates
-        add     x23, x23, #1
-        b       7b
-8:      MPROF   17
+        ldr     x0, [x27, #D_DTA]               // the gates of each token
+        add     x0, x0, x22
+        str     x0, [x28, #QP_DTA]
+        ADR_L   x0, dnb_gates_item
+        mov     x1, x26
+        bl      tp_for
+        MPROF   17
         ADR_L   x0, dnb_head_item
         ldr     x1, [x19, #CTX_NVH]
         bl      tp_for
@@ -1725,6 +1718,20 @@ kv_store:
         subs    x12, x12, #1
         b.ne    1b
         ret
+
+// void dnb_gates_item(uint64 t x0): token t's beta and decay of each value
+// head (dn_gates) from its b and a (qp_ba) into qp_gates
+dnb_gates_item:
+        ADR_L   x9, qp
+        ldr     x1, [x9, #QP_DTA]
+        ADR_L   x10, g_ctx
+        ldr     x4, [x10, #CTX_NVH]
+        ADR_L   x2, qp_gates
+        add     x2, x2, x0, lsl #9
+        add     x3, x2, #256
+        ADR_L   x9, qp_ba
+        add     x0, x9, x0, lsl #9
+        b       dn_gates
 
 // void dnb_q_item(uint64 t x0): token t's row of buf_batt (times sigmoid of
 // its gate rows in an attention layer) into its q8b slot.
