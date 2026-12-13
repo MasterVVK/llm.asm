@@ -15,6 +15,7 @@
         .global moe_prefill, fb_mm, mm_item
         .global fb_t0
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, emb_row, g_emb_rs
+        .global attn_pair_item, ap_qsrc
 
         .macro ALIGN64 reg
         add     \reg, \reg, #63
@@ -892,7 +893,7 @@ repack_model:
         .equ F_GATE_UP,   152
         .equ F_DOWN,      160
         .equ F_TAPS,      168             // LFM2 convolution kernel, 0 = attention
-        .equ F_PAIR,      176             // attention: 1 attn_pair_dec, 2 attn_tri_dec
+        .equ F_PAIR,      176             // attention: 1, 3 attn_pair_dec, 2 attn_tri_dec
         .equ F_DESC,      184             // v6: the layer's descriptor
         .equ F_SIZE,      192
 transformer_forward:
@@ -923,10 +924,14 @@ transformer_forward:
         udiv    x0, x0, x1
         ADR_L   x9, tp_gqa
         str     w0, [x9]
-        and     x1, x0, #1              // attn_pair_dec: pairs of query heads
-        cmp     x22, #128               // per kv head, head_dim 128
-        ccmp    x1, #0, #0, eq
-        cset    x1, eq
+        and     x2, x0, #1              // attn_pair_dec: pairs of query heads
+        cmp     x22, #128               // per kv head, head_dim 128 (1: QK-norm,
+        ccmp    x2, #0, #0, eq          // RoPE and the cache in the items by
+        cset    x1, eq                  // ap_decode_prep) or 256 (3: v6, those
+        cmp     x22, #256               // on this thread before them)
+        ccmp    x2, #0, #0, eq
+        mov     x3, #3
+        csel    x1, x3, x1, eq
         cmp     x22, #64                // attn_tri_dec: LFM2, three query
         ccmp    x0, #3, #0, eq          // heads of 64 values per kv head, on
         ADR_L   x9, tp_mixed            // one kind of core (its 8 chunks were
@@ -3613,13 +3618,14 @@ ap_decode_prep:
 // gqa_attn_head; it reads every K and V row once for both heads and keeps the
 // sums over V in registers over the positions of a chunk, instead of a
 // dot_f32 and a saxpy_f32 call per position and head. A chunk of V rows is
-// walked four times, 32 outputs at a time, and each walk prefetches into L2
-// its two lines of the row ATT_DEC_VPF rows ahead. A thread on an A55 walks
-// chunks of ATT_DEC_CHUNK positions (results/decode-attention.txt). One on an
-// A76 walks chunks of ATT_DEC_CHUNK_BIG, so that a walk fetches the next
+// walked head_dim / 32 times, 32 outputs at a time, and each walk prefetches
+// into L2 its lines of the row ATT_DEC_VPF rows ahead. A thread on an A55
+// walks chunks of ATT_DEC_CHUNK positions (results/decode-attention.txt). One
+// on an A76 walks chunks of ATT_DEC_CHUNK_BIG, so that a walk fetches the next
 // chunk, and prefetches the K rows ATT_DEC_KPF bytes ahead as well; without
 // the prefetch one pass over the rows was no faster there than two
-// (results/decode-depth.txt).
+// (results/decode-depth.txt). Heads of 256 values (Qwen3.5/3.6) take the
+// kernels of ap_kern256 and chunks of half the positions (the same bytes).
 attn_pair_dec:
         ADR_L   x9, ap_prep
         ldr     x9, [x9]
@@ -3638,17 +3644,19 @@ attn_pair_dec:
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
         ADR_L   x19, g_ctx
+        bl      ap_ktab
         mov     x9, #ATT_DEC_CHUNK
         mov     x10, #ATT_DEC_CHUNK_BIG
         cmp     x1, #0                  // variant 0: A55
         csel    x9, x9, x10, eq
+        lsr     x9, x9, x13             // heads of 256: half the rows, the same bytes
         str     x9, [sp, #AP_C]
         str     xzr, [sp, #AP_PFL]
-        ADR_L   x9, ap_scores           // the K rows are prefetched on an A76,
-        ADR_L   x10, ap_scores_pf       // the V rows on every core
+        ldr     x9, [x12, #APK_SC]      // the K rows are prefetched on an A76,
+        ldr     x10, [x12, #APK_SCPF]   // the V rows on every core
         csel    x9, x9, x10, eq
         str     x9, [sp, #AP_SCFN]
-        ADR_L   x9, ap_values_pf
+        ldr     x9, [x12, #APK_VLPF]
         str     x9, [sp, #AP_VLFN]
         lsl     x21, x0, #1             // h
         mov     x9, #1
@@ -3664,10 +3672,10 @@ attn_pair_dec:
         str     xzr, [sp, #AP_OSTR]
         str     xzr, [sp, #AP_SSTR]
         ldr     x2, [x19, #CTX_BUF_Q]
-        add     x2, x2, x21, lsl #9
+        madd    x2, x21, x14, x2
         str     x2, [sp, #AP_QBASE]
         ldr     x2, [x19, #CTX_BUF_ATT_OUT]
-        add     x2, x2, x21, lsl #9
+        madd    x2, x21, x14, x2
         str     x2, [sp, #AP_OBASE]
         ldr     x3, [x19, #CTX_MAX_SEQ]
         lsl     x4, x3, #2
@@ -3681,12 +3689,14 @@ attn_pair_dec:
 // batched prefill attention: query heads h and h + 1 (h = 2 * pair) of a group
 // of consecutive tokens b0 .. b1 - 1 of the pass, 2^tp_att_shift of them (the
 // whole pass, or 8 tokens when A76 and A55 cores work together). Both
-// heads read kv head h / gqa (gqa is even); head_dim is 128. Groups of the
+// heads read kv head h / gqa (gqa is even); head_dim is 128 or 256 (the
+// kernels of ap_kern128 or ap_kern256, see ap_ktab). Groups of the
 // last tokens (the most positions) go first. The positions are walked in
 // chunks of ATT_CHUNK rows (ATT_CHUNK_LITTLE on an A55): the scores, and then
 // the outputs, of every token of the group are computed on one chunk of K or
 // V rows while it is in L1, so a K/V row comes from L2 or DRAM once per group
-// instead of once per token (results/attn-groups.txt). On an A55 the next
+// instead of once per token (results/attn-groups.txt); with heads of 256 a
+// chunk has half the rows, the same bytes. On an A55 the next
 // chunk of rows is prefetched into L2 meanwhile (on the A76 that lost 1-2%).
 // Scores of two tokens at a time use a 2 head x 2 token x 4 position tile
 // (ap_scores4: one q or K load per two multiply-adds), the remaining
@@ -3695,9 +3705,11 @@ attn_pair_dec:
 // of a chunk, starting from zero on the first chunk and from the stored sums
 // on the next ones, so every output is accumulated over the positions in
 // order. Every float operation matches gqa_attn_head (dot_f32, softmax,
-// saxpy_f32) lane for lane: the output is bit-identical. The 256 outputs of
-// each token are then quantized into its q8b slot (8 whole Q8_0 blocks) for
-// the output projection.
+// saxpy_f32) lane for lane: the output is bit-identical. The 2 head_dim
+// outputs of each token are then quantized into its q8b slot (whole Q8_0
+// blocks) for the output projection; not in v6, whose q35_prefill multiplies
+// them by the output gate first (and reads q from the rows of buf_dnb,
+// ap_qsrc).
         .equ AP_B0,     96              // first token of the group
         .equ AP_B1,     104             // past its last token
         .equ AP_POS0,   112
@@ -3721,7 +3733,15 @@ attn_pair_dec:
         .equ AP_KSRC,   248             // K / V rows of the kv head in the cache
         .equ AP_VSRC,   256
         .equ AP_RSH,    264             // log2 of the bytes of a cache row
-        .equ AP_SZ,     272
+        .equ AP_KTAB,   272             // the kernels of the head size (ap_ktab)
+        .equ AP_SZ,     288
+        .equ APK_SC,    0               // in ap_kern128 / ap_kern256: ap_scores
+        .equ APK_SCPF,  8               //   ap_scores_pf
+        .equ APK_SCH,   16              //   ap_scores_h_pf
+        .equ APK_SC4,   24              //   ap_scores4
+        .equ APK_VL,    32              //   ap_values
+        .equ APK_VLPF,  40              //   ap_values_pf
+        .equ APK_VLH,   48              //   ap_values_h_pf
         .equ AP_SCR,    16384           // above the frame: f32 copy of a chunk of f16
                                         // rows (prefill; decode widens in registers)
         .if     ATT_CHUNK * 512 > AP_SCR || ATT_CHUNK_LITTLE * 512 > AP_SCR
@@ -3736,16 +3756,18 @@ attn_pair_item:
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
         ADR_L   x19, g_ctx
+        bl      ap_ktab
         mov     x9, #ATT_CHUNK
         mov     x10, #ATT_CHUNK_LITTLE
         cmp     x1, #0                  // variant 0: A55
         csel    x9, x10, x9, eq
+        lsr     x9, x9, x13             // heads of 256: half the rows, the same bytes
         str     x9, [sp, #AP_C]
         cset    x9, eq
         str     x9, [sp, #AP_PFL]
-        ADR_L   x9, ap_scores
+        ldr     x9, [x12, #APK_SC]
         str     x9, [sp, #AP_SCFN]
-        ADR_L   x9, ap_values
+        ldr     x9, [x12, #APK_VL]
         str     x9, [sp, #AP_VLFN]
         ldr     x2, [x19, #CTX_N_HEADS]
         lsr     x2, x2, #1              // head pairs
@@ -3782,14 +3804,19 @@ attn_pair_item:
         ldr     x1, [x19, #CTX_KV_DIM]
         add     x1, x0, x1, lsl #1
         lsl     x1, x1, #2
-        str     x1, [sp, #AP_QSTR]
         ldr     x2, [x19, #CTX_BUF_BQKV]
-        add     x2, x2, x21, lsl #9
+        ADR_L   x9, ap_qsrc             // v6 (q35_prefill): q of token t at
+        ldp     x10, x11, [x9]          // ap_qsrc + t * ap_qrow, the rows of
+        cmp     x10, #0                 // buf_dnb
+        csel    x2, x2, x10, eq
+        csel    x1, x1, x11, eq
+        str     x1, [sp, #AP_QSTR]
+        madd    x2, x21, x14, x2
         str     x2, [sp, #AP_QBASE]
         lsl     x1, x0, #2
         str     x1, [sp, #AP_OSTR]
         ldr     x2, [x19, #CTX_BUF_BATT]
-        add     x2, x2, x21, lsl #9
+        madd    x2, x21, x14, x2
         str     x2, [sp, #AP_OBASE]
         ldr     x3, [x19, #CTX_MAX_SEQ]
         lsl     x4, x3, #2
@@ -3809,7 +3836,11 @@ attn_pair_item:
         ADR_L   x9, g_kv16
         ldr     x10, [x9]
         str     x10, [sp, #AP_KV16]
-        mov     x11, #9                 // cache rows of 512 bytes, f16 256
+        ldr     x12, [sp, #AP_KTAB]
+        ldr     x11, [x19, #CTX_HEAD_DIM]   // log2 of the bytes of a cache row:
+        clz     x11, x11                // 9 for heads of 128 (f16 8), 10 for 256
+        mov     x9, #65
+        sub     x11, x9, x11
         sub     x11, x11, x10
         str     x11, [sp, #AP_RSH]
         lsl     x6, x6, x11             // kv_h * max_seq * row bytes
@@ -3825,16 +3856,16 @@ attn_pair_item:
         cbz     x10, 90f                // f16 cache, decode: kernels that
         ldr     x9, [sp, #AP_DEC]       // widen the rows in registers and
         cbz     x9, 89f                 // prefetch them on every core, no
-        ADR_L   x9, ap_scores_h_pf      // copies
+        ldr     x9, [x12, #APK_SCH]     // copies
         str     x9, [sp, #AP_SCFN]
-        ADR_L   x9, ap_values_h_pf
+        ldr     x9, [x12, #APK_VLH]
         str     x9, [sp, #AP_VLFN]
         mov     x9, #2
         str     x9, [sp, #AP_KV16]
         b       90f
-89:     ADR_L   x9, ap_scores           // prefill: the kernels read f32 copies
+89:     ldr     x9, [x12, #APK_SC]      // prefill: the kernels read f32 copies
         str     x9, [sp, #AP_SCFN]      // of each chunk on the stack (ap_cvt)
-        ADR_L   x9, ap_values
+        ldr     x9, [x12, #APK_VL]
         str     x9, [sp, #AP_VLFN]
 90:
 
@@ -3881,18 +3912,21 @@ attn_pair_item:
         ldr     x0, [sp, #AP_C0]
         ldr     x9, [sp, #AP_QSTR]
         ldr     x10, [sp, #AP_QBASE]
-        madd    x23, x22, x9, x10       // q of head h (h + 1 at +512)
+        madd    x23, x22, x9, x10       // q of head h (h + 1 a head further)
         add     x10, x22, #1
         ldr     x11, [sp, #AP_B1]
         cmp     x10, x11
         b.hs    24f                     // last token of an odd group: alone
         mov     x3, x9
         ldr     x4, [sp, #AP_SSTR]
-        bl      ap_scores4              // x0 = first position left
+        ldr     x9, [sp, #AP_KTAB]
+        ldr     x9, [x9, #APK_SC4]
+        blr     x9                      // ap_scores4: x0 = first position left
         mov     x28, x0
         cmp     x0, x1
         b.hs    25f
-        bl      ap_scores               // token x22 from there
+        ldr     x9, [sp, #AP_SCFN]      // token x22 from there
+        blr     x9
 25:     add     x22, x22, #1            // token x22 + 1 from there
         bl      ap_token
         ldr     x9, [sp, #AP_QSTR]
@@ -3988,19 +4022,22 @@ attn_pair_item:
 
 10:     ldr     x9, [sp, #AP_DEC]       // decode: the outputs stay as they are
         cbnz    x9, 12f
-        ADR_L   x9, fb_npu              // so they do for the NPU
-        ldr     x9, [x9]
+        ADR_L   x9, fb_npu              // so they do for the NPU, and in v6
+        ldr     x9, [x9]                // (q35_prefill gates them first)
+        ldr     x10, [x19, #CTX_IS_HYB]
+        orr     x9, x9, x10
         cbnz    x9, 12f
         ldr     x22, [sp, #AP_B0]       // heads h, h + 1 of every token into its
-11:     ldr     x1, [sp, #AP_B1]        // q8b slot at element h * 128
+11:     ldr     x1, [sp, #AP_B1]        // q8b slot at element h * head_dim
         cmp     x22, x1
         b.hs    12f
         ldr     x9, [sp, #AP_OSTR]
         ldr     x10, [sp, #AP_OBASE]
         madd    x0, x22, x9, x10
-        mov     x1, #256
+        ldr     x3, [x19, #CTX_HEAD_DIM]
+        lsl     x1, x3, #1
         mov     x2, x22
-        lsl     x3, x21, #7
+        mul     x3, x21, x3
         bl      quantize_x_slot
         add     x22, x22, #1
         b       11b
@@ -4028,6 +4065,21 @@ ap_token:
         madd    x24, x22, x9, x10
         ldr     x9, [sp, #AP_RSTR]
         add     x25, x24, x9
+        ret
+
+// ap_ktab: for attn_pair_dec and attn_pair_item (writes their frame, same
+// sp; x19 = g_ctx): AP_KTAB and x12 = the kernels of the head size
+// (ap_kern128, ap_kern256), x13 = 1 with heads of 256 (chunks of half the
+// positions), x14 = bytes of a head. Leaf, clobbers x9.
+ap_ktab:
+        ldr     x14, [x19, #CTX_HEAD_DIM]
+        cmp     x14, #256
+        cset    x13, eq
+        ADR_L   x12, ap_kern128
+        ADR_L   x9, ap_kern256
+        csel    x12, x9, x12, eq
+        str     x12, [sp, #AP_KTAB]
+        lsl     x14, x14, #2
         ret
 
 // kv_f16_f32: the f16 values at x0 (x1 bytes, a multiple of 64) as f32 at x2,
@@ -4078,43 +4130,25 @@ ap_cvt:
 // clobbers x9-x15, x20, v0-v31. ap_scores_h_pf, decode with the f16 cache:
 // the K rows x26 are the f16 rows of the cache, widened in registers (fcvtl,
 // exact), so the products and sums are those of ap_scores on f32 copies.
-        .macro  AP_SCORES pf, h=0
+// Heads of 128 values; the _256 kernels the same for heads of 256.
+        .macro  AP_PRF base, off, bytes // the lines of bytes at base + off into L2
+        .if \bytes > 0
+        prfm    pldl2keep, [\base, #(\off)]
+        AP_PRF  \base, (\off + 64), (\bytes - 64)
+        .endif
+        .endm
+        .macro  AP_SCORES pf, h=0, hd=128
         mov     x20, x0
-1:      add     x10, x26, x20, lsl #(9 - \h)    // K row t
-        .if \pf && \h                   // the two f16 rows ATT_DEC_KPF bytes ahead
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 0)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 64)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 128)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 192)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 256)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 320)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 384)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 448)]
+1:      add     x10, x26, x20, lsl #(9 + \hd / 256 - \h)    // K row t
+        .if \pf                         // the two rows ATT_DEC_KPF bytes ahead
+        AP_PRF  x10, ATT_DEC_KPF, ((8 * \hd) >> \h)
         .endif
-        .if \pf && !\h                  // the two rows ATT_DEC_KPF bytes ahead
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 0)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 64)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 128)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 192)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 256)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 320)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 384)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 448)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 512)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 576)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 640)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 704)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 768)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 832)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 896)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_KPF + 960)]
-        .endif
-        add     x11, x10, #(512 >> \h)  // K row t + 1
+        add     x11, x10, #((4 * \hd) >> \h)    // K row t + 1
         add     x12, x20, #1
         cmp     x12, x1
         csel    x11, x11, x10, lo
         mov     x13, x23
-        add     x14, x23, #512
+        add     x14, x23, #(4 * \hd)
         movi    v16.4s, #0
         movi    v17.4s, #0
         movi    v18.4s, #0
@@ -4131,7 +4165,7 @@ ap_cvt:
         movi    v29.4s, #0
         movi    v30.4s, #0
         movi    v31.4s, #0
-        mov     x15, #8                 // 16 floats per step, accumulators as in dot_f32
+        mov     x15, #(\hd / 16)        // 16 floats per step, accumulators as in dot_f32
 2:
         .if \h
         ldp     q0, q1, [x13], #32      // q h
@@ -4222,32 +4256,40 @@ ap_scores_pf:                           // decode on the A76: with prefetch
         AP_SCORES 1
 ap_scores_h_pf:                         // decode, f16 cache
         AP_SCORES 1, 1
+ap_scores_256:                          // the same for heads of 256 values
+        AP_SCORES 0, 0, 256
+ap_scores_pf_256:
+        AP_SCORES 1, 0, 256
+ap_scores_h_pf_256:
+        AP_SCORES 1, 1, 256
 
 // ap_scores4: scores of tokens x22 and x22 + 1 for both heads (q rows x23,
-// x23 + 512, x23 + x3, x23 + x3 + 512) in tiles of four positions from x0 on
+// x23 + 512, x23 + x3, x23 + x3 + 512; ap_scores4_256: heads of 256, + 1024)
+// in tiles of four positions from x0 on
 // while all four lie below x1, the end of token x22 (token x22 + 1 ends at
 // x1 or later). A tile is 16 dot products of 128 floats; dot_f32 keeps four
 // accumulator vectors per product, one per 16-byte column of each 64-byte
 // step, and adds them as (a0 + a1) + (a2 + a3). Here the four columns are
-// accumulated one after the other over the 8 steps, 16 products at a time
+// accumulated one after the other over the 8 steps (16 with heads of 256),
+// 16 products at a time
 // (one load of q or K per two multiply-adds instead of one), and the partial
 // vectors wait on the stack: every lane sees the same multiply-adds in the
 // same order, then the same additions. Scores go to rows x24 / x25 (token
 // x22) and x24 + x4 / x25 + x4 (token x22 + 1). Returns x0 = the first
 // position not done. Leaf, clobbers x9-x12, v0-v31.
-        .macro  SC4_STEP s, a           // one 64-byte step of column a
+        .macro  SC4_STEP s, a, hd       // one 64-byte step of column a
         ldr     q0, [x23, #(64 * \s + \a)]
         ldr     q4, [x10, #(64 * \s + \a)]
-        ldr     q1, [x23, #(512 + 64 * \s + \a)]
-        ldr     q5, [x10, #(512 + 64 * \s + \a)]
+        ldr     q1, [x23, #(4 * \hd + 64 * \s + \a)]
+        ldr     q5, [x10, #(4 * \hd + 64 * \s + \a)]
         fmla    v16.4s, v0.4s, v4.4s
         ldr     q2, [x12, #(64 * \s + \a)]
         fmla    v20.4s, v1.4s, v4.4s
-        ldr     q6, [x10, #(1024 + 64 * \s + \a)]
+        ldr     q6, [x10, #(8 * \hd + 64 * \s + \a)]
         fmla    v17.4s, v0.4s, v5.4s
-        ldr     q3, [x12, #(512 + 64 * \s + \a)]
+        ldr     q3, [x12, #(4 * \hd + 64 * \s + \a)]
         fmla    v21.4s, v1.4s, v5.4s
-        ldr     q7, [x10, #(1536 + 64 * \s + \a)]
+        ldr     q7, [x10, #(12 * \hd + 64 * \s + \a)]
         fmla    v24.4s, v2.4s, v4.4s
         fmla    v25.4s, v2.4s, v5.4s
         fmla    v18.4s, v0.4s, v6.4s
@@ -4261,7 +4303,7 @@ ap_scores_h_pf:                         // decode, f16 cache
         fmla    v27.4s, v2.4s, v7.4s
         fmla    v31.4s, v3.4s, v7.4s
         .endm
-        .macro  SC4_COL a               // column a of the 16 products, from zero
+        .macro  SC4_COL a, hd           // column a of the 16 products, from zero
         movi    v16.4s, #0
         movi    v17.4s, #0
         movi    v18.4s, #0
@@ -4278,14 +4320,24 @@ ap_scores_h_pf:                         // decode, f16 cache
         movi    v29.4s, #0
         movi    v30.4s, #0
         movi    v31.4s, #0
-        SC4_STEP 0, \a
-        SC4_STEP 1, \a
-        SC4_STEP 2, \a
-        SC4_STEP 3, \a
-        SC4_STEP 4, \a
-        SC4_STEP 5, \a
-        SC4_STEP 6, \a
-        SC4_STEP 7, \a
+        SC4_STEP 0, \a, \hd
+        SC4_STEP 1, \a, \hd
+        SC4_STEP 2, \a, \hd
+        SC4_STEP 3, \a, \hd
+        SC4_STEP 4, \a, \hd
+        SC4_STEP 5, \a, \hd
+        SC4_STEP 6, \a, \hd
+        SC4_STEP 7, \a, \hd
+        .if \hd > 128
+        SC4_STEP 8, \a, \hd
+        SC4_STEP 9, \a, \hd
+        SC4_STEP 10, \a, \hd
+        SC4_STEP 11, \a, \hd
+        SC4_STEP 12, \a, \hd
+        SC4_STEP 13, \a, \hd
+        SC4_STEP 14, \a, \hd
+        SC4_STEP 15, \a, \hd
+        .endif
         .endm
         .macro  SC4_PUT o               // v16-v31 to the stack at o
         stp     q16, q17, [sp, #(\o)]
@@ -4323,7 +4375,7 @@ ap_scores_h_pf:                         // decode, f16 cache
         fadd    v30.4s, v30.4s, v14.4s
         fadd    v31.4s, v31.4s, v15.4s
         .endm
-ap_scores4:
+        .macro  AP_SCORES4 hd
         sub     sp, sp, #512
         add     x12, x23, x3            // q of token x22 + 1, head h
         ADR_L   x9, tp_scale
@@ -4331,15 +4383,15 @@ ap_scores4:
 1:      add     x9, x0, #4
         cmp     x9, x1
         b.hi    9f
-        add     x10, x26, x0, lsl #9    // K rows p .. p + 3
-        SC4_COL 0
+        add     x10, x26, x0, lsl #(9 + \hd / 256)  // K rows p .. p + 3
+        SC4_COL 0, \hd
         SC4_PUT 0
-        SC4_COL 16
+        SC4_COL 16, \hd
         SC4_ADD 0                       // a0 + a1
         SC4_PUT 0
-        SC4_COL 32
+        SC4_COL 32, \hd
         SC4_PUT 256
-        SC4_COL 48
+        SC4_COL 48, \hd
         SC4_ADD 256                     // a2 + a3
         SC4_ADD 0                       // (a0 + a1) + (a2 + a3)
         faddp   v16.4s, v16.4s, v17.4s  // per q row: positions p .. p + 3
@@ -4369,13 +4421,19 @@ ap_scores4:
         b       1b
 9:      add     sp, sp, #512
         ret
+        .endm
+ap_scores4:
+        AP_SCORES4 128
+ap_scores4_256:                         // heads of 256 values
+        AP_SCORES4 256
 
-// ap_values: outputs of heads h / h + 1 at x28 / x28 + 512 over positions
+// ap_values: outputs of heads h / h + 1 at x28 / x28 + 512 (the _256
+// kernels: heads of 256, x28 + 1024) over positions
 // x0 .. x1 - 1 of the V rows x27 with the weights in rows x24 / x25; the sums
 // start at zero if x2 != 0, else at the stored outputs. Leaf, clobbers
 // x9-x13, x20, v0-v31. ap_values_h_pf, decode with the f16 cache: x27 are
 // the f16 rows, widened in registers as in ap_scores_h_pf.
-        .macro  AP_VALUES pf, h=0
+        .macro  AP_VALUES pf, h=0, hd=128
         mov     x20, #0
 5:      add     x9, x28, x20
         cbz     x2, 51f
@@ -4400,7 +4458,7 @@ ap_scores4:
         ldp     q18, q19, [x9, #32]
         ldp     q20, q21, [x9, #64]
         ldp     q22, q23, [x9, #96]
-        add     x10, x9, #512
+        add     x10, x9, #(4 * \hd)
         ldp     q24, q25, [x10]
         ldp     q26, q27, [x10, #32]
         ldp     q28, q29, [x10, #64]
@@ -4408,10 +4466,10 @@ ap_scores4:
 52:
         .if \h
         add     x10, x27, x20, lsr #1   // f16: 64 bytes per block of 32
-        add     x10, x10, x0, lsl #8    // V row t0, this block
+        add     x10, x10, x0, lsl #(8 + \hd / 256) // V row t0, this block
         .else
         add     x10, x27, x20
-        add     x10, x10, x0, lsl #9    // V row t0, this block
+        add     x10, x10, x0, lsl #(9 + \hd / 256) // V row t0, this block
         .endif
         add     x11, x24, x0, lsl #2    // weight of t0, head h
         add     x12, x25, x0, lsl #2
@@ -4420,7 +4478,7 @@ ap_scores4:
         ldr     s9, [x12], #4           // head h + 1
         .if \h
         .if \pf                         // this block of the row ATT_DEC_VPF rows ahead
-        prfm    pldl2keep, [x10, #(ATT_DEC_VPF * 256)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_VPF * 2 * \hd)]
         .endif
         ldp     q0, q2, [x10]           // values 0-7 in v0, 8-15 in v2
         ldp     q4, q6, [x10, #32]      // 16-23 in v4, 24-31 in v6
@@ -4436,11 +4494,11 @@ ap_scores4:
         fcvtl2  v7.4s, v6.8h
         fmla    v25.4s, v1.4s, v9.s[0]
         fcvtl   v6.4s, v6.4h
-        add     x10, x10, #256
+        add     x10, x10, #(2 * \hd)
         .else
         .if \pf                         // this block of the row ATT_DEC_VPF rows ahead
-        prfm    pldl2keep, [x10, #(ATT_DEC_VPF * 512)]
-        prfm    pldl2keep, [x10, #(ATT_DEC_VPF * 512 + 64)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_VPF * 4 * \hd)]
+        prfm    pldl2keep, [x10, #(ATT_DEC_VPF * 4 * \hd + 64)]
         .endif
         ldp     q0, q1, [x10]
         ldp     q2, q3, [x10, #32]
@@ -4449,7 +4507,7 @@ ap_scores4:
         fmla    v24.4s, v0.4s, v9.s[0]
         ldp     q6, q7, [x10, #96]
         fmla    v17.4s, v1.4s, v8.s[0]
-        add     x10, x10, #512
+        add     x10, x10, #(4 * \hd)
         fmla    v25.4s, v1.4s, v9.s[0]
         .endif
         fmla    v18.4s, v2.4s, v8.s[0]
@@ -4470,13 +4528,13 @@ ap_scores4:
         stp     q18, q19, [x9, #32]
         stp     q20, q21, [x9, #64]
         stp     q22, q23, [x9, #96]
-        add     x9, x9, #512
+        add     x9, x9, #(4 * \hd)
         stp     q24, q25, [x9]
         stp     q26, q27, [x9, #32]
         stp     q28, q29, [x9, #64]
         stp     q30, q31, [x9, #96]
         add     x20, x20, #128
-        cmp     x20, #512
+        cmp     x20, #(4 * \hd)
         b.lo    5b
         ret
         .endm
@@ -4486,6 +4544,25 @@ ap_values_pf:                           // decode: with prefetch
         AP_VALUES 1
 ap_values_h_pf:                         // decode, f16 cache
         AP_VALUES 1, 1
+ap_values_256:                          // the same for heads of 256 values
+        AP_VALUES 0, 0, 256
+ap_values_pf_256:
+        AP_VALUES 1, 0, 256
+ap_values_h_pf_256:
+        AP_VALUES 1, 1, 256
+        .if     ATT_DEC_VPF * 1024 + 64 > 32760
+        .error  "ATT_DEC_VPF: at most 31 with heads of 256 (the prfm offset)"
+        .endif
+
+        .pushsection .rodata
+        .balign 8
+ap_kern128:                             // the kernels of attn_pair_* by APK_*
+        .quad   ap_scores, ap_scores_pf, ap_scores_h_pf, ap_scores4
+        .quad   ap_values, ap_values_pf, ap_values_h_pf
+ap_kern256:
+        .quad   ap_scores_256, ap_scores_pf_256, ap_scores_h_pf_256, ap_scores4_256
+        .quad   ap_values_256, ap_values_pf_256, ap_values_h_pf_256
+        .popsection
 
 // void attn_tri_dec(uint64 kv head x0, uint64 variant x1) — decode attention
 // of LFM2 query heads h = 3 g .. 3 g + 2 of kv head g for the token at tp_pos
@@ -5141,6 +5218,8 @@ fb_m:     .skip 8                       // rows of the matrix
 ap_prep:  .skip 8                       // 1 = attn_pair_dec runs ap_decode_prep first
 ap_qnorm: .skip 8                       // QK-norm weights of the layer (decode)
 ap_knorm: .skip 8
+ap_qsrc:  .skip 8                       // v6 prefill: q of token t at ap_qsrc +
+ap_qrow:  .skip 8                       // t * ap_qrow when ap_qsrc != 0 (attn_pair_item)
 ap_stamp: .skip 4                       // decode layers run through attn_pair_dec
         .balign 4
 kv_ready: .skip 4 * 128                 // per kv head: ap_stamp once its K/V rows are in

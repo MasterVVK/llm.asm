@@ -853,13 +853,14 @@ dn_slot_bytes:
 // convolution by blocks of 128 channels over the tokens in turn
 // (dnb_conv_item), the L2 norms (dnb_norm_item), the gates, the heads, each
 // over the tokens in turn with its state in the core's cache (dnb_head_item);
-// attention: QK-norm, RoPE and the KV cache per token (qa_item), then each
-// token's attention over the cache up to its position (tp_attn), the output
-// gate; the output projection of buf_batt, the residual and the
-// post-attention norm into buf_mbxb. Then the layer's shared expert for all
-// tokens (in passes) and its experts (moe_layer_batch). The DeltaNet states
-// and histories end as after n transformer_forward calls; the logits of the
-// last token when asked.
+// attention: QK-norm, RoPE and the KV cache per token (qa_item), then the
+// attention of pairs of query heads over groups of tokens (attn_pair_item,
+// q from the rows of buf_dnb; token by token by tp_attn for other head
+// shapes), the output gate; the output projection of buf_batt, the
+// residual and the post-attention norm into buf_mbxb. Then the layer's
+// shared expert for all tokens (in passes) and its experts
+// (moe_layer_batch). The DeltaNet states and histories end as after n
+// transformer_forward calls; the logits of the last token when asked.
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
@@ -1066,6 +1067,35 @@ q35_prefill:
         ADR_L   x0, qa_item                     // QK-norm, RoPE, the cache
         mov     x1, x26
         bl      tp_for
+        ldr     x0, [x19, #CTX_HEAD_DIM]        // heads of 128 or 256 values, an
+        mov     x10, #256                       // even count per kv head: pairs
+        cmp     x0, #128                        // of query heads of groups of
+        ccmp    x0, x10, #4, ne                 // tokens (attn_pair_item)
+        ADR_L   x9, tp_gqa
+        ldr     w9, [x9]
+        and     x9, x9, #1
+        ccmp    x9, #0, #0, eq
+        b.ne    .Lqp_tok
+        ADR_L   x9, ap_qsrc                     // q from the rows of buf_dnb
+        ldr     x0, [x28, #QP_DNB]
+        ldr     x1, [x28, #QP_ROW]
+        stp     x0, x1, [x9]
+        ADR_L   x9, tp_att_shift
+        ldr     x3, [x9]
+        mov     x4, #1
+        lsl     x4, x4, x3
+        sub     x4, x4, #1
+        add     x2, x26, x4
+        lsr     x2, x2, x3                      // groups of tokens
+        ldr     x1, [x19, #CTX_N_HEADS]
+        lsr     x1, x1, #1                      // pairs of heads
+        mul     x1, x1, x2
+        ADR_L   x0, attn_pair_item
+        bl      tp_for
+        ADR_L   x9, ap_qsrc
+        str     xzr, [x9]
+        b       .Lqp_out
+.Lqp_tok:
         mov     x23, #0                         // each token's attention
 9:      cmp     x23, x26
         b.hs    10f
