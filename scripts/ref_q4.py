@@ -146,8 +146,8 @@ def hc_mix(m, H, off_norm, off_down, off_up, inject=True):
     """-> (the block's input [n][dim], the streams' weights [n][hc] or None)"""
     n, hcd = len(H), m.hc * m.dim
     Hn = group_norm(m, H, m.f32(off_norm, hcd))
-    r = Hn @ m.q8(off_down, m.lr + m.hc * inject, hcd).T / m.hc
-    gate = sigmoid(rq.silu(r[:, :m.lr]) @ m.q8(off_up, hcd, m.lr).T)
+    r = rq.aq(Hn, 'hcd') @ m.q8(off_down, m.lr + m.hc * inject, hcd).T / m.hc
+    gate = sigmoid(rq.aq(rq.silu(r[:, :m.lr]), 'hcu') @ m.q8(off_up, hcd, m.lr).T)
     mixed = (gate * Hn).reshape(n, m.hc, m.dim).mean(1)
     return mixed, (2 * sigmoid(r[:, m.lr:]) if inject else None)
 
@@ -216,7 +216,7 @@ def forward(m, ids, dump=None):
     out = np.empty(m.vocab, np.float64)
     for r in range(0, m.vocab, 8192):
         nr = min(8192, m.vocab - r)
-        out[r:r + nr] = m.q8(m.off_lm + r * (d + d // 16), nr, d) @ xl
+        out[r:r + nr] = m.q8(m.off_lm + r * (d + d // 16), nr, d) @ rq.aq(xl, 'lm')
     return out
 
 

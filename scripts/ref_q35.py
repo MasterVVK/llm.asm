@@ -134,6 +134,24 @@ class Model:
         return gu[:f], gu[f:], down
 
 
+ACTQ = os.environ.get("REF_ACTQ") == "1"
+ACTQ_SITES = set(filter(None, os.environ.get("REF_ACTQ_SITES", "").split(",")))
+
+
+def aq(x, site=""):
+    """the input of a Q8_0 / K-quant matmul; with REF_ACTQ=1 rounded as the
+    CPU kernels quantize it (int8 per block of 32 values, scale max|x| / 127),
+    else as it is (REF_ACTQ_SITES: only at these sites: attn, o, dn, dnout,
+    exp, sh, lm, hcd, hcu)"""
+    if not ACTQ or (ACTQ_SITES and site not in ACTQ_SITES):
+        return x
+    sh = x.shape
+    b = x.reshape(-1, 32)
+    sc = np.abs(b).max(-1, keepdims=True) / 127
+    q = np.round(np.divide(b, sc, out=np.zeros_like(b), where=sc > 0))
+    return (q * sc).reshape(sh)
+
+
 def rmsnorm(x, w, eps):
     return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
 
@@ -156,7 +174,7 @@ def silu(x):
 def attention(m, w, h, pos):
     n, hd, nh, nkv = len(h), m.hd, m.n_heads, m.n_kv
     qd, kvd = nh * hd, nkv * hd
-    y = h @ m.q8(w[5], 2 * qd + 2 * kvd, m.dim).T
+    y = aq(h, 'attn') @ m.q8(w[5], 2 * qd + 2 * kvd, m.dim).T
     q = y[:, :qd].reshape(n, nh, hd)
     k = y[:, qd:qd + kvd].reshape(n, nkv, hd)
     v = y[:, qd + kvd:qd + 2 * kvd].reshape(n, nkv, hd)
@@ -172,13 +190,13 @@ def attention(m, w, h, pos):
         p /= p.sum(-1, keepdims=True)
         att[:, i] = p @ v[:, i // g]
     o = att.reshape(n, qd) / (1 + np.exp(-gate))
-    return o @ m.q8(w[8], m.dim, qd).T
+    return aq(o, 'o') @ m.q8(w[8], m.dim, qd).T
 
 
 def deltanet(m, w, h, gate=None):
     n, nkh, nvh, kd, vd = len(h), m.n_kh, m.n_vh, m.kd, m.vd
     ch = 2 * nkh * kd + nvh * vd
-    y = h @ m.q8(w[5], ch + nvh * vd, m.dim).T
+    y = aq(h, 'dn') @ m.q8(w[5], ch + nvh * vd, m.dim).T
     qkv, z = y[:, :ch], y[:, ch:].reshape(n, nvh, vd)
     ba = h @ m.f32(w[6], 2 * nvh * m.dim).reshape(2 * nvh, m.dim).T
     b, a = ba[:, :nvh], ba[:, nvh:]
@@ -207,7 +225,7 @@ def deltanet(m, w, h, gate=None):
         S += kt[:, :, None] * delta[:, None, :]
         o[t] = np.einsum("hij,hi->hj", S, qt)
     o = rmsnorm(o, m.f32(w[3], vd), m.eps) * (gate or silu)(z)
-    return o.reshape(n, nvh * vd) @ m.q8(w[8], m.dim, nvh * vd).T
+    return aq(o.reshape(n, nvh * vd), 'dnout') @ m.q8(w[8], m.dim, nvh * vd).T
 
 
 def moe(m, l, w, h):
@@ -226,10 +244,12 @@ def moe(m, l, w, h):
             if e not in experts:
                 experts[e] = m.expert(l, e)
             gate, up, down = experts[e]
-            y[t] += we * (down @ (silu(gate @ h[t]) * (up @ h[t])))
+            ht = aq(h[t], 'exp')
+            y[t] += we * (down @ aq(silu(gate @ ht) * (up @ ht), 'exp'))
     f = m.sh_dim
     gu = m.q8(w[11], 2 * f, m.dim)
-    sh = (silu(h @ gu[:f].T) * (h @ gu[f:].T)) @ m.q8(w[12], m.dim, f).T
+    hq = aq(h, 'sh')
+    sh = aq(silu(hq @ gu[:f].T) * (hq @ gu[f:].T), 'sh') @ m.q8(w[12], m.dim, f).T
     sg = h @ m.f32(w[13], m.dim)
     return y + sh / (1 + np.exp(-sg))[:, None], len(experts)
 
@@ -251,7 +271,7 @@ def forward(m, ids):
     out = np.empty(m.vocab, np.float64)
     for r in range(0, m.vocab, 8192):
         nr = min(8192, m.vocab - r)
-        out[r:r + nr] = m.q8(m.off_lm + r * (d + d // 16), nr, d) @ xl
+        out[r:r + nr] = m.q8(m.off_lm + r * (d + d // 16), nr, d) @ aq(xl, 'lm')
     return out
 
 
