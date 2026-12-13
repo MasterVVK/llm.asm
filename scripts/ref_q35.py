@@ -83,15 +83,29 @@ class Model:
         s = a[:, K:].copy().view("<f2").astype(np.float64)
         return (q.reshape(M, K // 32, 32) * s[:, :, None]).reshape(M, K)
 
+    def iq4xs(self, off, M, K):
+        """asm IQ4_XS rows (scripts/export_gguf_q4.py) -> float64 [M][K]"""
+        a = np.frombuffer(self.mm, np.uint8, M * (K // 2 + K // 16), off).reshape(M, K // 2 + K // 16)
+        nb = K // 256
+        packed = a[:, :K // 2].reshape(M, nb, 4, 32)
+        codes = np.stack([packed & 15, packed >> 4], axis=3).reshape(M, nb, 8, 32)
+        h = a[:, K // 2:].reshape(M, nb, 16)
+        d = h[:, :, 0:2].copy().view("<f2").astype(np.float64)        # [M, nb, 1]
+        sc = h[:, :, 2:10].copy().view(np.int8).astype(np.float64)    # [M, nb, 8]
+        kv = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float64)
+        return (kv[codes] * (d * sc)[..., None]).reshape(M, K)
+
     def rows(self, t, off, M, K):
+        if t == 3:
+            return self.iq4xs(off, M, K)
         return self.q4k(off, M, K) if t == 2 else self.q8(off, M, K)
 
     def expert(self, l, e):
         off_gu, off_down, t_gu, t_down, _ = self.table[l]
         d, f = self.dim, self.exp_dim
-        rb = d // 2 + d // 16 if t_gu == 2 else d + d // 16
+        rb = d // 2 + d // 16 if t_gu in (2, 3) else d + d // 16
         gu = self.rows(t_gu, off_gu + e * 2 * f * rb, 2 * f, d)
-        rd = f // 2 + f // 16 if t_down == 2 else f + f // 16
+        rd = f // 2 + f // 16 if t_down in (2, 3) else f + f // 16
         down = self.rows(t_down, off_down + e * d * rd, d, f)
         return gu[:f], gu[f:], down
 

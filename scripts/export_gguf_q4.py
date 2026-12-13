@@ -26,8 +26,10 @@ Weights:
   - Q4_K expert matrices are repacked into the asm Q4_K rows byte for byte;
   - IQ4_NL tensors (the embedding) become Q8_0 rows with the same scales and
     the int8 values of the IQ4_NL grid: exactly the same weights;
-  - IQ4_XS experts become Q8_0 rows of the grid values with the block scale
-    d * (ls - 32) rounded to fp16 (a relative error below 2^-11);
+  - IQ4_XS experts are repacked into asm IQ4_XS rows (the asm Q4_K layout of
+    the codes, a header of d and the 8 signed sub-block scales), the same
+    values; with --iq4xs-as-q8, Q8_0 rows of the grid values with the block
+    scale d * (ls - 32) rounded to fp16 (a relative error below 2^-11);
   - Q5_K and Q6_K tensors are requantized to Q8_0 (the engine has no Q5_K /
     IQ4_XS kernels yet);
   - BF16 / F16 tensors (PLE projections and convolution, the indexer) and
@@ -210,11 +212,42 @@ def q8_rows(g, name, perm=None, rows=None):
     return out.tobytes()
 
 
-def expert_matrix(g, name, rows):
-    """rows of an expert tensor: asm Q4_K rows if the GGUF has Q4_K, else Q8_0 rows"""
+TYPE_IQ4_XS = 3                         # the expert table's type of asm IQ4_XS rows
+
+
+def iq4xs_to_asm(b8, M, K):
+    """ggml IQ4_XS rows -> asm IQ4_XS rows, the layout of the asm Q4_K rows: the
+    K/2 code bytes (per pair of sub-blocks of 32, byte j = code j of the first
+    | code j of the second << 4), then per 256 values a 16-byte header: fp16 d,
+    the 8 sub-blocks' signed scales ls - 32 (int8), 6 zero bytes; w = d * scale
+    * kvalues[code]."""
+    nb = K // 256
+    b = b8.reshape(M, nb, 136)
+    sh = b[..., 2:4].copy().view("<u2")[..., 0].astype(np.int32)
+    sl = b[..., 4:8].astype(np.int32)
+    ib = np.arange(8)
+    ls = ((sl[..., ib // 2] >> (4 * (ib % 2))) & 15) | (((sh[..., None] >> (2 * ib)) & 3) << 4)
+    qs = b[..., 8:136].reshape(M, nb, 8, 16)
+    codes = np.concatenate([qs & 15, qs >> 4], axis=-1)           # [M, nb, 8 sub-blocks, 32]
+    pairs = codes.reshape(M, nb, 4, 2, 32)
+    packed = (pairs[:, :, :, 0, :] | (pairs[:, :, :, 1, :] << 4)).astype(np.uint8)
+    hdr = np.zeros((M, nb, 16), np.uint8)
+    hdr[..., 0:2] = b[..., 0:2]
+    hdr[..., 2:10] = (ls - 32).astype(np.int8).view(np.uint8)
+    out = np.empty((M, K // 2 + K // 16), np.uint8)
+    out[:, :K // 2] = packed.reshape(M, K // 2)
+    out[:, K // 2:] = hdr.reshape(M, K // 16)
+    return out
+
+
+def expert_matrix(g, name, rows, iq4xs=True):
+    """rows of an expert tensor: asm Q4_K or IQ4_XS rows if the GGUF has those
+    (IQ4_XS as Q8_0 with iq4xs False), else Q8_0 rows"""
     b, K, M, t = raw(g, name, rows)
     if t == Q4_K:
         return em.q4k_to_asm(b, M, K).tobytes(), em.TYPE_Q4_K
+    if t == IQ4_XS and iq4xs:
+        return iq4xs_to_asm(b, M, K).tobytes(), TYPE_IQ4_XS
     return q8_rows(g, name, rows=rows), em.TYPE_Q8_0
 
 
@@ -242,6 +275,7 @@ def main():
     ap.add_argument("--layers", type=int, default=0, help="keep the first N layers (tests)")
     ap.add_argument("--consume-gguf", action="store_true",
                     help="free each tensor's blocks of the GGUF after its conversion (destroys the GGUF)")
+    ap.add_argument("--iq4xs-as-q8", action="store_true", help="IQ4_XS experts as Q8_0 rows (tests)")
     a = ap.parse_args()
     g = em.GGUF(a.gguf)
     eat = eq.Consumer(g, a.gguf, a.consume_gguf)
@@ -394,19 +428,20 @@ def main():
             off_gu = ew.pad64(out)
             for e in range(n_exp):
                 rows = (e * exp_dim, (e + 1) * exp_dim)
-                gm, t_g = expert_matrix(g, b + "ffn_gate_exps.weight", rows)
-                um, t_u = expert_matrix(g, b + "ffn_up_exps.weight", rows)
+                gm, t_g = expert_matrix(g, b + "ffn_gate_exps.weight", rows, not a.iq4xs_as_q8)
+                um, t_u = expert_matrix(g, b + "ffn_up_exps.weight", rows, not a.iq4xs_as_q8)
                 if t_g != t_u:
                     raise SystemExit(f"layer {l}: gate and up of different types")
                 out.write(gm)
                 out.write(um)
             off_down = ew.pad64(out)
             for e in range(n_exp):
-                dm, t_d = expert_matrix(g, b + "ffn_down_exps.weight", (e * dim, (e + 1) * dim))
+                dm, t_d = expert_matrix(g, b + "ffn_down_exps.weight", (e * dim, (e + 1) * dim),
+                                        not a.iq4xs_as_q8)
                 out.write(dm)
             table.append((off_gu, off_down, t_g, t_d))
             eat(b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight", b + "ffn_down_exps.weight")
-            name = {em.TYPE_Q4_K: "Q4_K", em.TYPE_Q8_0: "Q8_0"}
+            name = {em.TYPE_Q4_K: "Q4_K", em.TYPE_Q8_0: "Q8_0", TYPE_IQ4_XS: "IQ4_XS"}
             print(f"layer {l + 1}/{n_layers} ({'attention' if descs[l][0] else 'DeltaNet'}): gate/up "
                   f"{name[t_g]}, down {name[t_d]}, {out.tell() / 2**30:.2f} GiB, {time.time() - t0:.0f} s",
                   flush=True)

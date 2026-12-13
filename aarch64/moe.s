@@ -91,7 +91,8 @@ moe_validate:
 1:      cbz     x11, 8f
         ldr     w12, [x10, #MOE_TAB_TGU]        // gate/up: experts * 2 expert_dim
         mov     x13, x7                         // rows of dim
-        cmp     w12, #2
+        cmp     w12, #2                         // Q4_K, IQ4_XS (3): the same rows
+        ccmp    w12, #3, #4, ne
         b.eq    2f
         cbnz    w12, 9f
         add     x14, x13, x13, lsr #4           // Q8_0: K + K/16 bytes a row
@@ -112,6 +113,7 @@ moe_validate:
         ldr     w12, [x10, #MOE_TAB_TDOWN]      // down: experts * dim rows of
         mov     x13, x5                         // expert_dim
         cmp     w12, #2
+        ccmp    w12, #3, #4, ne
         b.eq    4f
         cbnz    w12, 9f
         add     x14, x13, x13, lsr #4
@@ -205,7 +207,11 @@ moe_repack:
         mov     x3, x22
         cmp     w23, #2
         b.eq    1f
+        cmp     w23, #3
+        b.eq    3f
         bl      repack_q8_0_4x4
+        b       2f
+3:      bl      repack_iq4xs_4x4
         b       2f
 1:      bl      repack_q4k_4x4
 2:      and     x0, x19, #~4095                 // from the page of the first row
@@ -924,10 +930,11 @@ moe_outputs:
         ret
 
 // uint64 moe_rowbytes(uint64 K x0, uint32 type w1) -> bytes of a row: Q4_K
-// K/2 + K/16, Q8_0 K + K/16. Leaf.
+// and IQ4_XS K/2 + K/16, Q8_0 K + K/16. Leaf.
 moe_rowbytes:
         lsr     x2, x0, #4
-        cmp     w1, #2
+        cmp     w1, #2                          // Q4_K and IQ4_XS: K/2 + K/16
+        ccmp    w1, #3, #4, ne
         b.eq    1f
         add     x0, x0, x2
         ret
