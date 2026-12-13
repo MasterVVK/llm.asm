@@ -1494,6 +1494,396 @@ repack_q4k_4x4:
         MM4X4BQ4KU matmul_q4k_4x4b_u3, matmul_q4k_4x4b_pf3, 4096
         MM4X4BQ4KU matmul_q4k_4x4b_u, matmul_q4k_4x4b_pf, 3072
 
+
+// ============================================================================
+// Q5_K (the experts' down rows of Qwen4's UD-Q4_K_S), on the Q4_K layout:
+// asm Q5_K rows (scripts/export_gguf_q4.py) are the asm Q4_K rows of the low
+// 4 bits, then per super-block 32 bytes of the fifth bits, 8 per pair of
+// sub-blocks: byte b of part P (k-groups 4P .. 4P + 3 of the repack) holds,
+// for k-group kg = 4P + k and code byte j = 4 kg + b of the pair, the fifth
+// bit of the first sub-block's value j at bit 2k and of the second's at bit
+// 2k + 1. repack_q5k_4x4: per group of 4 rows and super-block [64 B: the
+// Q4_K headers][per pair: its 128 B of k-groups as Q4_K, then H0, H1: the
+// rows' parts 0 and 1, rows 0..3 x 4 bytes] = 704 B, the 4 rows' bytes. So
+// the byte of H at the position of a code byte in its k-group vector has
+// that code's fifth bits at 2k (first sub-block) and 2k + 1: a shift brings
+// one of them to bit 4 and BIT with 0x10 inserts it above the nibble; the
+// kernels are those of Q4_K with that on the codes.
+// ============================================================================
+        .global repack_q5k_4x4
+        .global matmul_q5k_4x4_a55, matmul_q5k_4x4_pf1, matmul_q5k_4x4_pf2
+        .global matmul_q5k_4x4_pf3, matmul_q5k_4x4_pf
+        .global matmul_q5k_4x4b_a55, matmul_q5k_4x4b_pf1, matmul_q5k_4x4b_pf2
+        .global matmul_q5k_4x4b_pf3, matmul_q5k_4x4b_pf
+
+// void repack_q5k_4x4(const void *src x0, void *dst x1, uint64 M x2, uint64 K x3)
+// K % 256 == 0, M % 4 == 0.
+repack_q5k_4x4:
+        lsr     x5, x3, #1
+        add     x5, x5, x3, lsr #4
+        add     x5, x5, x3, lsr #3      // row stride K/2 + K/16 + K/8
+        lsr     x6, x3, #8              // super-blocks per row
+        lsr     x2, x2, #2              // 4-row groups
+        lsr     x12, x3, #1             // offset of the headers in a row
+        add     x8, x12, x3, lsr #4     // of the fifth bits
+1:      cbz     x2, 4f
+        add     x7, x0, x5
+        add     x9, x7, x5
+        add     x10, x9, x5
+        mov     x11, x1
+        mov     x13, #0                 // super-block
+2:      cmp     x13, x6
+        b.hs    3f
+        add     x14, x12, x13, lsl #4
+        ldr     q0, [x0, x14]
+        ldr     q1, [x7, x14]
+        ldr     q2, [x9, x14]
+        ldr     q3, [x10, x14]
+        Q4K_HDR_SRC x17
+        ushr    v4.16b, v12.16b, #4     // as repack_q4k_4x4
+        ushr    v5.16b, v13.16b, #4
+        sli     v10.16b, v4.16b, #6
+        sli     v11.16b, v5.16b, #6
+        sli     v12.16b, v13.16b, #4
+        stp     q10, q11, [x11], #32
+        stp     q12, q15, [x11], #32
+        lsl     x14, x13, #7            // the super-block's codes in a row
+        add     x15, x8, x13, lsl #5    // its fifth bits
+        mov     x16, #4
+5:      add     x17, x0, x14
+        ldp     q0, q1, [x17]
+        add     x17, x7, x14
+        ldp     q2, q3, [x17]
+        add     x17, x9, x14
+        ldp     q4, q5, [x17]
+        add     x17, x10, x14
+        ldp     q6, q7, [x17]
+        TRN4ST  v0, v2, v4, v6
+        TRN4ST  v1, v3, v5, v7
+        ldr     d0, [x0, x15]           // the pair's 8 bytes of each row
+        ldr     d1, [x7, x15]
+        ldr     d2, [x9, x15]
+        ldr     d3, [x10, x15]
+        zip1    v4.4s, v0.4s, v1.4s     // r0 P0, r1 P0, r0 P1, r1 P1
+        zip1    v5.4s, v2.4s, v3.4s
+        zip1    v6.2d, v4.2d, v5.2d     // H0: part 0 of rows 0..3
+        zip2    v7.2d, v4.2d, v5.2d     // H1
+        stp     q6, q7, [x11], #32
+        add     x14, x14, #32
+        add     x15, x15, #8
+        subs    x16, x16, #1
+        b.ne    5b
+        add     x13, x13, #1
+        b       2b
+3:      add     x0, x0, x5, lsl #2
+        add     x1, x1, x5, lsl #2
+        sub     x2, x2, #1
+        b       1b
+4:      ret
+
+// Q5HB dst, h, sh, mask, tmp: bit 4 of dst = bit (4 - sh) of h (sh > 0: a
+// left shift, sh < 0: a right shift)
+        .macro  Q5HB dst, h, sh, mask, tmp
+        .if \sh > 0
+        shl     \tmp\().16b, \h\().16b, #\sh
+        bit     \dst\().16b, \tmp\().16b, \mask\().16b
+        .elseif \sh == 0
+        bit     \dst\().16b, \h\().16b, \mask\().16b
+        .else
+        ushr    \tmp\().16b, \h\().16b, #(-(\sh))
+        bit     \dst\().16b, \tmp\().16b, \mask\().16b
+        .endif
+        .endm
+
+// ----------------------------------------------------------------------------
+// void matmul_q5k_4x4_{a55,pf1,pf2,pf3,pf}(const void *Wr x0, float *out x1, uint64 K x2,
+//                            uint64 r0 x3, uint64 r1 x4)
+// GEMV on the Q5_K repack (x: q8_xq, q8_xs, q8_xf): MM4X4Q4K's registers,
+// the pair's H0 / H1 in v29 / v31, 0x10 in v26 and a temporary v27 until
+// they get the x sums and scales.
+// ----------------------------------------------------------------------------
+        .macro  Q5K_KG code, kg, h, xl, xh, lane
+        and     v8.16b, \code\().16b, v25.16b
+        Q5HB    v8, \h, (4 - 2 * \kg), v26, v27
+        sdot    v28.4s, v8.16b, \xl\().4b[\lane]
+        ushr    \code\().16b, \code\().16b, #4
+        Q5HB    \code, \h, (3 - 2 * \kg), v26, v27
+        sdot    v30.4s, \code\().16b, \xh\().4b[\lane]
+        .endm
+
+        .macro  Q5K_PAIR sc, mn, lo, pfn, pfop, pfdist
+        Q4K_SM2 \sc, \mn, \lo
+        ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64
+        ld1     {v4.16b, v5.16b, v6.16b, v7.16b}, [x11], #64
+        ldp     q29, q31, [x11], #32    // H0, H1
+        ldp     q16, q17, [x13], #32    // x of the low sub-block
+        ldp     q18, q19, [x13], #32    // x of the high one
+        movi    v28.4s, #0
+        movi    v30.4s, #0
+        movi    v26.16b, #0x10
+        Q5K_KG  v0, 0, v29, v16, v18, 0
+        Q5K_KG  v1, 1, v29, v16, v18, 1
+        Q5K_KG  v2, 2, v29, v16, v18, 2
+        Q5K_KG  v3, 3, v29, v16, v18, 3
+        Q5K_KG  v4, 0, v31, v17, v19, 0
+        Q5K_KG  v5, 1, v31, v17, v19, 1
+        Q5K_KG  v6, 2, v31, v17, v19, 2
+        Q5K_KG  v7, 3, v31, v17, v19, 3
+        ldr     d27, [x16], #8          // x scales of the two sub-blocks
+        ldr     d26, [x12], #8          // and their scale * sum(x)
+        scvtf   v28.4s, v28.4s
+        scvtf   v30.4s, v30.4s
+        fmul    v20.4s, v20.4s, v27.s[0]
+        fmul    v21.4s, v21.4s, v27.s[1]
+        .if \pfn
+        prfm    #\pfop, [x11, #\pfdist]
+        .if \pfn > 1
+        prfm    #\pfop, [x11, #(\pfdist + 64)]
+        .endif
+        .endif
+        fmla    v24.4s, v28.4s, v20.4s
+        fmls    v24.4s, v22.4s, v26.s[0]
+        fmla    v24.4s, v30.4s, v21.4s
+        fmls    v24.4s, v23.4s, v26.s[1]
+        .endm
+
+        .macro MM4X4Q5K name, pfn, pfop, pfdist
+\name:
+        cmp     x4, x3
+        b.ls    9f
+        lsr     x5, x2, #1
+        add     x5, x5, x2, lsr #4
+        add     x5, x5, x2, lsr #3      // row stride
+        lsl     x6, x5, #2              // group stride
+        lsr     x7, x3, #2
+        madd    x10, x7, x6, x0         // first group
+        add     x1, x1, x3, lsl #2
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        lsr     x7, x2, #8              // super-blocks
+        ADR_L   x14, q8_xq
+        ADR_L   x15, q8_xs
+        ADR_L   x8, q8_xf
+        movi    v25.16b, #0x0F
+1:      mov     x11, x10
+        mov     x13, x14
+        mov     x16, x15
+        mov     x12, x8
+        movi    v24.4s, #0
+        mov     x17, x7
+2:      Q4K_DECODE
+        Q5K_PAIR v10, v12, 1, \pfn, \pfop, \pfdist    // sub-blocks 0, 1
+        Q5K_PAIR v10, v12, 0, \pfn, \pfop, \pfdist    // 2, 3
+        Q5K_PAIR v11, v13, 1, \pfn, \pfop, \pfdist    // 4, 5
+        Q5K_PAIR v11, v13, 0, \pfn, \pfop, \pfdist    // 6, 7
+        subs    x17, x17, #1
+        b.ne    2b
+        str     q24, [x1], #16          // rows 4g .. 4g+3
+        add     x10, x10, x6
+        subs    x4, x4, #1
+        b.ne    1b
+9:      ret
+        .endm
+
+        MM4X4Q5K matmul_q5k_4x4_a55, 2, PLDL2KEEP, 3072
+        MM4X4Q5K matmul_q5k_4x4_pf1, 2, PLDL2KEEP, 6144
+        MM4X4Q5K matmul_q5k_4x4_pf2, 2, PLDL2KEEP, 3072
+        MM4X4Q5K matmul_q5k_4x4_pf3, 2, PLDL1STRM, 1536
+        MM4X4Q5K matmul_q5k_4x4_pf, 2, PLDL1STRM, 1024
+
+// ----------------------------------------------------------------------------
+// Batched prefill GEMM on the Q5_K repack, 4 rows x 4 tokens: MM4X4BQ4K with
+// the fifth bits inserted into the codes (the pair's H0 / H1 in v10 / v11,
+// 0x10 in v12, a temporary v13: free after the header table).
+// ----------------------------------------------------------------------------
+        .macro  Q5KBKG off, kg, lane, xa, xb, xc, xd, hi
+        ldr     q0, [x11, #\off]
+        .if \hi
+        ushr    v1.16b, v0.16b, #4
+        .if \kg < 4
+        Q5HB    v1, v10, (3 - 2 * \kg), v12, v13
+        .else
+        Q5HB    v1, v11, (3 - 2 * (\kg - 4)), v12, v13
+        .endif
+        .else
+        and     v1.16b, v0.16b, v26.16b
+        .if \kg < 4
+        Q5HB    v1, v10, (4 - 2 * \kg), v12, v13
+        .else
+        Q5HB    v1, v11, (4 - 2 * (\kg - 4)), v12, v13
+        .endif
+        .endif
+        sdot    v16.4s, v1.16b, \xa\().4b[\lane]
+        sdot    v17.4s, v1.16b, \xb\().4b[\lane]
+        sdot    v18.4s, v1.16b, \xc\().4b[\lane]
+        sdot    v19.4s, v1.16b, \xd\().4b[\lane]
+        .endm
+
+        .macro  Q5KBSUB hi
+        ldp     q24, q25, [x0], #32
+        ldp     q2, q3, [x13], #32
+        ldp     q4, q5, [x23], #32
+        ldp     q6, q7, [x24], #32
+        ldp     q8, q9, [x25], #32
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v19.4s, #0
+        Q5KBKG  0,   0, 0, v2, v4, v6, v8, \hi
+        Q5KBKG  16,  1, 1, v2, v4, v6, v8, \hi
+        Q5KBKG  32,  2, 2, v2, v4, v6, v8, \hi
+        Q5KBKG  48,  3, 3, v2, v4, v6, v8, \hi
+        Q5KBKG  64,  4, 0, v3, v5, v7, v9, \hi
+        Q5KBKG  80,  5, 1, v3, v5, v7, v9, \hi
+        Q5KBKG  96,  6, 2, v3, v5, v7, v9, \hi
+        Q5KBKG  112, 7, 3, v3, v5, v7, v9, \hi
+        scvtf   v16.4s, v16.4s
+        scvtf   v17.4s, v17.4s
+        scvtf   v18.4s, v18.4s
+        scvtf   v19.4s, v19.4s
+        Q4KB_TOK x16, v16, v20
+        Q4KB_TOK x26, v17, v21
+        Q4KB_TOK x27, v18, v22
+        Q4KB_TOK x28, v19, v23
+        .endm
+
+        .macro MM4X4BQ5K name, pfn, pfop, pfdist
+\name:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        sub     sp, sp, #(Q8_MAX_K / 256 * 256)    // table of S_j, M_j
+        cmp     x4, x3
+        b.ls    9f
+        lsr     x5, x2, #1
+        add     x5, x5, x2, lsr #4
+        add     x5, x5, x2, lsr #3      // row stride
+        lsl     x6, x5, #2              // group stride
+        lsr     x7, x3, #2
+        madd    x10, x7, x6, x0         // first group
+        add     x1, x1, x3, lsl #2      // out of token 0, first row
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        lsr     x12, x2, #8             // super-blocks
+        ADR_L   x19, g_mm_b
+        ldr     x19, [x19]
+        ADR_L   x20, g_mm_m4
+        ldr     x20, [x20]
+1:      mov     x11, x10                // the group's headers -> table
+        mov     x3, sp
+        mov     x17, x12
+        movi    v25.16b, #0x0F
+4:      Q4K_DECODE
+        add     x11, x11, #640          // past the super-block's 4 pairs
+        Q4K_SM2 v10, v12, 1
+        stp     q20, q22, [x3], #32     // S_j, M_j of sub-block 0
+        stp     q21, q23, [x3], #32     // 1
+        Q4K_SM2 v10, v12, 0
+        stp     q20, q22, [x3], #32
+        stp     q21, q23, [x3], #32
+        Q4K_SM2 v11, v13, 1
+        stp     q20, q22, [x3], #32
+        stp     q21, q23, [x3], #32
+        Q4K_SM2 v11, v13, 0
+        stp     q20, q22, [x3], #32
+        stp     q21, q23, [x3], #32
+        subs    x17, x17, #1
+        b.ne    4b
+        movi    v26.16b, #0x0F
+        movi    v12.16b, #0x10
+        ADR_L   x14, q8b_xq             // token A slots
+        ADR_L   x15, q8b_xs
+        mov     x21, x1                 // out of token A
+        mov     x22, x19                // tokens left
+2:      mov     x7, #XQ_STRIDE          // slots of tokens B, C, D: A + 1, 2, 3,
+        mov     x8, #XS_STRIDE          // or A itself past the last token
+        cmp     x22, #2
+        csel    x23, x7, xzr, hs
+        csel    x26, x8, xzr, hs
+        cmp     x22, #3
+        lsl     x24, x7, #1
+        lsl     x27, x8, #1
+        csel    x24, x24, xzr, hs
+        csel    x27, x27, xzr, hs
+        cmp     x22, #4
+        add     x25, x7, x7, lsl #1
+        add     x28, x8, x8, lsl #1
+        csel    x25, x25, xzr, hs
+        csel    x28, x28, xzr, hs
+        add     x23, x14, x23
+        add     x24, x14, x24
+        add     x25, x14, x25
+        add     x26, x15, x26
+        add     x27, x15, x27
+        add     x28, x15, x28
+        mov     x13, x14
+        mov     x16, x15
+        mov     x11, x10                // weights
+        ldr     x8, =Q8B_XF_OFF         // q8b_xf - q8b_xs
+        mov     x0, sp                  // S_j, M_j of the group
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        movi    v23.4s, #0
+        mov     x17, x12
+3:      add     x11, x11, #64           // past the headers
+        .rept   4
+        ldp     q10, q11, [x11, #128]   // the pair's H0, H1
+        Q5KBSUB 0                       // its low sub-block
+        Q5KBSUB 1                       // its high one
+        add     x11, x11, #160
+        .endr
+        .if \pfn
+        prfm    #\pfop, [x11, #\pfdist]
+        .if \pfn > 1
+        prfm    #\pfop, [x11, #(\pfdist + 64)]
+        .endif
+        .endif
+        subs    x17, x17, #1
+        b.ne    3b
+        str     q20, [x21]              // rows 4g .. 4g+3 of tokens A-D
+        cmp     x22, #2
+        b.lo    5f
+        str     q21, [x21, x20]
+        cmp     x22, #3
+        b.lo    5f
+        add     x7, x21, x20, lsl #1
+        str     q22, [x7]
+        cmp     x22, #4
+        b.lo    5f
+        add     x7, x7, x20
+        str     q23, [x7]
+        add     x21, x7, x20            // out of the next token A
+        mov     x7, #XQ_STRIDE
+        add     x14, x14, x7, lsl #2
+        mov     x8, #XS_STRIDE
+        add     x15, x15, x8, lsl #2
+        subs    x22, x22, #4
+        b.ne    2b
+5:      add     x1, x1, #16
+        add     x10, x10, x6
+        subs    x4, x4, #1
+        b.ne    1b
+9:      add     sp, sp, #(Q8_MAX_K / 256 * 256)
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+        .ltorg
+        .endm
+
+        MM4X4BQ5K matmul_q5k_4x4b_a55, 2, PLDL2KEEP, 6144
+        MM4X4BQ5K matmul_q5k_4x4b_pf1, 2, PLDL2KEEP, 12288
+        MM4X4BQ5K matmul_q5k_4x4b_pf2, 2, PLDL2KEEP, 6144
+        MM4X4BQ5K matmul_q5k_4x4b_pf3, 2, PLDL2KEEP, 4096
+        MM4X4BQ5K matmul_q5k_4x4b_pf, 2, PLDL2KEEP, 3072
+
         .include "kernels_a55.s"        // matmul_q4k_4x4_a55, matmul_q4_0_4x4_a55,
                                         // matmul_q4k_4x4b_a55
 

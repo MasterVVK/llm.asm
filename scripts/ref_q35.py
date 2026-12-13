@@ -95,17 +95,41 @@ class Model:
         kv = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float64)
         return (kv[codes] * (d * sc)[..., None]).reshape(M, K)
 
+    def q5k(self, off, M, K):
+        """asm Q5_K rows (scripts/export_gguf_q4.py) -> float64 [M][K]"""
+        rb4 = K // 2 + K // 16
+        a = np.frombuffer(self.mm, np.uint8, M * (rb4 + K // 8), off).reshape(M, rb4 + K // 8)
+        w4 = ew.dequantize_q4k_rows(np.ascontiguousarray(a[:, :rb4]).tobytes(), M, K).astype(np.float64)
+        nb = K // 256
+        h = a[:, rb4:].reshape(M, nb, 4, 2, 4).astype(np.int64)        # pair, part, byte b
+        hb = np.zeros((M, nb, 8, 32), np.int64)                         # sub-block, value j
+        for p in range(4):
+            for part in range(2):
+                for k in range(4):
+                    j = 4 * (4 * part + k) + np.arange(4)
+                    hb[:, :, 2 * p, j] = (h[:, :, p, part, :] >> (2 * k)) & 1
+                    hb[:, :, 2 * p + 1, j] = (h[:, :, p, part, :] >> (2 * k + 1)) & 1
+        hdr = a[:, K // 2:rb4].reshape(M, nb, 16)
+        d = hdr[:, :, 0:2].copy().view("<f2").astype(np.float64)        # [M, nb, 1]
+        b = hdr[:, :, 4:12].astype(np.int64)
+        hi = hdr[:, :, 12:16].copy().view("<u4").astype(np.int64)
+        sh = np.arange(8) * 2
+        sc = (b & 15) | (((hi >> sh) & 3) << 4)                          # [M, nb, 8]
+        return w4 + (16 * hb * (d * sc)[..., None]).reshape(M, K)
+
     def rows(self, t, off, M, K):
         if t == 3:
             return self.iq4xs(off, M, K)
+        if t == 4:
+            return self.q5k(off, M, K)
         return self.q4k(off, M, K) if t == 2 else self.q8(off, M, K)
 
     def expert(self, l, e):
         off_gu, off_down, t_gu, t_down, _ = self.table[l]
         d, f = self.dim, self.exp_dim
-        rb = d // 2 + d // 16 if t_gu in (2, 3) else d + d // 16
+        rb = d // 2 + d // 16 if t_gu in (2, 3) else d // 2 + d // 16 + d // 8 if t_gu == 4 else d + d // 16
         gu = self.rows(t_gu, off_gu + e * 2 * f * rb, 2 * f, d)
-        rd = f // 2 + f // 16 if t_down in (2, 3) else f + f // 16
+        rd = f // 2 + f // 16 if t_down in (2, 3) else f // 2 + f // 16 + f // 8 if t_down == 4 else f + f // 16
         down = self.rows(t_down, off_down + e * d * rd, d, f)
         return gu[:f], gu[f:], down
 

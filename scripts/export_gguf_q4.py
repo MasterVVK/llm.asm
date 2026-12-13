@@ -30,8 +30,10 @@ Weights:
     the codes, a header of d and the 8 signed sub-block scales), the same
     values; with --iq4xs-as-q8, Q8_0 rows of the grid values with the block
     scale d * (ls - 32) rounded to fp16 (a relative error below 2^-11);
-  - Q5_K and Q6_K tensors are requantized to Q8_0 (the engine has no Q5_K /
-    IQ4_XS kernels yet);
+  - Q5_K experts are repacked into asm Q5_K rows (the asm Q4_K rows of the
+    low 4 bits, then the fifth bits in the order of the repack), the same
+    values (--q5k-as-q8: requantized to Q8_0);
+  - the other Q5_K and Q6_K tensors are requantized to Q8_0;
   - BF16 / F16 tensors (PLE projections and convolution, the indexer) and
     the DeltaNet b/a rows (Q8_0 in the GGUF) become F32, exactly;
   - F32 tensors stay F32.
@@ -240,6 +242,37 @@ def iq4xs_to_asm(b8, M, K):
     return out
 
 
+TYPE_Q5_K = 4                           # asm Q5_K rows
+
+
+def q5k_to_asm(b8, M, K):
+    """ggml Q5_K rows -> asm Q5_K rows: the asm Q4_K rows of the low 4 bits
+    (codes, then the 16-byte headers of d, dmin and the scales and mins), then
+    per 256 weights 32 bytes of the fifth bits, 8 per pair of sub-blocks in the
+    order of the 4-row repack's k-groups: byte b of part P (k-groups 4P ..
+    4P + 3) holds, for k-group kg = 4P + k and code byte j = 4 kg + b of the
+    pair, the fifth bit of the first sub-block's value j at bit 2k and of the
+    second's at bit 2k + 1."""
+    nb = K // 256
+    b = b8.reshape(M, nb, 176)
+    as4 = np.concatenate([b[..., 0:16], b[..., 48:176]], axis=-1)     # a Q4_K block of the low bits
+    low = em.q4k_to_asm(np.ascontiguousarray(as4).reshape(-1), M, K)
+    qh = b[..., 16:48].astype(np.uint32)                               # [M, nb, 32]: bit j of byte l
+    h = np.zeros((M, nb, 4, 2, 4), np.uint32)                          # pair, part, byte b
+    for p in range(4):
+        for part in range(2):
+            for k in range(4):
+                kg = 4 * part + k
+                j = 4 * kg + np.arange(4)
+                lo = (qh[..., j] >> (2 * p)) & 1
+                hi = (qh[..., j] >> (2 * p + 1)) & 1
+                h[:, :, p, part, :] |= (lo << (2 * k)) | (hi << (2 * k + 1))
+    out = np.empty((M, K // 2 + K // 16 + K // 8), np.uint8)
+    out[:, :K // 2 + K // 16] = low
+    out[:, K // 2 + K // 16:] = h.astype(np.uint8).reshape(M, K // 8)
+    return out
+
+
 def expert_matrix(g, name, rows, iq4xs=True):
     """rows of an expert tensor: asm Q4_K or IQ4_XS rows if the GGUF has those
     (IQ4_XS as Q8_0 with iq4xs False), else Q8_0 rows"""
@@ -248,7 +281,12 @@ def expert_matrix(g, name, rows, iq4xs=True):
         return em.q4k_to_asm(b, M, K).tobytes(), em.TYPE_Q4_K
     if t == IQ4_XS and iq4xs:
         return iq4xs_to_asm(b, M, K).tobytes(), TYPE_IQ4_XS
+    if t == Q5_K and expert_matrix.q5k:
+        return q5k_to_asm(b, M, K).tobytes(), TYPE_Q5_K
     return q8_rows(g, name, rows=rows), em.TYPE_Q8_0
+
+
+expert_matrix.q5k = True
 
 
 def f32(g, name):
@@ -276,7 +314,9 @@ def main():
     ap.add_argument("--consume-gguf", action="store_true",
                     help="free each tensor's blocks of the GGUF after its conversion (destroys the GGUF)")
     ap.add_argument("--iq4xs-as-q8", action="store_true", help="IQ4_XS experts as Q8_0 rows (tests)")
+    ap.add_argument("--q5k-as-q8", action="store_true", help="Q5_K experts as Q8_0 rows (tests)")
     a = ap.parse_args()
+    expert_matrix.q5k = not a.q5k_as_q8
     g = em.GGUF(a.gguf)
     eat = eq.Consumer(g, a.gguf, a.consume_gguf)
     kv = g.kv
@@ -441,7 +481,7 @@ def main():
                 out.write(dm)
             table.append((off_gu, off_down, t_g, t_d))
             eat(b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight", b + "ffn_down_exps.weight")
-            name = {em.TYPE_Q4_K: "Q4_K", em.TYPE_Q8_0: "Q8_0", TYPE_IQ4_XS: "IQ4_XS"}
+            name = {em.TYPE_Q4_K: "Q4_K", em.TYPE_Q8_0: "Q8_0", TYPE_IQ4_XS: "IQ4_XS", TYPE_Q5_K: "Q5_K"}
             print(f"layer {l + 1}/{n_layers} ({'attention' if descs[l][0] else 'DeltaNet'}): gate/up "
                   f"{name[t_g]}, down {name[t_d]}, {out.tell() / 2**30:.2f} GiB, {time.time() - t0:.0f} s",
                   flush=True)

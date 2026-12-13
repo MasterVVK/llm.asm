@@ -206,6 +206,10 @@ _start:
         ldr     x2, [x24, #O_HP]
         ldr     x3, [x24, #O_NOREPACK]
         eor     x3, x3, #1
+        ldr     x4, [x24, #O_TOKENIZE]  // --tokenize: no weights needed, no
+        cmp     x4, #0                  // repack (2)
+        mov     x4, #2
+        csel    x3, x4, x3, ne
         bl      model_init
         cmp     x0, #0
         b.ge    1f

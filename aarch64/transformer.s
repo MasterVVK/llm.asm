@@ -44,6 +44,7 @@
         .endm
 
 // int64 model_init(const char *path x0, uint64 max_seq x1, int hugepages x2, int repack x3)
+// (repack 2: none at all, for --tokenize)
 // Returns 0 or a negative error code.
 model_init:
         stp     x29, x30, [sp, #-80]!
@@ -531,6 +532,8 @@ model_init:
 1:      ldr     s0, [x19, #CTX_ROPE_THETA]
         bl      init_rope_freqs
         ldr     x0, [sp, #72]
+        cmp     x0, #2                  // 2: no repack at all (--tokenize)
+        b.eq    3f
         ADR_L   x1, g_q4_on             // the Q4 kernels need the repack
         ldr     w1, [x1]
         orr     x0, x0, x1
