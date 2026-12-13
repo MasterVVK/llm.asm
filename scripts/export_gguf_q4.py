@@ -189,10 +189,43 @@ def dequant(g, name, rows=None):
     raise SystemExit(f"{name}: type {t} not handled")
 
 
+class Inexact(bytes):
+    """q8_rows of a tensor whose values change (requantized): .src = (name,
+    perm, rows) for --exact-map"""
+
+
+class Recorder:
+    """the output file; with a map, the offsets of the Inexact writes"""
+
+    def __init__(self, f, rec):
+        self.f, self.rec = f, rec
+
+    def write(self, data):
+        if self.rec is not None and isinstance(data, Inexact):
+            name, perm, rows = data.src
+            self.rec.append({"off": self.f.tell(), "bytes": len(data), "name": name, "rows": rows,
+                             "perm": None if perm is None else [int(x) for x in perm]})
+        return self.f.write(data)
+
+    def tell(self):
+        return self.f.tell()
+
+    def seek(self, *a):
+        return self.f.seek(*a)
+
+
 def q8_rows(g, name, perm=None, rows=None):
     """A tensor [M][K] as asm Q8_0 rows (K int8, then K/32 fp16 scales): Q8_0 and
     IQ4_NL exactly, IQ4_XS with fp16 block scales, the rest requantized"""
     b, K, M, t = raw(g, name, rows)
+    if t not in (Q8_0, IQ4_NL, IQ4_XS):
+        r = Inexact(q8_rows_exact(g, name, perm, rows, b, K, M, t))
+        r.src = (name, perm, rows)
+        return r
+    return q8_rows_exact(g, name, perm, rows, b, K, M, t)
+
+
+def q8_rows_exact(g, name, perm, rows, b, K, M, t):
     out = np.empty((M, K + K // 16), np.uint8)
     if t == Q8_0:
         blk = b.reshape(M, K // 32, 34)
@@ -315,6 +348,7 @@ def main():
                     help="free each tensor's blocks of the GGUF after its conversion (destroys the GGUF)")
     ap.add_argument("--iq4xs-as-q8", action="store_true", help="IQ4_XS experts as Q8_0 rows (tests)")
     ap.add_argument("--q5k-as-q8", action="store_true", help="Q5_K experts as Q8_0 rows (tests)")
+    ap.add_argument("--exact-map", help="write where the requantized tensors went (JSON, for ref_q4.py --gguf)")
     a = ap.parse_args()
     expert_matrix.q5k = not a.q5k_as_q8
     g = em.GGUF(a.gguf)
@@ -385,7 +419,9 @@ def main():
     hq = np.arange(qd * 2).reshape(n_heads, 2, head_dim)
     q_rows, gate_rows = hq[:, 0].reshape(-1), hq[:, 1].reshape(-1)
     t0 = time.time()
-    with open(a.out, "wb") as out:
+    rec = [] if a.exact_map else None
+    with open(a.out, "wb") as raw_out:
+        out = Recorder(raw_out, rec)
         out.write(b"\0" * HEADER_V7)
         off_tok = ew.pad64(out)
         out.write(tok_blob)
@@ -519,6 +555,8 @@ def main():
         assert len(hdr) <= HEADER_V7, len(hdr)
         out.seek(0)
         out.write(hdr + b"\0" * (HEADER_V7 - len(hdr)))
+    if rec is not None:
+        json.dump(rec, open(a.exact_map, "w"))
     print(f"{a.out}: {size / 2**30:.2f} GiB, {n_layers} layers, {time.time() - t0:.0f} s")
 
 

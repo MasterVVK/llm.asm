@@ -27,6 +27,11 @@ and experts:
   - QSA: up to 2048 positions the indexer selects every block, so the
     attention is the full one (longer prompts are not handled here).
 
+With REF_GGUF=MODEL.gguf and REF_EXACT=MAP.json (export_gguf_q4.py
+--exact-map), the tensors the converter requantized (Q5_K, Q6_K into Q8_0)
+are read from the GGUF instead, exactly: the reference then runs on the
+GGUF's weights, as llama.cpp does.
+
 Writes the float32 logits after the last token to OUT, for
 
   asm-llm -m MODEL --ple TABLE --tokens "$(cat IDS)" -n 1 --dump-logits x.bin
@@ -89,6 +94,32 @@ class Model(rq.Model):
         if os.fstat(self.tf.fileno()).st_size != t_size or t_type != 20:
             raise SystemExit(f"{table}: not the table this model was converted with")
         self.tmm = mmap.mmap(self.tf.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def exact(self, gguf, mapfile):
+        """read the requantized tensors from the GGUF (REF_GGUF, REF_EXACT)"""
+        import json
+        self.xq = load("export_gguf_q4")
+        self.xg = self.xq.em.GGUF(gguf)
+        self.xmap = sorted(json.load(open(mapfile)), key=lambda e: e["off"])
+        self.xoffs = [e["off"] for e in self.xmap]
+        self.xcache = {}
+
+    def q8(self, off, M, K):
+        xm = getattr(self, "xmap", None)
+        if xm:
+            import bisect
+            i = bisect.bisect_right(self.xoffs, off) - 1
+            if i >= 0 and off < xm[i]["off"] + xm[i]["bytes"]:
+                e = xm[i]
+                r0 = (off - e["off"]) // (K + K // 16)
+                base = e["rows"][0] if e["rows"] else 0
+                if e["perm"] is None:
+                    return self.xq.dequant(self.xg, e["name"], (base + r0, base + r0 + M)).astype(np.float64)
+                if i not in self.xcache:
+                    full = self.xq.dequant(self.xg, e["name"], tuple(e["rows"]) if e["rows"] else None)
+                    self.xcache[i] = full[np.array(e["perm"])].astype(np.float64)
+                return self.xcache[i][r0:r0 + M]
+        return super().q8(off, M, K)
 
     def table_row(self, r):
         """row r of the IQ4_NL table -> float64 [128]"""
@@ -193,6 +224,8 @@ def main():
     if len(sys.argv) not in (5, 6):
         raise SystemExit(__doc__)
     m = Model(sys.argv[1], sys.argv[2])
+    if os.environ.get("REF_GGUF"):
+        m.exact(os.environ["REF_GGUF"], os.environ["REF_EXACT"])
     ids = [int(t) for t in open(sys.argv[3]).read().replace("\n", "").split(",") if t.strip()]
     logits = forward(m, ids, os.environ.get("REF_DUMP"))
     logits.astype(np.float32).tofile(sys.argv[4])

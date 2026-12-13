@@ -5,10 +5,10 @@ library only).
 
 The engine keeps the model, its thread pool and, with --npu, the NPU's fp16
 weights in memory, and takes one prompt at a time over a pipe (frames
-described in aarch64/main.s, "--serve"). This script renders the Qwen3 chat
-template, lets the requests take turns, streams the tokens as server-sent
-events and stops the engine when a client goes away or a stop string comes
-out.
+described in aarch64/main.s, "--serve"). This script renders the chat
+template (Qwen3's, or Qwen4's for an .asmbin v7), lets the requests take
+turns, streams the tokens as server-sent events and stops the engine when a
+client goes away or a stop string comes out.
 
   python3 scripts/serve.py --engine build/asm-llm-arm64 \\
       --model models/qwen3-4b-q4_k.asmbin --npu --cpus 4-7 --port 8095
@@ -16,9 +16,14 @@ out.
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions and
 POST /v1/completions (prompt without template). Decoding is greedy:
 temperature, top_p, seed and the like are accepted and ignored. Thinking
-(Qwen3's <think> block) is off unless the request sets "think": true or
+(the <think> block) is off unless the request sets "think": true or
 "chat_template_kwargs": {"enable_thinking": true} (or --think); its text then
-comes as "reasoning_content".
+comes as "reasoning_content". Qwen4 also takes "reasoning_effort" (xhigh,
+high, low or off; thinking on is high), its template's first system line.
+Qwen4 needs its n-gram table: --ple FILE (the GGUF it was converted with).
+The template is rendered as text, so special-token strings inside messages
+become those tokens (as with the Jinja templates of other servers; Qwen4's
+reference encoder keeps them as text).
 """
 
 import argparse
@@ -40,7 +45,8 @@ STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
 ERRORS = {1: "the prompt has no tokens",
           2: "the prompt does not fit the context",
           3: "the prompt text is too long"}
-THINK_START, THINK_END = 151667, 151668        # Qwen3's <think>, </think>
+THINK_IDS = {151936: (151667, 151668), 248320: (248068, 248069)}    # <think>, </think> by vocabulary
+EFFORTS = ("xhigh", "high", "low", "off")
 
 
 class EngineGone(Exception):
@@ -131,15 +137,43 @@ def chat_prompt(messages, think):
     return "".join(out)
 
 
+def chat_prompt_q4(messages, effort):
+    """Qwen4's chat template without tools: the reasoning effort as the first
+    system turn, earlier answers with their <think> blocks (its
+    preserve_thinking default), the answer after <think> (and </think> when
+    the effort is off)."""
+    out = [f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"]
+    for m in messages:
+        role = m.get("role", "user")
+        content = text_of(m.get("content"))
+        if role == "developer":
+            role = "system"
+        if role == "assistant":
+            reasoning = text_of(m.get("reasoning_content", m.get("reasoning"))).strip()
+            if "</think>" in content:
+                reasoning, content = content.split("</think>")[0].replace("<think>", "").strip(), \
+                    content.split("</think>")[-1]
+            out.append(f"<|im_start|>assistant\n<think>{reasoning}</think>{content.strip()}<|im_end|>\n")
+        elif role == "tool":
+            out.append(f"<|im_start|>tool\n{content}\n<|im_end|>\n")
+        else:
+            out.append(f"<|im_start|>{role if role in ('system', 'user') else 'user'}\n{content}<|im_end|>\n")
+    out.append("<|im_start|>assistant\n<think>")
+    if effort == "off":
+        out.append("</think>")
+    return "".join(out)
+
+
 class Output:
     """Token bytes to text: whole UTF-8 characters, the <think> block apart,
     stop strings cut (the text is held back while it could still begin one)."""
 
-    def __init__(self, stops):
+    def __init__(self, stops, think_ids, thinking=False):
         self.dec = codecs.getincrementaldecoder("utf-8")("replace")
         self.stops = [s for s in stops if s]
         self.hold = max((len(s) for s in self.stops), default=1) - 1
-        self.thinking = False
+        self.think_start, self.think_end = think_ids
+        self.thinking = thinking        # Qwen4: the prompt ends inside <think>
         self.lstrip = False             # the newlines after </think>
         self.pending = ""
         self.content = []
@@ -150,10 +184,10 @@ class Output:
         """-> (reasoning, content) to send now."""
         if self.hit:                    # tokens after a stop string
             return "", ""
-        if tid == THINK_START:
+        if tid == self.think_start:
             self.thinking = True
             return "", ""
-        if tid == THINK_END:
+        if tid == self.think_end:
             self.thinking, self.lstrip = False, True
             return "", ""
         s = self.dec.decode(raw)
@@ -240,10 +274,18 @@ class Handler(BaseHTTPRequestHandler):
         cfg = self.server.cfg
         kw = req.get("chat_template_kwargs") or {}
         think = bool(req.get("think", kw.get("enable_thinking", cfg.think)))
+        inside = False                  # the answer starts inside <think>
         if chat:
             if not isinstance(req.get("messages"), list) or not req["messages"]:
                 return self.error(400, "messages: a non-empty list is required")
-            text = chat_prompt(req["messages"], think)
+            if cfg.family == "qwen4":
+                effort = req.get("reasoning_effort", kw.get("reasoning_effort")) or ("high" if think else "off")
+                if effort not in EFFORTS:
+                    return self.error(400, "reasoning_effort: one of " + ", ".join(EFFORTS))
+                text = chat_prompt_q4(req["messages"], effort)
+                inside = effort != "off"
+            else:
+                text = chat_prompt(req["messages"], think)
         else:
             prompt = req.get("prompt", "")
             text = prompt[0] if isinstance(prompt, list) and prompt else prompt
@@ -257,14 +299,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "max_tokens: a non-negative integer is required")
         stream = bool(req.get("stream"))
         opts = req.get("stream_options") or {}
-        self.generate(chat, text, min(max_tokens, 0xFFFFFFFF), stops, stream, bool(opts.get("include_usage")))
+        self.generate(chat, text, min(max_tokens, 0xFFFFFFFF), stops, stream, bool(opts.get("include_usage")),
+                      inside)
 
-    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk):
+    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside=False):
         eng, cfg = self.server.engine, self.server.cfg
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         kind = "chat.completion" if chat else "text_completion"
-        out = Output(stops)
+        out = Output(stops, THINK_IDS.get(eng.vocab, (-1, -1)), inside)
         t0 = time.time()
         eng.waiting += 1
         with eng.lock:
@@ -390,7 +433,8 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096, help="KV cache length (default 4096)")
     ap.add_argument("--npu", action="store_true", help="prompts on the RK3588 NPU")
     ap.add_argument("--cpus", default="", help="CPU list of the engine, e.g. 4-7 (the A76 of the RK3588)")
-    ap.add_argument("--think", action="store_true", help="Qwen3 thinking on by default")
+    ap.add_argument("--think", action="store_true", help="thinking on by default (Qwen4: effort high)")
+    ap.add_argument("--ple", default="", help="Qwen4: the n-gram table's GGUF (asm-llm --ple)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--api-key", default=os.environ.get("ASM_LLM_API_KEY", ""),
@@ -399,7 +443,11 @@ def main():
     cfg = ap.parse_args()
     cfg.name = cfg.name or os.path.splitext(os.path.basename(cfg.model))[0]
     cfg.started = int(time.time())
-    argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + cfg.engine_args
+    with open(cfg.model, "rb") as f:
+        magic, version = struct.unpack("<4sI", f.read(8))
+    cfg.family = "qwen4" if magic == b"ASML" and version == 7 else "qwen3"
+    argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + \
+        (["--ple", cfg.ple] if cfg.ple else []) + cfg.engine_args
     t0 = time.time()
     cpus = cpu_list(cfg.cpus) if cfg.cpus else None
     engine = Engine(argv, cpus)
