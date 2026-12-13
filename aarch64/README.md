@@ -655,7 +655,7 @@ The prompt runs about twice as fast as llama.cpp's and decode 1.5 times as fast.
 | 875 | 66.7 (13.1 s) / 7.0 | 62.6 (14.0 s) / 6.4 |
 | 1739 | 60.1 (28.9 s) / 6.3 | 59.1 (29.4 s) / 6.0 |
 
-That is 1.2–1.45 times the CPU path's prompt and 2.5–3.1 times llama.cpp's; the server holds 21.4 GB. In the profile of the 875-token prompt the experts now take 61% of the time, and the threads wait 1.4 s of 13.9 for the NPU.
+That is 1.2–1.45 times the CPU path's prompt and 2.5–3.1 times llama.cpp's; the server holds 21.4 GB. In the profile of the 875-token prompt the experts now take 61% of the time, and the threads wait 1.4 s of 13.9 for the NPU. Running the NPU's matmuls of one half of a pass while the threads work on the other half, as for Qwen3, hides most of that wait but gains at most 2%: the NPU streams its fp16 weights at about 17 GB/s, and the threads' steps need the same memory (`results/q36.txt`, section 7).
 
 ## Build and run
 

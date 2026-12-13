@@ -118,3 +118,31 @@
 #   673, quantization 369, gate/up 4540, SwiGLU 178, down 2223, copies 162,
 #   sums 379). The main thread waited 1402 ms for the NPU. The experts take
 #   61 % of the prompt now.
+#
+# 7. The NPU and the threads at once, tried and dropped (13 December 2026).
+# As for Qwen3 (the halves of a pass, transformer.s), each pass of the prompt
+# ran as two halves in the NPU's two slots, the threads on a step of one half
+# (DeltaNet or the attention, the norms, SwiGLU) while the NPU ran a matmul of
+# the other. The logits after the 215-token prompt were those of the NPU one
+# job at a time bit for bit, and in the profile of the 875-token prompt (all 8
+# cores) the main thread waited 0.36 s for the NPU instead of 1.40 s; but the
+# threads' steps took about 0.5 s longer, the NPU streaming its fp16 weights
+# (a DeltaNet layer's fused projection reads 50 MB a tile, at ~17 GB/s) while
+# those steps need the same memory. Measured in one --serve process, requests
+# with and without the halves alternating (P S S P, the board at 73 C or below
+# before each), prompt tok/s:
+#                  all 8 cores                       the four A76
+#     tokens       halves        one job at a time   halves        one job at a time
+#     227          62.70 / 59.00   62.05 / 63.43     63.31 / 63.22   63.23 / 63.38
+#     875          63.85 / 61.43   62.80 / 63.34     67.13 / 65.19   65.22 / 65.43
+#     1739         59.89 / 57.41   57.38 / 57.66     63.31 / 62.50   62.33 / 61.58
+# -1 % to +2 %, within the spread of the runs; and a pass in one tile (34
+# tokens) read the weights twice as halves (-7 %). Not kept.
+#   The experts' step: each token's row is now quantized once a layer instead
+# of once for each of its experts (the router and the quantization 899 ->
+# 828 ms in the profile of the 875-token prompt, all 8 cores); the logits of
+# the 2-layer Qwen3-30B-A3B file are those of section 5's build bit for bit.
+# Writing down's outputs straight into buf_my in the pairs' order, without the
+# copy, moved its cost into down and the sums (+261 ms against -159 ms) and was
+# dropped. DeltaNet's gates (beta and the decay) of the prompt's tokens are
+# now items of the pool instead of a loop on the main thread.
