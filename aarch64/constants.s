@@ -330,7 +330,9 @@
 
 // --defsym MOE_PROF=1 (tests): counter ticks since the last mark into slot
 // s of moe_prof (moe.s), printed after the prompt by moe_prof_print; x0-x3
-// and the flags kept
+// and the flags kept. Slots 0-8 and 15: the prompt of a model with experts,
+// 9-14 generation, 16-23 the steps of q35_prefill (v6)
+        .equ MPROF_LAST, (8 * 24)       // moe_prof: the last mark after the slots
         .macro MPROF s
         .ifdef MOE_PROF
         stp     x0, x1, [sp, #-32]!
@@ -339,8 +341,8 @@
         mrs     x0, cntvct_el0
         adrp    x1, moe_prof
         add     x1, x1, :lo12:moe_prof
-        ldr     x2, [x1, #128]
-        str     x0, [x1, #128]
+        ldr     x2, [x1, #MPROF_LAST]
+        str     x0, [x1, #MPROF_LAST]
         sub     x0, x0, x2
         ldr     x2, [x1, #(8 * \s)]
         add     x2, x2, x0

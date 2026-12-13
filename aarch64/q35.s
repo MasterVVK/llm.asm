@@ -876,6 +876,16 @@ q35_prefill:
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
         ADR_L   x19, g_ctx
+        .ifdef MOE_PROF
+        ADR_L   x9, moe_prof                    // per prompt: the slots from
+        mov     x10, #0                         // zero, the first mark now
+97:     str     xzr, [x9, x10, lsl #3]
+        add     x10, x10, #1
+        cmp     x10, #(MPROF_LAST / 8)
+        b.lo    97b
+        mrs     x10, cntvct_el0
+        str     x10, [x9, #MPROF_LAST]
+        .endif
         str     x0, [sp, #QF_TOKS]
         mov     x20, x1                         // n
         str     x2, [sp, #QF_LOGITS]
@@ -951,7 +961,8 @@ q35_prefill:
         bl      emb_row
         add     x23, x23, #1
         b       5b
-6:      mov     x24, #0                         // layer
+6:      MPROF   15
+        mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
@@ -1032,6 +1043,7 @@ q35_prefill:
         ADR_L   x2, tp_pstep
         ldr     x2, [x2]
         bl      tp_for_steps
+        MPROF   16
         ldr     x0, [x27, #D_KIND]
         cbnz    x0, .Lqp_attn
         ADR_L   x0, dnb_ba_item                 // DeltaNet
@@ -1059,14 +1071,17 @@ q35_prefill:
         bl      dn_gates
         add     x23, x23, #1
         b       7b
-8:      ADR_L   x0, dnb_head_item
+8:      MPROF   17
+        ADR_L   x0, dnb_head_item
         ldr     x1, [x19, #CTX_NVH]
         bl      tp_for
+        MPROF   18
         b       .Lqp_out
 .Lqp_attn:
         ADR_L   x0, qa_item                     // QK-norm, RoPE, the cache
         mov     x1, x26
         bl      tp_for
+        MPROF   19
         ldr     x0, [x19, #CTX_HEAD_DIM]        // heads of 128 or 256 values, an
         mov     x10, #256                       // even count per kv head: pairs
         cmp     x0, #128                        // of query heads of groups of
@@ -1092,6 +1107,7 @@ q35_prefill:
         mul     x1, x1, x2
         ADR_L   x0, attn_pair_item
         bl      tp_for
+        MPROF   20
         ADR_L   x9, ap_qsrc
         str     xzr, [x9]
         b       .Lqp_out
@@ -1115,7 +1131,8 @@ q35_prefill:
         bl      tp_attn
         add     x23, x23, #1
         b       9b
-10:     ldr     x0, [sp, #QF_SAVE_Q]
+10:     MPROF   20
+        ldr     x0, [sp, #QF_SAVE_Q]
         str     x0, [x19, #CTX_BUF_Q]
         ldr     x0, [sp, #QF_SAVE_ATT]
         str     x0, [x19, #CTX_BUF_ATT_OUT]
@@ -1147,6 +1164,7 @@ q35_prefill:
         ADR_L   x0, norm_item
         mov     x1, x26
         bl      tp_for
+        MPROF   21
         add     x25, x25, x26
         b       .Lqp_pass
 .Lqp_ffn:
@@ -1206,7 +1224,8 @@ q35_prefill:
         bl      tp_for
         add     x25, x25, x26
         b       11b
-12:     mov     x0, x24                         // the experts of every token
+12:     MPROF   22
+        mov     x0, x24                         // the experts of every token
         ldr     x1, [x27, #D_ROUTER]
         add     x1, x1, x22
         mov     x2, x20
@@ -1237,7 +1256,17 @@ q35_prefill:
         mov     x4, x21
         SET_KTAB0
         bl      tp_matmul
-13:     ldp     x27, x28, [sp, #80]
+13:
+        .ifdef MOE_PROF
+        MPROF   23
+        mov     x0, #0                          // the experts' steps, then those
+        mov     x1, #7                          // of the layers
+        bl      moe_prof_print
+        mov     x0, #15
+        mov     x1, #9
+        bl      moe_prof_print
+        .endif
+        ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]

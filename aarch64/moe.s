@@ -1016,6 +1016,8 @@ moe_prof_print:
         .section .rodata
 mp_names: .ascii " router\0 quant\0\0 gu\0\0\0\0\0 silu\0\0\0 down\0\0\0 copy\0\0\0 acc\0\0\0\0 attn\0\0\0 rest\0\0\0"
         .ascii " dattn\0\0 route\0\0 dgu\0\0\0\0 ddown\0\0 axpy\0\0\0 head\0\0\0"
+        .ascii " setup\0\0 proj\0\0\0 dnprep\0 dnhead\0 qkrope\0 attn\0\0\0 o+norm\0"
+        .ascii " shared\0 final\0\0"
 mp_nl:  .asciz " ms\n"
         .text
         .endif
@@ -1023,7 +1025,7 @@ mp_nl:  .asciz " ms\n"
         .bss
         .balign 8
         .ifdef MOE_PROF
-moe_prof: .skip 8 * 17                  // MPROF: ticks per slot, the last mark
+moe_prof: .skip MPROF_LAST + 8          // MPROF: ticks per slot, the last mark
         .endif
 mr_router: .skip 16                     // the router of moe_layer_batch's layer, n
 mlb:       .skip 16                     // its group: the pairs' list entries, their count
