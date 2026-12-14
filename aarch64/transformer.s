@@ -3933,13 +3933,18 @@ attn_pair_item:
         str     x7, [sp, #AP_B1]
         ADR_L   x9, tp_pos
         ldr     x8, [x9]
-        ADR_L   x9, qsa_st              // QSA (a group of one token, q35_prefill):
-        ldr     x9, [x9]                // over the n rows copied for it, token
-        cbz     x9, 1f                  // b1 - 1 as if at position n - 1
-        sub     x8, x9, x7
+        ADR_L   x9, qsa_st              // QSA (q35_prefill): every token of the
+        ldr     x9, [x9]                // group over the n rows copied for it
+        cbz     x9, 1f                  // (its mask keeps its own), token b0 as
+        sub     x8, x9, x6              // if at position n - 1
+        sub     x8, x8, #1
+        str     x8, [sp, #AP_POS0]
+        str     x9, [sp, #AP_NMAX]
+        b       2f
 1:      str     x8, [sp, #AP_POS0]
         add     x8, x8, x7
         str     x8, [sp, #AP_NMAX]
+2:
         ldr     x0, [x19, #CTX_Q_DIM]
         ldr     x1, [x19, #CTX_KV_DIM]
         add     x1, x0, x1, lsl #1
@@ -4095,21 +4100,25 @@ attn_pair_item:
 5:      ldr     x1, [sp, #AP_B1]
         cmp     x22, x1
         b.hs    6f
+        ldr     x9, [sp, #AP_SSTR]      // QSA's masks: the union's rows that
+        ldr     x10, [sp, #AP_SBASE]    // are not the token's own to -inf
+        madd    x0, x22, x9, x10
+        ldr     x9, [sp, #AP_RSTR]
+        add     x1, x0, x9
+        ldr     x2, [sp, #AP_NMAX]
+        mov     x3, x22
+        bl      qsa_mask_rows
         ldr     x9, [sp, #AP_SSTR]
         ldr     x10, [sp, #AP_SBASE]
         madd    x0, x22, x9, x10
-        ldr     x1, [sp, #AP_POS0]
-        add     x1, x1, x22
-        add     x1, x1, #1
+        bl      ap_npos
         bl      softmax
         ldr     x9, [sp, #AP_SSTR]
         ldr     x10, [sp, #AP_SBASE]
         madd    x0, x22, x9, x10
         ldr     x9, [sp, #AP_RSTR]
         add     x0, x0, x9
-        ldr     x1, [sp, #AP_POS0]
-        add     x1, x1, x22
-        add     x1, x1, #1
+        bl      ap_npos
         bl      softmax
         add     x22, x22, #1
         b       5b
@@ -4202,6 +4211,17 @@ attn_pair_item:
 // ap_token: for token x22 of attn_pair_item (reads its frame, same sp):
 // x1 = min(pos0 + x22 + 1, chunk end), x24 / x25 = the score rows of heads
 // h / h + 1. Leaf, clobbers x9, x10.
+// ap_npos: x1 = the positions of token x22 for its softmax, POS0 + x22 + 1,
+// at most NMAX (QSA's groups: the rows of the union). Leaf, x1, x9.
+ap_npos:
+        ldr     x9, [sp, #AP_POS0]
+        add     x1, x9, x22
+        add     x1, x1, #1
+        ldr     x9, [sp, #AP_NMAX]
+        cmp     x1, x9
+        csel    x1, x1, x9, ls
+        ret
+
 ap_token:
         ldr     x9, [sp, #AP_POS0]
         add     x1, x9, x22

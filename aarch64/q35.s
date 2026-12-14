@@ -1218,30 +1218,45 @@ q35_prefill:
         ADR_L   x9, tp_pos
         str     x25, [x9]
         b       .Lqp_out
-.Lqp_qsa:                                       // QSA past the budget: each token
-        ADR_L   x9, ap_qsrc                     // a group of one (tp_ab_b = 1,
-        ldr     x0, [x28, #QP_DNB]              // fb_t0 = the token) over its own
-        ldr     x1, [x28, #QP_ROW]              // copied rows (qsa_pf_tok), or the
-        stp     x0, x1, [x9]                    // cache up to it
-        ADR_L   x9, tp_ab_b
-        mov     x0, #1
-        str     x0, [x9]
+.Lqp_qsa:                                       // QSA past the budget: groups of
+        ADR_L   x9, ap_qsrc                     // QSA_G tokens (tp_ab_b of them
+        ldr     x0, [x28, #QP_DNB]              // from fb_t0), each over the union
+        ldr     x1, [x28, #QP_ROW]              // of their rows with a mask of its
+        stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache
         mov     x23, #0
-.Lqp_qsa_tok:
+.Lqp_qsa_grp:
         cmp     x23, x26
         b.hs    .Lqp_qsa_done
+        sub     x2, x26, x23
+        mov     x9, #QSA_G
+        cmp     x2, x9
+        csel    x2, x2, x9, ls
         mov     x0, x24
         mov     x1, x23
-        add     x2, x25, x23
-        bl      qsa_pf_tok
+        mov     x3, x25
+        bl      qsa_pf_grp
         ADR_L   x9, fb_t0
         str     x23, [x9]
-        ADR_L   x0, attn_pair_item
+        sub     x2, x26, x23
+        mov     x9, #QSA_G
+        cmp     x2, x9
+        csel    x2, x2, x9, ls
+        ADR_L   x9, tp_ab_b
+        str     x2, [x9]
+        ADR_L   x9, tp_att_shift                // the attention's groups of tokens
+        ldr     x3, [x9]
+        mov     x4, #1
+        lsl     x4, x4, x3
+        sub     x4, x4, #1
+        add     x2, x2, x4
+        lsr     x2, x2, x3
         ldr     x1, [x19, #CTX_N_HEADS]
         lsr     x1, x1, #1
+        mul     x1, x1, x2
+        ADR_L   x0, attn_pair_item
         bl      tp_for
-        add     x23, x23, #1
-        b       .Lqp_qsa_tok
+        add     x23, x23, #QSA_G
+        b       .Lqp_qsa_grp
 .Lqp_qsa_done:
         MPROF   20
         ADR_L   x9, fb_t0
@@ -1250,6 +1265,7 @@ q35_prefill:
         str     x26, [x9]
         ADR_L   x9, qsa_st
         str     xzr, [x9]
+        str     xzr, [x9, #32]
         ADR_L   x9, ap_qsrc
         str     xzr, [x9]
 .Lqp_out:

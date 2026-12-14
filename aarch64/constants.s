@@ -103,6 +103,7 @@
         .equ QSA_H,             4               // the indexer's shapes the code assumes
         .equ QSA_D,             128
         .equ QSA_B,             4               // positions of a block
+        .equ QSA_G,             8               // tokens of a group of the prompt (q35_prefill)
         .equ Q4F_SIG,           1               // DeltaNet's output gate is sigmoid(z)
         .equ Q4F_PLE,           2
         .equ Q4F_QSA,           4
