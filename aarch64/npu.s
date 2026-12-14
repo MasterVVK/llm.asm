@@ -78,7 +78,9 @@
 //   the shared expert's gate/up and down, taken from each layer's
 //   descriptor. DeltaNet, the attention (heads of 256: npa_setup keeps it on
 //   the threads) and the experts stay on the threads; its passes run in one
-//   piece.
+//   piece. Qwen4 (v7) runs the same four; the mixers of its streams stay on
+//   the threads, which pack their rows into the inputs of the fused
+//   projection and of gate/up and unpack the outputs of O (q35_prefill).
 // Register names follow the register map of Mesa's Rocket driver (MIT); the
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
@@ -608,7 +610,7 @@ npu_kind:
         ret
 
 // int npu_init(uint64 B x0, uint64 n x1) -> 0 when the NPU takes the batched
-// prompt's matmuls, else 1 (no rknpu device), 2 (not Qwen3 or v6, or sizes
+// prompt's matmuls, else 1 (no rknpu device), 2 (not Qwen3, v6 or v7, or sizes
 // the tiles do not fit), 3 (driver buffers) or 4 (the fp16 weights and
 // NPU_MEM_SPARE exceed the available memory). n: the prompt's tokens, whose
 // attention runs there too when its buffers fit the memory (npa_setup). B:
@@ -642,8 +644,6 @@ npu_init:
         ADR_L   x19, g_ctx
         mov     x0, #2
         ldr     x1, [x19, #CTX_IS_LFM2]
-        cbnz    x1, .Lni_fail
-        ldr     x1, [x19, #CTX_IS_Q4]   // not yet the hyper-connections of v7
         cbnz    x1, .Lni_fail
         ldr     x1, [x19, #CTX_HEAD_DIM] // the batched attention by pairs of
         cmp     x1, #128                // query heads (attn_pair_item), whose
