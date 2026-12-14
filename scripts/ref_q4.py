@@ -24,8 +24,15 @@ and experts:
     key with the normalized stream / sqrt(dim), g = sigmoid(sign * sqrt|.|);
     the streams gain g v + silu(conv(norm(g v))), conv being depthwise over
     the 4 x dim channels with 4 taps at t - 9, t - 6, t - 3, t;
-  - QSA: up to 2048 positions the indexer selects every block, so the
-    attention is the full one (longer prompts are not handled here).
+  - QSA on the attention layers: per token an indexer query of 4 heads of
+    128 (Wq h, RMS-normalized per head, rotated at the token's position) and
+    a raw key (Wk h); each complete block of 4 tokens gets one key: the mean
+    of its raw keys, RMS-normalized, rotated at the block's first position.
+    Token t scores the complete blocks up to it (block b visible when
+    4b + 3 <= t): the sum over the heads of relu(q . key) / sqrt(128); it
+    attends to the budget / 4 best blocks (ties: the earlier block) and to
+    the tokens of its own incomplete block, every block while they are no
+    more than budget / 4 (up to 2051 positions with the budget of 2048).
 
 With REF_GGUF=MODEL.gguf and REF_EXACT=MAP.json (export_gguf_q4.py
 --exact-map), the tensors the converter requantized (Q5_K, Q6_K into Q8_0)
@@ -86,6 +93,7 @@ class Model(rq.Model):
         self.h_off = struct.unpack_from(f"<{n_ple}I", self.mm, 328)
         self.h_size = struct.unpack_from(f"<{n_ple}I", self.mm, 392)
         self.t_rows, self.t_off, t_size, t_type = struct.unpack_from("<QQQI", self.mm, 456)
+        self.qsa = struct.unpack_from("<4I", self.mm, 484)   # indexer heads, head dim, budget, block
         self.table = [struct.unpack_from("<QQIIQ", self.mm, off_table + 32 * l) for l in range(self.n_layers)]
         self.desc = [struct.unpack_from("<16Q", self.mm, self.off_desc + self.stride * l)
                      for l in range(self.n_layers)]
@@ -191,6 +199,61 @@ def ple(m, w7, H, ids):
     return H + gated + rq.silu(conv)
 
 
+def qsa_mask(m, w7, h, pos):
+    """the cells each token attends to: 0, else -inf ([n][n]); the count of tokens past the budget"""
+    heads, idim, budget, block = m.qsa
+    n = len(h)
+    q = h @ m.f32(w7[12], heads * idim * m.dim).reshape(heads * idim, m.dim).T
+    k = h @ m.f32(w7[13], idim * m.dim).reshape(idim, m.dim).T
+    q = rq.rope(rq.rmsnorm(q.reshape(n, heads, idim), m.f32(w7[14], idim), m.eps), pos, m.theta, m.rot)
+    nb = n // block
+    pk = k[:nb * block].reshape(nb, block, idim).mean(1)
+    pk = rq.rope(rq.rmsnorm(pk[:, None, :], m.f32(w7[15], idim), m.eps), pos[:nb * block:block], m.theta, m.rot)
+    pk = pk[:, 0]
+    keep = budget // block
+    mask = np.full((n, n), -np.inf)
+    sparse, ties = 0, 0
+    for t in range(n):
+        nvis = (t + 1) // block
+        if nvis <= keep:
+            mask[t, :t + 1] = 0
+            continue
+        s = np.maximum(q[t] @ pk[:nvis].T, 0).sum(0) / np.sqrt(idim)
+        order = np.lexsort((np.arange(nvis), -s))
+        ties += s[order[keep - 1]] == s[order[keep]]
+        mask[t, (order[:keep, None] * block + np.arange(block)).reshape(-1)] = 0
+        mask[t, nvis * block:t + 1] = 0
+        sparse += 1
+    return mask, sparse, ties
+
+
+def attention(m, w, w7, h, pos):
+    """ref_q35.attention, with the cells of QSA when the file has its indexer"""
+    if not m.flags7 & 4:
+        return rq.attention(m, w, h, pos)
+    n, hd, nh, nkv = len(h), m.hd, m.n_heads, m.n_kv
+    qd, kvd = nh * hd, nkv * hd
+    y = rq.aq(h, 'attn') @ m.q8(w[5], 2 * qd + 2 * kvd, m.dim).T
+    q = y[:, :qd].reshape(n, nh, hd)
+    k = y[:, qd:qd + kvd].reshape(n, nkv, hd)
+    v = y[:, qd + kvd:qd + 2 * kvd].reshape(n, nkv, hd)
+    gate = y[:, qd + 2 * kvd:]
+    q = rq.rope(rq.rmsnorm(q, m.f32(w[3], hd), m.eps), pos, m.theta, m.rot)
+    k = rq.rope(rq.rmsnorm(k, m.f32(w[4], hd), m.eps), pos, m.theta, m.rot)
+    mask, sparse, ties = qsa_mask(m, w7, h, pos)
+    if sparse:
+        print(f"QSA: {sparse} of {n} tokens past the budget, {ties} with a tie at its edge", file=sys.stderr)
+    g = nh // nkv
+    att = np.empty((n, nh, hd))
+    for i in range(nh):
+        s = q[:, i] @ k[:, i // g].T / np.sqrt(hd) + mask
+        p = np.exp(s - s.max(-1, keepdims=True))
+        p /= p.sum(-1, keepdims=True)
+        att[:, i] = p @ v[:, i // g]
+    o = att.reshape(n, qd) / (1 + np.exp(-gate))
+    return rq.aq(o, 'o') @ m.q8(w[8], m.dim, qd).T
+
+
 def forward(m, ids, dump=None):
     n, d = len(ids), m.dim
     x = np.stack([m.q8(m.off_emb + t * (d + d // 16), 1, d)[0] for t in ids])
@@ -201,7 +264,7 @@ def forward(m, ids, dump=None):
         if l == m.ple_layer and m.flags7 & 2:
             H = ple(m, w7, H, ids)
         h, inj = hc_mix(m, H, w7[0], w7[1], w7[2])
-        y = rq.attention(m, w, h, pos) if w[0] == 1 else rq.deltanet(m, w, h, sigmoid)
+        y = attention(m, w, w7, h, pos) if w[0] == 1 else rq.deltanet(m, w, h, sigmoid)
         H = H + (inj[:, :, None] * y[:, None, :]).reshape(n, -1)
         h, inj = hc_mix(m, H, w7[3], w7[4], w7[5])
         y, ne = rq.moe(m, l, w, h)

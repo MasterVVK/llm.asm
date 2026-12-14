@@ -305,7 +305,7 @@ _start:
         mov     x1, x23                 // and of the prompt (its attention)
         b       36f
 35:     ldr     x1, [x25, #CTX_MAX_SEQ]
-        mov     x2, #MAX_PROMPT_TOKENS
+        mov     x2, #NPU_MAX_PROMPT
         cmp     x1, x2
         csel    x1, x1, x2, ls
 36:     bl      npu_init

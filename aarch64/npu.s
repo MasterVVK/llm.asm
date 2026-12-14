@@ -2338,7 +2338,7 @@ npu_helper_main:
 npa_setup:
         ADR_L   x9, npa_on
         str     xzr, [x9]
-        mov     x10, #MAX_PROMPT_TOKENS
+        mov     x10, #NPU_MAX_PROMPT
         cmp     x0, x10
         b.hi    8f
         ADR_L   x10, g_ctx

@@ -1153,6 +1153,14 @@ q35_prefill:
         mov     x1, x26
         bl      tp_for
         MPROF   19
+        ldr     x0, [x19, #CTX_Q4F]             // QSA (qsa.s): the indexer of the
+        tbz     x0, #2, .Lqp_dense              // pass; with a token past its
+        mov     x0, x24                         // budget, each token alone
+        mov     x1, x26
+        mov     x2, x25
+        bl      qsa_pf
+        cbnz    x0, .Lqp_qsa
+.Lqp_dense:
         ldr     x0, [x19, #CTX_HEAD_DIM]        // heads of 128 or 256 values, an
         mov     x10, #256                       // even count per kv head: pairs
         cmp     x0, #128                        // of query heads of groups of
@@ -1209,6 +1217,41 @@ q35_prefill:
         str     x0, [x19, #CTX_BUF_ATT_OUT]
         ADR_L   x9, tp_pos
         str     x25, [x9]
+        b       .Lqp_out
+.Lqp_qsa:                                       // QSA past the budget: each token
+        ADR_L   x9, ap_qsrc                     // a group of one (tp_ab_b = 1,
+        ldr     x0, [x28, #QP_DNB]              // fb_t0 = the token) over its own
+        ldr     x1, [x28, #QP_ROW]              // copied rows (qsa_pf_tok), or the
+        stp     x0, x1, [x9]                    // cache up to it
+        ADR_L   x9, tp_ab_b
+        mov     x0, #1
+        str     x0, [x9]
+        mov     x23, #0
+.Lqp_qsa_tok:
+        cmp     x23, x26
+        b.hs    .Lqp_qsa_done
+        mov     x0, x24
+        mov     x1, x23
+        add     x2, x25, x23
+        bl      qsa_pf_tok
+        ADR_L   x9, fb_t0
+        str     x23, [x9]
+        ADR_L   x0, attn_pair_item
+        ldr     x1, [x19, #CTX_N_HEADS]
+        lsr     x1, x1, #1
+        bl      tp_for
+        add     x23, x23, #1
+        b       .Lqp_qsa_tok
+.Lqp_qsa_done:
+        MPROF   20
+        ADR_L   x9, fb_t0
+        str     xzr, [x9]
+        ADR_L   x9, tp_ab_b
+        str     x26, [x9]
+        ADR_L   x9, qsa_st
+        str     xzr, [x9]
+        ADR_L   x9, ap_qsrc
+        str     xzr, [x9]
 .Lqp_out:
         ADR_L   x9, fb_npu
         ldr     x9, [x9]

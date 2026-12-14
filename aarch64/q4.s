@@ -33,7 +33,7 @@
 
         .text
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final
-        .global q4_repack_layer, q4_repack_final
+        .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm
 
         .macro  Q4CHK off, bytes        // offset nonzero, 64-byte aligned, off + bytes
         cbz     \off, 9f                // inside the file (size x1)
@@ -67,9 +67,11 @@
 // uint32 q4_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the fields of an .asmbin v7 after q35_validate: HC streams, the low rank a
 // multiple of 32 up to 256, every layer's two mixers and the final one (and
-// the PLE layer's tensors) 64-byte aligned inside the file; the PLE shapes
-// the code below assumes (3-grams, 8 rows each of 128 IQ4_NL values, 2 x 8 x
-// 128 = dim, 4 taps, each head inside the table). Into g_ctx. Leaf.
+// the PLE layer's tensors, the indexers' with QSA) 64-byte aligned inside the
+// file; the PLE shapes the code below assumes (3-grams, 8 rows each of 128
+// IQ4_NL values, 2 x 8 x 128 = dim, 4 taps, each head inside the table) and
+// QSA's (qsa.s: 4 heads of 128, blocks of 4, a budget of whole blocks up to
+// 65536). Into g_ctx. Leaf.
 q4_validate:
         ldr     w2, [x0, #(HDR7_LR - 4)]        // streams
         cmp     w2, #HC
@@ -130,7 +132,20 @@ q4_validate:
         lsl     x17, x10, #2                    // 4 taps
         ldr     x9, [x2, #D7_PTAPS]
         Q4CHK   x9, x17
-4:      add     x2, x2, #128
+4:      tbz     w11, #2, 44f                    // QSA: the indexer's tensors of
+        ldr     x9, [x2, #D7_IQ]                // the layers that have one
+        cbz     x9, 44f
+        lsl     x17, x3, #11                    // q rows: QSA_H x QSA_D x dim F32
+        Q4CHK   x9, x17
+        lsl     x17, x3, #9                     // k rows: QSA_D x dim
+        ldr     x9, [x2, #D7_IK]
+        Q4CHK   x9, x17
+        mov     x17, #(QSA_D * 4)
+        ldr     x9, [x2, #D7_IQN]
+        Q4CHK   x9, x17
+        ldr     x9, [x2, #D7_IKN]
+        Q4CHK   x9, x17
+44:     add     x2, x2, #128
         add     x14, x14, #1
         b       2b
 5:      ldr     x9, [x0, #HDR7_FIN]             // the final mixer: norm, down, up
@@ -171,7 +186,22 @@ q4_validate:
         add     x13, x13, #1
         cmp     x13, #16
         b.lo    6b
-8:      ADR_L   x9, g_ctx
+8:      tbz     w11, #2, 81f                    // QSA: the shapes the code assumes,
+        add     x9, x0, #HDR7_QSA               // a budget of whole blocks
+        ldp     w12, w13, [x9]
+        cmp     w12, #QSA_H
+        b.ne    9f
+        cmp     w13, #QSA_D
+        b.ne    9f
+        ldp     w12, w13, [x9, #8]
+        cmp     w13, #QSA_B
+        b.ne    9f
+        cbz     w12, 9f
+        tst     w12, #(QSA_B - 1)
+        b.ne    9f
+        cmp     w12, #(1 << 16)
+        b.hi    9f
+81:     ADR_L   x9, g_ctx
         mov     x10, #1
         str     x10, [x9, #CTX_IS_Q4]
         str     x15, [x9, #CTX_HC_LR]

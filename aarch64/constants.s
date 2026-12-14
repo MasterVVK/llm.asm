@@ -99,6 +99,10 @@
         .equ HDR7_TOFF,         464             // u64 offset of the rows in the table file
         .equ HDR7_TSIZE,        472             // u64 size of the table file
         .equ HDR7_TTYPE,        480             // u32 20 = IQ4_NL
+        .equ HDR7_QSA,          484             // u32 indexer heads, head dim, budget, block
+        .equ QSA_H,             4               // the indexer's shapes the code assumes
+        .equ QSA_D,             128
+        .equ QSA_B,             4               // positions of a block
         .equ Q4F_SIG,           1               // DeltaNet's output gate is sigmoid(z)
         .equ Q4F_PLE,           2
         .equ Q4F_QSA,           4
@@ -117,6 +121,10 @@
         .equ D7_PNQ,    72
         .equ D7_PNC,    80
         .equ D7_PTAPS,  88              // PLE taps (F32 [4][HC x dim])
+        .equ D7_IQ,     96              // QSA indexer: q rows (F32 [QSA_H x QSA_D][dim]),
+        .equ D7_IK,     104             //   k rows (F32 [QSA_D][dim]),
+        .equ D7_IQN,    112             //   q_norm, k_norm (F32 [QSA_D])
+        .equ D7_IKN,    120
         // v6 layer descriptor: kind (0 DeltaNet, 1 attention), then absolute
         // file offsets
         .equ D_KIND,    0
@@ -190,7 +198,8 @@
         .equ MAX_THREADS,       64
         .equ MAX_LAYERS,        64              // size of the per-layer KV offset table
         .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* / q4k_4x4b_u* keep a 68 / 80 KiB group on it
-        .equ MAX_PROMPT_TOKENS, 8192
+        .equ MAX_PROMPT_TOKENS, 262144          // the token buffer of a prompt (1 MB)
+        .equ NPU_MAX_PROMPT,    8192            // the longest prompt whose attention the NPU runs
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
         .equ MAX_BATCH,         32              // prompt tokens per weight pass, at most

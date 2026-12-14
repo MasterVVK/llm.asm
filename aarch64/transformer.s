@@ -200,12 +200,7 @@ model_init:
         cbz     x22, 1f
         cmp     x22, x0
         csel    x0, x22, x0, ls
-1:      ldr     x1, [x19, #CTX_Q4F]     // v7 with QSA: its indexer selects
-        tst     x1, #Q4F_QSA            // every token up to 2048 positions,
-        mov     x1, #2048               // where it is the full attention;
-        ccmp    x0, x1, #0, ne          // the indexer itself is not here yet
-        csel    x0, x1, x0, hi
-        str     x0, [x19, #CTX_MAX_SEQ]
+1:      str     x0, [x19, #CTX_MAX_SEQ]
         ldr     x0, [x19, #CTX_N_HEADS]
         ldr     x1, [x19, #CTX_HEAD_DIM]
         mul     x0, x0, x1
@@ -531,7 +526,12 @@ model_init:
         ldr     x1, [x19, #CTX_ROT]
 1:      ldr     s0, [x19, #CTX_ROPE_THETA]
         bl      init_rope_freqs
-        ldr     x0, [sp, #72]
+        ldr     x0, [x19, #CTX_Q4F]     // QSA's buffers (qsa.s)
+        tbz     x0, #2, 58f
+        bl      qsa_init
+        cmp     x0, #0
+        b.lt    .Lerr_arena
+58:     ldr     x0, [sp, #72]
         cmp     x0, #2                  // 2: no repack at all (--tokenize)
         b.eq    3f
         ADR_L   x1, g_q4_on             // the Q4 kernels need the repack
@@ -1312,11 +1312,18 @@ transformer_forward:
         cmp     x0, #2
         b.eq    74f
 .Ldec_pairs:
-        ADR_L   x0, attn_pair_dec
+        ldr     x0, [x19, #CTX_Q4F]     // QSA: the rows the indexer picks
+        tbz     x0, #2, 1f              // (qsa.s), copied past its budget
+        mov     x0, x24
+        mov     x1, x20
+        bl      qsa_dec
+1:      ADR_L   x0, attn_pair_dec
         ldr     x1, [x19, #CTX_N_HEADS]
         lsr     x1, x1, #1
         bl      tp_for
         ADR_L   x9, ap_prep
+        str     xzr, [x9]
+        ADR_L   x9, qsa_st
         str     xzr, [x9]
         b       .Lo_proj
 74:     ADR_L   x0, attn_tri_dec
@@ -3790,7 +3797,11 @@ attn_pair_dec:
         str     x9, [sp, #AP_B1]
         ADR_L   x9, tp_pos
         ldr     x8, [x9]
-        str     x8, [sp, #AP_POS0]
+        ADR_L   x9, qsa_st              // QSA: over the n rows copied for it,
+        ldr     x9, [x9]                // as if at position n - 1
+        cbz     x9, 1f
+        sub     x8, x9, #1
+1:      str     x8, [sp, #AP_POS0]
         add     x8, x8, #1
         str     x8, [sp, #AP_NMAX]
         str     xzr, [sp, #AP_QSTR]
@@ -3922,7 +3933,11 @@ attn_pair_item:
         str     x7, [sp, #AP_B1]
         ADR_L   x9, tp_pos
         ldr     x8, [x9]
-        str     x8, [sp, #AP_POS0]
+        ADR_L   x9, qsa_st              // QSA (a group of one token, q35_prefill):
+        ldr     x9, [x9]                // over the n rows copied for it, token
+        cbz     x9, 1f                  // b1 - 1 as if at position n - 1
+        sub     x8, x9, x7
+1:      str     x8, [sp, #AP_POS0]
         add     x8, x8, x7
         str     x8, [sp, #AP_NMAX]
         ldr     x0, [x19, #CTX_Q_DIM]
@@ -3957,7 +3972,11 @@ attn_pair_item:
         ADR_L   x9, tp_gqa
         ldr     w6, [x9]
         udiv    x6, x21, x6             // kv head
-        mul     x6, x6, x3
+        ADR_L   x15, qsa_st             // QSA: the rows copied for the token,
+        ldr     x16, [x15]              // qsa_st[3] of them a kv head
+        cbz     x16, 1f
+        ldr     x3, [x15, #24]
+1:      mul     x6, x6, x3
         ADR_L   x9, g_kv16
         ldr     x10, [x9]
         str     x10, [sp, #AP_KV16]
@@ -3969,14 +3988,19 @@ attn_pair_item:
         sub     x11, x11, x10
         str     x11, [sp, #AP_RSH]
         lsl     x6, x6, x11             // kv_h * max_seq * row bytes
+        cbnz    x16, 2f
         ADR_L   x9, tp_kv_base
         ldr     x7, [x9]
         add     x6, x6, x7
         ldr     x7, [x19, #CTX_BUF_K_CACHE]
         add     x26, x7, x6             // K rows of the kv head
-        str     x26, [sp, #AP_KSRC]
         ldr     x7, [x19, #CTX_BUF_V_CACHE]
         add     x27, x7, x6             // V rows
+        b       3f
+2:      ldp     x7, x9, [x15, #8]       // QSA's copies of K and V
+        add     x26, x7, x6
+        add     x27, x9, x6
+3:      str     x26, [sp, #AP_KSRC]
         str     x27, [sp, #AP_VSRC]
         cbz     x10, 90f                // f16 cache, decode: kernels that
         ldr     x9, [sp, #AP_DEC]       // widen the rows in registers and
