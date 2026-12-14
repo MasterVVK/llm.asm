@@ -1,0 +1,71 @@
+# Qwen4-35B-A3B (hyper-connections, per-layer n-gram tables, Gated DeltaNet and a
+# mixture of experts; .asmbin v7 of scripts/export_gguf_q4.py), 14 December 2026.
+# CM3588 Plus (RK3588, 32 GB), Debian 12, kernel 6.1.118, default DDR governor
+# (dmc_ondemand). The board's services that hold memory were stopped for the runs;
+# each engine ran in a systemd scope with MemoryMax=26G and MemorySwapMax=0; the
+# board at 73 C or below before each timed request of the server. Source: unsloth's
+# UD-Q4_K_S GGUF (llama.cpp's qwen4exp), two files: the model, 22 655 508 576 bytes,
+# sha256 abc32169...fe77f3080, and its n-gram table (-00002-of-00002, IQ4_NL,
+# 128 x 160 003 584), 11 520 258 240 bytes, sha256 419b9385...7b808dc4b4.
+# The CPU only (no --npu: the NPU path does not take version 7 yet).
+#
+# 1. Conversion: 21.10 GiB, 40 layers, 354 s on one A76; the same file by md5 on an
+# x86-64 host (277 s; NumPy 2.4.1 on the board, 1.21.5 on the host):
+# f24e99810d442d72fba42d408cf5b4fe. The experts byte for byte: gate/up IQ4_XS in the
+# first 8 layers and Q4_K in the other 32, down Q5_K in all 40; the Q8_0 projections
+# and the IQ4_NL embedding exactly (Q8_0 rows with the grid's int8 values and the
+# blocks' scales). Only the LM head changes (Q6_K -> Q8_0). The table stays in its
+# file, mapped by the engine with --ple.
+#
+# 2. Accuracy. The first 4 layers (3 of Gated DeltaNet, 1 of attention; a slice of
+# unsloth's UD-IQ4_XS file): asm-llm against scripts/ref_q4.py (float64), the logits:
+#     cosine 0.99970-0.99975, KL 3.2e-5 to 6.5e-5, the same top 5 (three prompts)
+#   the reference against llama.cpp b13171 (x86-64, the same weights): at most 0.04
+#   nats at llama.cpp's top 20.
+# The full model (UD-Q4_K_S), the first token after three chat prompts (reasoning
+# off; llama.cpp's token IDs passed to both engines), against scripts/ref_q4.py on
+# the GGUF's exact weights (REF_GGUF, REF_EXACT: the LM head read from the GGUF):
+# |log-probability - the reference's| at llama.cpp's top 20, the largest (mean):
+#                     llama.cpp b13171      asm-llm         asm-llm, KL from the reference
+#   sky (34 tok.)     1.44 (+0.26)          2.67 (-1.31)    1.0e-2
+#   capital (35)      4.54 (+1.53)          2.32 (+0.51)    2.8e-6
+#   code (34)         1.75 (+0.91)          1.28 (+0.21)    2.2e-6
+#   the top 1 the same in all; the reference's top 5 in order: llama.cpp's for sky,
+#   asm-llm's for code (llama.cpp swaps the 3rd and 4th); for capital both engines
+#   swap the 2nd and 3rd (0.12 nats apart in asm-llm, 1.46 in llama.cpp, the
+#   reference's 1.00 the other way). The CPU path rounds the activations to int8 in blocks of
+#   32; on UD-IQ4_XS the reference with that rounding gives the same sharper tail
+#   for the sky prompt.
+# Greedy (24 tokens): code, llama.cpp's 24 tokens; capital, "Paris" and the end;
+# sky, the same 5 tokens ("The sky appears blue because"), then llama.cpp
+# " nitrogen" (-1.03 against " air" -1.11 in its own distribution) and asm-llm " air".
+# The reference after those 5 tokens: " air" -0.69, " nitrogen" -1.61, " molecules"
+# -1.78.
+#
+# 3. llama.cpp b13171 (88405c1af, GNU 12.2, GGML_NATIVE, OpenMP), llama-bench on the
+# GGUF, 4 threads on the four A76 (taskset 4-7), -r 1:
+#   pp45 8.72, pp238 12.43, pp886 12.19, pp1750 9.52, tg64 3.74 tok/s
+#   llama-server (the same threads) ready after 164 s.
+#
+# 4. Server (--serve, KV cache of 2048 positions: the engine's limit for Qwen4 until
+# the QSA indexer is in), 64 tokens generated after each prompt (Qwen4's chat
+# template with "Reasoning effort is set to off.", rendered as text); first token
+# timed from writing the request; the requests in this order.
+#   all 8 cores (taskset 0-7, -t 8), ready after 110.6 s (the file read from the
+#   eMMC: it does not fit in the page cache next to the engine's copy):
+#     45 tokens   run 1 / 2     first token 1.69 / 1.69 s, prompt 26.68 / 26.61 tok/s, decode 5.69 / 5.96
+#     238 tokens  run 1 / 2     first token 7.50 / 7.19 s, prompt 31.87 / 33.11 tok/s, decode 5.60 / 5.61
+#     886 tokens                first token 28.84 s, prompt 30.72 tok/s, decode 5.04
+#     1750 tokens               first token 60.82 s, prompt 28.77 tok/s, decode 4.35
+#     VmRSS 22 053 584 kB, VmSwap 0
+#   the four A76 (taskset 4-7, 4 threads), ready after 117.5 s:
+#     45 tokens   run 1 / 2     first token 1.64 / 1.65 s, prompt 27.45 / 27.22 tok/s, decode 5.78 / 5.80
+#     238 tokens  run 1 / 2     first token 7.15 / 7.23 s, prompt 33.30 / 32.91 tok/s, decode 5.51 / 5.48
+#     886 tokens                first token 27.51 s, prompt 32.21 tok/s, decode 5.03
+#     1750 tokens               first token 57.47 s, prompt 30.45 tok/s, decode 4.61
+#     VmRSS 22 053 252 kB, VmSwap 0
+#   The first request of each session (the sky prompt, 34 tokens, 24 generated):
+#   first token 1.63-1.64 s, decode 5.93-5.97 tok/s.
+#
+# 5. The board during the runs: the swap 4.1 GB before (other services), 4.6 GB at
+# most; 85 C at most; the n-gram table's pages only as its rows were read.
