@@ -31,7 +31,7 @@
         .include "constants.s"
 
         .text
-        .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st
+        .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
 // after the arena, when Q4F_QSA), as offsets first and then one mapping: the

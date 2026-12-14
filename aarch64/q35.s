@@ -49,7 +49,7 @@
 
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
-        .global g_dn_off, rope_any, q35_prefill
+        .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
 
         .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
         ADR_L   x9, g_wt
@@ -216,7 +216,8 @@ q35_validate:
 // DeltaNet slots of the arena from offset x0 on (g_dn_off[l] for every layer
 // of kind 0, relative to CTX_BUF_DN); each slot holds the state of the value
 // heads (nvh x 128 x 128 f32) and the convolution's history (3 planes of the
-// channels). Called by model_init with CTX_BUF_DN = x0.
+// channels); their bytes in g_dn_bytes. Called by model_init with CTX_BUF_DN
+// = x0.
 dn_alloc:
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_NVH]
@@ -244,7 +245,9 @@ dn_alloc:
 3:      add     x12, x12, #DESC_SZ
         add     x14, x14, #1
         b       1b
-2:      add     x0, x15, x16
+2:      ADR_L   x9, g_dn_bytes
+        str     x16, [x9]
+        add     x0, x15, x16
         ret
 
 // void dn_step(uint64 l x0, const uint64 *desc x1): DeltaNet layer l for the
@@ -864,8 +867,10 @@ dn_slot_bytes:
         ret
 
 // void q35_prefill(const uint32 *toks x0, uint64 n x1, int compute_logits x2,
-//                  uint64 pass x3)
-// The prompt of an .asmbin v6 from position 0, layer by layer, in passes of
+//                  uint64 pass x3, uint64 start x4)
+// The prompt of an .asmbin v6 from position start (0, or a snapshot's
+// position after q35_snap restored its state: the KV cache before it is
+// kept), layer by layer, in passes of
 // up to MAX_BATCH tokens with the items of the batched prefill (norm_item,
 // the batch kernels by mm_item): the input norm, the fused projection of the
 // pass into buf_dnb [B][rows]; DeltaNet: b and a (dnb_ba_item), the
@@ -902,6 +907,7 @@ dn_slot_bytes:
         .equ QF_SAVE_Q,   128
         .equ QF_SAVE_ATT, 136
         .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU
+        .equ QF_START,    152             // the first position
         .equ QF_SZ,       160
 q35_prefill:
         stp     x29, x30, [sp, #-QF_SZ]!
@@ -924,20 +930,22 @@ q35_prefill:
         str     x0, [sp, #QF_TOKS]
         mov     x20, x1                         // n
         str     x2, [sp, #QF_LOGITS]
+        str     x4, [sp, #QF_START]
+        sub     x11, x20, x4                    // the tokens to run
         mov     x9, #0                          // the NPU: passes of equal size
         ADR_L   x10, g_npu_on                   // up to `pass` tokens
         ldr     x10, [x10]
         cbz     x10, 1f
-        cmp     x20, #NPU_MIN_B
+        cmp     x11, #NPU_MIN_B
         b.lo    1f
         mov     x10, #NPU_BATCH
         cmp     x3, x10
         csel    x3, x3, x10, ls
         cbz     x3, 1f
-        add     x9, x20, x3
+        add     x9, x11, x3
         sub     x9, x9, #1
         udiv    x9, x9, x3                      // passes
-        add     x10, x20, x9
+        add     x10, x11, x9
         sub     x10, x10, #1
         udiv    x9, x10, x9                     // tokens of each
 1:      str     x9, [sp, #QF_PASS]
@@ -978,7 +986,9 @@ q35_prefill:
         str     x0, [x28, #QP_DNB]
         ldr     x0, [x19, #CTX_NKH]
         str     x0, [x28, #QP_NKH]
-        bl      dn_slot_bytes                   // the DeltaNet slots from zero
+        ldr     x9, [sp, #QF_START]             // the DeltaNet slots from zero
+        cbnz    x9, 3f                          // (at start 0)
+        bl      dn_slot_bytes
         mov     x23, x0
         mov     x24, #0
 1:      ldr     x0, [x19, #CTX_N_LAYERS]
@@ -999,7 +1009,7 @@ q35_prefill:
         b.hi    4b
 2:      add     x24, x24, #1
         b       1b
-3:      mov     x23, #0                         // embeddings into buf_mbx
+3:      ldr     x23, [sp, #QF_START]            // embeddings into buf_mbx
 5:      cmp     x23, x20
         b.hs    6f
         ldr     x0, [sp, #QF_TOKS]
@@ -1017,8 +1027,14 @@ q35_prefill:
         b       5b
 6:      ldr     x0, [x19, #CTX_IS_Q4]           // v7: the streams of every token
         cbz     x0, 7f
-        mov     x0, x20
+        ldr     x0, [sp, #QF_START]
+        bl      q35_shift
+        ldr     x9, [sp, #QF_START]
+        sub     x0, x20, x9
         bl      q4_pf_streams
+        ldr     x0, [sp, #QF_START]
+        neg     x0, x0
+        bl      q35_shift
 7:      MPROF   15
         mov     x24, #0                         // layer
 .Lqp_layer:
@@ -1032,6 +1048,7 @@ q35_prefill:
         b.ne    8f
         ldr     x0, [sp, #QF_TOKS]
         mov     x1, x20
+        ldr     x2, [sp, #QF_START]
         bl      q4_pf_ple
         MPROF   13
 8:
@@ -1066,7 +1083,7 @@ q35_prefill:
         str     x1, [x28, #QP_M]
         lsl     x1, x1, #2
         str     x1, [x28, #QP_ROW]
-        mov     x25, #0                         // pos0 of the pass
+        ldr     x25, [sp, #QF_START]            // pos0 of the pass
 .Lqp_pass:
         cmp     x25, x20
         b.hs    .Lqp_experts
@@ -1368,16 +1385,23 @@ q35_prefill:
         add     x25, x25, x26
         b       .Lqp_pass
 .Lqp_experts:
-        mov     x0, x24                         // the experts of every token
+        ldr     x0, [sp, #QF_START]             // the experts of every token
+        bl      q35_shift                       // from start (their rows' buffers
+        mov     x0, x24                         // from start's rows)
         ldr     x1, [x27, #D_ROUTER]
         add     x1, x1, x22
-        mov     x2, x20
+        ldr     x9, [sp, #QF_START]
+        sub     x2, x20, x9
         bl      moe_layer_batch
         ldr     x0, [x19, #CTX_IS_Q4]           // v7: the MLP's output into the
         cbz     x0, 16f                         // streams
-        mov     x0, x20
+        ldr     x9, [sp, #QF_START]
+        sub     x0, x20, x9
         bl      q4_pf_hy
-16:     add     x24, x24, #1
+16:     ldr     x0, [sp, #QF_START]
+        neg     x0, x0
+        bl      q35_shift
+        add     x24, x24, #1
         b       .Lqp_layer
 .Lqp_done:
         ldr     x0, [sp, #QF_SAVE_BX]
@@ -1607,6 +1631,114 @@ q35_prefill:
         bl      write_cstr
         mov     x0, #1
         b       sys_exit_group
+
+// void q35_shift(int64 rows x0): the prompt's per-token buffers that the
+// experts, q4_pf_streams and q4_pf_hy index from token 0 (buf_mbx, buf_mbxb,
+// buf_my, buf_msel, buf_mq8, buf_mh, buf_injf) moved by that many rows, so
+// that a prompt from start runs them over its tokens only. Leaf.
+q35_shift:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_DIM]
+        lsl     x11, x10, #2                    // a row of dim floats
+        mul     x11, x11, x0
+        .irp    f, MBX, MBXB
+        ldr     x12, [x9, #CTX_BUF_\f]
+        add     x12, x12, x11
+        str     x12, [x9, #CTX_BUF_\f]
+        .endr
+        lsl     x12, x11, #2                    // HC rows of dim
+        ldr     x13, [x9, #CTX_BUF_MH]
+        add     x13, x13, x12
+        str     x13, [x9, #CTX_BUF_MH]
+        ldr     x13, [x9, #CTX_N_USED]          // n_used rows of dim
+        mul     x12, x11, x13
+        ldr     x13, [x9, #CTX_BUF_MY]
+        add     x13, x13, x12
+        str     x13, [x9, #CTX_BUF_MY]
+        add     x12, x10, x10, lsr #2           // a quantized row: dim * 5 / 4
+        mul     x12, x12, x0
+        ldr     x13, [x9, #CTX_BUF_MQ8]
+        add     x13, x13, x12
+        str     x13, [x9, #CTX_BUF_MQ8]
+        lsl     x12, x0, #6                     // choices: 64 bytes a token
+        ldr     x13, [x9, #CTX_BUF_MSEL]
+        add     x13, x13, x12
+        str     x13, [x9, #CTX_BUF_MSEL]
+        lsl     x12, x0, #4                     // HC weights: 16 bytes
+        ldr     x13, [x9, #CTX_BUF_INJF]
+        add     x13, x13, x12
+        str     x13, [x9, #CTX_BUF_INJF]
+        ret
+
+// uint64 q35_snap_bytes(void) -> x0: the bytes of a snapshot of the state a
+// prompt leaves for the positions after it (q35_snap)
+// void q35_snap(uint64 restore x0, void *buf x1): that state into buf
+// (restore 0) or back from it (1): the DeltaNet slots; in v7 also the QSA
+// rings of the raw keys of the current block, PLE's ring and its context.
+// The KV cache and QSA's block keys before the position stay valid in place,
+// so the next prompt that extends this one runs from there (q35_prefill's
+// start, --serve). Leaf but for memcpy-like loops.
+q35_snap_bytes:
+        ADR_L   x9, g_dn_bytes
+        ldr     x0, [x9]
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_IS_Q4]
+        cbz     x10, 9f
+        ldr     x10, [x9, #CTX_N_LAYERS]        // QSA rings: 2 KiB a layer
+        add     x0, x0, x10, lsl #11
+        ldr     x10, [x9, #CTX_DIM]             // PLE's ring, its context
+        mov     x11, #(PLE_RING * HC * 4)
+        madd    x0, x10, x11, x0
+        add     x0, x0, #64
+9:      ret
+q35_snap:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0                         // restore
+        mov     x20, x1                         // the snapshot's next byte
+        ADR_L   x21, g_ctx
+        ldr     x0, [x21, #CTX_BUF_DN]
+        ADR_L   x9, g_dn_bytes
+        ldr     x1, [x9]
+        bl      9f
+        ldr     x9, [x21, #CTX_IS_Q4]
+        cbz     x9, 8f
+        ADR_L   x9, qsa_ring
+        ldr     x0, [x9]
+        ldr     x1, [x21, #CTX_N_LAYERS]
+        lsl     x1, x1, #11
+        cbz     x0, 1f                          // no indexer: zeros kept
+        bl      9f
+        b       2f
+1:      add     x20, x20, x1
+2:      ldr     x0, [x21, #CTX_BUF_RING]
+        ldr     x1, [x21, #CTX_DIM]
+        mov     x9, #(PLE_RING * HC * 4)
+        mul     x1, x1, x9
+        bl      9f
+        ldr     x9, [x21, #CTX_PLE_CTX]         // the context: 8 bytes, its
+        cbz     x19, 3f                         // own 64 in the snapshot
+        ldr     x9, [x20]
+        str     x9, [x21, #CTX_PLE_CTX]
+3:      str     x9, [x20]
+        add     x20, x20, #64
+8:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+9:      mov     x2, x20                         // x1 bytes (a multiple of 32)
+        add     x20, x20, x1                    // between x0 and the snapshot
+        cbz     x19, 10f
+        mov     x3, x0                          // restore: snapshot -> x0
+        mov     x0, x2
+        mov     x2, x3
+10:     cbz     x1, 12f
+11:     ldp     q0, q1, [x0], #32
+        stp     q0, q1, [x2], #32
+        subs    x1, x1, #32
+        b.hi    11b
+12:     ret
 
 // int q35_mixn(const uint64 *slots x0, uint64 B x1, uint64 pos0 x2, float
 // *inj x3, uint64 zbx x4, uint64 m x5, uint64 layer x6) -> 0, or the NPU's
@@ -2333,6 +2465,7 @@ qp_prof7: .asciz " v7 (attention mixer, O, adds to the streams, MLP mixer, PLE):
         .bss
         .p2align 6
 g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
+g_dn_bytes: .skip 8                             // the bytes of all slots
 dn_ba:    .skip 4 * 128                         // b [nvh], a [nvh]
 dn_beta:  .skip 4 * 64
 dn_decay: .skip 4 * 64

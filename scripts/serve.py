@@ -85,10 +85,11 @@ class Engine:
         while True:
             a, b = struct.unpack("<II", self.read(8))
             if a == MAGIC_END:
-                n_prompt, n_gen, t_prompt, t_gen, npu, _ = struct.unpack("<IIQQII", self.read(32))
+                n_prompt, n_gen, t_prompt, t_gen, npu, cached = struct.unpack("<IIQQII", self.read(32))
                 self.served += 1
                 yield ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
-                               "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu})
+                               "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
+                               "cached_tokens": cached})
                 return
             if a == MAGIC_ERROR:
                 n_prompt, _ = struct.unpack("<II", self.read(8))
@@ -344,16 +345,19 @@ class Handler(BaseHTTPRequestHandler):
         r, c = out.flush()
         finish = "stop" if out.hit else STOPS.get(end["stop"], "stop")
         usage = {"prompt_tokens": end["prompt_tokens"], "completion_tokens": end["completion_tokens"],
-                 "total_tokens": end["prompt_tokens"] + end["completion_tokens"]}
+                 "total_tokens": end["prompt_tokens"] + end["completion_tokens"],
+                 "prompt_tokens_details": {"cached_tokens": end["cached_tokens"]}}
         n_dec = max(end["completion_tokens"] - 1, 0)
-        timings = {"prompt_n": end["prompt_tokens"], "prompt_ms": round(end["prompt_s"] * 1e3, 2),
-                   "prompt_per_second": round(end["prompt_tokens"] / end["prompt_s"], 2) if end["prompt_s"] else None,
+        n_run = end["prompt_tokens"] - end["cached_tokens"]   # the tokens the engine ran
+        timings = {"prompt_n": n_run, "cache_n": end["cached_tokens"], "prompt_ms": round(end["prompt_s"] * 1e3, 2),
+                   "prompt_per_second": round(n_run / end["prompt_s"], 2) if end["prompt_s"] and n_run else None,
                    "predicted_n": end["completion_tokens"], "predicted_ms": round(end["decode_s"] * 1e3, 2),
                    "predicted_per_second": round(n_dec / end["decode_s"], 2) if end["decode_s"] and n_dec else None,
                    "first_token_ms": round(((first or time.time()) - t_start) * 1e3, 2),
                    "queued_ms": round((t_start - t0) * 1e3, 2), "npu": bool(end["npu"])}
-        sys.stderr.write("%s %d+%d tokens, first token %.0f ms, %s\n" % (
-            rid, usage["prompt_tokens"], usage["completion_tokens"], timings["first_token_ms"], finish))
+        sys.stderr.write("%s %d+%d tokens (%d from the last prompt), first token %.0f ms, %s\n" % (
+            rid, usage["prompt_tokens"], usage["completion_tokens"], end["cached_tokens"],
+            timings["first_token_ms"], finish))
         if stream:
             if not client:
                 return

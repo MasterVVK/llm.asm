@@ -28,7 +28,8 @@
         .equ O_SERVE,   168
         .equ O_NPUANY,  176
         .equ O_PLE,     184             // v7: the n-gram table's file (--ple)
-        .equ O_SIZE,    192
+        .equ O_START,   192             // --serve, v6 and v7: the prompt runs from here
+        .equ O_SIZE,    200
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
@@ -348,6 +349,7 @@ _start:
         mov     x1, x23
         mov     x2, #1
         ldr     x3, [x24, #O_BATCH]     // passes on the NPU: at most these
+        ldr     x4, [x24, #O_START]     // from a snapshot's position (--serve)
         bl      q35_prefill
         mov     x26, x23
         b       5f
@@ -416,7 +418,8 @@ _start:
         cbnz    x0, 59f
         ADR_L   x9, g_npu_on
         str     xzr, [x9]
-        ADR_L   x1, tp_batch            // and in the CPU's passes (its buffers
+        str     xzr, [x24, #O_START]    // from position 0 (the state is not the
+        ADR_L   x1, tp_batch            // snapshot's), and in the CPU's passes (its buffers
         ldr     x0, [x1]                // hold MAX_BATCH tokens)
         str     x0, [x24, #O_BATCH]
         mov     x0, #BATCH_MERGE
@@ -427,7 +430,12 @@ _start:
         ADR_L   x1, msg_npu_inf
         bl      write_cstr
         b       39b
-59:     bl      sys_clock_ns
+59:     ldr     x0, [x24, #O_SERVE]     // --serve, v6 and v7: the state the
+        cbz     x0, 58f                 // prompt leaves for the positions after
+        ldr     x0, [x25, #CTX_IS_HYB]  // it, and its tokens (srv_snapshot)
+        cbz     x0, 58f
+        bl      srv_snapshot
+58:     bl      sys_clock_ns
         str     x0, [x24, #O_T1]
         .ifdef NPU_PROF
         bl      npu_prof_print
@@ -582,7 +590,19 @@ _start:
         mov     x23, #0
         b       .Lnpu_setup
 .Lsrv_ready:
-        ADR_L   x9, srv_save            // the state each prompt starts from
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: a snapshot of the state after
+        cbz     x0, 1f                  // each prompt and its tokens (a prompt
+        bl      q35_snap_bytes          // that extends the last one runs from
+        ADR_L   x9, srv_snap_sz         // its end)
+        str     x0, [x9]
+        mov     x1, #(MAX_PROMPT_TOKENS * 4)
+        add     x0, x0, x1
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        csel    x0, xzr, x0, hi         // none: every prompt from position 0
+        ADR_L   x9, srv_snap
+        str     x0, [x9]
+1:      ADR_L   x9, srv_save            // the state each prompt starts from
         ldr     x0, [x24, #O_BATCH]
         ldr     x1, [x24, #O_MERGE]
         stp     x0, x1, [x9]
@@ -664,7 +684,8 @@ _start:
         ldr     x0, [x25, #CTX_MAX_SEQ]
         cmp     x23, x0
         b.hs    .Lsrv_err
-        ADR_L   x9, srv_save            // the state after start: the passes,
+        bl      srv_reuse               // O_START: the last prompt's end when
+        ADR_L   x9, srv_save            // this one extends it; the state after start: the passes,
         ldp     x0, x1, [x9]            // the NPU and its attention (a prompt
         str     x0, [x24, #O_BATCH]     // with outputs beyond fp16 ran on the
         str     x1, [x24, #O_MERGE]     // CPU, one that outgrew the NPU's
@@ -710,7 +731,8 @@ _start:
         stp     x0, x1, [x9, #16]
         ADR_L   x10, g_npu_on
         ldr     x10, [x10]
-        stp     w10, wzr, [x9, #32]
+        ldr     x11, [x24, #O_START]    // the tokens a snapshot gave
+        stp     w10, w11, [x9, #32]
         mov     x0, #1
         mov     x1, x9
         mov     x2, #40
@@ -719,6 +741,66 @@ _start:
 .Lsrv_exit:
         mov     x0, #0
         b       sys_exit_group
+
+// void srv_reuse(void): --serve, v6 and v7: O_START = the last prompt's
+// tokens when this prompt (n = x23 tokens in CTX_BUF_PROMPT, more of them)
+// begins with them, and the state after them back from the snapshot
+// (q35_snap); else 0. x23-x25 as in main.
+srv_reuse:
+        stp     x29, x30, [sp, #-16]!
+        str     xzr, [x24, #O_START]
+        ADR_L   x9, srv_snap
+        ldr     x1, [x9]
+        cbz     x1, 9f                  // no snapshot buffer (v1 .. v5)
+        ADR_L   x9, srv_prev_n
+        ldr     x10, [x9]
+        cbz     x10, 9f
+        cmp     x23, x10
+        b.ls    9f                      // not longer
+        ADR_L   x9, srv_snap_sz
+        ldr     x11, [x9]
+        add     x11, x1, x11            // the last prompt's tokens
+        ldr     x12, [x25, #CTX_BUF_PROMPT]
+        mov     x13, #0
+1:      ldr     w14, [x11, x13, lsl #2]
+        ldr     w15, [x12, x13, lsl #2]
+        cmp     w14, w15
+        b.ne    9f
+        add     x13, x13, #1
+        cmp     x13, x10
+        b.lo    1b
+        str     x10, [x24, #O_START]
+        mov     x0, #1
+        bl      q35_snap                // x1: the snapshot
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// void srv_snapshot(void): after a prompt of --serve (v6, v7): q35_snap of
+// the state it leaves, its x23 tokens after it in the buffer
+srv_snapshot:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, srv_snap
+        ldr     x1, [x9]
+        cbz     x1, 9f
+        mov     x0, #0
+        bl      q35_snap
+        ADR_L   x9, srv_snap
+        ldr     x0, [x9]
+        ADR_L   x9, srv_snap_sz
+        ldr     x10, [x9]
+        add     x0, x0, x10
+        ldr     x1, [x25, #CTX_BUF_PROMPT]
+        mov     x2, #0
+1:      cmp     x2, x23
+        b.hs    2f
+        ldr     w3, [x1, x2, lsl #2]
+        str     w3, [x0, x2, lsl #2]
+        add     x2, x2, #1
+        b       1b
+2:      ADR_L   x9, srv_prev_n
+        str     x23, [x9]
+9:      ldp     x29, x30, [sp], #16
+        ret
 
 // void srv_emit(uint32 token w0): a token frame of --serve to stdout in one
 // write: the ID, the byte count and the bytes
@@ -964,5 +1046,8 @@ srv_hdr:  .skip 16                      // a request's header
 srv_rec:  .skip 48                      // ready, end and error frames
 srv_ts0:  .skip 16                      // timeout 0 of srv_stopped
 srv_byte: .skip 8
+srv_snap: .skip 8                       // v6, v7: the snapshot and the last
+srv_snap_sz: .skip 8                    // prompt's tokens after it (srv_reuse),
+srv_prev_n: .skip 8                     // its bytes, those tokens (0: none)
 srv_out:  .skip SRV_OUT                 // a token frame
 srv_text: .skip SRV_TEXT_MAX            // a request's text

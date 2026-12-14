@@ -1339,8 +1339,10 @@ q4_pf_final:
         ldp     x29, x30, [sp], #16
         ret
 
-// void q4_pf_ple(const uint32 *toks x0, uint64 n x1): PLE on the streams of
-// tokens 0 .. n - 1 in passes of up to MAX_BATCH tokens, also with the
+// void q4_pf_ple(const uint32 *toks x0, uint64 n x1, uint64 start x2): PLE on
+// the streams of tokens start .. n - 1 (start > 0: the ring and the context
+// of a snapshot at start, q35_snap) in passes of up to MAX_BATCH tokens, also
+// with the
 // NPU's larger pass buffers (q4_bmm reads each row of its weights once for
 // all the pass's tokens, whose inputs then stay in a core's L2): e of each
 // token (its n-gram context from the IDs), keys and values (q4_bmm), the
@@ -1356,6 +1358,7 @@ q4_pf_ple:
         ADR_L   x19, g_ctx
         mov     x20, x0
         mov     x21, x1
+        mov     x25, x2                         // pos0
         ldr     x22, [x19, #CTX_MMAP_BASE]
         ldr     x23, [x19, #CTX_DIM]
         ADR_L   x24, q4pp
@@ -1364,13 +1367,13 @@ q4_pf_ple:
         ldr     w10, [x22, #HDR7_PLE]
         add     x9, x9, x10, lsl #7
         str     x9, [x24, #PP_D7]
+        cbnz    x25, 2f
         ldr     x0, [x19, #CTX_BUF_RING]        // the ring from zero
         mov     x1, #(PLE_RING * HC * 4)
         mul     x1, x1, x23
 1:      stp     xzr, xzr, [x0], #16
         subs    x1, x1, #16
         b.ne    1b
-        mov     x25, #0                         // pos0
 2:      cmp     x25, x21
         b.hs    6f
         sub     x26, x21, x25
