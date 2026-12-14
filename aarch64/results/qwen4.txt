@@ -47,10 +47,9 @@
 #   pp45 8.72, pp238 12.43, pp886 12.19, pp1750 9.52, tg64 3.74 tok/s
 #   llama-server (the same threads) ready after 164 s.
 #
-# 4. Server (--serve, KV cache of 2048 positions: the engine's limit for Qwen4 until
-# the QSA indexer is in), 64 tokens generated after each prompt (Qwen4's chat
-# template with "Reasoning effort is set to off.", rendered as text); first token
-# timed from writing the request; the requests in this order.
+# 4. Server (--serve, KV cache of 2048 positions), 64 tokens generated after each
+# prompt (Qwen4's chat template with "Reasoning effort is set to off.", rendered as
+# text); first token timed from writing the request; the requests in this order.
 #   all 8 cores (taskset 0-7, -t 8), ready after 110.6 s (the file read from the
 #   eMMC: it does not fit in the page cache next to the engine's copy):
 #     45 tokens   run 1 / 2     first token 1.69 / 1.69 s, prompt 26.68 / 26.61 tok/s, decode 5.69 / 5.96
@@ -69,3 +68,52 @@
 #
 # 5. The board during the runs: the swap 4.1 GB before (other services), 4.6 GB at
 # most; 85 C at most; the n-gram table's pages only as its rows were read.
+#
+# 6. The long context: QSA, the attention layers' sparse indexer (aarch64/qsa.s). The
+# CLI on the four A76 (taskset 4-7, -t 4), the logits after the prompt dumped and 24
+# tokens generated greedily; prompts: Qwen4's chat template (reasoning off) with
+# "Summarize the following document in three sentences." and the start of
+# aarch64/README.md, 4181 tokens (-c 4352) and 10 914 tokens (-c 11264), the token IDs
+# passed; for the comparison llama.cpp b13171 (llama-server) on an x86-64 host with the
+# same GGUF and token IDs.
+#   token by token (each token of a pass with its own rows; 14 December, 10:35 UTC):
+#     4181 tokens    load 125.3 s, prompt 181.9 s = 22.98 tok/s, decode 4.36 tok/s
+#     10914 tokens   load 125.2 s, prompt 687.1 s = 15.88 tok/s, decode 3.55 tok/s
+#   groups of 8 tokens over the union of their rows (12:04 UTC; again at 15:29 UTC
+#   after a fix of the decode's copies, which had read other rows for the second KV
+#   head):
+#     4181 tokens    prompt 136.2 / 139.4 s = 30.69 / 30.00 tok/s, decode 4.71 tok/s
+#     10914 tokens   prompt 522.6 / 528.0 s = 20.89 / 20.67 tok/s, decode 3.55 tok/s
+#   the logits after the prompt the same bit for bit in both runs of the groups; the
+#   code prompt of section 2 (34 tokens) gives the logits and the 24 tokens of the
+#   build before QSA (ee85264) bit for bit. The board reached 85 C in these runs.
+# Against llama.cpp (its top 20 after the prompt: the largest |difference of the
+# log-probability|, the mean difference; its top 5 in order: 1919 636 760 3950 550
+# after 4181 tokens, 1919 760 636 3950 550 after 10 914):
+#                     token by token     groups of 8
+#   4181 tokens       2.68 (+0.53)       1.82 (+0.35)
+#   10914 tokens      2.01 (+0.90)       1.87 (+0.68)
+#   the top 5 after 4181 tokens: 1919 760 636 332 550 token by token, llama.cpp's with
+#   the groups; after 10 914: 1919 760 636 3950 332 and 1919 760 636 32 332.
+#   the first token the same; greedily llama.cpp's first 20 tokens of 24 with both paths
+#   at both lengths. The 21st: after 4181 tokens llama.cpp "," -1.386 and " targeting"
+#   -1.391, asm-llm " targeting" (both paths); after 10 914 tokens llama.cpp " that"
+#   -1.305, "," -1.463, " targeting" -1.594, asm-llm "," (groups), " targeting" (token
+#   by token). The two paths' logits after the prompt: a cosine of 0.979 (4181 tokens)
+#   and 0.985 (10 914).
+# Under QEMU (8 threads), slices of the GGUFs, against scripts/ref_q4.py (float64; it
+# chooses the blocks as llama.cpp's build_qsa_sel):
+#   the first 4 layers of UD-IQ4_XS with the budget set to 32 positions (8 blocks), so
+#   that short prompts choose: the reference against llama.cpp 0.038 nats (215 tokens)
+#   and 0.020 (863) at llama.cpp's top 20; the reference with the full budget against
+#   llama.cpp with 32: 0.24 and 0.14. asm-llm against the reference: a cosine of 0.998891
+#   and KL 1.1e-4 (215 tokens), 0.999888 and 1.7e-5 (863), the same top 5; against
+#   llama.cpp 0.071 and 0.023 nats; the groups = token by token bit for bit at both
+#   lengths.
+#   the same 4 layers, the budget of 2048, 2591 tokens (540 past it): the reference
+#   against llama.cpp 0.023 nats; asm-llm against the reference a cosine of 0.999831 and
+#   KL 2.6e-5, against llama.cpp 0.023 nats, the same top 5; the groups = token by token
+#   bit for bit; --kv f16: a cosine of 0.999954 with f32, 0.999782 with the reference.
+#   8 layers of UD-Q4_K_S (attention in layers 4 and 8), 4181 tokens: the groups against
+#   token by token a cosine of 0.999914, KL 2.4e-5; against the reference 0.999141 (the
+#   groups) and 0.999189 (token by token), KL 2.4e-4 and 2.3e-4.
