@@ -78,9 +78,13 @@
 //   the shared expert's gate/up and down, taken from each layer's
 //   descriptor. DeltaNet, the attention (heads of 256: npa_setup keeps it on
 //   the threads) and the experts stay on the threads; its passes run in one
-//   piece. Qwen4 (v7) runs the same four; the mixers of its streams stay on
-//   the threads, which pack their rows into the inputs of the fused
-//   projection and of gate/up and unpack the outputs of O (q35_prefill).
+//   piece. Qwen4 (v7) runs those four and the down and up matmuls of the
+//   mixers of its streams, the attention's and the MLP's (kinds 5 to 8, in
+//   the layer's block after 3; down has lr + HC = 260 rows, rounded up to 288
+//   with zero rows, NK_NR). The threads pack the rows of the mixers, of the
+//   fused projection and of gate/up into the inputs and unpack the outputs of
+//   O and of the mixers (q35_prefill, q35_mixn); the mixers' norms, silu and
+//   gated means stay on the threads.
 // Register names follow the register map of Mesa's Rocket driver (MIT); the
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
@@ -144,7 +148,9 @@
         .equ NK_SPLIT,  88                      // s: K in s parts of K' channels
         .equ NK_KP,     96                      // K'
         .equ NK_KL,     104                     // K of the last part: K - (s - 1) K'
-        .equ NK_SZ,     112
+        .equ NK_NR,     112                     // rows in the file (zeros after them)
+        .equ NK_SZ,     120
+        .equ NPU_ZROW,  17408                   // a zero Q8_0 row of K <= 16384
         .equ NPU_GOOD_TILE, 128                 // K is split until a tile has this many
                                                 // tokens: half a pass in one tile
         .equ NPU_GOOD_TILE_A55, 64              // the same with only A55 in the pool
@@ -539,6 +545,7 @@ npu_kind:
         mov     x12, x4
         str     x1, [x0, #NK_K]
         str     x2, [x0, #NK_N]
+        str     x2, [x0, #NK_NR]
         str     x3, [x0, #NK_PROJ]
         orr     x4, x1, x2
         tst     x4, #31
@@ -667,6 +674,10 @@ npu_init:
         mov     x0, #2                  // expert's gate/up and down
         mov     x1, #4
         csel    x0, x0, x1, eq
+        ldr     x2, [x19, #CTX_IS_Q4]   // v7: and the down and up of the
+        cmp     x2, #0                  // streams' mixers, of the attention
+        mov     x1, #9                  // and of the MLP (5 .. 8, after 4)
+        csel    x0, x1, x0, ne
         ADR_L   x9, npu_nmm
         str     x0, [x9]
         ADR_L   x20, npu_kinds
@@ -733,10 +744,13 @@ npu_init:
         mov     x26, #0                 // matmul
 1:      mov     x9, #NK_SZ
         madd    x9, x26, x9, x20
+        cmp     x26, #4                 // v7: 4 runs in 0's place (below)
+        b.eq    .Lni_lay_next
         str     x21, [x9, #NK_KOFF]
         ldp     x1, x2, [x9, #NK_K]
         mul     x3, x1, x2
         add     x21, x21, x3, lsl #1
+.Lni_lay_next:
         add     x26, x26, #1
         ADR_L   x9, npu_nmm
         ldr     x9, [x9]
@@ -917,6 +931,8 @@ npu_init:
         mov     x23, #0                 // matmul
 3:      mov     x9, #NK_SZ
         madd    x24, x23, x9, x20
+        cmp     x23, #4                 // v7: 4 runs in 0's place
+        b.eq    .Lni_cv_next
         ldr     x9, [x19, #CTX_IS_HYB]
         cbnz    x9, 31f
         ldr     x1, [x19, #CTX_LAYER_STRIDE]
@@ -936,7 +952,11 @@ npu_init:
         ccmp    x4, #0, #4, eq
         add     x9, x20, #(4 * NK_SZ)
         csel    x24, x9, x24, ne
-        ldr     x3, [x24, #NK_PROJ]
+        cmp     x23, #5                 // v7: the mixers' rows at their v7
+        b.lo    33f                     // descriptor's offsets
+        ldr     x2, [x19, #CTX_DESC7]
+        add     x2, x2, x22, lsl #7
+33:     ldr     x3, [x24, #NK_PROJ]
         ldr     x4, [x2, x3]
         ldr     x1, [x19, #CTX_MMAP_BASE]
         add     x1, x1, x4
@@ -955,11 +975,13 @@ npu_init:
         ldr     x3, [x24, #NK_KP]
         stp     x3, x5, [x9, #32]
         ldr     x3, [x24, #NK_KL]
-        str     x3, [x9, #48]
+        ldr     x4, [x24, #NK_NR]
+        stp     x3, x4, [x9, #48]
         ADR_L   x0, npu_conv_item
         ldr     x1, [x24, #NK_N]
         lsr     x1, x1, #4
         bl      tp_for
+.Lni_cv_next:
         add     x23, x23, #1
         ADR_L   x9, npu_nmm
         ldr     x9, [x9]
@@ -1104,6 +1126,56 @@ npu_init:
         ldr     x10, [x20, #(4 * NK_SZ + NK_N)]
         cmp     x10, x9
         cinc    x21, x21, hi
+        ldr     x9, [x19, #CTX_IS_Q4]
+        cbz     x9, .Lni_kok
+        // v7, the mixers of the streams (q35_mixn), from the v7 descriptor's
+        // offsets: 5 the attention mixer's down and inject rows (K = HC dim,
+        // N = lr + HC rounded up to 32, zero rows after those of the file:
+        // NK_NR), 6 its up (K = lr, N = HC dim), 7 and 8 the MLP mixer's
+        ldr     x9, [x19, #CTX_DIM]
+        lsl     x9, x9, #2              // HC dim (HC = 4)
+        mov     x10, #(NPU_ZROW / 17 * 16)
+        cmp     x9, x10                 // npu_zrow holds a row of K = HC dim
+        cinc    x21, x21, hi
+        add     x0, x20, #(5 * NK_SZ)
+        mov     x1, x9
+        ldr     x2, [x19, #CTX_HC_LR]
+        add     x2, x2, #(HC + 31)
+        and     x2, x2, #~31
+        mov     x3, #D7_ADI
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        add     x0, x20, #(6 * NK_SZ)
+        ldr     x1, [x19, #CTX_HC_LR]
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        mov     x3, #D7_AUP
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        add     x0, x20, #(7 * NK_SZ)
+        ldr     x1, [x19, #CTX_DIM]
+        lsl     x1, x1, #2
+        ldr     x2, [x19, #CTX_HC_LR]
+        add     x2, x2, #(HC + 31)
+        and     x2, x2, #~31
+        mov     x3, #D7_FDI
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        add     x0, x20, #(8 * NK_SZ)
+        ldr     x1, [x19, #CTX_HC_LR]
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        mov     x3, #D7_FUP
+        mov     x4, x22
+        bl      npu_kind
+        orr     x21, x21, x0
+        ldr     x9, [x19, #CTX_HC_LR]   // the rows of down and inject
+        add     x9, x9, #HC
+        str     x9, [x20, #(5 * NK_SZ + NK_NR)]
+        str     x9, [x20, #(7 * NK_SZ + NK_NR)]
         b       .Lni_kok
 .Lni_buf:
         mov     x0, #3
@@ -1359,7 +1431,8 @@ npu_mem_avail:
         ret
 
 // void npu_conv_item(uint64 g x0): rows 16 g .. 16 g + 15 of the matmul in
-// npu_cv into fp16 group g of each part of K' channels (the last one of
+// npu_cv (zeros for those past its rows in the file, npu_cv + 56) into fp16
+// group g of each part of K' channels (the last one of
 // K_l = K - (s - 1) K'): part j at j * N * K' * 2, in it row 16 g + r at
 // 16 g * K_j * 2 + 64 r, block b of 32 channels at 1024 b. Q8_0 rows (K
 // int8, then K / 32 fp16 scales): the products q * scale are rounded once
@@ -1374,8 +1447,11 @@ npu_conv_item:
         add     x4, x2, x2, lsr #4      // Q8_0 row stride
         lsl     x5, x0, #4
         madd    x1, x5, x4, x1          // row 16 g
-        mul     x5, x5, x16
-        add     x3, x3, x5, lsl #1      // group g of part 0
+        mul     x12, x5, x16
+        add     x3, x3, x12, lsl #1     // group g of part 0
+        ADR_L   x12, npu_cv             // rows in the file, of them in this
+        ldr     x12, [x12, #56]         // group (zero rows after those: a
+        sub     x5, x12, x5             // padded N, NK_NR)
         mul     x15, x15, x16
         lsl     x15, x15, #1            // bytes of a part
         lsr     x17, x16, #5            // blocks of a part
@@ -1388,7 +1464,11 @@ npu_conv_item:
         mov     x6, #0                  // K_l / 32 blocks
 1:      madd    x12, x6, x4, x1         // row r of the group: its int8
         add     x13, x12, x2            // its scales
-        add     x8, x3, x6, lsl #6      // its 64 bytes in block 0 of part 0
+        cmp     x6, x5
+        b.lt    4f
+        ADR_L   x12, npu_zrow           // past the file's rows: zeros
+        add     x13, x12, x2
+4:      add     x8, x3, x6, lsl #6      // its 64 bytes in block 0 of part 0
         add     x10, x2, x16
         sub     x10, x10, #1
         udiv    x10, x10, x16           // parts
@@ -3735,8 +3815,9 @@ npu_bufs:  .skip NPU_MAX_DOM * 2 * NB_DSZ // the buffers of a pass, per domain
 npu_wbufs: .skip MAX_LAYERS * NB_SZ      // weights, one buffer per layer (follows
                                         // npu_bufs: npu_release)
         .balign 8
-npu_kinds: .skip 5 * NK_SZ             // the 5th: v6 (.Lni_kinds6)
-npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with experts (v5)
+npu_kinds: .skip 9 * NK_SZ             // the 5th: v6, the 6th to 9th: v7 (.Lni_kinds6)
+npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with experts (v5),
+                                        // 9 in v7 (4 not in the block: 0's place)
 npu_io:    .skip 2 * NB_N * 8           // sizes of the buffers of slot 0, 1 (as NB_IN ..)
 npu_ndom:  .skip 8                      // domains in use
 npu_ldom:  .skip MAX_LAYERS             // domain of each layer
@@ -3761,8 +3842,9 @@ npu_hok:   .skip 8                      // the helper thread runs
 npu_hreq:  .skip 64                     // generation kicked (futex word of the helper)
 npu_hdone: .skip 64                     // generation done (futex word of the main thread)
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
-npu_cv:    .skip 56                     // conversion job: rows, K, fp16 block, N, K', type,
-                                        // K of the last part
+npu_cv:    .skip 64                     // conversion job: rows, K, fp16 block, N, K', type,
+                                        // K of the last part, rows in the file
+npu_zrow:  .skip NPU_ZROW               // zeros: the rows past a matmul's in the file
 g_npu_on:  .skip 8                      // the NPU takes the prompt's matmuls
 npa_on:    .skip 8                      // and the attention of this prompt
 npa_on0:   .skip 8                      // as after npu_init (--serve)

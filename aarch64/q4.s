@@ -971,7 +971,10 @@ q4_repack_final:
         .equ    PP_K, 80
         .equ    PP_M, 88
         .equ    PP_D7, 96                       // the PLE layer's v7 descriptor
+        .equ    PP_NOQ, 104                     // 1: the mixer's items fill no q8b slots
+        .equ    PP_RS, 112                      // bytes between the rows of r (buf_bhr)
         .global q4_pf_streams, q4_pf_mix, q4_pf_hadd, q4_pf_hy, q4_pf_ple, q4_pf_final
+        .global q4_pf_mix_norms, q4_pf_mix_lo, q4_pf_mix_mean
 
 // void q4_pf_streams(uint64 n x0): the streams of tokens 0 .. n - 1 = their
 // rows of buf_mbx (the embeddings)
@@ -1029,6 +1032,11 @@ q4_pf_mix:
         str     x3, [x24, #PP_INJ]
         str     x4, [x24, #PP_ZBX]
         str     x1, [x24, #PP_B]
+        str     xzr, [x24, #PP_NOQ]
+        ldr     x9, [x19, #CTX_HC_LR]
+        add     x9, x9, #HC
+        lsl     x9, x9, #2
+        str     x9, [x24, #PP_RS]
         ldr     x9, [x19, #CTX_BUF_MH]
         mul     x10, x2, x23
         add     x9, x9, x10, lsl #4
@@ -1063,6 +1071,49 @@ q4_pf_mix:
         ldp     x29, x30, [sp], #64
         ret
 
+// void q4_pf_mix_norms(const uint64 *slots x0, uint64 B x1, uint64 pos0 x2,
+// float *inj x3, uint64 zbx x4, uint64 rs x5): q4_pf_mix's first step for a
+// pass whose matmuls run on the NPU (q35_mixn): the normalized streams of the
+// B tokens into their rows of buf_bhn, no q8b slots; then q4_pf_mix_lo with
+// r in rows of buf_bhr rs bytes apart, and q4_pf_mix_mean.
+q4_pf_mix_norms:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_MMAP_BASE]
+        ldr     x11, [x0]
+        add     x11, x11, x10
+        ADR_L   x12, q4pp
+        str     x11, [x12, #PP_NORM]
+        str     x3, [x12, #PP_INJ]
+        str     x4, [x12, #PP_ZBX]
+        str     x1, [x12, #PP_B]
+        mov     x10, #1
+        str     x10, [x12, #PP_NOQ]
+        str     x5, [x12, #PP_RS]
+        ldr     x10, [x9, #CTX_BUF_MH]
+        ldr     x11, [x9, #CTX_DIM]
+        mul     x11, x11, x2
+        add     x10, x10, x11, lsl #4
+        str     x10, [x12, #PP_HROW]
+        ADR_L   x0, q4_hn_item
+        bl      tp_for
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void q4_pf_mix_lo(uint64 B x0): q4_pf_mix's middle step (q4_pf_mix_norms):
+// silu(r) of the B tokens in place, their HC weights
+q4_pf_mix_lo:
+        mov     x1, x0
+        ADR_L   x0, q4_lo_item
+        b       tp_for
+
+// void q4_pf_mix_mean(uint64 B x0): q4_pf_mix's last step (q4_pf_mix_norms):
+// the blocks' inputs of the B tokens into their rows of buf_bxb
+q4_pf_mix_mean:
+        mov     x1, x0
+        ADR_L   x0, q4_mean_item
+        b       tp_for
+
 // q4_rmm(W x0, out x1, M x2, K x3, projection x4): fb_mm and its mm_item
 // chunks over the q8b slots of the pass (g_mm_b tokens)
 q4_rmm:
@@ -1077,7 +1128,7 @@ q4_rmm:
         ret
 
 // void q4_hn_item(uint64 t x0): token t's normalized streams into its row of
-// buf_bhn and its q8b slot
+// buf_bhn and its q8b slot (none with PP_NOQ)
 q4_hn_item:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -1106,20 +1157,24 @@ q4_hn_item:
         add     x23, x23, #1
         cmp     x23, #HC
         b.lo    1b
+        ADR_L   x9, q4pp
+        ldr     x9, [x9, #PP_NOQ]
+        cbnz    x9, 2f
         ldr     x0, [x19, #CTX_BUF_BHN]
         add     x0, x0, x22
         lsl     x1, x21, #2
         mov     x2, x20
         mov     x3, #0
         bl      quantize_x_slot
-        ldp     x23, x24, [sp, #48]
+2:      ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
         ret
 
-// void q4_lo_item(uint64 t x0): token t's r (q4_lo), its HC weights into the
-// pass's rows, silu(r) into its q8b slot
+// void q4_lo_item(uint64 t x0): token t's r (q4_lo; rows PP_RS bytes apart),
+// its HC weights into the pass's rows, silu(r) into its q8b slot (none with
+// PP_NOQ)
 q4_lo_item:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1127,9 +1182,9 @@ q4_lo_item:
         ADR_L   x19, g_ctx
         mov     x20, x0
         ldr     x22, [x19, #CTX_HC_LR]
-        ldr     x21, [x19, #CTX_BUF_BHR]        // rows of lr + HC (fb_mm's M)
-        add     x9, x22, #HC
-        lsl     x9, x9, #2
+        ldr     x21, [x19, #CTX_BUF_BHR]        // rows of lr + HC (fb_mm's M,
+        ADR_L   x9, q4pp                        // or the NPU's padded rows)
+        ldr     x9, [x9, #PP_RS]
         madd    x21, x20, x9, x21
         mov     x0, x21
         mov     x1, x22
@@ -1140,18 +1195,21 @@ q4_lo_item:
         ADR_L   x9, q4pp
         ldr     x10, [x9, #PP_INJ]
         str     q0, [x10, x20, lsl #4]
+        ldr     x9, [x9, #PP_NOQ]
+        cbnz    x9, 1f
         mov     x0, x21
         mov     x1, x22
         mov     x2, x20
         mov     x3, #0
         bl      quantize_x_slot
-        ldp     x21, x22, [sp, #32]
+1:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
 
 // void q4_mean_item(uint64 t x0): token t's input of the block (q4_mean)
-// into its row of buf_bxb and its q8b slot; with PP_ZBX its row of buf_bx = 0
+// into its row of buf_bxb and its q8b slot (none with PP_NOQ); with PP_ZBX
+// its row of buf_bx = 0
 q4_mean_item:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1168,13 +1226,16 @@ q4_mean_item:
         add     x2, x2, x22, lsl #4
         mov     x3, x21
         bl      q4_mean
+        ADR_L   x9, q4pp
+        ldr     x9, [x9, #PP_NOQ]
+        cbnz    x9, 3f
         ldr     x0, [x19, #CTX_BUF_BXB]
         add     x0, x0, x22, lsl #2
         mov     x1, x21
         mov     x2, x20
         mov     x3, #0
         bl      quantize_x_slot
-        ADR_L   x9, q4pp
+3:      ADR_L   x9, q4pp
         ldr     x9, [x9, #PP_ZBX]
         cbz     x9, 2f
         ldr     x0, [x19, #CTX_BUF_BX]
@@ -1279,11 +1340,13 @@ q4_pf_final:
         ret
 
 // void q4_pf_ple(const uint32 *toks x0, uint64 n x1): PLE on the streams of
-// tokens 0 .. n - 1 in passes of g_batch_cap: e of each token (its n-gram
-// context from the IDs), keys and values (q4_bmm), the gates and the
-// normalized g v (q4_pg_item), the convolution over them and the ring
-// (q4_pc_item); then the ring holds the last PLE_RING positions and the
-// context is the next token's, as after n q4_ple calls.
+// tokens 0 .. n - 1 in passes of up to MAX_BATCH tokens, also with the
+// NPU's larger pass buffers (q4_bmm reads each row of its weights once for
+// all the pass's tokens, whose inputs then stay in a core's L2): e of each
+// token (its n-gram context from the IDs), keys and values (q4_bmm), the
+// gates and the normalized g v (q4_pg_item), the convolution over them and
+// the ring (q4_pc_item); then the ring holds the last PLE_RING positions
+// and the context is the next token's, as after n q4_ple calls.
 q4_pf_ple:
         stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
@@ -1311,9 +1374,8 @@ q4_pf_ple:
 2:      cmp     x25, x21
         b.hs    6f
         sub     x26, x21, x25
-        ADR_L   x9, g_batch_cap
-        ldr     x9, [x9]
-        cmp     x26, x9
+        cmp     x26, #MAX_BATCH
+        mov     x9, #MAX_BATCH
         csel    x26, x26, x9, ls                // B
         str     x25, [x24, #PP_POS0]
         str     x26, [x24, #PP_B]

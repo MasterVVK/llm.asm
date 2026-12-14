@@ -43,6 +43,9 @@
         .equ    QP_UD, 112                      // q35_rows_item: rows, their
         .equ    QP_US, 120                      // stride in bytes, their values
         .equ    QP_UM, 128
+        .equ    QP_PD, 136                      // q35_pack_item: the same
+        .equ    QP_PS, 144
+        .equ    QP_PK, 152
 
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
@@ -888,9 +891,10 @@ dn_slot_bytes:
 // mixer and the MLP, q4_pf_hadd and q4_pf_hy add their outputs to the
 // streams), PLE runs at the start of its layer (q4_pf_ple) and the final
 // mixer of the last token's streams is the final norm (q4_pf_final). With
-// the NPU the mixers stay on the threads: their rows of buf_bxb go into the
-// inputs of the fused projection and of gate/up (q35_pack_item), and the
-// outputs of O come back into those rows (q35_rows_item) for q4_pf_hadd.
+// the NPU the mixers' matmuls run there too (q35_mixn), their norms, silu
+// and means on the threads; the blocks' inputs in buf_bxb go into the inputs
+// of the fused projection and of gate/up (q35_pack_item), and the outputs of
+// O come back into those rows (q35_rows_item) for q4_pf_hadd.
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
@@ -1029,6 +1033,7 @@ q35_prefill:
         ldr     x0, [sp, #QF_TOKS]
         mov     x1, x20
         bl      q4_pf_ple
+        MPROF   13
 8:
         ldr     x27, [x19, #CTX_LAYERS_PTR]
         add     x27, x27, x24, lsl #7           // descriptor
@@ -1110,6 +1115,7 @@ q35_prefill:
         ldr     x3, [x19, #CTX_BUF_BINJ]
         mov     x4, #0
         bl      q4_pf_mix
+        MPROF   9
         b       12f
 11:     ADR_L   x0, norm_item                   // (and the q8b slots)
         mov     x1, x26
@@ -1295,10 +1301,12 @@ q35_prefill:
         bl      tp_for_steps
         ldr     x0, [x19, #CTX_IS_Q4]           // v7: into the streams, then the
         cbz     x0, 14f                         // MLP mixer (its weights per token
-        mov     x0, x26                         // in buf_injf, the rows of buf_bx
-        mov     x1, x25                         // = 0 for the MLP's sum)
+        MPROF   10                              // in buf_injf, the rows of buf_bx
+        mov     x0, x26                         // = 0 for the MLP's sum)
+        mov     x1, x25
         ldr     x2, [x19, #CTX_BUF_BINJ]
         bl      q4_pf_hadd
+        MPROF   11
         ldr     x0, [x19, #CTX_DESC7]
         add     x0, x0, x24, lsl #7
         add     x0, x0, #D7_FNORM
@@ -1308,6 +1316,7 @@ q35_prefill:
         add     x3, x3, x25, lsl #4
         mov     x4, #1
         bl      q4_pf_mix
+        MPROF   12
         b       15f
 14:     ldr     x0, [x27, #D_POST]              // residual, post-attention norm
         add     x0, x0, x22
@@ -1409,6 +1418,16 @@ q35_prefill:
         mov     x0, #15
         mov     x1, #9
         bl      moe_prof_print
+        mov     x0, #2                          // v7: the mixers and the adds
+        ADR_L   x1, qp_prof7                    // into the streams (slots of
+        bl      write_cstr                      // generation, cleared for it)
+        mov     x0, #9
+        mov     x1, #5
+        bl      moe_prof_print
+        ADR_L   x9, moe_prof
+        stp     xzr, xzr, [x9, #(8 * 9)]
+        stp     xzr, xzr, [x9, #(8 * 11)]
+        str     xzr, [x9, #(8 * 13)]
         .endif
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -1512,13 +1531,17 @@ q35_prefill:
         str     xzr, [x9]
         b       .Lqp_next
 .Lqp_npu_in7:                                   // v7: the attention mixer of the
-        ldr     x0, [x19, #CTX_DESC7]           // streams on the threads, its
+        ldr     x0, [x19, #CTX_DESC7]           // streams (matmuls 5 and 6), its
         add     x0, x0, x24, lsl #7             // rows of buf_bxb into the input
         mov     x1, x26                         // of the fused projection
         mov     x2, x25
         ldr     x3, [x19, #CTX_BUF_BINJ]
         mov     x4, #0
-        bl      q35_mix_npu
+        mov     x5, #5
+        mov     x6, x24
+        bl      q35_mixn
+        cbnz    x0, .Lqp_npu_err
+        MPROF   9
         ldr     x0, [x27, #D_KIND]
         cmp     x0, #0
         mov     x0, #4
@@ -1527,6 +1550,10 @@ q35_prefill:
         mov     x2, x24
         mov     x3, #0
         bl      npu_mm_in
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        lsl     x1, x21, #2
+        stp     x0, x1, [x28, #QP_PD]
+        str     x21, [x28, #QP_PK]
         ADR_L   x0, q35_pack_item
         add     x1, x26, #3
         lsr     x1, x1, #2
@@ -1534,17 +1561,19 @@ q35_prefill:
         b       .Lqp_npu_proj
 .Lqp_npu_out7:                                  // v7: the outputs of O into the
         ldr     x0, [x19, #CTX_BUF_BXB]         // rows of buf_bxb, those into the
-        lsl     x1, x21, #2                     // streams, the MLP mixer on the
-        stp     x0, x1, [x28, #QP_UD]           // threads (buf_bx = 0 for the
+        lsl     x1, x21, #2                     // streams, the MLP mixer (matmuls
+        stp     x0, x1, [x28, #QP_UD]           // 7 and 8; buf_bx = 0 for the
         str     x21, [x28, #QP_UM]              // MLP's sum), its rows into the
         ADR_L   x0, q35_rows_item               // input of gate/up
         add     x1, x26, #3
         lsr     x1, x1, #2
         bl      tp_for
+        MPROF   10
         mov     x0, x26
         mov     x1, x25
         ldr     x2, [x19, #CTX_BUF_BINJ]
         bl      q4_pf_hadd
+        MPROF   11
         ldr     x0, [x19, #CTX_DESC7]
         add     x0, x0, x24, lsl #7
         add     x0, x0, #D7_FNORM
@@ -1553,12 +1582,20 @@ q35_prefill:
         ldr     x3, [x19, #CTX_BUF_INJF]
         add     x3, x3, x25, lsl #4
         mov     x4, #1
-        bl      q35_mix_npu
+        mov     x5, #7
+        mov     x6, x24
+        bl      q35_mixn
+        cbnz    x0, .Lqp_npu_err
+        MPROF   12
         mov     x0, #2
         mov     x1, x26
         mov     x2, x24
         mov     x3, #0
         bl      npu_mm_in
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        lsl     x1, x21, #2
+        stp     x0, x1, [x28, #QP_PD]
+        str     x21, [x28, #QP_PK]
         ADR_L   x0, q35_pack_item
         add     x1, x26, #3
         lsr     x1, x1, #2
@@ -1571,65 +1608,97 @@ q35_prefill:
         mov     x0, #1
         b       sys_exit_group
 
-// void q35_mix_npu(const uint64 *slots x0, uint64 B x1, uint64 pos0 x2,
-// float *inj x3, uint64 zbx x4): q4_pf_mix for a pass on the NPU, whose
-// tokens may outnumber the q8b slots of the mixer's matmuls on the threads:
-// in pieces of up to MAX_BATCH tokens (buf_bx and buf_bxb at the piece's
-// rows, inj at its first token), which give each token the values of the
-// CPU path; then buf_bx, buf_bxb and g_mm_b of the pass again.
-q35_mix_npu:
-        stp     x29, x30, [sp, #-96]!
+// int q35_mixn(const uint64 *slots x0, uint64 B x1, uint64 pos0 x2, float
+// *inj x3, uint64 zbx x4, uint64 m x5, uint64 layer x6) -> 0, or the NPU's
+// error: q4_pf_mix for a pass on the NPU, its matmuls there. The normalized
+// streams (q4_pf_mix_norms, rows of buf_bhn) go into the input of matmul m
+// (down and inject: the attention mixer's 5, the MLP's 7), its outputs into
+// rows of buf_bhr (lr + HC values rounded up to 32, zeros past them), silu
+// of them (q4_pf_mix_lo) into the input of m + 1 (up), its outputs into the
+// rows of buf_bhg, and the blocks' inputs into buf_bxb (q4_pf_mix_mean).
+q35_mixn:
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
-        stp     x25, x26, [sp, #64]
-        mov     x19, x0
         mov     x20, x1                         // B
-        mov     x21, x2                         // pos0
-        mov     x22, x3
-        mov     x23, x4
-        ADR_L   x24, g_ctx
-        ldr     x9, [x24, #CTX_BUF_BX]
-        ldr     x10, [x24, #CTX_BUF_BXB]
-        stp     x9, x10, [sp, #80]              // the pass's rows
-        mov     x25, #0                         // the piece's first token
-1:      sub     x26, x20, x25
-        cmp     x26, #MAX_BATCH
-        mov     x9, #MAX_BATCH
-        csel    x26, x26, x9, ls                // its tokens
-        ldr     x9, [x24, #CTX_DIM]
-        mul     x9, x9, x25
-        ldp     x10, x11, [sp, #80]
-        add     x10, x10, x9, lsl #2
-        add     x11, x11, x9, lsl #2
-        str     x10, [x24, #CTX_BUF_BX]
-        str     x11, [x24, #CTX_BUF_BXB]
-        ADR_L   x9, g_mm_b
-        str     x26, [x9]
-        mov     x0, x19
-        mov     x1, x26
-        add     x2, x21, x25
-        add     x3, x22, x25, lsl #4
-        mov     x4, x23
-        bl      q4_pf_mix
-        add     x25, x25, x26
-        cmp     x25, x20
-        b.lo    1b
-        ldp     x9, x10, [sp, #80]
-        str     x9, [x24, #CTX_BUF_BX]
-        str     x10, [x24, #CTX_BUF_BXB]
-        ADR_L   x9, g_mm_b
-        str     x20, [x9]
-        ldp     x25, x26, [sp, #64]
-        ldp     x23, x24, [sp, #48]
+        mov     x21, x5                         // m
+        mov     x22, x6                         // layer
+        ADR_L   x19, g_ctx
+        ADR_L   x23, qp
+        ldr     x9, [x19, #CTX_HC_LR]
+        add     x9, x9, #(HC + 31)
+        and     x9, x9, #~31                    // m's N: the values of an r row
+        lsl     x24, x9, #2                     // its bytes
+        mov     x5, x24
+        bl      q4_pf_mix_norms
+        mov     x0, x21
+        mov     x1, x20
+        mov     x2, x22
+        mov     x3, #0
+        bl      npu_mm_in
+        ldr     x0, [x19, #CTX_BUF_BHN]         // rows of HC dim values
+        ldr     x1, [x19, #CTX_DIM]
+        lsl     x1, x1, #2
+        lsl     x2, x1, #2
+        stp     x0, x2, [x23, #QP_PD]
+        str     x1, [x23, #QP_PK]
+        ADR_L   x0, q35_pack_item
+        add     x1, x20, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        mov     x0, x22
+        bl      npu_mm_run
+        cbnz    x0, 9f
+        ldr     x0, [x19, #CTX_BUF_BHR]
+        stp     x0, x24, [x23, #QP_UD]
+        lsr     x1, x24, #2
+        str     x1, [x23, #QP_UM]
+        ADR_L   x0, q35_rows_item
+        add     x1, x20, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        mov     x0, x20
+        bl      q4_pf_mix_lo
+        add     x0, x21, #1                     // up
+        mov     x1, x20
+        mov     x2, x22
+        mov     x3, #0
+        bl      npu_mm_in
+        ldr     x0, [x19, #CTX_BUF_BHR]         // silu(r): lr values a row
+        stp     x0, x24, [x23, #QP_PD]
+        ldr     x1, [x19, #CTX_HC_LR]
+        str     x1, [x23, #QP_PK]
+        ADR_L   x0, q35_pack_item
+        add     x1, x20, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        mov     x0, x22
+        bl      npu_mm_run
+        cbnz    x0, 9f
+        ldr     x0, [x19, #CTX_BUF_BHG]         // the gates' logits, HC dim
+        ldr     x1, [x19, #CTX_DIM]
+        lsl     x1, x1, #2
+        lsl     x2, x1, #2
+        stp     x0, x2, [x23, #QP_UD]
+        str     x1, [x23, #QP_UM]
+        ADR_L   x0, q35_rows_item
+        add     x1, x20, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        mov     x0, x20
+        bl      q4_pf_mix_mean
+        mov     x0, #0
+9:      ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #64
         ret
 
-// void q35_pack_item(uint64 g x0): the rows of buf_bxb of tokens 4 g ..
-// 4 g + 3 of the pass (fewer in the last group) in fp16 into the input of
-// the next matmul (K = dim), four tokens in one 64-byte line of each plane.
+// void q35_pack_item(uint64 g x0): the rows of tokens 4 g .. 4 g + 3 of the
+// pass (fewer in the last group; QP_PD, QP_PS bytes apart, QP_PK values a
+// row: buf_bxb's, or the mixers' in q35_mixn) in fp16 into the input of the
+// next matmul, four tokens in one 64-byte line of each plane.
 q35_pack_item:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1641,27 +1710,29 @@ q35_pack_item:
         cmp     x20, #4
         mov     x9, #4
         csel    x20, x20, x9, lo                // tokens of the group
-        ADR_L   x9, g_ctx
-        ldr     x21, [x9, #CTX_DIM]
-        ldr     x22, [x9, #CTX_BUF_BXB]
-        mul     x10, x19, x21
-        add     x22, x22, x10, lsl #2           // row t0
+        ADR_L   x9, qp
+        ldr     x22, [x9, #QP_PD]
+        ldr     x21, [x9, #QP_PS]
+        madd    x22, x19, x21, x22              // row t0
         cmp     x20, #4
         b.lo    1f
         mov     x0, x19
         mov     x1, x22
-        lsl     x2, x21, #2
+        mov     x2, x21
         mov     x3, #0
-        lsr     x4, x21, #3
+        ldr     x4, [x9, #QP_PK]
+        lsr     x4, x4, #3
         bl      npu_scatter4
         b       9f
 1:      mov     x0, x19                         // the last group: one token at
         mov     x1, x22                         // a time
         mov     x2, #0
-        lsr     x3, x21, #3
+        ADR_L   x9, qp
+        ldr     x3, [x9, #QP_PK]
+        lsr     x3, x3, #3
         bl      npu_scatter
         add     x19, x19, #1
-        add     x22, x22, x21, lsl #2
+        add     x22, x22, x21
         subs    x20, x20, #1
         b.ne    1b
 9:      ldp     x21, x22, [sp, #32]
@@ -2253,6 +2324,12 @@ dn_consts:
         .single 0.0078125                       // 1/128
         .double 700.0
 
+        .ifdef MOE_PROF
+        .section .rodata
+qp_prof7: .asciz " v7 (attention mixer, O, adds to the streams, MLP mixer, PLE):"
+        .text
+        .endif
+
         .bss
         .p2align 6
 g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
@@ -2260,7 +2337,7 @@ dn_ba:    .skip 4 * 128                         // b [nvh], a [nvh]
 dn_beta:  .skip 4 * 64
 dn_decay: .skip 4 * 64
 dn_par:   .skip 64                              // the heads' job (dn_head_item)
-qp:       .skip 144                             // q35_prefill's layer and pass
+qp:       .skip 160                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
 qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),
                                                 // beta [64], decay [64] a token
