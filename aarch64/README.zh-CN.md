@@ -48,7 +48,7 @@ DDR 固定时的预填充速度（token/秒）：本移植版在 1 / 2 / 4 个 A
 - **服务器。** `--serve` 在多个提示词之间保留模型和 NPU 的权重，`scripts/serve.py` 在它前面提供与 OpenAI 兼容的 HTTP API：Qwen3-4B 使用 `--npu` 时，34 个 token 的提示词在 0.36–0.39 秒后给出第一个 token，而单次运行需要 4.2 秒，因为它要先加载模型并生成 NPU 的 fp16 权重（[服务器](#服务器)）。
 - **混合专家。** Qwen3-30B-A3B（305 亿参数，每个 token 用到 33 亿）直接使用其 Q4_K_M GGUF，转换无损。在四个 A76 上使用 `--npu` 时，227 到 1732 个 token 的提示词速度为 51–54 tok/s（全部八个核心为 53–59），是 Ollama 的 2.8–3.0 倍、llama.cpp 的 2.8–3.7 倍；生成速度为 6.0–10.1 tok/s，比 Ollama 快 23–46%。贪心生成的文本与 llama.cpp 逐字节相同（见 [Qwen3-30B-A3B](#qwen3-30b-a3b-混合专家模型)）。
 - **Gated DeltaNet。** Qwen3.6-35B-A3B（347 亿参数，每个 token 用到 30 亿；每四层中有三层使用线性注意力 Gated DeltaNet）由其 GGUF 生成的 `.asmbin` v6 运行。在四个 A76 上，34 到 1739 个 token 的提示词在 CPU 上为 29–45 tok/s（全部八个核心为 30–49），约为 llama.cpp 的两倍；投影放到 NPU 上后为 36–63 tok/s（八核为 36–67），是 llama.cpp 的 2.5–3.1 倍，且更接近 float64 参考；生成速度为 6.2–7.3 tok/s，是 llama.cpp 的 1.5 倍。贪心生成的文本与 llama.cpp 逐字节相同（见 [Qwen3.6-35B-A3B](#qwen36-35b-a3b-与-gated-deltanet)）。
-- **超连接与 n-gram 表。** Qwen4-35B-A3B（Qwen3.6 的各层加上每个块之前混合的四条残差流，以及一张 205 亿个值的 n-gram 表，每个 token 读取其中 16 行）由其 GGUF 生成的 `.asmbin` v7 运行，表保留在自己的文件中。在四个 A76 上，45 到 1750 个 token 的提示词在 CPU 上为 27–33 tok/s，是 llama.cpp 的 2.6–3.2 倍；生成速度为 4.6–5.8 tok/s，是 llama.cpp 的 1.55 倍。稀疏注意力（QSA）让上下文超过 2048 个 token：4,181 个 token 的提示词为 30 tok/s，10,914 个 token 的为 20.7 tok/s；两种长度下，贪心生成的 24 个 token 中前 20 个与 llama.cpp 相同。与基于 GGUF 精确权重的 float64 参考相比，三个提示词中有两个的第一个 token 比 llama.cpp 更接近参考；在两个引擎的贪心文本分叉之处，本引擎保留了参考的 token（见 [Qwen4-35B-A3B](#qwen4-35b-a3b-超连接与-n-gram-表)）。
+- **超连接与 n-gram 表。** Qwen4-35B-A3B（Qwen3.6 的各层加上每个块之前混合的四条残差流，以及一张 205 亿个值的 n-gram 表，每个 token 读取其中 16 行）由其 GGUF 生成的 `.asmbin` v7 运行，表保留在自己的文件中。在四个 A76 上，45 到 1750 个 token 的提示词在 CPU 上为 27–33 tok/s，是 llama.cpp 的 2.6–3.2 倍；把投影放到 NPU 上为 32–46 tok/s，是 llama.cpp 的 3.4–4.8 倍；生成速度为 4.6–6.0 tok/s，是 llama.cpp 的 1.55 倍。稀疏注意力（QSA）让上下文超过 2048 个 token：4,181 个 token 的提示词为 30 tok/s（使用 NPU 时 37 tok/s），10,914 个 token 的为 20.7 tok/s（26.2 tok/s）；两种长度下，贪心生成的 24 个 token 中前 20 个与 llama.cpp 相同。与基于 GGUF 精确权重的 float64 参考相比，三个提示词中有两个的第一个 token 比 llama.cpp 更接近参考；在两个引擎的贪心文本分叉之处，本引擎保留了参考的 token（见 [Qwen4-35B-A3B](#qwen4-35b-a3b-超连接与-n-gram-表)）。
 - **预填充**改为批处理：矩阵乘法使用寄存器分块内核，注意力每层只派发一次任务，逐 token 步骤分配到各线程。在 4×A76 上，227 个 token 的提示词比 llama.cpp 快 45%（297–300 对 206 token/秒），34 个 token 的快 34%（286 对 213），1732 个 token 的快 52%（185 对 122，见[长提示词](#长提示词)），在单个 A76 上快 29%，在四个 A55 上快 62–77%（84–94 对 52–53；逐 token 预填充时 llama.cpp 快 1.6–4.3 倍）。
 
 ## Ollama 与两个操作系统同时运行
@@ -668,9 +668,11 @@ Qwen4-35B-A3B 保留了 Qwen3.6-35B-A3B 的 40 层（每三层 Gated DeltaNet �
 
 `scripts/export_gguf_q4.py` 把 llama.cpp 的 `qwen4exp` GGUF 转成 `.asmbin` v7。表保留在成对文件的第二个文件中：引擎用 `--ple` 把它映射到内存，每个 token 读取 16 行、每行 72 字节，不做预读（`MADV_RANDOM`），因此整张表从不整体进入内存。unsloth 的文件中专家权重为 IQ4_XS、Q4_K 和 Q5_K；引擎对这三种格式都有生成和提示词内核，转换器逐字节重排它们。IQ4_NL 嵌入变为数值相同的 Q8_0 行，Q8_0 投影直接复制，因此 UD-Q4_K_S 文件中只有输出头（Q6_K，转为 Q8_0）与 llama.cpp 的权重不同。在一个 A76 上转换耗时 354 秒，得到 21.10 GiB，与 x86-64 主机上转换的文件 md5 相同。分词器在全部 2,656 段测试文本上给出与 llama.cpp 相同的 token。`scripts/serve.py` 生成 Qwen4 的对话模板（以说明推理强度的 system 行开头），并接受 `reasoning_effort`。`scripts/ref_q4.py` 是 float64 参考实现；设置 `REF_GGUF` 和 `REF_EXACT` 后，它从 GGUF 读取转换器重新量化过的张量，从而在 llama.cpp 的精确权重上计算。
 
-**生成与提示词**（`q4.s`）。每个 token 的四条流占 32 KB。各流的归一化、混合器、注入和 n-gram 步骤作为线程池的任务运行；提示词在 `q35_prefill` 中按每轮 32 个 token 执行它们，logits 与逐 token 路径逐位相同。NPU 路径暂不支持版本 7。
+**生成与提示词**（`q4.s`）。每个 token 的四条流占 32 KB。各流的归一化、混合器、注入和 n-gram 步骤作为线程池的任务运行；提示词在 `q35_prefill` 中按每轮 32 个 token 执行它们，logits 与逐 token 路径逐位相同。
 
 **长上下文**（`qsa.s`）。索引器与 llama.cpp 的 `qwen4exp` 一致：块的键是其 4 个位置的原始键的均值，经过归一化并在块的第一个位置上旋转；token 用其 4 个头的 relu(q·k) 之和给截至它已完整的块打分，分数相同时保留较早的块。对分数的位做基数选择（依次 11、11、10 位）找出最好的 512 个块。线程池把选中的 K 和 V 行复制到一个缓冲区，注意力内核从这里读取而不是从缓存读取，因此在这些行上的注意力就是完整注意力的代码。生成时只复制当前一个 token 的行。提示词每次处理 8 个 token：它们的行的并集只复制一次，并为每个 token 在 softmax 之前把不属于它的行的分数设为 −∞，softmax 给这些行的权重恰好为 0。这样 token 自己的行在 softmax 求和中落在与逐 token 路径不同的通道上，因此两条路径在最后几位上不同。在模型的 8 层副本（两层注意力）上，4,181 个 token 之后两者的余弦相似度为 0.99991，各自与 float64 参考的余弦相似度为 0.99914–0.99919。在完整模型的 10 个注意力层上，这一差异会通过对几乎相等的块的选择而放大：4,181 和 10,914 个 token 之后，两条路径的 logits 余弦相似度为 0.979 和 0.985，第一个 token 相同，分组路径更接近 llama.cpp。`-c` 设定上下文（与所有模型一样，默认 2048 个位置）：KV 缓存每个位置、每个注意力层占 4 KB（`--kv f16` 时减半），提示词的流每个位置占 32 KB。
+
+**NPU 上的提示词。** 使用 `--npu` 时，每轮最多 256 个 token，在 NPU 上以 fp16 执行与 Qwen3.6 相同的四个矩阵乘法：融合投影、O，以及共享专家的 gate/up 和 down；权重共 2,800 MiB，分布在两个 IOMMU 域中，启动时 9 秒内生成。各流的混合器、DeltaNet、注意力和专家留在线程上。混合器的行以每 64 字节一行容纳四个 token 的方式写入 NPU 的输入，O 的输出以行的形式取回供各流使用，混合器自身的矩阵乘法按最多 32 个 token 分块执行，这是其量化输入槽位的容量。此时引擎最多占用 23.6 GB，不使用交换区。与 Qwen3.6 不同，提示词并没有更接近 float64 参考。在 4 层切片上，fp16 矩阵乘法使 logits 与参考的余弦相似度从 0.99916 提高到 0.99960（QEMU 下），但在 40 层上，留在 CPU 上的混合器和专家的 int8 输入抵消了这一点。三个对话提示词之后，在 llama.cpp 的前 20 个 token 上，第一个 token 与参考最多相差 3.64、2.83 和 1.03 nat（CPU：2.67、2.32 和 1.28），KL 散度为 9.5·10⁻³、3.8·10⁻⁶ 和 2.7·10⁻⁶（CPU：1.0·10⁻²、2.8·10⁻⁶ 和 2.2·10⁻⁶）。贪心生成时，天空和代码提示词给出与 llama.cpp 相同的 24 个 token，首都提示词给出 "Paris"。天空提示词第六个 token 处的近似平局与 llama.cpp 一样偏向 " nitrogen"；服务器的 NPU 按 256 个 token 的轮次划分 K 上的求和，结果保持 " air"。4,181 和 10,914 个 token 之后，贪心文本与 llama.cpp 24 个 token 中的前 20 个相同，与 CPU 一样。
 
 **正确性。** 前 4 层与参考相比：logits 余弦相似度 0.99970–0.99975，KL 散度 (3–7)·10⁻⁵，前 5 个 token 相同；参考与 llama.cpp 相比：在 llama.cpp 的前 20 个 token 上最多相差 0.04 nat。完整模型（开发板上的 UD-Q4_K_S），三个对话提示词之后的第一个 token，与基于 GGUF 精确权重的参考相比（`results/qwen4.txt`）：在 llama.cpp 的前 20 个 token 上，本引擎的对数概率与参考最多相差 2.32 和 1.28 nat（两个提示词），llama.cpp 为 4.54 和 1.75；第三个提示词为 2.67 对 1.44，此处 CPU 路径的 int8 激活使尾部更尖锐。所有情况下第一个 token 都相同。贪心生成时，代码提示词与 llama.cpp 的 24 个 token 相同，首都提示词的回答相同。天空提示词在第六个 token 处分叉，此处 llama.cpp 的前两名只差 0.08 nat：参考给出 " air" 50%、" nitrogen" 20%；本引擎选 " air"，llama.cpp 选 " nitrogen"。
 
@@ -678,21 +680,21 @@ Qwen4-35B-A3B 保留了 Qwen3.6-35B-A3B 的 40 层（每三层 Gated DeltaNet �
 
 服务器模式（`--serve`，KV 缓存 2048 个位置）的速度，每次生成 64 个 token，每个请求前开发板降温到 73 °C 以下；llama.cpp b13171 为同一 GGUF 上的 `llama-bench`，A76 上 4 线程（`results/qwen4.txt`）：提示词速度单位为 tok/s（括号内为首 token 时间），斜杠后为生成速度。
 
-| 提示词 token 数 | 全部 8 核 | 四个 A76 | llama.cpp，四个 A76 |
-|---:|---:|---:|---:|
-| 45 | 26.6–26.7 (1.69 s) / 5.7–6.0 | 27.2–27.5 (1.64–1.65 s) / 5.8 | 8.7 / 3.7 |
-| 238 | 31.9–33.1 (7.2–7.5 s) / 5.6 | 32.9–33.3 (7.2 s) / 5.5 | 12.4 |
-| 886 | 30.7 (28.8 s) / 5.0 | 32.2 (27.5 s) / 5.0 | 12.2 |
-| 1750 | 28.8 (60.8 s) / 4.35 | 30.5 (57.5 s) / 4.6 | 9.5 |
+| 提示词 token 数 | 全部 8 核 | 四个 A76 | 四个 A76，`--npu` | llama.cpp，四个 A76 |
+|---:|---:|---:|---:|---:|
+| 45 | 26.6–26.7 (1.69 s) / 5.7–6.0 | 27.2–27.5 (1.64–1.65 s) / 5.8 | 32.4 (1.39 s) / 5.7–6.0 | 8.7 / 3.7 |
+| 238 | 31.9–33.1 (7.2–7.5 s) / 5.6 | 32.9–33.3 (7.2 s) / 5.5 | 42.3–45.1 (5.3–5.7 s) / 5.6–6.0 | 12.4 |
+| 886 | 30.7 (28.8 s) / 5.0 | 32.2 (27.5 s) / 5.0 | 46.4 (19.1 s) / 5.4 | 12.2 |
+| 1750 | 28.8 (60.8 s) / 4.35 | 30.5 (57.5 s) / 4.6 | 45.3 (38.6 s) / 5.3 | 9.5 |
 
-提示词速度是 llama.cpp 的 2.6–3.2 倍，生成为 1.55 倍。服务器占用 22.1 GB，不使用交换区；表只有被读到的行所在的页进入内存。A55 对该模型的提示词没有帮助：只用四个 A76 快 2–6%。启动时要从 eMMC 读取 22.7 GB 的文件，耗时 108–121 秒，因为该文件与引擎的副本无法同时放进页缓存。
+提示词速度在 CPU 上是 llama.cpp 的 2.6–3.2 倍，使用 NPU 时是 3.4–4.8 倍，即 CPU 的 1.2–1.5 倍；生成为 1.55 倍。使用 NPU 时，全部八个核反而比只用四个 A76 慢（31.5–31.6、38.9–42.4、41.4 和 38.6 tok/s）。服务器占用 22.1 GB，不使用交换区；表只有被读到的行所在的页进入内存。A55 对该模型的提示词没有帮助：只用四个 A76 快 2–6%。启动时要从 eMMC 读取 22.7 GB 的文件，耗时 108–121 秒，因为该文件与引擎的副本无法同时放进页缓存。
 
 在四个 A76 上用 CLI 运行长提示词（`-c 4352` 和 `-c 11264`，`results/qwen4.txt`）：提示词速度单位为 tok/s，斜杠后为生成 24 个 token 的速度；这些运行中开发板最高到 85 °C。
 
-| 提示词 token 数 | 逐 token | 每组 8 个 token |
-|---:|---:|---:|
-| 4,181 | 23.0 / 4.4 | 30.0–30.7 / 4.7 |
-| 10,914 | 15.9 / 3.55 | 20.7–20.9 / 3.55 |
+| 提示词 token 数 | 逐 token | 每组 8 个 token | 分组，`--npu` |
+|---:|---:|---:|---:|
+| 4,181 | 23.0 / 4.4 | 30.0–30.7 / 4.7 | 37.3 / 4.4 |
+| 10,914 | 15.9 / 3.55 | 20.7–20.9 / 3.55 | 26.2 / 3.5 |
 
 分组之后，4,181 个 token 的提示词与完整注意力下 1750 个 token 的提示词一样快。未在这些长度上测量 llama.cpp。
 
@@ -719,7 +721,8 @@ python3 scripts/export_gguf_q35.py <qwen35moe 的 .gguf> <Qwen3.6 的 tokenizer.
 python3 scripts/export_gguf_q4.py <qwen4exp 的 .gguf> <它的表：-00002-of-00002 的 .gguf> <Qwen4 的 tokenizer-compat/tokenizer.json> models/qwen4-35b-a3b.asmbin   # 超连接与 n-gram 表，.asmbin v7
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4   # 表保留在自己的文件中
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -c 16384 --kv f16 -p "..." -n 64 -t 4   # 超过 2048 个位置时使用稀疏注意力
-python3 scripts/serve.py --engine build/asm-llm-arm64 --model models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --ctx 16384 --cpus 4-7   # 每个请求可设 reasoning_effort
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4 --npu   # 提示词的投影在 NPU 上计算
+python3 scripts/serve.py --engine build/asm-llm-arm64 --model models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --ctx 16384 --npu --cpus 4-7   # 每个请求可设 reasoning_effort
 ```
 
 模型文件与 x86-64 版本相同，都是 `.asmbin` v2 或 v4（`scripts/export_weights.py`，v4 用 `--quant q4_0` / `q4_k`）。Qwen3-30B-A3B 使用 `scripts/export_gguf_moe.py` 由 GGUF 生成的 `.asmbin` v5（见 [Qwen3-30B-A3B](#qwen3-30b-a3b-混合专家模型)）。Qwen3.6-35B-A3B 使用 `scripts/export_gguf_q35.py` 生成的 `.asmbin` v6（见 [Qwen3.6-35B-A3B](#qwen36-35b-a3b-与-gated-deltanet)）。Qwen4-35B-A3B 使用 `scripts/export_gguf_q4.py` 生成的 `.asmbin` v7，并用 `--ple` 传入表文件（见 [Qwen4-35B-A3B](#qwen4-35b-a3b-超连接与-n-gram-表)）。LFM2-700M 使用 `scripts/export_lfm2.py` 生成的 ALF2 文件，同样与 x86-64 通用。`--tokens <csv>` 可直接传入 token ID，`--tokenize` 输出提示词的 token ID 后退出。

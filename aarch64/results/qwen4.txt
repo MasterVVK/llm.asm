@@ -7,7 +7,7 @@
 # UD-Q4_K_S GGUF (llama.cpp's qwen4exp), two files: the model, 22 655 508 576 bytes,
 # sha256 abc32169...fe77f3080, and its n-gram table (-00002-of-00002, IQ4_NL,
 # 128 x 160 003 584), 11 520 258 240 bytes, sha256 419b9385...7b808dc4b4.
-# The CPU only (no --npu: the NPU path does not take version 7 yet).
+# Sections 1-6: the CPU only; section 7: the prompt's projections on the NPU (--npu).
 #
 # 1. Conversion: 21.10 GiB, 40 layers, 354 s on one A76; the same file by md5 on an
 # x86-64 host (277 s; NumPy 2.4.1 on the board, 1.21.5 on the host):
@@ -117,3 +117,51 @@
 #   8 layers of UD-Q4_K_S (attention in layers 4 and 8), 4181 tokens: the groups against
 #   token by token a cosine of 0.999914, KL 2.4e-5; against the reference 0.999141 (the
 #   groups) and 0.999189 (token by token), KL 2.4e-4 and 2.3e-4.
+#
+# 7. The prompt on the NPU (--npu, 2232949; 14 December, 17:11-17:47 UTC, the board's
+# NPU service with its model unloaded): each pass of up to 256 tokens runs the fused
+# projection, O and the shared expert's gate/up and down in fp16 on the NPU; the
+# mixers of the streams, DeltaNet, the attention and the experts stay on the threads.
+# The fp16 weights: 2800 MiB in 2 IOMMU domains, made in 8.7-9.4 s after the load.
+#   Server (as in section 4: -c 2048, 64 tokens generated, the board at 73 C or below
+#   before each request), the four A76 (taskset 4-7, -t 4), ready after 140.7 s:
+#     45 tokens   run 1 / 2     first token 1.39 / 1.39 s, prompt 32.43 / 32.42 tok/s, decode 5.70 / 6.02
+#     238 tokens  run 1 / 2     first token 5.66 / 5.28 s, prompt 42.31 / 45.11 tok/s, decode 5.63 / 6.02
+#     886 tokens                first token 19.11 s, prompt 46.37 tok/s, decode 5.44
+#     1750 tokens               first token 38.60 s, prompt 45.33 tok/s, decode 5.26
+#     VmHWM 23 643 432 kB, VmRSS 22 870 912 kB, VmSwap 0
+#   all 8 cores (taskset 0-7, -t 8), ready after 133.8 s:
+#     45 tokens   run 1 / 2     first token 1.42 / 1.43 s, prompt 31.61 / 31.47 tok/s, decode 5.59 / 5.82
+#     238 tokens  run 1 / 2     first token 6.15 / 5.62 s, prompt 38.93 / 42.35 tok/s, decode 5.38 / 5.65
+#     886 tokens                first token 21.42 s, prompt 41.37 tok/s, decode 5.07
+#     1750 tokens               first token 45.31 s, prompt 38.62 tok/s, decode 4.78
+#   The first request (the sky prompt, 34 tokens, 24 generated): first token 2.48 s
+#   (four A76) and 1.40 s (8 cores); its greedy text parts from llama.cpp's at the
+#   sixth token (" air"), as on the CPU.
+#   The CLI on the four A76 (as in sections 2 and 6, -n 24): the first token against the
+#   reference, the largest |difference of the log-probability| at llama.cpp's top 20
+#   (the mean difference), and KL from the reference:
+#                     --npu                      the CPU (section 2)
+#     sky             3.64 (-1.74), 9.5e-3      2.67 (-1.31), 1.0e-2
+#     capital         2.83 (+0.35), 3.8e-6      2.32 (+0.51), 2.8e-6
+#     code            1.03 (-0.16), 2.7e-6      1.28 (+0.21), 2.2e-6
+#     the reference's top 5 in order: code (as on the CPU); sky 4 of 5 (the CPU 3).
+#     The logits of --npu against the CPU's: a cosine of 0.969 (sky), 0.977 (capital),
+#     0.993 (code).
+#   Greedy: sky, llama.cpp's 24 tokens (its near tie at the sixth token goes to
+#   " nitrogen" here; the server, whose NPU splits K for passes of 256 tokens, says
+#   " air"); code, llama.cpp's 24 tokens; capital, "Paris" and the end.
+#   The long prompts of section 6 (-c 4352 and 11264, the groups of 8 tokens):
+#     4181 tokens    prompt 112.1 s = 37.30 tok/s, decode 4.41 tok/s
+#     10914 tokens   prompt 417.1 s = 26.17 tok/s, decode 3.46 tok/s
+#     against llama.cpp: the first token the same, at most 1.97 and 1.35 nats at its
+#     top 20; llama.cpp's first 20 tokens of 24 at both lengths. Against the CPU's
+#     logits: a cosine of 0.954 and 0.971.
+#   Under QEMU with a software NPU (the hardware's layouts, sums in f32 rounded once
+#   to fp16), the first 4 layers of UD-IQ4_XS, 215 tokens: against the reference a
+#   cosine of 0.999601, KL 4.6e-5 (the CPU: 0.999160, 7.4e-5); with the budget of 32
+#   (QSA) 0.999209, KL 7.4e-5 (the CPU: 0.998891, 1.1e-4), 0.025 nats from llama.cpp
+#   (the CPU: 0.071); passes of 215 and of 40 tokens the same bit for bit; --serve
+#   --npu gives the CLI's text.
+#   The board: 85 C at most, the swap 4.5-4.7 GB (other services), at least 4.5 GB
+#   available.
