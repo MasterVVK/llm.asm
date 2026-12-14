@@ -39,8 +39,10 @@
         .equ MADV_RANDOM,       1
         .equ MADV_PAGEOUT,      21
         .equ CLOCK_MONOTONIC,   1
-        // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
-        .equ CLONE_THREAD_FLAGS, 0x00010F00
+        // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+        // CLONE_SYSVSEM, glibc's set for a thread: qemu-user refuses a thread
+        // without CLONE_SYSVSEM (EINVAL), and the pool then ran on one thread
+        .equ CLONE_THREAD_FLAGS, 0x00050F00
         // struct stat (asm-generic): st_size at 48, sizeof = 128
         .equ STAT_SIZE,         128
         .equ STAT_ST_SIZE,      48
