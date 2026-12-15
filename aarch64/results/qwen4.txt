@@ -339,3 +339,11 @@
 #   (SHLL #16) into the registers the F32 kernel loads: decode after the sky prompt 163.8 ms a token (mean of 46)
 #   instead of 166.9, the n-gram step 3.66 ms instead of 6.91; the logits after the sky and 4181-token prompts are
 #   those of sections 12 and 13.
+#   Decode's work chunks for Qwen4's mixers (15 December, 15:08-15:28 UTC; profile builds, --npu, the sky prompt, 46
+#   tokens, each from 60-66 C): on four A76 decode claims chunks of 16 rows; up (8192 rows of 256 values) and down
+#   (260 rows of 8192) now take chunks of 64 and of 4 rows (rows of at most 256 values, matrices of at most 512 rows).
+#   Three runs of each build in turn (one pair with 128 and 8 rows as a third variant before): up 8.1-8.2 ms a token
+#   instead of 11.7, down 8.6-8.7 instead of 9.2-9.3, in every run; decode by the median of each run 154.2, 155.5,
+#   153.5 ms a token against 160.5, 157.4, 156.6, by the minimum 151.1, 151.4, 150.6 against 155.0, 154.1, 154.1;
+#   the means (154.8, 158.4, 154.3 against 161.4, 157.9, 157.9) spread by 3-4 ms within a build. The logits are
+#   window 14's.
