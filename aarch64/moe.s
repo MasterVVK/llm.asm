@@ -1118,7 +1118,61 @@ tp_prof_print:
         ldp     x29, x30, [sp], #32
         ret
 
+// void tok_prof_mark(void): the counter now into tokp_t[tokp_n++], up to
+// TOKP_MAX marks (tokp_n = 0 starts over): the times of generation's tokens.
+// Uses x9-x12 only.
+        .global tok_prof_mark, tok_prof_print, tokp_n
+tok_prof_mark:
+        ADR_L   x9, tokp_n
+        ldr     x10, [x9]
+        cmp     x10, #TOKP_MAX
+        b.hs    1f
+        mrs     x11, cntvct_el0
+        ADR_L   x12, tokp_t
+        str     x11, [x12, x10, lsl #3]
+        add     x10, x10, #1
+        str     x10, [x9]
+1:      ret
+// void tok_prof_print(void): ms between consecutive marks to stderr
+tok_prof_print:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x0, #2
+        ADR_L   x1, tokp_1
+        bl      write_cstr
+        ADR_L   x9, tokp_n
+        ldr     x20, [x9]
+        mov     x19, #1
+1:      cmp     x19, x20
+        b.hs    2f
+        mov     x0, #2
+        ADR_L   x1, tokp_sp
+        bl      write_cstr
+        ADR_L   x9, tokp_t
+        add     x9, x9, x19, lsl #3
+        ldp     x10, x11, [x9, #-8]
+        sub     x0, x11, x10
+        ucvtf   d0, x0
+        mrs     x1, cntfrq_el0
+        ucvtf   d1, x1
+        fdiv    d0, d0, d1
+        mov     x1, #1000
+        ucvtf   d1, x1
+        fmul    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        add     x19, x19, #1
+        b       1b
+2:      mov     x0, #2
+        ADR_L   x1, mp_nl
+        bl      write_cstr
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
         .section .rodata
+tokp_1: .asciz " token times:"
+tokp_sp: .asciz " "
 tpp_1:  .asciz " pool jobs "
 tpp_2:  .asciz ", the main thread's parts "
 tpp_3:  .asciz " ms, its waits for the others "
@@ -1127,6 +1181,8 @@ mp_names: .ascii " router\0 quant\0\0 gu\0\0\0\0\0 silu\0\0\0 down\0\0\0 copy\0\
         .ascii " setup\0\0 proj\0\0\0 dnprep\0 dnhead\0 qkrope\0 attn\0\0\0 o+norm\0"
         .ascii " shared\0 final\0\0"
         .ascii " dmix\0\0\0 dproj\0\0 dba\0\0\0\0 dgates\0 dcore\0\0 do\0\0\0\0\0 dmlpmx\0 dple\0\0\0"
+        .ascii " dqprep\0 dscore\0 dselct\0 dgathr\0 qsel\0\0\0 qatt\0\0\0 d38\0\0\0\0 d39\0\0\0\0"
+        .ascii " mxin\0\0\0 mxnorm\0 mxdown\0 mxlo\0\0\0 mxup\0\0\0 mxmean\0 dqgate\0 d47\0\0\0\0"
 mp_nl:  .asciz " ms\n"
         .text
         .endif
@@ -1135,6 +1191,8 @@ mp_nl:  .asciz " ms\n"
         .balign 8
         .ifdef MOE_PROF
 moe_prof: .skip MPROF_LAST + 8          // MPROF: ticks per slot, the last mark
+tokp_n:   .skip 8                       // tok_prof_mark: marks so far
+tokp_t:   .skip TOKP_MAX * 8            // their counter values
         .endif
 mr_router: .skip 16                     // the router of moe_layer_batch's layer, n
 mlb:       .skip 16                     // its group: the pairs' list entries, their count

@@ -1275,6 +1275,7 @@ q35_prefill:
         mov     x1, x23
         mov     x3, x25
         bl      qsa_pf_grp
+        MPROF   36                              // QSA's picks and copies
         ADR_L   x9, fb_t0
         str     x23, [x9]
         sub     x2, x26, x23
@@ -1295,6 +1296,7 @@ q35_prefill:
         mul     x1, x1, x2
         ADR_L   x0, attn_pair_item
         bl      tp_for
+        MPROF   37                              // the attention of the group
         add     x23, x23, #QSA_G
         b       .Lqp_qsa_grp
 .Lqp_qsa_done:
@@ -1452,6 +1454,9 @@ q35_prefill:
         bl      moe_prof_print
         mov     x0, #15
         mov     x1, #9
+        bl      moe_prof_print
+        mov     x0, #36                         // QSA's groups: the picks and
+        mov     x1, #2                          // copies, the attention
         bl      moe_prof_print
         mov     x0, #2                          // v7: the mixers and the adds
         ADR_L   x1, qp_prof7                    // into the streams (slots of

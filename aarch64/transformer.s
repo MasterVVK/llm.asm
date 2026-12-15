@@ -1364,6 +1364,7 @@ transformer_forward:
         ldr     x2, [x19, #CTX_Q_DIM]
         bl      q35_gate
 .Lo_main:
+        MPROF   46                      // decode: the attention's gate
         // output projection + residual (K = q_dim = dim for LFM2)
         ldr     x0, [sp, #F_O]
         ldr     x1, [x19, #CTX_BUF_ATT_OUT]
@@ -3869,7 +3870,16 @@ attn_pair_dec:
 // outputs of each token are then quantized into its q8b slot (whole Q8_0
 // blocks) for the output projection; not in v6, whose q35_prefill multiplies
 // them by the output gate first (and reads q from the rows of buf_dnb,
-// ap_qsrc).
+// ap_qsrc). In QSA's groups (q35_prefill past the budget: qsa_st's masks)
+// every token sees all rows of the union, and the rows that are not its own
+// get -inf before the softmax (qsa_mask_rows) and weigh 0. A pair's scores
+// are then computed only on the blocks of four rows of a chunk where one of
+// the two owns a row (on the others both scores turn to -inf anyway), and a
+// token's sums only over the blocks where it owns one (the others would add
+// exact zeros; its outputs start at zero before the first chunk): the same
+// scores and sums as over the whole union. The union's rows stay in the
+// cache: every chunk of them is staged on the stack by their positions
+// (ap_cvt, AP_QRL), widened from an f16 cache or copied from an f32 one.
         .equ AP_B0,     96              // first token of the group
         .equ AP_B1,     104             // past its last token
         .equ AP_POS0,   112
@@ -3894,7 +3904,10 @@ attn_pair_dec:
         .equ AP_VSRC,   256
         .equ AP_RSH,    264             // log2 of the bytes of a cache row
         .equ AP_KTAB,   272             // the kernels of the head size (ap_ktab)
-        .equ AP_SZ,     288
+        .equ AP_QBITS,  280             // QSA's groups: rows of the chunk still to do
+        .equ AP_QR,     288             //   the run being done: first row, end
+        .equ AP_QRL,    304             // QSA's groups: the union's positions (qsa_rl), else 0
+        .equ AP_SZ,     320
         .equ APK_SC,    0               // in ap_kern128 / ap_kern256: ap_scores
         .equ APK_SCPF,  8               //   ap_scores_pf
         .equ APK_SCH,   16              //   ap_scores_h_pf
@@ -4001,9 +4014,16 @@ attn_pair_item:
         ADR_L   x9, tp_gqa
         ldr     w6, [x9]
         udiv    x6, x21, x6             // kv head
-        ADR_L   x15, qsa_st             // QSA: the rows copied for the token,
-        ldr     x16, [x15]              // qsa_st[3] of them a kv head
-        cbz     x16, 1f
+        ADR_L   x15, qsa_st             // QSA: decode's rows copied for the
+        ldr     x16, [x15]              // token, qsa_st[3] of them a kv head;
+        ldr     x17, [x15, #32]         // a prompt's group (masks) reads the
+        str     xzr, [sp, #AP_QRL]      // union's rows from the cache by their
+        cbz     x17, 4f                 // positions (ap_cvt)
+        ADR_L   x9, qsa_rl
+        ldr     x9, [x9]
+        str     x9, [sp, #AP_QRL]
+        mov     x16, #0
+4:      cbz     x16, 1f
         ldr     x3, [x15, #24]
 1:      mul     x6, x6, x3
         ADR_L   x9, g_kv16
@@ -4045,7 +4065,11 @@ attn_pair_item:
         str     x9, [sp, #AP_SCFN]      // of each chunk on the stack (ap_cvt)
         ldr     x9, [x12, #APK_VL]
         str     x9, [sp, #AP_VLFN]
-90:
+90:     ldr     x9, [sp, #AP_QRL]       // QSA's groups: every chunk staged,
+        cbz     x9, 92f                 // from an f32 cache too
+        mov     x9, #1
+        str     x9, [sp, #AP_KV16]
+92:
 
         // scores: per chunk of positions, every token of the group
         str     xzr, [sp, #AP_C0]
@@ -4081,7 +4105,9 @@ attn_pair_item:
         ldr     x0, [sp, #AP_KSRC]
         bl      ap_cvt
         mov     x26, x10
-91:
+91:     ADR_L   x9, qsa_st              // QSA's groups: only the blocks a
+        ldr     x9, [x9, #32]           // token of the pair owns a row of
+        cbnz    x9, .Lap_qsc
         ldr     x22, [sp, #AP_B0]       // tokens in pairs: tiles of four
 2:      ldr     x1, [sp, #AP_B1]        // positions by ap_scores4, the rest by
         cmp     x22, x1                 // ap_scores per token
@@ -4116,7 +4142,9 @@ attn_pair_item:
         blr     x9
 21:     add     x22, x22, #1
         b       2b
-3:      ldr     x0, [sp, #AP_C1]
+3:
+.Lap_sc_next:
+        ldr     x0, [sp, #AP_C1]
         str     x0, [sp, #AP_C0]
         b       1b
 
@@ -4147,7 +4175,25 @@ attn_pair_item:
         add     x22, x22, #1
         b       5b
 
-6:      str     xzr, [sp, #AP_C0]       // outputs: per chunk, every token
+6:      ADR_L   x9, qsa_st              // QSA's groups: the outputs from zero,
+        ldr     x9, [x9, #32]           // each block of rows a token owns adds
+        cbz     x9, 75f                 // on (.Lap_qvl)
+        ldr     x22, [sp, #AP_B0]
+        ldr     x13, [x19, #CTX_HEAD_DIM]
+        lsl     x13, x13, #3            // bytes of both heads' outputs
+72:     ldr     x1, [sp, #AP_B1]
+        cmp     x22, x1
+        b.hs    75f
+        ldr     x9, [sp, #AP_OSTR]
+        ldr     x10, [sp, #AP_OBASE]
+        madd    x10, x22, x9, x10
+        mov     x11, x13
+73:     stp     xzr, xzr, [x10], #16
+        subs    x11, x11, #16
+        b.ne    73b
+        add     x22, x22, #1
+        b       72b
+75:     str     xzr, [sp, #AP_C0]       // outputs: per chunk, every token
 7:      ldr     x0, [sp, #AP_C0]
         ldr     x1, [sp, #AP_NMAX]
         cmp     x0, x1
@@ -4180,7 +4226,9 @@ attn_pair_item:
         ldr     x0, [sp, #AP_VSRC]
         bl      ap_cvt
         mov     x27, x10
-93:
+93:     ADR_L   x9, qsa_st
+        ldr     x9, [x9, #32]
+        cbnz    x9, .Lap_qvl
         ldr     x22, [sp, #AP_B0]
 8:      ldr     x1, [sp, #AP_B1]
         cmp     x22, x1
@@ -4198,7 +4246,9 @@ attn_pair_item:
         blr     x9
 81:     add     x22, x22, #1
         b       8b
-9:      ldr     x0, [sp, #AP_C1]
+9:
+.Lap_vl_next:
+        ldr     x0, [sp, #AP_C1]
         str     x0, [sp, #AP_C0]
         b       7b
 
@@ -4230,6 +4280,155 @@ attn_pair_item:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #AP_SZ
         add     sp, sp, #(AP_SCR >> 12), lsl #12
+        ret
+
+.Lap_qsc:                               // QSA's groups, the scores of a chunk:
+        ldr     x22, [sp, #AP_B0]       // per pair of tokens (or the last one of
+70:     ldr     x1, [sp, #AP_B1]        // an odd group) the runs of blocks with
+        cmp     x22, x1                 // a row of one of them
+        b.hs    .Lap_sc_next
+        mov     x0, x22
+        bl      ap_qsa_bits
+        mov     x28, x0
+        add     x0, x22, #1
+        ldr     x1, [sp, #AP_B1]
+        cmp     x0, x1
+        b.hs    71f
+        bl      ap_qsa_bits
+        orr     x28, x28, x0
+71:     bl      ap_qsa_blocks
+        str     x28, [sp, #AP_QBITS]
+76:     bl      ap_qsa_run
+        cmp     x0, x1
+        b.hs    79f
+        stp     x0, x1, [sp, #AP_QR]
+        bl      ap_token                // token x22's score rows
+        ldp     x0, x1, [sp, #AP_QR]
+        ldr     x9, [sp, #AP_QSTR]
+        ldr     x10, [sp, #AP_QBASE]
+        madd    x23, x22, x9, x10       // its q of head h
+        add     x10, x22, #1
+        ldr     x11, [sp, #AP_B1]
+        cmp     x10, x11
+        b.hs    78f
+        mov     x3, x9
+        ldr     x4, [sp, #AP_SSTR]
+        ldr     x9, [sp, #AP_KTAB]
+        ldr     x9, [x9, #APK_SC4]
+        blr     x9                      // ap_scores4: x0 = first position left
+        mov     x28, x0
+        cmp     x0, x1
+        b.hs    77f
+        ldr     x9, [sp, #AP_SCFN]      // token x22 from there
+        blr     x9
+77:     add     x22, x22, #1            // token x22 + 1 from there
+        bl      ap_token
+        sub     x22, x22, #1
+        ldr     x1, [sp, #(AP_QR + 8)]
+        mov     x0, x28
+        ldr     x9, [sp, #AP_QSTR]
+        add     x23, x23, x9
+        cmp     x0, x1
+        b.hs    76b
+        ldr     x9, [sp, #AP_SCFN]
+        blr     x9
+        b       76b
+78:     ldr     x9, [sp, #AP_SCFN]      // the last token of an odd group
+        blr     x9
+        b       76b
+79:     add     x22, x22, #2
+        b       70b
+
+.Lap_qvl:                               // QSA's groups, the sums of a chunk: per
+        ldr     x22, [sp, #AP_B0]       // token the runs of blocks with a row
+70:     ldr     x1, [sp, #AP_B1]        // of its own, on from its stored sums
+        cmp     x22, x1
+        b.hs    .Lap_vl_next
+        mov     x0, x22
+        bl      ap_qsa_bits
+        mov     x28, x0
+        bl      ap_qsa_blocks
+        str     x28, [sp, #AP_QBITS]
+        bl      ap_token                // its weights x24 / x25
+        ldr     x9, [sp, #AP_OSTR]
+        ldr     x10, [sp, #AP_OBASE]
+        madd    x28, x22, x9, x10       // its outputs of head h (h + 1 after)
+71:     bl      ap_qsa_run
+        cmp     x0, x1
+        b.hs    72f
+        mov     x2, #0
+        ldr     x9, [sp, #AP_VLFN]
+        blr     x9
+        b       71b
+72:     add     x22, x22, #1
+        b       70b
+
+// ap_qsa_bits: x0 = the rows of the chunk [AP_C0] .. [AP_C1] - 1 that token
+// x0 owns by its QSA mask (qsa_pf_grp), bit i for row AP_C0 + i; a chunk
+// lies in one 64-bit word of a mask (ATT_CHUNK divides 64). Leaf, reads the
+// frame of attn_pair_item (same sp), clobbers x9-x13.
+        .if     (64 % ATT_CHUNK) || (64 % ATT_CHUNK_LITTLE)
+        .error  "a chunk of the attention must lie in one word of QSA's masks"
+        .endif
+ap_qsa_bits:
+        ADR_L   x9, qsa_st
+        ldr     x10, [x9, #32]          // the masks
+        ldp     x11, x12, [x9, #40]     // bytes of one, the group's first token
+        sub     x0, x0, x12
+        madd    x10, x0, x11, x10       // token x0's
+        ldr     x11, [sp, #AP_C0]
+        ldr     x12, [sp, #AP_C1]
+        lsr     x13, x11, #6
+        ldr     x0, [x10, x13, lsl #3]
+        lsr     x0, x0, x11             // from row C0 (the shift is mod 64)
+        sub     x12, x12, x11           // the chunk's rows
+        cmp     x12, #64
+        b.hs    1f
+        mov     x9, #-1
+        lsl     x9, x9, x12
+        bic     x0, x0, x9
+1:      ret
+
+// ap_qsa_blocks: x28 = the rows of every block of four rows (from AP_C0, a
+// multiple of four) that holds a bit of x28. Leaf, clobbers x9, x10.
+ap_qsa_blocks:
+        lsr     x9, x28, #1
+        orr     x9, x9, x28
+        orr     x9, x9, x28, lsr #2
+        orr     x9, x9, x28, lsr #3
+        and     x9, x9, #0x1111111111111111     // a bit per block
+        lsl     x10, x9, #4
+        sub     x28, x10, x9                    // 15 times it: the four rows
+        ret
+
+// ap_qsa_run: the first run of rows of AP_QBITS as positions x0 .. x1 - 1
+// (bit i: row AP_C0 + i; at most to AP_C1), its bits cleared; x0 = x1 when
+// none is left. Leaf, reads and writes the frame (same sp), clobbers x9-x12.
+ap_qsa_run:
+        ldr     x9, [sp, #AP_QBITS]
+        ldr     x0, [sp, #AP_C0]
+        cbz     x9, 2f
+        rbit    x10, x9
+        clz     x10, x10                // its first row
+        lsr     x11, x9, x10
+        mvn     x11, x11
+        rbit    x11, x11
+        clz     x11, x11                // its rows
+        add     x11, x10, x11           // its end
+        mov     x12, #0
+        cmp     x11, #64
+        b.hs    1f
+        mov     x12, #-1
+        lsl     x12, x12, x11
+        and     x12, x9, x12            // the rows after it
+1:      str     x12, [sp, #AP_QBITS]
+        ldr     x12, [sp, #AP_C1]
+        add     x1, x0, x11
+        add     x0, x0, x10
+        cmp     x1, x12
+        csel    x1, x1, x12, lo
+        ret
+2:      mov     x1, x0
         ret
 
 // ap_token: for token x22 of attn_pair_item (reads its frame, same sp):
@@ -4303,8 +4502,13 @@ kv_f16_f32:
 // attn_pair_item / attn_tri_item (same sp), where the kernels read them as
 // they read the f32 cache: x10 = their base (f32 row t at x10 + t * 2^(AP_RSH
 // + 1)). Every core then computes on the same widened values, so the paths
-// stay bit-identical with each other. Clobbers x0-x2, x9-x11, v0-v7.
+// stay bit-identical with each other. With AP_QRL (QSA's groups of a prompt,
+// either cache) row t of the chunk is the cache row of position AP_QRL[t],
+// widened from f16 or copied from f32, in runs of consecutive positions.
+// Clobbers x0-x2, x9-x11, v0-v7; with AP_QRL also x3-x6, x12-x15.
 ap_cvt:
+        ldr     x9, [sp, #AP_QRL]
+        cbnz    x9, 5f
         ldr     x9, [sp, #AP_C0]
         ldr     x10, [sp, #AP_C1]
         ldr     x11, [sp, #AP_RSH]
@@ -4317,6 +4521,47 @@ ap_cvt:
         lsl     x9, x9, x11
         sub     x10, x2, x9
         b       kv_f16_f32
+5:      mov     x15, x30
+        ldr     x12, [sp, #AP_C0]       // row t
+        ldr     x13, [sp, #AP_C1]
+        ldr     x11, [sp, #AP_RSH]      // log2 of a cache row's bytes
+        mov     x14, x0                 // the kv head's rows in the cache
+        ADR_L   x4, g_kv16
+        ldr     x4, [x4]
+        add     x2, sp, #AP_SZ          // f32 row C0
+        add     x10, x11, x4
+        lsl     x10, x12, x10
+        sub     x10, x2, x10            // the base
+6:      cmp     x12, x13
+        b.hs    8f
+        ldr     w0, [x9, x12, lsl #2]   // its position
+        add     x3, x12, #1             // the run of consecutive positions
+7:      cmp     x3, x13
+        b.hs    71f
+        ldr     w5, [x9, x3, lsl #2]
+        sub     x5, x5, x0
+        sub     x6, x3, x12
+        cmp     x5, x6
+        b.ne    71f
+        add     x3, x3, #1
+        b       7b
+71:     sub     x1, x3, x12
+        lsl     x1, x1, x11             // its bytes in the cache
+        lsl     x0, x0, x11
+        add     x0, x14, x0
+        mov     x12, x3
+        cbz     x4, 72f
+        bl      kv_f16_f32              // (x2 goes on past its f32 rows)
+        b       6b
+72:     ldp     q0, q1, [x0], #32       // f32 rows: copied
+        ldp     q2, q3, [x0], #32
+        stp     q0, q1, [x2], #32
+        stp     q2, q3, [x2], #32
+        subs    x1, x1, #64
+        b.hi    72b
+        b       6b
+8:      mov     x30, x15
+        ret
 
 // ap_scores: scores of positions x0 .. x1 - 1 (pairs t, t + 1 for both heads,
 // odd tail: t twice) from q x23 and K rows x26 into rows x24 / x25. Leaf,
@@ -4925,6 +5170,7 @@ attn_tri_item:
         ldr     x7, [x19, #CTX_BUF_V_CACHE]
         add     x27, x7, x6             // V rows
         str     x27, [sp, #AP_VSRC]
+        str     xzr, [sp, #AP_QRL]      // (no QSA: ap_cvt reads them in order)
         cbz     x10, 92f                // f16 cache: as in .Lap_kv
         ldr     x9, [sp, #AP_DEC]
         cbz     x9, 89f

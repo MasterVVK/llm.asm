@@ -316,6 +316,7 @@ q4_mix:
         mov     x22, x2
         ldr     x23, [x19, #CTX_MMAP_BASE]
         ldr     x24, [x19, #CTX_DIM]
+        MPROF   40                              // decode: up to the mixer (the adds)
         mov     x9, #0                          // the streams' RMSNorm
 1:      str     x9, [sp, #64]
         mul     x10, x9, x24
@@ -334,6 +335,7 @@ q4_mix:
         add     x9, x9, #1
         cmp     x9, #HC
         b.lo    1b
+        MPROF   41                              // decode: the mixer's norms
         ldr     x0, [x20, #8]                   // r = down . Hn
         add     x0, x0, x23
         ldr     x1, [x19, #CTX_BUF_HN]
@@ -343,10 +345,12 @@ q4_mix:
         lsl     x4, x24, #2
         SET_KTAB0Q4
         bl      tp_matmul
+        MPROF   42                              // decode: the mixer's down
         ldr     x0, [x19, #CTX_BUF_HR]
         ldr     x1, [x19, #CTX_HC_LR]
         mov     x2, x22
         bl      q4_lo
+        MPROF   43                              // decode: its SiLU and sigmoids
         ldr     x0, [x20, #16]                  // the gate's logits = up . silu(r)
         add     x0, x0, x23
         ldr     x1, [x19, #CTX_BUF_HR]
@@ -355,11 +359,13 @@ q4_mix:
         ldr     x4, [x19, #CTX_HC_LR]
         SET_KTAB0Q4
         bl      tp_matmul
+        MPROF   44                              // decode: the mixer's up
         mov     x0, x21
         ldr     x1, [x19, #CTX_BUF_HG]
         ldr     x2, [x19, #CTX_BUF_HN]
         mov     x3, x24
         bl      q4_mean
+        MPROF   45                              // decode: its gated mean
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]

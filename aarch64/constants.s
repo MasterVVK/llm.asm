@@ -409,7 +409,8 @@
 // s of moe_prof (moe.s), printed after the prompt by moe_prof_print; x0-x3
 // and the flags kept. Slots 0-8 and 15: the prompt of a model with experts,
 // 9-14 generation, 16-23 the steps of q35_prefill (v6)
-        .equ MPROF_LAST, (8 * 32)       // moe_prof: the last mark after the slots
+        .equ MPROF_LAST, (8 * 48)       // moe_prof: the last mark after the slots
+        .equ TOKP_MAX, 4096             // tok_prof_mark: marks of generation's tokens
         .macro MPROF s
         .ifdef MOE_PROF
         stp     x0, x1, [sp, #-32]!

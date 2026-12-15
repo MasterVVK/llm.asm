@@ -474,6 +474,9 @@ _start:
         ADR_L   x9, tp_prof             // the pool's jobs of generation only
         stp     xzr, xzr, [x9]
         str     xzr, [x9, #16]
+        ADR_L   x9, tokp_n              // the times of its tokens
+        str     xzr, [x9]
+        bl      tok_prof_mark
         .endif
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
@@ -517,6 +520,9 @@ _start:
         ldr     x1, [x25, #CTX_VOCAB_SIZE]
         bl      argmax_f32
         mov     x27, x0
+        .ifdef MOE_PROF
+        bl      tok_prof_mark
+        .endif
         b       7b
 8:      bl      sys_clock_ns
         str     x0, [x24, #O_T3]
@@ -527,7 +533,14 @@ _start:
         mov     x0, #24                 // v6, v7: the steps before the experts
         mov     x1, #8                  // (v7: and PLE)
         bl      moe_prof_print
+        mov     x0, #32                 // v7: QSA past its budget
+        mov     x1, #4
+        bl      moe_prof_print
+        mov     x0, #40                 // v7: the mixers' steps, the gate before O
+        mov     x1, #7
+        bl      moe_prof_print
         bl      tp_prof_print           // the pool's jobs
+        bl      tok_prof_print          // and the ms of each token
         .endif
         ldr     x0, [x24, #O_SERVE]
         cbnz    x0, .Lsrv_done
