@@ -30,11 +30,22 @@
         .equ    MV_X, 8
         .equ    MV_O, 16
         .equ    MV_K, 24
+        .equ    MV_W16, 32                      // the matrix's BF16 rows (q4_bf16), or 0
 
         .text
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
         .global q4_pf_ple_prefetch
-        .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm
+        .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm, q4_ple_bf16
+
+        .macro  Q4BF16 w, r             // \r = the BF16 copy of the F32 rows at \w
+        ADR_L   x10, q4_bf16            // (q4_ple_bf16), else 0; x10-x12
+        ldp     x11, x12, [x10]
+        cmp     \w, x11
+        csel    \r, x12, xzr, eq
+        ldp     x11, x12, [x10, #16]
+        cmp     \w, x11
+        csel    \r, x12, \r, eq
+        .endm
 
         .macro  Q4CHK off, bytes        // offset nonzero, 64-byte aligned, off + bytes
         cbz     \off, 9f                // inside the file (size x1)
@@ -881,6 +892,116 @@ q4_pf_ple_thread:
         mov     x8, #SYS_exit
         svc     #0
 
+// void q4_ple_bf16(void): the PLE layer's key and value projections (F32 in
+// the file, BF16 in the GGUF they came from) as BF16 rows in memory of their
+// own, if every value is exactly a BF16 (its low 16 bits 0): q4_mv and q4_bmm
+// then read those rows (q4_bf16), half the bytes, widened back exactly, and
+// the F32 pages leave the page cache (MADV_PAGEOUT). Else nothing changes.
+q4_ple_bf16:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x19, g_ctx
+        ldr     x9, [x19, #CTX_Q4F]
+        tbz     x9, #1, 9f                      // Q4F_PLE
+        ldr     x20, [x19, #CTX_MMAP_BASE]
+        ldr     x9, [x19, #CTX_DESC7]
+        ldr     w10, [x20, #HDR7_PLE]
+        add     x21, x9, x10, lsl #7            // the PLE layer's descriptor
+        ldr     x22, [x19, #CTX_DIM]
+        mul     x22, x22, x22                   // the value's values (dim x dim)
+        lsl     x23, x22, #2                    // the key's (HC dim x dim)
+        add     x0, x22, x23
+        lsl     x0, x0, #1                      // their BF16 bytes
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    9f
+        mov     x24, x0
+        ldr     x0, [x21, #D7_PK]
+        add     x0, x0, x20
+        mov     x1, x24
+        mov     x2, x23
+        bl      f32_bf16_exact
+        cbnz    x0, 8f
+        ldr     x0, [x21, #D7_PV]
+        add     x0, x0, x20
+        add     x1, x24, x23, lsl #1
+        mov     x2, x22
+        bl      f32_bf16_exact
+        cbnz    x0, 8f
+        ADR_L   x9, q4_bf16
+        ldr     x10, [x21, #D7_PK]
+        add     x10, x10, x20
+        stp     x10, x24, [x9]
+        ldr     x10, [x21, #D7_PV]
+        add     x10, x10, x20
+        add     x11, x24, x23, lsl #1
+        stp     x10, x11, [x9, #16]
+        ldr     x0, [x21, #D7_PK]               // the F32 pages out of memory
+        add     x0, x0, x20
+        lsl     x1, x23, #2
+        bl      q4_pageout
+        ldr     x0, [x21, #D7_PV]
+        add     x0, x0, x20
+        lsl     x1, x22, #2
+        bl      q4_pageout
+        mov     x0, #2
+        ADR_L   x1, q4bf_msg1
+        bl      write_cstr
+        add     x1, x22, x23                    // MiB
+        lsr     x1, x1, #19
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, q4bf_msg2
+        bl      write_cstr
+        b       9f
+8:      mov     x0, x24                         // not all exact: F32 as before
+        add     x1, x22, x23
+        lsl     x1, x1, #1
+        bl      sys_munmap
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void q4_pageout(void *p x0, uint64 bytes x1): MADV_PAGEOUT on the whole
+// pages inside. Leaf (tail call).
+q4_pageout:
+        add     x1, x0, x1
+        add     x0, x0, #4095
+        and     x0, x0, #~4095
+        and     x1, x1, #~4095
+        cmp     x1, x0
+        b.ls    9f
+        sub     x1, x1, x0
+        mov     x2, #MADV_PAGEOUT
+        b       sys_madvise
+9:      ret
+
+// uint64 f32_bf16_exact(const float *src x0, uint16 *dst x1, uint64 n x2):
+// the n values (a multiple of 16) as BF16, their high halves; x0 = 0 if
+// every low half is 0 (each value exactly a BF16), else 1. Leaf.
+f32_bf16_exact:
+        movi    v7.16b, #0
+1:      ld1     {v0.4s - v3.4s}, [x0], #64
+        uzp1    v4.8h, v0.8h, v1.8h             // the low halves
+        uzp1    v5.8h, v2.8h, v3.8h
+        orr     v7.16b, v7.16b, v4.16b
+        orr     v7.16b, v7.16b, v5.16b
+        uzp2    v4.8h, v0.8h, v1.8h             // the high halves
+        uzp2    v5.8h, v2.8h, v3.8h
+        stp     q4, q5, [x1], #32
+        subs    x2, x2, #16
+        b.ne    1b
+        umaxv   h7, v7.8h
+        fmov    w0, s7
+        cmp     w0, #0
+        cset    x0, ne
+        ret
+
 // void q4_scale(float *out x0, const float *v x1, float w s0, uint64 n x2):
 // out = w v (n a multiple of 4). Leaf.
 q4_scale:
@@ -976,6 +1097,8 @@ q4_mv:
         ADR_L   x9, q4_mvp
         stp     x0, x1, [x9, #MV_W]
         stp     x2, x4, [x9, #MV_O]
+        Q4BF16  x0, x13                         // its BF16 rows, if any
+        str     x13, [x9, #MV_W16]
         ADR_L   x0, q4_mv_item
         lsr     x1, x3, #6
         bl      tp_for
@@ -990,6 +1113,8 @@ q4_mv_item:
         str     x23, [sp, #48]
         ADR_L   x9, q4_mvp
         ldr     x19, [x9, #MV_K]
+        ldr     x21, [x9, #MV_W16]
+        cbnz    x21, 5f                         // BF16 rows
         lsl     x20, x19, #2                    // a row's bytes
         lsl     x10, x0, #6                     // first row
         ldr     x21, [x9, #MV_W]
@@ -1011,11 +1136,32 @@ q4_mv_item:
         add     x22, x22, #16
         subs    x23, x23, #1
         b.ne    1b
-        ldr     x23, [sp, #48]
+9:      ldr     x23, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
         ret
+5:      lsl     x20, x19, #1                    // BF16: a row's bytes
+        lsl     x10, x0, #6
+        madd    x21, x10, x20, x21
+        ldr     x22, [x9, #MV_O]
+        add     x22, x22, x10, lsl #2
+        mov     x23, #16
+6:      ADR_L   x0, q4_mvp
+        ldr     x0, [x0, #MV_X]
+        mov     x1, x21
+        add     x2, x1, x20
+        add     x3, x2, x20
+        add     x4, x3, x20
+        mov     x5, x19
+        mov     x6, x22
+        mov     x7, #4
+        bl      moe_dot4_bf16
+        add     x21, x21, x20, lsl #2
+        add     x22, x22, #16
+        subs    x23, x23, #1
+        b.ne    6b
+        b       9b
 
 // void q4_repack_layer(uint64 layer x0, int64 delta x1): the Q8_0 rows of
 // the layer's two mixers into the repacked copy (moe_repack, as the v6
@@ -1112,6 +1258,7 @@ q4_repack_final:
         .equ    PP_D7, 96                       // the PLE layer's v7 descriptor
         .equ    PP_NOQ, 104                     // 1: the mixer's items fill no q8b slots
         .equ    PP_RS, 112                      // bytes between the rows of r (buf_bhr)
+        .equ    PP_W16, 120                     // q4_bmm: the matrix's BF16 rows, or 0
         .global q4_pf_streams, q4_pf_mix, q4_pf_hadd, q4_pf_hy, q4_pf_ple, q4_pf_final
         .global q4_pf_mix_norms, q4_pf_mix_lo, q4_pf_mix_mean
 
@@ -1785,6 +1932,8 @@ q4_pc_item:
 q4_bmm:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, q4pp
+        Q4BF16  x0, x13                         // its BF16 rows, if any
+        str     x13, [x9, #PP_W16]
         str     x0, [x9, #PP_W]
         str     x1, [x9, #PP_X]
         str     x2, [x9, #PP_O]
@@ -1805,7 +1954,12 @@ q4_bmm_item:
         stp     x25, x26, [sp, #64]
         ADR_L   x9, q4pp
         ldr     x19, [x9, #PP_K]
-        lsl     x20, x19, #2                    // a W row's bytes
+        ldr     x10, [x9, #PP_W16]
+        cmp     x10, #0
+        mov     x11, #4
+        mov     x12, #2
+        csel    x11, x12, x11, ne
+        mul     x20, x19, x11                   // a W row's bytes (F32 or BF16)
         lsl     x21, x0, #5                     // first row
         ldr     x22, [x9, #PP_M]
         ldr     x23, [x9, #PP_B]
@@ -1818,8 +1972,10 @@ q4_bmm_item:
         mul     x10, x24, x19
         add     x0, x0, x10, lsl #2
         add     x26, x21, x25, lsl #2           // row
+        ldr     x1, [x9, #PP_W16]
+        cbnz    x1, 3f
         ldr     x1, [x9, #PP_W]
-        madd    x1, x26, x20, x1
+3:      madd    x1, x26, x20, x1
         add     x2, x1, x20
         add     x3, x2, x20
         add     x4, x3, x20
@@ -1828,8 +1984,12 @@ q4_bmm_item:
         madd    x10, x24, x22, x26
         add     x6, x6, x10, lsl #2
         mov     x7, #4
+        ldr     x9, [x9, #PP_W16]
+        cbnz    x9, 4f
         bl      moe_dot4
-        add     x25, x25, #1
+        b       5f
+4:      bl      moe_dot4_bf16
+5:      add     x25, x25, #1
         cmp     x25, #8
         b.lo    2b
         add     x24, x24, #1
@@ -1846,11 +2006,14 @@ q4_bmm_item:
 iq4nl_kv:  .byte -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
         .p2align 3
 q4_consts: .double 1e-6, 700.0
+q4bf_msg1: .asciz "[asm-llm] ple    : key and value rows in BF16 (exactly the F32 values), "
+q4bf_msg2: .asciz " MiB\n"
 
         .bss
         .p2align 3
-q4_mvp: .skip   32
+q4_mvp: .skip   48
 q4pp:   .skip   128
+q4_bf16: .skip  32                              // PLE's key and value: F32 rows, their BF16 copy
 q4pf_busy: .skip 8                              // 1 while a prefetch thread asks
 q4pf_args: .skip 24                             // its tokens, n, the first
         .equ    Q4PF_STACK, 16384

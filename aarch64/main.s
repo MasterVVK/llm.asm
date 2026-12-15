@@ -229,8 +229,11 @@ _start:
         cbnz    x0, 3f
         ERR     msg_err_ple
 3:      bl      q4_ple_open
-        cbz     x0, 2f
+        cbz     x0, 4f
         ERR     msg_err_ple
+4:      ldr     x0, [x24, #O_TOKENIZE]  // the PLE projections in BF16 (no
+        cbnz    x0, 2f                  // weights for --tokenize)
+        bl      q4_ple_bf16
 2:      bl      sys_clock_ns
         ldr     x1, [x24, #O_T0]
         sub     x0, x0, x1

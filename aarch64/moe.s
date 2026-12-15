@@ -22,7 +22,7 @@
 
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
-        .global moe_dot, moe_dot4, moe_axpy, moe_repack
+        .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -1025,6 +1025,60 @@ moe_dot4:
         DOT4ACC v20, v21, v22, v23, x3
         DOT4ACC v24, v25, v26, v27, x4
         subs    x5, x5, #16
+        b.ne    1b
+        DOT4SUM v0, v1, v2, v3
+        DOT4SUM v16, v17, v18, v19
+        DOT4SUM v20, v21, v22, v23
+        DOT4SUM v24, v25, v26, v27
+        ret
+
+// void moe_dot4_bf16(const float *a x0, const uint16 *b0 x1, *b1 x2, *b2 x3,
+// *b3 x4, uint64 n x5 (a multiple of 32), float *out x6, uint64 ostride x7):
+// moe_dot4 with BF16 rows. Each 16 values are widened exactly (SHLL #16)
+// into the registers that moe_dot4 loads their F32 values into, so the
+// products and the sums are moe_dot4's on those values, bit for bit. Each
+// row is prefetched 512 bytes ahead. Leaf.
+        .macro  DOT4ACC16 a0, a1, a2, a3, p
+        ldp     q28, q30, [\p], #32            // values 0-7, 8-15
+        shll2   v29.4s, v28.8h, #16             // 4-7
+        shll    v28.4s, v28.4h, #16             // 0-3
+        shll2   v31.4s, v30.8h, #16             // 12-15
+        shll    v30.4s, v30.4h, #16             // 8-11
+        fmla    \a0\().4s, v4.4s, v28.4s
+        fmla    \a1\().4s, v5.4s, v29.4s
+        fmla    \a2\().4s, v6.4s, v30.4s
+        fmla    \a3\().4s, v7.4s, v31.4s
+        .endm
+moe_dot4_bf16:
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        movi    v2.4s, #0
+        movi    v3.4s, #0
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v19.4s, #0
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        movi    v23.4s, #0
+        movi    v24.4s, #0
+        movi    v25.4s, #0
+        movi    v26.4s, #0
+        movi    v27.4s, #0
+1:      prfm    pldl1strm, [x1, #512]
+        prfm    pldl1strm, [x2, #512]
+        prfm    pldl1strm, [x3, #512]
+        prfm    pldl1strm, [x4, #512]
+        .rept   2
+        ldp     q4, q5, [x0], #32
+        ldp     q6, q7, [x0], #32
+        DOT4ACC16 v0, v1, v2, v3, x1
+        DOT4ACC16 v16, v17, v18, v19, x2
+        DOT4ACC16 v20, v21, v22, v23, x3
+        DOT4ACC16 v24, v25, v26, v27, x4
+        .endr
+        subs    x5, x5, #32
         b.ne    1b
         DOT4SUM v0, v1, v2, v3
         DOT4SUM v16, v17, v18, v19
