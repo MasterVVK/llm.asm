@@ -277,9 +277,16 @@ def forward(m, ids, dump=None):
     xl = xl[0]
     forward.hidden = xl
     out = np.empty(m.vocab, np.float64)
+    q6 = m.flags7 & 8                   # the LM head in asm Q6_K rows (the GGUF's values)
+    xq = load("export_gguf_q4") if q6 else None
     for r in range(0, m.vocab, 8192):
         nr = min(8192, m.vocab - r)
-        out[r:r + nr] = m.q8(m.off_lm + r * (d + d // 16), nr, d) @ rq.aq(xl, 'lm')
+        if q6:
+            rb = d // 256 * 210
+            w = xq.q6k_asm_dequant(np.frombuffer(m.mm, np.uint8, nr * rb, m.off_lm + r * rb), nr, d)
+            out[r:r + nr] = w.astype(np.float64) @ rq.aq(xl, 'lm')
+        else:
+            out[r:r + nr] = m.q8(m.off_lm + r * (d + d // 16), nr, d) @ rq.aq(xl, 'lm')
     return out
 
 

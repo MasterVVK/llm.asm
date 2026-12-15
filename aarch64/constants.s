@@ -107,6 +107,7 @@
         .equ Q4F_SIG,           1               // DeltaNet's output gate is sigmoid(z)
         .equ Q4F_PLE,           2
         .equ Q4F_QSA,           4
+        .equ Q4F_LMH6,          8               // the LM head (offset 112) in asm Q6_K rows
         .equ HC,                4               // streams of the residual
         .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
         // v7 descriptor (16 u64 per layer, absolute file offsets)

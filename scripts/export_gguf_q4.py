@@ -33,6 +33,9 @@ Weights:
   - Q5_K experts are repacked into asm Q5_K rows (the asm Q4_K rows of the
     low 4 bits, then the fifth bits in the order of the repack), the same
     values (--q5k-as-q8: requantized to Q8_0);
+  - the Q6_K LM head becomes asm Q6_K rows (q6k_to_asm: the low 4 bits of
+    the codes in the asm Q4_K order, their high 2 bits in the order of the
+    4-row repack, the scales and d), the same values; flag 8 of the v7 flags;
   - the other Q5_K and Q6_K tensors are requantized to Q8_0;
   - BF16 / F16 tensors (PLE projections and convolution, the indexer) and
     the DeltaNet b/a rows (Q8_0 in the GGUF) become F32, exactly;
@@ -41,7 +44,8 @@ Weights:
 Layout (v7): the v6 layout (scripts/export_gguf_q35.py) with version 7, its
 descriptors' input and post-attention norms 0, a 512-byte header and:
   header 228  u32 hyper-connection streams (4), u32 their low rank (256),
-              u32 flags (1: sigmoid DeltaNet gate, 2: PLE, 4: QSA indexer)
+              u32 flags (1: sigmoid DeltaNet gate, 2: PLE, 4: QSA indexer,
+              8: the LM head at 112 in asm Q6_K rows)
          240  u64 offset of the v7 descriptors (16 u64 per layer)
          248  u64 0
          256  u64 offsets of the final mixer: its norm (F32 [streams x dim]),
@@ -107,7 +111,7 @@ KVALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53,
 VERSION_V7 = 7
 HEADER_V7 = 512
 DESC = 16
-F7_SIGMOID_GATE, F7_PLE, F7_QSA = 1, 2, 4
+F7_SIGMOID_GATE, F7_PLE, F7_QSA, F7_LMH_Q6K = 1, 2, 4, 8
 TOKF_MARKS, TOKF_NO_NFC, TOKF_IGNORE_MERGES = 1, 2, 4
 
 
@@ -276,6 +280,77 @@ def iq4xs_to_asm(b8, M, K):
 
 
 TYPE_Q5_K = 4                           # asm Q5_K rows
+TYPE_Q6_K = 5                           # asm Q6_K rows (the LM head)
+
+
+def q6k_codes(b8, M, K):
+    """ggml Q6_K rows -> the codes [M, nb, 256] (w = d * sc[w // 16] * (code - 32)),
+    the int8 sub-block scales [M, nb, 16] and the fp16 d [M, nb, 2] as bytes."""
+    nb = K // 256
+    b = b8.reshape(M, nb, 210)
+    ql, qh = b[..., 0:128], b[..., 128:192]
+    c = np.empty((M, nb, 256), np.uint8)
+    for n in range(2):
+        l0, l1 = ql[..., 64 * n:64 * n + 32], ql[..., 64 * n + 32:64 * n + 64]
+        h = qh[..., 32 * n:32 * n + 32]
+        qs = [(l0 & 15) | ((h & 3) << 4), (l1 & 15) | (((h >> 2) & 3) << 4),
+              (l0 >> 4) | (((h >> 4) & 3) << 4), (l1 >> 4) | (((h >> 6) & 3) << 4)]
+        for k in range(4):
+            c[..., 128 * n + 32 * k:128 * n + 32 * k + 32] = qs[k]
+    return c, b[..., 192:208], b[..., 208:210]
+
+
+def q6k_to_asm(b8, M, K):
+    """ggml Q6_K rows -> asm Q6_K rows, 210 bytes per 256 weights as in ggml:
+    the K/2 bytes of the codes' low 4 bits in the order of the asm Q4_K rows (per
+    64 weights 32 bytes, byte j = weight j | weight 32 + j << 4), then per 64
+    weights 16 bytes of their high 2 bits, byte 4P + b holding those of k-groups
+    2P and 2P + 1 of the 4-row repack (of weight 4 kg + b of the first half at
+    bits 0-1 and 4-5, of the second half at bits 2-3 and 6-7), then per 256
+    weights the 16 int8 sub-block scales and fp16 d."""
+    nb = K // 256
+    c, sc, d = q6k_codes(b8, M, K)
+    g = c.reshape(M, K // 64, 64)
+    lo = (g[..., :32] & 15) | ((g[..., 32:] & 15) << 4)
+    hi = g >> 4
+    A = hi[..., :32].reshape(M, K // 64, 8, 4)
+    B = hi[..., 32:].reshape(M, K // 64, 8, 4)
+    h = A[..., 0::2, :] | (B[..., 0::2, :] << 2) | (A[..., 1::2, :] << 4) | (B[..., 1::2, :] << 6)
+    out = np.empty((M, K // 2 + K // 4 + 18 * nb), np.uint8)
+    out[:, :K // 2] = lo.reshape(M, K // 2)
+    out[:, K // 2:K // 2 + K // 4] = h.astype(np.uint8).reshape(M, K // 4)
+    out[:, K // 2 + K // 4:] = np.concatenate([sc, d], axis=-1).reshape(M, 18 * nb)
+    return out
+
+
+def q6k_asm_dequant(asm, M, K):
+    """asm Q6_K rows (q6k_to_asm) -> float32 [M][K]"""
+    nb = K // 256
+    asm = asm.reshape(M, K // 2 + K // 4 + 18 * nb)
+    lo = asm[:, :K // 2].reshape(M, K // 64, 32)
+    hi = asm[:, K // 2:K // 2 + K // 4].reshape(M, K // 64, 4, 4)
+    hdr = asm[:, K // 2 + K // 4:].reshape(M, nb, 18)
+    c = np.empty((M, K // 64, 64), np.uint8)
+    c[..., :32] = lo & 15
+    c[..., 32:] = lo >> 4
+    hA = np.empty((M, K // 64, 8, 4), np.uint8)
+    hB = np.empty((M, K // 64, 8, 4), np.uint8)
+    hA[..., 0::2, :], hB[..., 0::2, :] = hi & 3, (hi >> 2) & 3
+    hA[..., 1::2, :], hB[..., 1::2, :] = (hi >> 4) & 3, hi >> 6
+    c[..., :32] |= hA.reshape(M, K // 64, 32) << 4
+    c[..., 32:] |= hB.reshape(M, K // 64, 32) << 4
+    sc = hdr[..., :16].copy().view(np.int8).astype(np.float32)
+    d = hdr[..., 16:18].copy().view("<f2").astype(np.float32)
+    w = d * np.repeat(sc, 16, axis=-1) * (c.reshape(M, nb, 256).astype(np.float32) - 32)
+    return w.reshape(M, K)
+
+
+def q6k_rows(g, name):
+    """the LM head (Q6_K in unsloth's files) as asm Q6_K rows, its values exactly"""
+    b, K, M, t = raw(g, name)
+    if t != Q6_K:
+        raise SystemExit(f"{name}: Q6_K expected, type {t}")
+    return q6k_to_asm(b, M, K).tobytes()
 
 
 def q5k_to_asm(b8, M, K):
@@ -525,8 +600,13 @@ def main():
         for row in table:
             out.write(struct.pack("<QQIIQ", *row, 0))
         off_lm = ew.pad64(out)
-        print(f"LM head {vocab} x {dim}: Q8_0", flush=True)
-        out.write(q8_rows(g, "output.weight"))
+        if raw(g, "output.weight")[3] == Q6_K:
+            print(f"LM head {vocab} x {dim}: Q6_K, exactly", flush=True)
+            out.write(q6k_rows(g, "output.weight"))
+            flags7 |= F7_LMH_Q6K
+        else:
+            print(f"LM head {vocab} x {dim}: Q8_0", flush=True)
+            out.write(q8_rows(g, "output.weight"))
         eat("output.weight", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")
         size = ew.pad64(out)
         out.seek(off_desc)

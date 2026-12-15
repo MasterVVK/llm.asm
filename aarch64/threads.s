@@ -814,6 +814,8 @@ gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3,
         .quad   matmul_iq4xs_4x4_pf3, matmul_iq4xs_4x4_pf   // g_ktab = 120: IQ4_XS
         .quad   matmul_q5k_4x4_a55, matmul_q5k_4x4_pf1, matmul_q5k_4x4_pf2
         .quad   matmul_q5k_4x4_pf3, matmul_q5k_4x4_pf       // g_ktab = 160: Q5_K
+        .quad   matmul_q6k_4x4_a55, matmul_q6k_4x4_pf1, matmul_q6k_4x4_pf2
+        .quad   matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf       // g_ktab = 200: Q6_K (the LM head)
         .global batch_kernels
 batch_kernels:                          // the same for the batched prefill GEMM
         .quad   matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1, matmul_q8_0_4x4b_pf2
@@ -826,6 +828,8 @@ batch_kernels:                          // the same for the batched prefill GEMM
         .quad   matmul_iq4xs_4x4b_pf3, matmul_iq4xs_4x4b_pf
         .quad   matmul_q5k_4x4b_a55, matmul_q5k_4x4b_pf1, matmul_q5k_4x4b_pf2
         .quad   matmul_q5k_4x4b_pf3, matmul_q5k_4x4b_pf
+        .quad   matmul_q6k_4x4b_none, matmul_q6k_4x4b_none, matmul_q6k_4x4b_none
+        .quad   matmul_q6k_4x4b_none, matmul_q6k_4x4b_none  // Q6_K: the GEMV only
 
         .bss
         .balign 64

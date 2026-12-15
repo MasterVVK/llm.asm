@@ -59,6 +59,14 @@
         ADR_L   x9, g_ktab
         str     x10, [x9]
         .endm
+        .macro  SET_KTAB_LMH            // the LM head's (Q6_K in v7 files with
+        ADR_L   x9, g_lmh_wt            // Q4F_LMH6)
+        ldr     w10, [x9]
+        mov     x9, #40
+        mul     x10, x10, x9
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
+        .endm
 
 // uint32 q35_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the fields of an .asmbin v6 after moe_validate: the shapes the kernels
@@ -1431,7 +1439,7 @@ q35_prefill:
         ldr     x2, [x19, #CTX_BUF_LOGITS]
         ldr     x3, [x19, #CTX_VOCAB_SIZE]
         mov     x4, x21
-        SET_KTAB0
+        SET_KTAB_LMH
         bl      tp_matmul
 13:
         .ifdef MOE_PROF

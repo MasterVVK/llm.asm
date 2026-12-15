@@ -14,7 +14,7 @@
         .global g_wt, g_kv16, g_proj_off, g_q4_on, g_batch_cap
         .global moe_prefill, fb_mm, mm_item
         .global fb_t0
-        .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, emb_row, g_emb_rs
+        .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, g_lmh_wt, emb_row, g_emb_rs
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
         .global msg_npu_err
 
@@ -231,11 +231,15 @@ model_init:
         str     x0, [x19, #CTX_EMB_PTR]
         ADR_L   x2, g_emb_wt            // LM head: the embedding when tied,
         ldr     w2, [x2]                // else the Q8_0 matrix at offset 112
-        ADR_L   x1, g_lmh_off
+        ADR_L   x1, g_lmh_off           // (v7 with Q4F_LMH6: asm Q6_K rows)
         ldr     x1, [x1]
         cbz     x1, 77f
         add     x0, x23, x1
         mov     w2, #0
+        ldr     x9, [x19, #CTX_Q4F]
+        mov     w10, #5
+        tst     x9, #Q4F_LMH6
+        csel    w2, w10, w2, ne
 77:     ADR_L   x1, g_lmh_ptr
         str     x0, [x1]
         ADR_L   x1, g_lmh_wt
@@ -600,8 +604,16 @@ layer_layout:
         b.lo    9f
         tbnz    w2, #4, 9f              // HDR_FLAG_Q4_EMBED
         ldr     x3, [x8, #CTX_DIM]
-        add     x3, x3, x3, lsr #4      // Q8_0 row stride of dim
-        ldr     x4, [x8, #CTX_VOCAB_SIZE]
+        ldr     x4, [x8, #CTX_Q4F]      // v7 (Q4F_LMH6): asm Q6_K rows, 210
+        tbz     x4, #3, 13f             // bytes per 256 values
+        tst     x3, #255
+        b.ne    9f
+        lsr     x3, x3, #8
+        mov     x4, #210
+        mul     x3, x3, x4
+        b       14f
+13:     add     x3, x3, x3, lsr #4      // Q8_0 row stride of dim
+14:     ldr     x4, [x8, #CTX_VOCAB_SIZE]
         mul     x3, x3, x4
         adds    x3, x3, x15
         b.cs    9f
@@ -944,7 +956,11 @@ repack_model:
         ADR_L   x9, g_lmh_wt
         ldr     w9, [x9]
         cbz     w9, 31f
+        cmp     w9, #5
+        b.eq    35f
         bl      repack_q4_0_4x4
+        b       32f
+35:     bl      repack_q6k_4x4          // v7: Q6_K
         b       32f
 31:     bl      repack_q8_0_4x4
 32:
