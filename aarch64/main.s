@@ -31,7 +31,8 @@
         .equ O_START,   192             // --serve, v6 and v7: the prompt runs from here
         .equ O_MTP,     200             // v7: Qwen4's MTP file (--mtp)
         .equ O_MTPS,    208             // 1: drafts of the MTP block counted (--mtp-stats)
-        .equ O_SIZE,    216
+        .equ O_MTPSPEC, 216             // 1: greedy decode with its drafts (--mtp-spec)
+        .equ O_SIZE,    224
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
@@ -61,6 +62,25 @@
         bl      write_cstr
         mov     x0, #1
         b       sys_exit_group
+        .endm
+
+        .macro  SPEC_EMIT               // --mtp-spec: x27 out as the decode
+        ldr     x0, [x24, #O_MAX_TOK]   // loop does (an end at -n and at the
+        mov     x21, #1                 // end tokens: 8f)
+        cmp     x28, x0
+        b.hs    8f
+        mov     x21, #0
+        ldr     x0, [x25, #CTX_EOS_1]
+        cmp     x27, x0
+        b.eq    8f
+        ldr     x0, [x25, #CTX_EOS_2]
+        cmp     x27, x0
+        b.eq    8f
+        ldr     x0, [x25, #CTX_BUF_GEN]
+        str     w27, [x0, x28, lsl #2]
+        add     x28, x28, #1
+        mov     w0, w27
+        bl      tok_write_stdout
         .endm
 
 _start:
@@ -106,6 +126,7 @@ _start:
         FLAG    flg_ple, .Lopt_ple
         FLAG    flg_mtp, .Lopt_mtp
         FLAG    flg_mtps, .Lopt_mtps
+        FLAG    flg_mtpspec, .Lopt_mtpspec
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -180,6 +201,10 @@ _start:
 .Lopt_mtps:
         mov     x0, #1
         str     x0, [x24, #O_MTPS]
+        b       .Lnext
+.Lopt_mtpspec:
+        mov     x0, #1
+        str     x0, [x24, #O_MTPSPEC]
         b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
@@ -492,9 +517,11 @@ _start:
         ldr     x1, [x25, #CTX_VOCAB_SIZE]
         bl      argmax_f32
         mov     x27, x0                 // next token
-        ldr     x0, [x24, #O_MTPS]      // --mtp-stats: the MTP block's entries
-        cbz     x0, 60f                 // of the prompt, then its first draft
-        ADR_L   x9, mtp_on              // (the next token's next)
+        ldr     x0, [x24, #O_MTPS]      // --mtp-stats, --mtp-spec: the MTP
+        ldr     x9, [x24, #O_MTPSPEC]   // block's entries of the prompt, then its
+        orr     x0, x0, x9              // first draft (the next token's next)
+        cbz     x0, 60f
+        ADR_L   x9, mtp_on
         ldr     x9, [x9]
         cbz     x9, 60f
         ldr     x0, [x25, #CTX_BUF_PROMPT]
@@ -535,6 +562,155 @@ _start:
         .endif
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
+        // --mtp-spec (not --serve): greedy decode in passes of the trunk over
+        // the pending tokens and the MTP block's draft. P (x26): the trunk's
+        // state is that after position P - 1, the snapshot's too when spec_ok;
+        // spec_k tokens wait at P .. P + k - 1 (known, not yet run), the draft
+        // goes at P + k. One q35_prefill on the CPU (bit for bit the token
+        // path) runs the k + 1; the trunk's token after P + k - 1 decides: the
+        // draft taken, P moves past it and the token after it (its logits too);
+        // refused, the trunk's token joins the pending ones and the snapshot's
+        // state comes back. The MTP block's entries follow the kept positions
+        // (spec_next: the first one not made).
+        ldr     x0, [x24, #O_MTPSPEC]
+        cbz     x0, 7f
+        ldr     x0, [x24, #O_SERVE]
+        cbnz    x0, 7f
+        ADR_L   x9, mtp_on
+        ldr     x9, [x9]
+        cbz     x9, 7f
+        ADR_L   x9, g_npu_on
+        str     xzr, [x9]
+        bl      q35_snap_bytes
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    7f
+        ADR_L   x9, spec_snap
+        str     x0, [x9]
+        ldr     x9, [x25, #CTX_BUF_PROMPT]
+        str     w27, [x9, x26, lsl #2]  // the first token, at n_prompt
+        SPEC_EMIT
+        mov     x9, #1
+        ADR_L   x10, spec_k
+        str     x9, [x10]
+        ADR_L   x10, spec_next
+        str     x26, [x10]
+        ADR_L   x10, spec_ok
+        str     xzr, [x10]
+80:     ADR_L   x10, spec_k
+        ldr     x10, [x10]
+        add     x11, x26, x10
+        add     x9, x11, #1
+        ldr     x12, [x25, #CTX_MAX_SEQ]
+        mov     x21, #2
+        cmp     x9, x12
+        b.hi    8f
+        cmp     x10, #(MAX_BATCH - 1)   // that many drafts refused in a row: an
+        b.hs    8f                      // end (a pass holds MAX_BATCH tokens)
+        ADR_L   x9, spec_ok             // the state after P - 1 into the
+        ldr     x9, [x9]                // snapshot unless it holds it
+        cbnz    x9, 81f
+        mov     x0, #0
+        ADR_L   x1, spec_snap
+        ldr     x1, [x1]
+        bl      q35_snap
+        ADR_L   x9, spec_ok
+        mov     x10, #1
+        str     x10, [x9]
+81:     ADR_L   x10, spec_k             // the draft at P + k, one pass of the
+        ldr     x10, [x10]              // trunk over the k + 1 (no logits)
+        add     x11, x26, x10
+        ADR_L   x9, mtp_draft
+        ldr     x9, [x9]
+        ldr     x12, [x25, #CTX_BUF_PROMPT]
+        str     w9, [x12, x11, lsl #2]
+        mov     x0, x12
+        add     x1, x11, #1
+        mov     x2, #0
+        add     x3, x10, #1
+        mov     x4, x26
+        bl      q35_prefill
+        ADR_L   x10, spec_k             // the trunk's token at P + k
+        ldr     x10, [x10]
+        add     x0, x26, x10
+        bl      mtp_trunk_next
+        mov     x27, x0
+        ADR_L   x11, mtp_drafts
+        ldr     x12, [x11]
+        add     x12, x12, #1
+        str     x12, [x11]
+        ADR_L   x9, mtp_draft
+        ldr     x9, [x9]
+        cmp     x27, x9
+        b.ne    85f
+        ADR_L   x11, mtp_hits           // taken: that token, then the trunk's
+        ldr     x12, [x11]              // next after it (its logits at P + k)
+        add     x12, x12, #1
+        str     x12, [x11]
+        SPEC_EMIT
+        ADR_L   x10, spec_k
+        ldr     x10, [x10]
+        add     x0, x26, x10
+        add     x0, x0, #1
+        bl      mtp_trunk_next
+        mov     x27, x0
+        ADR_L   x10, spec_k
+        ldr     x10, [x10]
+        add     x11, x26, x10
+        add     x11, x11, #1
+        ldr     x12, [x25, #CTX_BUF_PROMPT]
+        str     w27, [x12, x11, lsl #2]
+        SPEC_EMIT
+        ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
+        ADR_L   x9, spec_next                   // P + k, the last one drafting
+        ldr     x1, [x9]
+        ADR_L   x10, spec_k
+        ldr     x10, [x10]
+        add     x2, x26, x10
+        bl      mtp_draft_from
+        ADR_L   x9, mtp_draft
+        str     x0, [x9]
+        ADR_L   x10, spec_k             // P = P + k + 1, one token pending
+        ldr     x10, [x10]
+        add     x26, x26, x10
+        add     x26, x26, #1
+        ADR_L   x9, spec_next
+        str     x26, [x9]
+        mov     x10, #1
+        ADR_L   x9, spec_k
+        str     x10, [x9]
+        ADR_L   x9, spec_ok
+        str     xzr, [x9]
+        b       80b
+85:     SPEC_EMIT                       // refused: the trunk's token at P + k
+        ADR_L   x10, spec_k             // pending too, the state after P - 1
+        ldr     x10, [x10]              // back from the snapshot
+        add     x11, x26, x10
+        ldr     x12, [x25, #CTX_BUF_PROMPT]
+        str     w27, [x12, x11, lsl #2]
+        mov     x0, #1
+        ADR_L   x1, spec_snap
+        ldr     x1, [x1]
+        bl      q35_snap
+        ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
+        ADR_L   x9, spec_next                   // P + k - 1, the last one drafting
+        ldr     x1, [x9]
+        ADR_L   x10, spec_k
+        ldr     x10, [x10]
+        add     x2, x26, x10
+        sub     x2, x2, #1
+        bl      mtp_draft_from
+        ADR_L   x9, mtp_draft
+        str     x0, [x9]
+        ADR_L   x10, spec_k
+        ldr     x10, [x10]
+        add     x9, x26, x10
+        ADR_L   x11, spec_next
+        str     x9, [x11]
+        add     x10, x10, #1
+        ADR_L   x9, spec_k
+        str     x10, [x9]
+        b       80b
 7:      ldr     x0, [x24, #O_MAX_TOK]   // x21: why it stops (the end frame of
         mov     x21, #1                 // --serve)
         cmp     x28, x0
@@ -1129,6 +1305,7 @@ flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
 flg_mtp: .asciz "--mtp"
 flg_mtps: .asciz "--mtp-stats"
+flg_mtpspec: .asciz "--mtp-spec"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
@@ -1179,11 +1356,16 @@ msg_usage:
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"
-        .asciz "  --mtp-stats          With --mtp: draft each next token's next and count the drafts the trunk confirms\n"
+        .ascii "  --mtp-stats          With --mtp: draft each next token's next and count the drafts the trunk confirms\n"
+        .asciz "  --mtp-spec           With --mtp: greedy decode checking each draft in one pass with the token before it\n"
 
         .bss
         .balign 8
 opts:   .skip   O_SIZE
+spec_k:   .skip 8                       // --mtp-spec: tokens pending, the MTP
+spec_next: .skip 8                      // block's first entry not made, 1: the
+spec_ok:  .skip 8                       // snapshot holds the state after P - 1,
+spec_snap: .skip 8                      // the snapshot's buffer
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
 srv_hdr:  .skip 16                      // a request's header
 srv_rec:  .skip 48                      // ready, end and error frames

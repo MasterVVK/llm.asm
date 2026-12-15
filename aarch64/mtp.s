@@ -57,7 +57,7 @@
         .text
         .global mtp_open, mtp_repack, mtp_step, mtp_prefill, g_mtp_path, mtp_on
         .global tf_first, tf_end, tf_mode, tf_fin, mtp_drafts, mtp_hits, mtp_draft
-        .global mtp_copy
+        .global mtp_copy, mtp_trunk_next, mtp_draft_from
 
         .macro  MCHK off, ctxf                  // the header's u32 at off = the
         ldr     w9, [x20, #\off]                // model's field, else 7f
@@ -616,6 +616,63 @@ mtp_prefill:
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// uint32 mtp_trunk_next(uint64 n x0) -> x0: the trunk's next token after
+// position n - 1 of the last q35_prefill (its streams in buf_mh): the final
+// mixer of that row (q4_pf_final), the LM head into buf_logits, the argmax
+mtp_trunk_next:
+        stp     x29, x30, [sp, #-16]!
+        bl      q4_pf_final
+        ADR_L   x9, g_ctx
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
+        ldr     x1, [x9, #CTX_BUF_X]
+        ldr     x2, [x9, #CTX_BUF_LOGITS]
+        ldr     x3, [x9, #CTX_VOCAB_SIZE]
+        ldr     x4, [x9, #CTX_DIM]
+        ADR_L   x9, g_lmh_wt
+        ldr     w10, [x9]
+        mov     x9, #40
+        mul     x10, x10, x9
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
+        bl      tp_matmul
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_BUF_LOGITS]
+        ldr     x1, [x9, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        ldp     x29, x30, [sp], #16
+        ret
+
+// uint32 mtp_draft_from(const uint32 *toks x0, uint64 a x1, uint64 b x2) ->
+// x0: the MTP block's entries of positions a .. b (each from the trunk's
+// streams there in buf_mh and the token after it in toks), the last one with
+// logits: their argmax, the draft of the token at b + 2
+mtp_draft_from:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x20, x2
+        bl      mtp_prefill
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_BUF_H]
+        ldr     x1, [x9, #CTX_BUF_MH]
+        ldr     x2, [x9, #CTX_DIM]
+        lsl     x2, x2, #4
+        madd    x1, x20, x2, x1
+        bl      mtp_copy
+        add     x9, x20, #1
+        ldr     w0, [x19, x9, lsl #2]
+        mov     x1, x20
+        mov     x2, #1
+        bl      mtp_step
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_BUF_LOGITS]
+        ldr     x1, [x9, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
         .section .rodata
