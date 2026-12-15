@@ -369,3 +369,6 @@
 # --mtp. On the 4-layer copy (the 300-token start of the 863-token prompt, 24 tokens) the logits of every decoded
 # token are the build before's bit for bit without --mtp, and the trunk's are with it; the 863-token prompt's logits
 # and tokens without --mtp too.
+#   With --mtp-spec (passes of the trunk over the known tokens and the draft, a refused draft undone from a q35_snap
+#   snapshot) the same runs gave the same tokens: sky 46 tokens in 26 passes (20 drafts taken), code 64 in 34 (30
+#   taken); on the 4-layer copy with the full budget (q4-4l-q5, every draft refused) the same 24 tokens as without it.
