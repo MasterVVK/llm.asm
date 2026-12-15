@@ -3822,7 +3822,7 @@ attn_pair_dec:
         str     x9, [sp, #AP_B1]
         ADR_L   x9, tp_pos
         ldr     x8, [x9]
-        ADR_L   x9, qsa_st              // QSA: over the n rows copied for it,
+        ADR_L   x9, qsa_st              // QSA: over the n rows listed for it,
         ldr     x9, [x9]                // as if at position n - 1
         cbz     x9, 1f
         sub     x8, x9, #1
@@ -4014,17 +4014,13 @@ attn_pair_item:
         ADR_L   x9, tp_gqa
         ldr     w6, [x9]
         udiv    x6, x21, x6             // kv head
-        ADR_L   x15, qsa_st             // QSA: decode's rows copied for the
-        ldr     x16, [x15]              // token, qsa_st[3] of them a kv head;
-        ldr     x17, [x15, #32]         // a prompt's group (masks) reads the
-        str     xzr, [sp, #AP_QRL]      // union's rows from the cache by their
-        cbz     x17, 4f                 // positions (ap_cvt)
+        ADR_L   x15, qsa_st             // QSA (qsa_st[0] rows: decode's, or the
+        ldr     x16, [x15]              // union of a prompt's group): read from
+        str     xzr, [sp, #AP_QRL]      // the cache by their positions (qsa_rl),
+        cbz     x16, 1f                 // a chunk at a time (ap_cvt)
         ADR_L   x9, qsa_rl
         ldr     x9, [x9]
         str     x9, [sp, #AP_QRL]
-        mov     x16, #0
-4:      cbz     x16, 1f
-        ldr     x3, [x15, #24]
 1:      mul     x6, x6, x3
         ADR_L   x9, g_kv16
         ldr     x10, [x9]
@@ -4037,7 +4033,6 @@ attn_pair_item:
         sub     x11, x11, x10
         str     x11, [sp, #AP_RSH]
         lsl     x6, x6, x11             // kv_h * max_seq * row bytes
-        cbnz    x16, 2f
         ADR_L   x9, tp_kv_base
         ldr     x7, [x9]
         add     x6, x6, x7
@@ -4045,11 +4040,7 @@ attn_pair_item:
         add     x26, x7, x6             // K rows of the kv head
         ldr     x7, [x19, #CTX_BUF_V_CACHE]
         add     x27, x7, x6             // V rows
-        b       3f
-2:      ldp     x7, x9, [x15, #8]       // QSA's copies of K and V
-        add     x26, x7, x6
-        add     x27, x9, x6
-3:      str     x26, [sp, #AP_KSRC]
+        str     x26, [sp, #AP_KSRC]
         str     x27, [sp, #AP_VSRC]
         cbz     x10, 90f                // f16 cache, decode: kernels that
         ldr     x9, [sp, #AP_DEC]       // widen the rows in registers and
@@ -4065,10 +4056,23 @@ attn_pair_item:
         str     x9, [sp, #AP_SCFN]      // of each chunk on the stack (ap_cvt)
         ldr     x9, [x12, #APK_VL]
         str     x9, [sp, #AP_VLFN]
-90:     ldr     x9, [sp, #AP_QRL]       // QSA's groups: every chunk staged,
-        cbz     x9, 92f                 // from an f32 cache too
-        mov     x9, #1
-        str     x9, [sp, #AP_KV16]
+90:     ldr     x9, [sp, #AP_QRL]       // QSA: every chunk staged (from an
+        cbz     x9, 92f                 // f32 cache too) for the prompt's
+        mov     x9, #1                  // kernels, at most AP_SCR bytes of
+        str     x9, [sp, #AP_KV16]      // f32 rows (decode too)
+        ldr     x12, [sp, #AP_KTAB]
+        ldr     x9, [x12, #APK_SC]
+        str     x9, [sp, #AP_SCFN]
+        ldr     x9, [x12, #APK_VL]
+        str     x9, [sp, #AP_VLFN]
+        ldr     x9, [x19, #CTX_HEAD_DIM]
+        lsl     x9, x9, #2
+        mov     x10, #AP_SCR
+        udiv    x9, x10, x9
+        ldr     x10, [sp, #AP_C]
+        cmp     x10, x9
+        csel    x10, x10, x9, ls
+        str     x10, [sp, #AP_C]
 92:
 
         // scores: per chunk of positions, every token of the group
@@ -4502,9 +4506,10 @@ kv_f16_f32:
 // attn_pair_item / attn_tri_item (same sp), where the kernels read them as
 // they read the f32 cache: x10 = their base (f32 row t at x10 + t * 2^(AP_RSH
 // + 1)). Every core then computes on the same widened values, so the paths
-// stay bit-identical with each other. With AP_QRL (QSA's groups of a prompt,
-// either cache) row t of the chunk is the cache row of position AP_QRL[t],
-// widened from f16 or copied from f32, in runs of consecutive positions.
+// stay bit-identical with each other. With AP_QRL (QSA: decode's rows or the
+// union of a prompt's group, either cache) row t of the chunk is the cache row
+// of position AP_QRL[t], widened from f16 or copied from f32, in runs of
+// consecutive positions.
 // Clobbers x0-x2, x9-x11, v0-v7; with AP_QRL also x3-x6, x12-x15.
 ap_cvt:
         ldr     x9, [sp, #AP_QRL]

@@ -16,12 +16,11 @@
 // attends to every position up to itself: the full attention. Past that, to
 // the positions of the keep blocks of the highest scores (of equal scores the
 // earlier block) and to the positions of its incomplete block up to itself.
-// Decode copies those rows of K and V in position order to a scratch that
-// the attention kernels read instead of the cache (qsa_st, in attn_pair_dec
-// and its .Lap_kv), so the attention over them is the full attention's code.
-// The prompt (q35_prefill) takes the tokens of a pass in groups of QSA_G:
-// the union of their rows stays in the cache, where attn_pair_item stages
-// each chunk of it by the rows' positions, and per token a mask of its own
+// Their positions are listed in order (qsa_rl), and the attention stages each
+// chunk of those rows of K and V from the cache onto its stack (.Lap_kv,
+// ap_cvt), so the attention over them is the full attention's code. The
+// prompt (q35_prefill) takes the tokens of a pass in groups of QSA_G: the
+// union of their rows is listed the same way, and per token a mask of its own
 // rows over the union turns the others' scores to -inf before the softmax
 // (qsa_mask_rows), which then weighs them by 0 (the attention skips the
 // blocks that a token, or for the scores a pair of tokens, does not own). The
@@ -40,8 +39,7 @@
 // raw keys of each layer's current block, a pass's queries and raw keys, the
 // scores, histograms and selections of a group's tokens (decode: the first
 // of each), the bitmap of a group's rows, its
-// union, its tokens' block bitmaps and masks, decode's copies of K and V
-// (rows of a kv head: one token's, or max_seq, the fewer), and the
+// union (or decode's rows), its tokens' block bitmaps and masks, and the
 // blocks' keys of each layer with an indexer (max_seq / QSA_B + 1 blocks).
         .macro  QALLOC sym, bytes
         ADR_L   x9, \sym
@@ -72,14 +70,6 @@ qsa_init:
         add     x1, x1, #(QSA_B - 1)            // rows a token attends to, at most
         ADR_L   x9, qsa_rows
         str     x1, [x9]
-        ldr     x2, [x19, #CTX_HEAD_DIM]
-        ADR_L   x9, g_kv16
-        ldr     x9, [x9]
-        mov     x10, #2
-        sub     x10, x10, x9
-        lsl     x2, x2, x10                     // bytes of a cache row
-        ADR_L   x9, qsa_rb
-        str     x2, [x9]
         ldr     x26, [x19, #CTX_MAX_SEQ]
         lsr     x21, x26, #2
         add     x21, x21, #1                    // blocks
@@ -144,20 +134,6 @@ qsa_init:
         mov     x9, #(QSA_G * 8)
         mul     x9, x9, x10
         QALLOC  qsa_mask, x9                    // [QSA_G][row words]
-        ADR_L   x10, qsa_rows                   // decode's copies: one token's
-        ldr     x10, [x10]                      // rows, at most max_seq
-        cmp     x10, x26
-        csel    x10, x10, x26, ls
-        ldr     x11, [x19, #CTX_N_KV_HEADS]
-        mul     x9, x10, x11
-        mul     x9, x9, x2
-        ADR_L   x11, qsa_st
-        str     x10, [x11, #24]                 // rows of a kv head in the copies
-        add     x11, x11, #8
-        str     x24, [x11]                      // K
-        add     x24, x24, x9
-        str     x24, [x11, #8]                  // V
-        add     x24, x24, x9
         ADR_L   x26, qsa_pk                     // the blocks' keys of each layer
         mov     x12, #0                         // with an indexer (0 without)
 1:      cmp     x12, x22
@@ -182,10 +158,6 @@ qsa_init:
         ADR_L   x9, qsa_st
         str     xzr, [x9]
         str     xzr, [x9, #32]
-        ldp     x10, x11, [x9, #8]
-        add     x10, x10, x25
-        add     x11, x11, x25
-        stp     x10, x11, [x9, #8]
         mov     x12, #0
 3:      cmp     x12, x22
         b.hs    4f
@@ -724,7 +696,7 @@ qsa_mask_rows:
 // void qsa_pick(uint64 layer x0, uint64 pos x1, const float *q x2): the rows
 // the token at pos attends to. Up to keep visible blocks qsa_st[0] = 0 (the
 // cache); past that the scores of the visible blocks, the selection and the
-// copies of the rows (qsa_gather).
+// list of the rows' positions (qsa_list).
 qsa_pick:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -758,11 +730,10 @@ qsa_pick:
         ldr     x3, [x3]
         bl      qsa_select
         MPROF   34                              // decode: the selection
-        mov     x0, x19
-        mov     x1, x20
-        mov     x2, x21
-        bl      qsa_gather
-        MPROF   35                              // decode: the copies of the rows
+        mov     x0, x20
+        mov     x1, x21
+        bl      qsa_list
+        MPROF   35                              // decode: the list of the rows
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
@@ -986,88 +957,38 @@ qsa_select:
         b       8b
 9:      ret
 
-// void qsa_gather(uint64 layer x0, uint64 pos x1, uint64 nvis x2): the K and
-// V rows of the layer that the token at pos attends to (nvis > keep visible
-// blocks), in position order: the keep blocks of qsa_sel, then the positions
-// QSA_B nvis .. pos. Into the copies of qsa_st, each kv head at qsa_st[3]
-// rows from the last, by the pool: one item per kv head and K or V
-// (qsa_gather_item); qsa_st[0] = their count (decode, no masks).
-qsa_gather:
-        stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, g_kv_off
-        ldr     x10, [x9, x0, lsl #3]           // the layer's slot in the cache
-        ADR_L   x9, qsa_g
-        stp     x10, x1, [x9]
-        str     x2, [x9, #16]
-        ADR_L   x0, qsa_gather_item
-        ADR_L   x9, g_ctx
-        ldr     x1, [x9, #CTX_N_KV_HEADS]
-        lsl     x1, x1, #1
-        bl      tp_for
-        ADR_L   x9, qsa_g                       // rows: keep blocks and the tail
-        ldp     x1, x2, [x9, #8]
-        lsl     x2, x2, #2
-        sub     x1, x1, x2
-        add     x1, x1, #1
-        ADR_L   x9, qsa_keep
+// void qsa_list(uint64 pos x0, uint64 nvis x1): decode's rows of the token at
+// pos (nvis > keep visible blocks) in position order, into qsa_rl: the four
+// of each keep block of qsa_sel, then the positions QSA_B nvis .. pos;
+// qsa_st[0] = their count (no masks). The attention reads them from the
+// cache by these positions (attn_pair_dec, ap_cvt). Leaf.
+qsa_list:
+        ADR_L   x9, qsa_sel
         ldr     x9, [x9]
-        add     x1, x1, x9, lsl #2
+        ADR_L   x10, qsa_keep
+        ldr     x10, [x10]
+        ADR_L   x11, qsa_rl
+        ldr     x11, [x11]
+        mov     x12, x11
+1:      ldr     w13, [x9], #4                   // block s: rows 4 s .. 4 s + 3
+        lsl     w13, w13, #2
+        add     w14, w13, #1
+        stp     w13, w14, [x12], #8
+        add     w13, w13, #2
+        add     w14, w13, #1
+        stp     w13, w14, [x12], #8
+        subs    x10, x10, #1
+        b.ne    1b
+        lsl     x13, x1, #2                     // its incomplete block
+2:      cmp     x13, x0
+        b.hi    3f
+        str     w13, [x12], #4
+        add     x13, x13, #1
+        b       2b
+3:      sub     x12, x12, x11
+        lsr     x12, x12, #2
         ADR_L   x9, qsa_st
-        str     x1, [x9]
-        ldp     x29, x30, [sp], #16
-        ret
-
-// void qsa_gather_item(uint64 i x0): qsa_gather's rows of kv head i / 2, of K
-// (i even) or V.
-qsa_gather_item:
-        stp     x29, x30, [sp, #-80]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        stp     x23, x24, [sp, #48]
-        stp     x25, x26, [sp, #64]
-        ADR_L   x19, g_ctx
-        lsr     x20, x0, #1                     // kv head
-        and     x21, x0, #1                     // 0: K, 1: V
-        ADR_L   x9, qsa_g
-        ldp     x22, x23, [x9]                  // the layer's slot, pos
-        ldr     x24, [x9, #16]                  // nvis
-        ADR_L   x9, qsa_rb
-        ldr     x25, [x9]                       // bytes of a row
-        ldr     x9, [x19, #CTX_MAX_SEQ]
-        mul     x9, x9, x20
-        madd    x9, x9, x25, x22
-        ldr     x10, [x19, #CTX_BUF_K_CACHE]
-        cbz     x21, 1f
-        ldr     x10, [x19, #CTX_BUF_V_CACHE]
-1:      add     x26, x10, x9                    // the kv head's rows
-        ADR_L   x9, qsa_st
-        ldr     x11, [x9, #24]                  // rows of a kv head in the copies
-        add     x9, x9, #8
-        ldr     x10, [x9, x21, lsl #3]          // the K or V copy
-        mul     x9, x11, x20
-        madd    x0, x9, x25, x10                // its rows (qsa_copy advances x0)
-        ADR_L   x12, qsa_sel
-        ldr     x12, [x12]
-        ADR_L   x13, qsa_keep
-        ldr     x13, [x13]
-2:      ldr     w9, [x12], #4                   // a block: QSA_B rows
-        lsl     x9, x9, #2
-        madd    x1, x9, x25, x26
-        lsl     x2, x25, #2
-        bl      qsa_copy
-        subs    x13, x13, #1
-        b.ne    2b
-        lsl     x9, x24, #2                     // the tail: QSA_B nvis .. pos
-        madd    x1, x9, x25, x26
-        sub     x2, x23, x9
-        add     x2, x2, #1
-        mul     x2, x2, x25
-        bl      qsa_copy
-        ldp     x25, x26, [sp, #64]
-        ldp     x23, x24, [sp, #48]
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
+        str     x12, [x9]
         ret
 
 // void qsa_copy(void *dst x0, const void *src x1, uint64 bytes x2): bytes a
@@ -1086,12 +1007,11 @@ qsa_copy:
 
         .bss
         .p2align 6
-qsa_st:   .skip 64              // rows copied (0: the cache), the K copy, the V
-                                // copy, rows of a kv head, the masks (0: none),
-                                // the bytes of a mask, the group's first token
+qsa_st:   .skip 64              // rows listed in qsa_rl (0: the cache), three
+                                // unused, the masks (0: none: decode), the
+                                // bytes of a mask, the group's first token
 qsa_keep: .skip 8               // budget / QSA_B
 qsa_rows: .skip 8               // keep QSA_B + QSA_B - 1
-qsa_rb:   .skip 8               // bytes of a cache row
 qsa_ring: .skip 8               // [layers][QSA_B][QSA_D] raw keys of the block
 qsa_q:    .skip 8               // [cap][QSA_H x QSA_D] queries (decode: row 0)
 qsa_kb:   .skip 8               // [cap][QSA_D] raw keys of a pass
@@ -1105,11 +1025,10 @@ qsa_gp:   .skip 16              // qsa_pf_grp: the layer, the group's first toke
 qsa_tmp:  .skip (QSA_D * 4)     // a block's mean
 qsa_cs:   .skip 512             // cos, sin of a block's first position
 qsa_pk:   .skip (8 * MAX_LAYERS)        // per layer: its blocks' keys [blocks][QSA_D]
-qsa_g:    .skip 24              // qsa_gather: the layer's slot, pos, nvis
 qsa_cap:  .skip 8               // rows of a group's union, at most
 qsa_bw:   .skip 8               // words of a token's block bitmap
 qsa_rbm:  .skip 8               // the group's rows, a bit per position
-qsa_rl:   .skip 8               // [cap] its union, in position order
+qsa_rl:   .skip 8               // [cap] its union (decode: the token's rows), in position order
 qsa_nr:   .skip 8               // rows of the union
 qsa_gbm:  .skip 8               // [QSA_G][qsa_bw] the tokens' blocks
 qsa_mask: .skip 8               // [QSA_G][row words] the tokens' rows of the union
