@@ -396,6 +396,8 @@
         .equ CTX_BUF_BPG,       760             // [cap][HC] PLE's gates,
         .equ CTX_BUF_BPE,       768             // [cap][dim] PLE's e,
         .equ CTX_BUF_BPV,       776             // [cap][dim] PLE's values
+        .equ CTX_N_ALL,         784             // layers with state of their own: the
+                                                // trunk's, with --mtp its MTP block too
         .equ Q4_RS,             512             // floats of an r row (low rank + HC)
         .equ CTX_SIZE,          832
 

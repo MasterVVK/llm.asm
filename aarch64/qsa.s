@@ -83,7 +83,7 @@ qsa_init:
         add     x10, x10, #1
         ADR_L   x11, qsa_bw
         str     x10, [x11]
-        ldr     x22, [x19, #CTX_N_LAYERS]
+        ldr     x22, [x19, #CTX_N_ALL]          // (with --mtp its block too)
         ldr     x23, [x19, #CTX_DESC7]
         mov     x24, #0                         // the next offset
         lsl     x9, x22, #11

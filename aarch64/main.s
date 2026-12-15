@@ -29,7 +29,9 @@
         .equ O_NPUANY,  176
         .equ O_PLE,     184             // v7: the n-gram table's file (--ple)
         .equ O_START,   192             // --serve, v6 and v7: the prompt runs from here
-        .equ O_SIZE,    200
+        .equ O_MTP,     200             // v7: Qwen4's MTP file (--mtp)
+        .equ O_MTPS,    208             // 1: drafts of the MTP block counted (--mtp-stats)
+        .equ O_SIZE,    216
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
@@ -102,6 +104,8 @@ _start:
         FLAG    flg_npumem, .Lopt_npumem
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
+        FLAG    flg_mtp, .Lopt_mtp
+        FLAG    flg_mtps, .Lopt_mtps
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -170,6 +174,13 @@ _start:
 .Lopt_ple: NEXT_ARG x0
         str     x0, [x24, #O_PLE]
         b       .Lnext
+.Lopt_mtp: NEXT_ARG x0
+        str     x0, [x24, #O_MTP]
+        b       .Lnext
+.Lopt_mtps:
+        mov     x0, #1
+        str     x0, [x24, #O_MTPS]
+        b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
         b       .Lnext
@@ -218,7 +229,12 @@ _start:
         cmp     x4, #0                  // repack (2)
         mov     x4, #2
         csel    x3, x4, x3, ne
-        bl      model_init
+        ldr     x9, [x24, #O_TOKENIZE]  // the MTP block (model_init: mtp_open),
+        cbnz    x9, 2f                  // not for --tokenize
+        ldr     x9, [x24, #O_MTP]
+        ADR_L   x10, g_mtp_path
+        str     x9, [x10]
+2:      bl      model_init
         cmp     x0, #0
         b.ge    1f
         ERR     msg_err_model
@@ -418,7 +434,16 @@ _start:
         cmp     x2, x23
         cset    x2, eq                  // logits only for the last prompt token
         bl      transformer_forward
-        add     x26, x26, #1
+        ADR_L   x9, mtp_on              // the MTP block reads each prompt
+        ldr     x9, [x9]                // token's streams (buf_mh, as after
+        cbz     x9, 46f                 // q35_prefill)
+        ldr     x0, [x25, #CTX_BUF_MH]
+        ldr     x2, [x25, #CTX_DIM]
+        lsl     x2, x2, #4
+        madd    x0, x26, x2, x0
+        ldr     x1, [x25, #CTX_BUF_H]
+        bl      mtp_copy
+46:     add     x26, x26, #1
         b       4b
 5:      ADR_L   x9, g_npu_on            // the NPU's fp16 outputs became inf
         ldr     x9, [x9]                // (beyond 65504) when the logits are
@@ -467,6 +492,32 @@ _start:
         ldr     x1, [x25, #CTX_VOCAB_SIZE]
         bl      argmax_f32
         mov     x27, x0                 // next token
+        ldr     x0, [x24, #O_MTPS]      // --mtp-stats: the MTP block's entries
+        cbz     x0, 60f                 // of the prompt, then its first draft
+        ADR_L   x9, mtp_on              // (the next token's next)
+        ldr     x9, [x9]
+        cbz     x9, 60f
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        ldr     x1, [x24, #O_START]
+        sub     x2, x23, #1
+        bl      mtp_prefill
+        ldr     x0, [x25, #CTX_BUF_H]
+        ldr     x1, [x25, #CTX_BUF_MH]
+        ldr     x2, [x25, #CTX_DIM]
+        lsl     x2, x2, #4
+        sub     x9, x23, #1
+        madd    x1, x9, x2, x1
+        bl      mtp_copy
+        mov     w0, w27
+        sub     x1, x23, #1
+        mov     x2, #1
+        bl      mtp_step
+        ldr     x0, [x25, #CTX_BUF_LOGITS]
+        ldr     x1, [x25, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        ADR_L   x9, mtp_draft
+        str     x0, [x9]
+60:
         // ---------------- decode ----------------
         ADR_L   x9, tp_mixed            // generation reads memory: on a pool of
         ldr     x9, [x9]                // A76 and A55 the A55 threads sit it out
@@ -524,6 +575,33 @@ _start:
         ldr     x1, [x25, #CTX_VOCAB_SIZE]
         bl      argmax_f32
         mov     x27, x0
+        ldr     x0, [x24, #O_MTPS]      // --mtp-stats: the last draft against
+        cbz     x0, 75f                 // this token, then the MTP block at
+        ADR_L   x9, mtp_on              // the position just run (its streams
+        ldr     x9, [x9]                // in buf_h) and the draft of the
+        cbz     x9, 75f                 // token after this one
+        ADR_L   x9, mtp_draft
+        ldr     x10, [x9]
+        ADR_L   x11, mtp_drafts
+        ldr     x12, [x11]
+        add     x12, x12, #1
+        str     x12, [x11]
+        cmp     x10, x27
+        b.ne    74f
+        ADR_L   x11, mtp_hits
+        ldr     x12, [x11]
+        add     x12, x12, #1
+        str     x12, [x11]
+74:     mov     w0, w27
+        sub     x1, x26, #1
+        mov     x2, #1
+        bl      mtp_step
+        ldr     x0, [x25, #CTX_BUF_LOGITS]
+        ldr     x1, [x25, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        ADR_L   x9, mtp_draft
+        str     x0, [x9]
+75:
         .ifdef MOE_PROF
         bl      tok_prof_mark
         .endif
@@ -593,7 +671,29 @@ _start:
         mov     x0, #2
         ADR_L   x1, msg_close_nl
         bl      write_cstr
-        mov     x0, #0
+        ldr     x0, [x24, #O_MTPS]      // --mtp-stats
+        cbz     x0, 76f
+        ADR_L   x9, mtp_on
+        ldr     x9, [x9]
+        cbz     x9, 76f
+        mov     x0, #2
+        ADR_L   x1, msg_mtp1
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, mtp_drafts
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_mtp2
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, mtp_hits
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_mtp3
+        bl      write_cstr
+76:     mov     x0, #0
         b       sys_exit_group
 
         // ---------------- --serve ----------------
@@ -1027,6 +1127,11 @@ flg_npuany: .asciz "--npu-any"
 flg_npumem: .asciz "--npu-mem"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
+flg_mtp: .asciz "--mtp"
+flg_mtps: .asciz "--mtp-stats"
+msg_mtp1: .asciz "[asm-llm] mtp    : "
+msg_mtp2: .asciz " drafts, "
+msg_mtp3: .asciz " of them the trunk's next token\n"
 val_f16: .asciz "f16"
 val_f32: .asciz "f32"
 msg_empty: .asciz ""
@@ -1072,7 +1177,9 @@ msg_usage:
         .ascii "  --npu-mem <MiB>      Qwen3.6/Qwen4: at most this much fp16 weights pinned for the NPU (default 2048, at least\n"
         .ascii "                       two layers); the other layers take turns in two buffers, converted again for each prompt\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
-        .asciz "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
+        .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
+        .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"
+        .asciz "  --mtp-stats          With --mtp: draft each next token's next and count the drafts the trunk confirms\n"
 
         .bss
         .balign 8

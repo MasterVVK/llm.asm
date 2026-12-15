@@ -1794,7 +1794,7 @@ q35_snap_bytes:
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_IS_Q4]
         cbz     x10, 9f
-        ldr     x10, [x9, #CTX_N_LAYERS]        // QSA rings: 2 KiB a layer
+        ldr     x10, [x9, #CTX_N_ALL]           // QSA rings: 2 KiB a layer
         add     x0, x0, x10, lsl #11
         ldr     x10, [x9, #CTX_DIM]             // PLE's ring, its context
         mov     x11, #(PLE_RING * HC * 4)
@@ -1816,7 +1816,7 @@ q35_snap:
         cbz     x9, 8f
         ADR_L   x9, qsa_ring
         ldr     x0, [x9]
-        ldr     x1, [x21, #CTX_N_LAYERS]
+        ldr     x1, [x21, #CTX_N_ALL]
         lsl     x1, x1, #11
         cbz     x0, 1f                          // no indexer: zeros kept
         bl      9f

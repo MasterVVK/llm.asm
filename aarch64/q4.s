@@ -36,7 +36,7 @@
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
         .global q4_pf_ple_prefetch
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm, q4_ple_bf16
-        .global q4_rows_bf16, q4_r16
+        .global q4_rows_bf16, q4_r16, q4_mix
 
         .equ    Q4BF_MAX, 2 + 2 * Q4R16_MAX     // q4_bf16's pairs at most: PLE's,
                                                 // the indexer's of every layer

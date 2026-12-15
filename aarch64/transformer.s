@@ -250,6 +250,17 @@ model_init:
         ldr     x0, [x23, #HDR_OFF_FINAL_NORM]
         add     x0, x0, x23
         str     x0, [x19, #CTX_FINAL_NORM_PTR]
+        ldr     x0, [x19, #CTX_N_LAYERS]        // the layers with state of their
+        str     x0, [x19, #CTX_N_ALL]           // own (KV, QSA): with --mtp (v7)
+        ADR_L   x9, g_mtp_path                  // the MTP block too, as layer
+        ldr     x9, [x9]                        // n_layers (mtp_open)
+        cbz     x9, 1f
+        ldr     x9, [x19, #CTX_IS_Q4]
+        cbz     x9, .Lerr_hdr
+        bl      mtp_open
+        cmp     x0, #0
+        b.lt    .Lerr_hdr
+1:
         // arena layout (relative offsets first)
         mov     x20, #0
         .macro ALLOC field, bytes
@@ -321,7 +332,7 @@ model_init:
         ldr     x7, [x19, #CTX_IS_LFM2]
         ldr     x8, [x19, #CTX_IS_HYB]
         orr     x7, x7, x8
-50:     ldr     x8, [x19, #CTX_N_LAYERS]
+50:     ldr     x8, [x19, #CTX_N_ALL]
         cmp     x4, x8
         b.hs    52f
         str     x5, [x3, x4, lsl #3]
@@ -544,6 +555,12 @@ model_init:
         cbz     x0, 3f
         mov     x0, x25
         bl      repack_model
+        cmp     x0, #0
+        b.lt    .Lret
+        ADR_L   x9, mtp_on                      // the MTP block's matrices next
+        ldr     x9, [x9]                        // to the repacked copy
+        cbz     x9, 3f
+        bl      mtp_repack
         cmp     x0, #0
         b.lt    .Lret
 3:      mov     x0, #0
@@ -1041,6 +1058,9 @@ transformer_forward:
         mov     x2, #2
         csel    x1, x2, x1, eq
         str     x1, [sp, #F_PAIR]
+        ADR_L   x9, tf_mode                     // mtp_step: the streams given,
+        ldr     x9, [x9]                        // layers tf_first .. tf_end - 1
+        cbnz    x9, 1f
         // 1. embedding row (tied with the LM head) -> buf_x
         ADR_L   x2, g_emb_rs
         ldr     x2, [x2]
@@ -1067,9 +1087,14 @@ transformer_forward:
         lsr     x3, x3, #1
 1:      mov     x4, x20
         bl      compute_rope_cs
-        mov     x24, #0                 // layer
+        ADR_L   x9, tf_first
+        ldr     x24, [x9]               // layer (0 but in mtp_step)
 .Llayer:
         ldr     x0, [x19, #CTX_N_LAYERS]
+        ADR_L   x9, tf_end
+        ldr     x9, [x9]
+        cmp     x9, #0
+        csel    x0, x0, x9, eq
         cmp     x24, x0
         b.hs    .Llayers_done
         // tensor pointers of layer l (export_weights.py layout)
@@ -1439,7 +1464,14 @@ transformer_forward:
         cbz     x0, 9f
         ldr     x0, [x19, #CTX_IS_Q4]   // v7: the final mixer is the final norm
         cbz     x0, 68f
-        bl      q4_final
+        ADR_L   x9, tf_fin              // (mtp_step: the MTP block's head mixer)
+        ldr     x0, [x9]
+        cbz     x0, 70f
+        ldr     x1, [x19, #CTX_BUF_X]
+        mov     x2, #0
+        bl      q4_mix
+        b       69f
+70:     bl      q4_final
         b       69f
 68:     ldr     x0, [x19, #CTX_BUF_X]   // final RMSNorm + LM head
         mov     x1, x0

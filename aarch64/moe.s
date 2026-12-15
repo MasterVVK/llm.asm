@@ -22,7 +22,7 @@
 
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
-        .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack
+        .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
