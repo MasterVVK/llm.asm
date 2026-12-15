@@ -942,6 +942,14 @@ q35_prefill:
         mov     x20, x1                         // n
         str     x2, [sp, #QF_LOGITS]
         str     x4, [sp, #QF_START]
+        str     x3, [sp, #QF_PASS]              // (set again below)
+        mov     x1, x20                         // v7: the n-gram table's rows
+        mov     x2, x4                          // of the prompt asked for by a
+        bl      q4_pf_ple_prefetch              // thread of their own
+        ldr     x0, [sp, #QF_TOKS]
+        ldr     x2, [sp, #QF_LOGITS]
+        ldr     x3, [sp, #QF_PASS]
+        ldr     x4, [sp, #QF_START]
         sub     x11, x20, x4                    // the tokens to run
         mov     x9, #0                          // the NPU: passes of equal size
         ADR_L   x10, g_npu_on                   // up to `pass` tokens

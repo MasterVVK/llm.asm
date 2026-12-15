@@ -33,6 +33,7 @@
 
         .text
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
+        .global q4_pf_ple_prefetch
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm
 
         .macro  Q4CHK off, bytes        // offset nonzero, 64-byte aligned, off + bytes
@@ -790,6 +791,95 @@ q4_ple_prefetch:
 9:      ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #176
         ret
+
+// void q4_pf_ple_prefetch(const uint32 *toks x0, uint64 n x1, uint64 start
+// x2): before a prompt's first layer, a thread of its own asks for the pages
+// of the n-gram table's rows that the PLE of tokens start .. n - 1 will read
+// (MADV_WILLNEED for each token's 16 rows, as q4_ple_prefetch in decode).
+// Their random reads from the eMMC then queue up together and run behind the
+// layers before the PLE layer, where q4_pf_ple finds them in the page cache;
+// a full queue blocks that thread, not the prompt. One thread at a time: while
+// the last one still asks, a new prompt asks for nothing. Leaf here.
+q4_pf_ple_prefetch:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_Q4F]
+        tbz     x10, #1, 9f                     // Q4F_PLE
+        ldr     x10, [x9, #CTX_PLE_TAB]
+        cbz     x10, 9f
+        cbz     x0, 9f
+        cmp     x2, x1
+        b.hs    9f
+        ADR_L   x9, q4pf_busy
+        ldar    x10, [x9]
+        cbnz    x10, 9f                         // the last one still asks
+        mov     x10, #1
+        str     x10, [x9]
+        ADR_L   x9, q4pf_args
+        stp     x0, x1, [x9]
+        str     x2, [x9, #16]
+        ADR_L   x1, q4pf_stack
+        add     x1, x1, #Q4PF_STACK             // the top of its stack
+        mov     x0, #(CLONE_THREAD_FLAGS & 0xffff)
+        movk    x0, #(CLONE_THREAD_FLAGS >> 16), lsl #16
+        mov     x2, #0
+        mov     x3, #0
+        mov     x4, #0
+        mov     x8, #SYS_clone
+        svc     #0
+        cbz     x0, q4_pf_ple_thread            // the child, on its stack
+        cmp     x0, #0
+        b.ge    9f
+        ADR_L   x9, q4pf_busy                   // no thread: nothing asked for
+        str     xzr, [x9]
+9:      ret
+
+// The prefetch thread: each token of q4pf_args, its context as in
+// q4_pe_item, its 16 rows' pages asked for; then q4pf_busy = 0 and the
+// thread exits. It never returns.
+q4_pf_ple_thread:
+        ADR_L   x9, q4pf_args
+        ldp     x19, x20, [x9]                  // toks, n
+        ldr     x21, [x9, #16]                  // p
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_MMAP_BASE]
+        ldr     w22, [x10, #(HDR7_PLE + 16)]    // eos
+        ldr     x23, [x9, #CTX_PLE_TAB]
+        sub     sp, sp, #128                    // the 16 rows
+1:      cmp     x21, x20
+        b.hs    8f
+        mov     w1, w22                         // E1 = the token before, or eos
+        mov     w2, w22                         // E2 = the one before that, unless
+        cbz     x21, 2f                         // the token before is eos
+        sub     x9, x21, #1
+        ldr     w1, [x19, x9, lsl #2]
+        cmp     x21, #2
+        b.lo    2f
+        cmp     w1, w22
+        b.eq    2f
+        sub     x9, x21, #2
+        ldr     w2, [x19, x9, lsl #2]
+2:      ldr     w0, [x19, x21, lsl #2]
+        mov     x3, sp
+        bl      q4_e_rows
+        mov     x24, #0
+3:      ldr     x0, [sp, x24, lsl #3]
+        mov     x10, #72
+        madd    x0, x0, x10, x23                // the row's bytes
+        add     x1, x0, #72
+        and     x0, x0, #~4095
+        sub     x1, x1, x0
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        add     x24, x24, #1
+        cmp     x24, #16
+        b.lo    3b
+        add     x21, x21, #1
+        b       1b
+8:      ADR_L   x9, q4pf_busy
+        stlr    xzr, [x9]
+        mov     x0, #0
+        mov     x8, #SYS_exit
+        svc     #0
 
 // void q4_scale(float *out x0, const float *v x1, float w s0, uint64 n x2):
 // out = w v (n a multiple of 4). Leaf.
@@ -1761,3 +1851,8 @@ q4_consts: .double 1e-6, 700.0
         .p2align 3
 q4_mvp: .skip   32
 q4pp:   .skip   128
+q4pf_busy: .skip 8                              // 1 while a prefetch thread asks
+q4pf_args: .skip 24                             // its tokens, n, the first
+        .equ    Q4PF_STACK, 16384
+        .p2align 4
+q4pf_stack: .skip Q4PF_STACK
