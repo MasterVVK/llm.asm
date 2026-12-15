@@ -361,3 +361,11 @@
 # 1.98-1.99, their norms 0.34-0.35 instead of 0.41-0.42. The logits are window 14's. (The prompts of the build before
 # are no measure here: this build pages out the F32 routers and indexer rows, and the next run of the build before
 # read them again from the eMMC.)
+#
+# 16. The MTP block (15 December; QEMU on an x86-64 host, the full UD-Q4_K_S, 8 threads, greedy; --mtp with the block
+# of scripts/export_gguf_q4_mtp.py, 587 MiB, and --mtp-stats): the sky prompt, 46 tokens, 34 of 46 drafts the trunk's
+# next token (0.74; llama.cpp b13171's MTP with one draft on the same prompt 0.714); the code prompt, 64 tokens, 57
+# of 63 (0.90; 0.909); the capital prompt "Paris" and the end token, 1 of 1. The text of each is the one without
+# --mtp. On the 4-layer copy (the 300-token start of the 863-token prompt, 24 tokens) the logits of every decoded
+# token are the build before's bit for bit without --mtp, and the trunk's are with it; the 863-token prompt's logits
+# and tokens without --mtp too.
