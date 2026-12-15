@@ -277,3 +277,51 @@
 #   available in both runs): with the prefetch 165.0 ms a token (5.97 tok/s), without it 177.9 (5.53); the
 #   attention mixer and the n-gram step 19.2 and 26.1 ms a token. With the rows cached that step takes 16-18.5 ms.
 
+#
+# 12. Decode at long contexts, and heat (15 December, 11:02-11:47 UTC; profile builds, --npu, 2048 MiB pinned, the
+# CLI on the four A76, f32 cache). 32 tokens after the sky prompt, 4181 and 10914 tokens: 157, 194 and 267 ms a
+# token. QSA's own steps after 4181 / 10914 tokens: the indexer's key and query 3.4 / 4.3 ms a token, the blocks'
+# scores 0.6 / 1.9, the selection 0.2 / 0.4, the copies of the 2051 rows 8.9 / 11.1. But the LM head, the
+# projections and the experts, which do not depend on the context, took 40-60 % longer after 10914 tokens (the head
+# 18.0 -> 26.9 ms a token): the board was throttling. The SoC's thermal zone (step_wise) has a second trip point at
+# 85 C bound to the A76's and A55's frequencies and the GPU; the fan runs at full speed from 70 C.
+#   A second run with a sampler a second (the temperatures, cooling states, frequencies, disk reads, the scope's
+#   memory) and the time of each decoded token: the 10914-token prompt (378.9 s, from 61 C) reached 85 C after
+#   1.5-2 minutes; from there the A76 ran at 1608-2304 MHz (cooling state up to 4 of 10), 267 s below 2304 MHz, and
+#   the NPU at 800 MHz instead of 1000. 45 tokens right after it, at 84-85 C and 1.6 GHz: 276.6 ms a token. Then
+#   the engine stopped (SIGSTOP) for 262 s, until the SoC was at 66 C; the next 113 tokens at 2304 MHz: 185-189 ms
+#   a token, steady (the SoC 70 -> 81 C in their 22 s). The sky prompt from 67 C: 164.4 ms a token over 46 tokens
+#   (68 -> 79 C in 12 s). No page-cache effect: 10-46 major faults during decode, the scope at most 25 197 MiB of its
+#   26 GiB, no memory.events max.
+#
+# 13. The prompt's attention in QSA's groups (15 December, 12:10-13:12 UTC; profile builds, --npu, 2048 MiB pinned,
+# 8 tokens, each prompt from 66 C or below). Before: per group of 8 tokens the main thread scored and picked each
+# token's blocks, the pool copied the union of their rows, and the attention ran over the whole union, the rows a
+# token does not own masked to -inf. The 10914-token prompt spent 134 s of its
+# 379 in the attention. Three steps, each with the logits of the build before (the 4181-token prompt against the
+# window of section 12, the 10914-token one against its second run, and under QEMU on 4 layers with a budget of 32
+# and 863 tokens, f32 and f16 caches):
+#   - scores of a pair of tokens only on the blocks of four rows of a chunk where one of the two owns a row, a
+#     token's sums over V only over its own blocks (its outputs start at zero before the first chunk): 10914
+#     tokens 378.9 -> 322.8 s, the attention 133.9 -> 102.8 s (the picks and copies 37.8, the kernels 61.0; also
+#     less throttling: 158 s below 2304 MHz instead of 267); 4181 tokens 98.6 -> 97.0 s (the old build ran second,
+#     with the n-gram table's rows cached: its PLE 4.2 s against the first run's 8.3);
+#   - the picks and masks of a group's tokens by the pool: 10914 tokens 317.1 s (34.41 tok/s), the picks and copies
+#     29.6 s; 4181 tokens 96.4 s (43.35 tok/s);
+#   - no union copy: each chunk of the union's rows staged on the stack from the cache by the rows' positions
+#     (widened from an f16 cache, copied from an f32 one; decode keeps its copies, sized for one token's rows):
+#     10914 tokens 298.1 s (36.62 tok/s), the picks 7.5 s, the kernels 65.0, the attention 76.5 s in all; 4181
+#     tokens 96.3 s (43.40 tok/s), the attention 17.1 s.
+#   - decode past the budget lists its rows' positions instead of copying the rows, and its attention stages them
+#     from the cache the same way (15 December, 13:30-13:45 UTC; the logits of window 14's sky and 10914-token
+#     prompts): after the 10914-token prompt, 49 tokens right after it at 84-85 C: 254.8 ms a token (276.6 with
+#     the copies); after a pause to 66 C, 45 tokens: 183.1 ms (median 181.7; 187.2 and 186.4 with the copies). The
+#     prompt itself took 320.8 s in this run against 298.1 in the run before: it started at 60 C instead of 55 and
+#     ran 176 s below 2304 MHz instead of 94, and every step, the experts too, took 7-8 % longer.
+#   - the regular builds on the CPU (no --npu, 15 December, 13:51-14:16 UTC), 8 tokens: the 4181-token prompt
+#     139.8 s (29.92 tok/s; from 63 C, 67 s below 2304 MHz) with this build, 152.6 s (27.39 tok/s; from 68 C, 102
+#     s below 2304 MHz) with the build before, the same logits and tokens (the second run started warmer: no measure
+#     of the build's speed); the 10914-token prompt 464.2 s (23.51
+#     tok/s; from 68 C, 363 s below 2304 MHz, 1782 MHz on average).
+#   The n-gram table's rows of a prompt not seen before come from the eMMC at its PLE layer: 34 434 major faults in
+#   13 s for 4181 tokens and some 86 000 in 25 s for 10914 (up to 5 950 a second), most of PLE's 8.3 and 21.7 s.
