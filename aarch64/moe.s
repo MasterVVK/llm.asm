@@ -466,6 +466,11 @@ moe_ffn:
 // items add w_tj buf_my[t][j] to buf_mbx[t] for j = 0, 1, .. in turn, as
 // moe_ffn adds them, so the sums are its own bit for bit.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
+// At most MOE_SMALL tokens (the passes of --mtp-spec) run as decode's moe_ffn
+// each, on their rows copied into buf_xb and buf_x: the same choices, weights
+// and sums, with one job of gate/up and one of down over a token's experts
+// instead of the jobs of every expert and group below.
+        .equ MOE_SMALL, 3
         .equ ML_ENTRY,  96
         .equ ML_G,      104
         .equ ML_SZ,     112
@@ -479,7 +484,39 @@ moe_layer_batch:
         ADR_L   x19, g_ctx
         mov     x20, x0                         // layer
         mov     x21, x2                         // n
-        ADR_L   x9, mr_router
+        cmp     x21, #MOE_SMALL
+        b.hi    10f
+        mov     x23, x1                         // a few tokens: moe_ffn each
+        mov     x22, #0
+11:     cmp     x22, x21
+        b.hs    .Lml_ret
+        ldr     x24, [x19, #CTX_DIM]
+        mul     x24, x22, x24
+        lsl     x24, x24, #2                    // the token's row
+        ldr     x0, [x19, #CTX_BUF_XB]
+        ldr     x1, [x19, #CTX_BUF_MBXB]
+        add     x1, x1, x24
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        bl      mtp_copy
+        ldr     x0, [x19, #CTX_BUF_X]
+        ldr     x1, [x19, #CTX_BUF_MBX]
+        add     x1, x1, x24
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        bl      mtp_copy
+        mov     x0, x20
+        mov     x1, x23
+        bl      moe_ffn
+        ldr     x0, [x19, #CTX_BUF_MBX]
+        add     x0, x0, x24
+        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        bl      mtp_copy
+        add     x22, x22, #1
+        b       11b
+10:     ADR_L   x9, mr_router
         stp     x1, x21, [x9]
         R16     x10, x20, R16_ROUTER, x11       // or its BF16 rows (q4_rows_bf16)
         str     x10, [x9, #16]
@@ -641,6 +678,7 @@ moe_layer_batch:
         mov     x1, x21
         bl      tp_for
         MPROF   6
+.Lml_ret:
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
