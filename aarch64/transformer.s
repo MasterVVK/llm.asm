@@ -1049,10 +1049,12 @@ transformer_forward:
         ldr     x1, [x19, #CTX_BUF_X]
         mov     x2, x21
         bl      emb_row
-        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the streams of the residual
-        cbz     x0, 1f
-        mov     x0, x20
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the streams of the residual,
+        cbz     x0, 1f                  // and the reads of this token's rows
+        mov     x0, x20                 // of the n-gram table started
         bl      q4_streams
+        mov     w0, w23
+        bl      q4_ple_prefetch
 1:
         // 2. RoPE cos/sin for this position (shared by all layers)
         ldr     x0, [x19, #CTX_BUF_COS]
@@ -1147,6 +1149,7 @@ transformer_forward:
         mov     w1, w23
         mov     x2, x20
         bl      q4_pre
+        MPROF   24                      // decode: PLE and the attention mixer
         b       65f
 64:     // input RMSNorm
         ldr     x0, [x19, #CTX_BUF_XB]
@@ -1163,6 +1166,7 @@ transformer_forward:
         cbnz    x0, .Lattn
         mov     x0, x24                 // DeltaNet: its heads into buf_att_out
         bl      dn_step
+        MPROF   28                      // decode: the DeltaNet heads
         b       .Lo_main
 63:     ldr     x0, [sp, #F_TAPS]
         cbz     x0, .Lattn
@@ -1206,6 +1210,7 @@ transformer_forward:
 86:     mov     x4, x21
         SET_KTAB 0
         bl      tp_matmul
+        MPROF   25                      // decode: Q/K/V (and gate) rows
         // Qwen3 pairs: the attention items take QK-norm, RoPE and the K/V
         // rows of their heads with them (ap_decode_prep) instead of this
         // thread running them alone
@@ -1349,6 +1354,7 @@ transformer_forward:
 73:     ldr     x0, [x19, #CTX_N_HEADS]
         bl      tp_attn
 .Lo_proj:
+        MPROF   28                      // decode: the attention (or DeltaNet) core
         ldr     x0, [x19, #CTX_IS_HYB]  // v6: the attention's output times
         cbz     x0, .Lo_main            // sigmoid of the gate rows (after v)
         ldr     x0, [x19, #CTX_BUF_ATT_OUT]
@@ -1366,12 +1372,14 @@ transformer_forward:
         ldr     x4, [x19, #CTX_Q_DIM]
         SET_KTAB 3
         bl      tp_matmul
+        MPROF   29                      // decode: O (and the gate)
         ldr     x0, [x19, #CTX_IS_Q4]   // v7: into the streams by their weights,
         cbz     x0, 66f                 // then the MLP mixer (buf_x = 0 for the
         ldr     x0, [x19, #CTX_BUF_XB]  // experts' sum)
         bl      q4_add
         mov     x0, x24
         bl      q4_pre_mlp
+        MPROF   30                      // decode: the adds and the MLP mixer
         b       67f
 66:     ldr     x0, [x19, #CTX_BUF_X]
         ldr     x1, [x19, #CTX_BUF_XB]

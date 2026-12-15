@@ -552,6 +552,11 @@ tp_dispatch:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        .ifdef MOE_PROF
+        mrs     x9, cntvct_el0          // tp_prof: the start of the job
+        ADR_L   x10, tp_prof
+        str     x9, [x10, #24]
+        .endif
         ADR_L   x0, tp_job
         ldr     w1, [x0, #JOB_NCHUNKS]
         mov     x3, #1                  // items per A76 claim
@@ -591,6 +596,16 @@ tp_dispatch:
         ADR_L   x1, tp_done_arr         // the main thread's total
         bl      tp_run_chunks
         mrs     x20, cntvct_el0         // counter at the last check
+        .ifdef MOE_PROF
+        ADR_L   x10, tp_prof            // the main thread's part of the job,
+        ldp     x11, x12, [x10]         // the jobs
+        ldr     x13, [x10, #24]
+        sub     x13, x20, x13
+        add     x11, x11, x13
+        add     x12, x12, #1
+        stp     x11, x12, [x10]
+        str     x20, [x10, #24]         // the end of its part
+        .endif
         mov     x21, #0                 // ticks waited
 3:      SUM_DONE
         cmp     x0, x19
@@ -628,6 +643,14 @@ tp_dispatch:
         b       4b
 7:      str     wzr, [x22]
 8:      dmb     ishld                   // other threads' results after their totals
+        .ifdef MOE_PROF
+        mrs     x9, cntvct_el0          // the wait for the other threads
+        ADR_L   x10, tp_prof
+        ldp     x11, x12, [x10, #16]
+        sub     x9, x9, x12
+        add     x11, x11, x9
+        str     x11, [x10, #16]
+        .endif
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
@@ -834,6 +857,11 @@ batch_kernels:                          // the same for the batched prefill GEMM
         .bss
         .balign 64
 tp_n_threads: .skip 8
+        .ifdef MOE_PROF
+        .global tp_prof
+tp_prof:    .skip 32                    // ticks of the main thread's part of the jobs, jobs,
+                                        // ticks waited after its part, the job's start
+        .endif
 tp_spin_worker: .skip 8                 // wait bounds in counter ticks
 tp_spin_main: .skip 8
 tp_desched: .skip 8

@@ -1077,11 +1077,56 @@ moe_prof_print:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
+// void tp_prof_print(void): the pool's jobs since generation started, the
+// main thread's part of them and its wait for the others (threads.s, tp_prof)
+        .global tp_prof_print
+tp_prof_print:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x0, #2
+        ADR_L   x1, tpp_1
+        bl      write_cstr
+        ADR_L   x19, tp_prof
+        ldr     x1, [x19, #8]
+        mov     x0, #2
+        bl      write_u64
+        mov     x20, #0                 // its two times in ms
+1:      mov     x0, #2
+        ADR_L   x1, tpp_2
+        cmp     x20, #0
+        b.eq    2f
+        ADR_L   x1, tpp_3
+2:      bl      write_cstr
+        lsl     x9, x20, #4             // 0: ticks of the parts, 16: of the waits
+        ldr     x0, [x19, x9]
+        ucvtf   d0, x0
+        mrs     x1, cntfrq_el0
+        ucvtf   d1, x1
+        fdiv    d0, d0, d1
+        mov     x1, #1000
+        ucvtf   d1, x1
+        fmul    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        add     x20, x20, #1
+        cmp     x20, #2
+        b.lo    1b
+        mov     x0, #2
+        ADR_L   x1, mp_nl
+        bl      write_cstr
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
         .section .rodata
+tpp_1:  .asciz " pool jobs "
+tpp_2:  .asciz ", the main thread's parts "
+tpp_3:  .asciz " ms, its waits for the others "
 mp_names: .ascii " router\0 quant\0\0 gu\0\0\0\0\0 silu\0\0\0 down\0\0\0 copy\0\0\0 acc\0\0\0\0 attn\0\0\0 rest\0\0\0"
         .ascii " dattn\0\0 route\0\0 dgu\0\0\0\0 ddown\0\0 axpy\0\0\0 head\0\0\0"
         .ascii " setup\0\0 proj\0\0\0 dnprep\0 dnhead\0 qkrope\0 attn\0\0\0 o+norm\0"
         .ascii " shared\0 final\0\0"
+        .ascii " dmix\0\0\0 dproj\0\0 dba\0\0\0\0 dgates\0 dcore\0\0 do\0\0\0\0\0 dmlpmx\0 dple\0\0\0"
 mp_nl:  .asciz " ms\n"
         .text
         .endif

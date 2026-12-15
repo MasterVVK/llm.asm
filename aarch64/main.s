@@ -470,6 +470,11 @@ _start:
         str     x9, [x10]               // A76 alone)
         bl      sys_clock_ns
         str     x0, [x24, #O_T2]
+        .ifdef MOE_PROF
+        ADR_L   x9, tp_prof             // the pool's jobs of generation only
+        stp     xzr, xzr, [x9]
+        str     xzr, [x9, #16]
+        .endif
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
 7:      ldr     x0, [x24, #O_MAX_TOK]   // x21: why it stops (the end frame of
@@ -519,6 +524,10 @@ _start:
         mov     x0, #9                  // the phases of generation
         mov     x1, #6
         bl      moe_prof_print
+        mov     x0, #24                 // v6, v7: the steps before the experts
+        mov     x1, #8                  // (v7: and PLE)
+        bl      moe_prof_print
+        bl      tp_prof_print           // the pool's jobs
         .endif
         ldr     x0, [x24, #O_SERVE]
         cbnz    x0, .Lsrv_done

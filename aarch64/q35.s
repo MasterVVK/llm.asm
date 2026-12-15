@@ -307,6 +307,7 @@ dn_step:
         ldr     x4, [x19, #CTX_DIM]
         SET_KTAB0
         bl      tp_matmul
+        MPROF   25                              // decode: the fused projection
         // b and a: 2 nvh F32 rows of dim, four at a time
         ldr     x27, [x21, #D_BA]
         add     x27, x27, x22
@@ -326,6 +327,7 @@ dn_step:
         add     x28, x28, #16
         subs    x20, x20, #4
         b.hi    3b
+        MPROF   26                              // decode: b and a
         // the convolution over the channels, in place, and its history
         mov     x0, x26
         ldr     x2, [x19, #CTX_NVH]
@@ -355,6 +357,7 @@ dn_step:
         ADR_L   x3, dn_decay
         mov     x4, x25
         bl      dn_gates
+        MPROF   27                              // decode: conv, norms, gates
 6:      // the heads, a job of the pool
         ADR_L   x9, dn_par
         str     x23, [x9, #DP_S]

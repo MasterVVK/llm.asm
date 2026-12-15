@@ -32,7 +32,7 @@
         .equ    MV_K, 24
 
         .text
-        .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final
+        .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm
 
         .macro  Q4CHK off, bytes        // offset nonzero, 64-byte aligned, off + bytes
@@ -468,6 +468,7 @@ q4_pre:
         mov     w0, w1
         mov     x1, x2
         bl      q4_ple
+        MPROF   31                              // decode: PLE
 1:      ldr     x0, [x19, #CTX_DESC7]
         add     x0, x0, x20, lsl #7
         ldr     x1, [x19, #CTX_BUF_XB]
@@ -702,6 +703,24 @@ q4_e:
         stp     x29, x30, [sp, #-176]!
         stp     x19, x20, [sp, #16]
         mov     x20, x3
+        add     x3, sp, #32
+        bl      q4_e_rows
+        mov     x19, #0
+2:      add     x12, sp, #32
+        ldr     x0, [x12, x19, lsl #3]
+        add     x1, x20, x19, lsl #9
+        bl      q4_row
+        add     x19, x19, #1
+        cmp     x19, #16
+        b.lo    2b
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #176
+        ret
+
+// void q4_e_rows(uint32 token w0, uint32 E1 w1, uint32 E2 w2, uint64 *rows x3):
+// the 16 table rows of q4_e (8 heads of the bigram's hash, 8 of the trigram's).
+// Leaf.
+q4_e_rows:
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_MMAP_BASE]
         ldr     x13, [x9, #HDR7_MULT]
@@ -725,20 +744,44 @@ q4_e:
         add     x12, x9, #HDR7_HOFF
         ldr     w12, [x12, x10, lsl #2]
         add     x13, x13, x12
-        add     x12, sp, #32
-        str     x13, [x12, x10, lsl #3]
+        str     x13, [x3, x10, lsl #3]
         add     x10, x10, #1
         cmp     x10, #16
         b.lo    1b
-        mov     x19, #0
-2:      add     x12, sp, #32
-        ldr     x0, [x12, x19, lsl #3]
-        add     x1, x20, x19, lsl #9
-        bl      q4_row
-        add     x19, x19, #1
-        cmp     x19, #16
-        b.lo    2b
-        ldp     x19, x20, [sp, #16]
+        ret
+
+// void q4_ple_prefetch(uint32 token w0): decode, before the first layer: the
+// pages of the 16 table rows that this token's PLE (q4_ple, on its layer)
+// will read are asked for at once (MADV_WILLNEED starts their reads), so the
+// random reads of the n-gram table run while the first layers do instead of
+// one after the other inside q4_row.
+q4_ple_prefetch:
+        stp     x29, x30, [sp, #-176]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, g_ctx
+        ldr     x9, [x19, #CTX_Q4F]
+        tbz     x9, #1, 9f                      // Q4F_PLE
+        ldr     x9, [x19, #CTX_PLE_TAB]
+        cbz     x9, 9f
+        add     x9, x19, #CTX_PLE_CTX           // the context of this token
+        ldp     w1, w2, [x9]
+        add     x3, sp, #32
+        bl      q4_e_rows
+        mov     x20, #0
+1:      add     x9, sp, #32
+        ldr     x0, [x9, x20, lsl #3]
+        mov     x10, #72
+        ldr     x9, [x19, #CTX_PLE_TAB]
+        madd    x0, x0, x10, x9                 // the row's bytes
+        add     x1, x0, #72
+        and     x0, x0, #~4095
+        sub     x1, x1, x0
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        add     x20, x20, #1
+        cmp     x20, #16
+        b.lo    1b
+9:      ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #176
         ret
 

@@ -37,6 +37,7 @@
         .equ MADV_HUGEPAGE,     14
         .equ MADV_DONTNEED,     4
         .equ MADV_RANDOM,       1
+        .equ MADV_WILLNEED,     3
         .equ MADV_PAGEOUT,      21
         .equ CLOCK_MONOTONIC,   1
         // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
@@ -408,7 +409,7 @@
 // s of moe_prof (moe.s), printed after the prompt by moe_prof_print; x0-x3
 // and the flags kept. Slots 0-8 and 15: the prompt of a model with experts,
 // 9-14 generation, 16-23 the steps of q35_prefill (v6)
-        .equ MPROF_LAST, (8 * 24)       // moe_prof: the last mark after the slots
+        .equ MPROF_LAST, (8 * 32)       // moe_prof: the last mark after the slots
         .macro MPROF s
         .ifdef MOE_PROF
         stp     x0, x1, [sp, #-32]!
