@@ -270,8 +270,9 @@ moe_ffn:
         ldr     x22, [x19, #CTX_BUF_MOE]        // logits
         ldr     x23, [x19, #CTX_N_EXP]
         ldr     x24, [x19, #CTX_DIM]
+        R16     x10, x20, R16_ROUTER, x11       // or its BF16 rows (q4_rows_bf16)
         ADR_L   x9, mrd                         // the router's dots, 8 experts an
-        str     x21, [x9]                       // item of the pool
+        stp     x21, x10, [x9]                  // item of the pool
         ADR_L   x0, moe_rdot_item
         add     x1, x23, #7
         lsr     x1, x1, #3
@@ -430,6 +431,8 @@ moe_layer_batch:
         mov     x21, x2                         // n
         ADR_L   x9, mr_router
         stp     x1, x21, [x9]
+        R16     x10, x20, R16_ROUTER, x11       // or its BF16 rows (q4_rows_bf16)
+        str     x10, [x9, #16]
         ADR_L   x0, moe_router_item             // each token's choices and weights,
         add     x1, x21, #3                     // four tokens an item
         lsr     x1, x1, #2
@@ -767,9 +770,12 @@ moe_router_item:
         mov     x25, #0                         // expert
 1:      ADR_L   x9, mr_router
         ldr     x0, [x9]
+        ldr     x10, [x9, #16]                  // BF16 rows, or 0
         mul     x1, x25, x23
         add     x0, x0, x1, lsl #2
-        mov     x1, x24                         // the rows of the four, the last
+        cbz     x10, 4f
+        add     x0, x10, x1, lsl #1
+4:      mov     x1, x24                         // the rows of the four, the last
         sub     x9, x27, #1                     // one again past the group
         cmp     x9, #1
         csinc   x10, x9, xzr, lo
@@ -785,8 +791,13 @@ moe_router_item:
         mov     x5, x23
         add     x6, x22, x25, lsl #2
         mov     x7, x28
+        ADR_L   x9, mr_router
+        ldr     x9, [x9, #16]
+        cbnz    x9, 5f
         bl      moe_dot4
-        add     x25, x25, #1
+        b       6f
+5:      bl      moe_dot4_a16
+6:      add     x25, x25, #1
         cmp     x25, x21
         b.lo    1b
         mov     x25, #0                         // token of the group
@@ -914,6 +925,9 @@ moe_rdot_item:
         ldr     x9, [x19, #CTX_N_EXP]
         cmp     x21, x9
         csel    x21, x21, x9, lo                // end
+        ADR_L   x9, mrd
+        ldr     x22, [x9, #8]
+        cbnz    x22, 2f
 1:      ADR_L   x9, mrd
         ldr     x0, [x9]
         ldr     x2, [x19, #CTX_DIM]
@@ -926,7 +940,23 @@ moe_rdot_item:
         add     x20, x20, #1
         cmp     x20, x21
         b.lo    1b
-        ldp     x21, x22, [sp, #32]
+        b       9f
+2:      ldr     x5, [x19, #CTX_DIM]             // BF16 rows: four experts a
+        mul     x9, x20, x5                     // moe_dot4_bf16, bit for bit
+        add     x1, x22, x9, lsl #1             // moe_dot of each (experts a
+        lsl     x9, x5, #1                      // multiple of 4, q4_rows_bf16)
+        add     x2, x1, x9
+        add     x3, x2, x9
+        add     x4, x3, x9
+        ldr     x0, [x19, #CTX_BUF_XB]
+        ldr     x6, [x19, #CTX_BUF_MOE]
+        add     x6, x6, x20, lsl #2
+        mov     x7, #4
+        bl      moe_dot4_bf16
+        add     x20, x20, #4
+        cmp     x20, x21
+        b.lo    2b
+9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -1020,6 +1050,45 @@ moe_dot4:
         movi    v27.4s, #0
 1:      ldp     q4, q5, [x0], #32
         ldp     q6, q7, [x0], #32
+        DOT4ACC v0, v1, v2, v3, x1
+        DOT4ACC v16, v17, v18, v19, x2
+        DOT4ACC v20, v21, v22, v23, x3
+        DOT4ACC v24, v25, v26, v27, x4
+        subs    x5, x5, #16
+        b.ne    1b
+        DOT4SUM v0, v1, v2, v3
+        DOT4SUM v16, v17, v18, v19
+        DOT4SUM v20, v21, v22, v23
+        DOT4SUM v24, v25, v26, v27
+        ret
+
+// void moe_dot4_a16(const uint16 *a x0, const float *b0 x1, *b1 x2, *b2 x3,
+// *b3 x4, uint64 n x5, float *out x6, uint64 ostride x7): moe_dot4 with a in
+// BF16 (a router's row, q4_rows_bf16), each 16 values widened exactly (SHLL
+// #16) into the registers that moe_dot4 loads their F32 values into: bit for
+// bit moe_dot4 on those values. Leaf.
+moe_dot4_a16:
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        movi    v2.4s, #0
+        movi    v3.4s, #0
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v19.4s, #0
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        movi    v23.4s, #0
+        movi    v24.4s, #0
+        movi    v25.4s, #0
+        movi    v26.4s, #0
+        movi    v27.4s, #0
+1:      ldp     q4, q6, [x0], #32               // values 0-7, 8-15
+        shll2   v5.4s, v4.8h, #16               // 4-7
+        shll    v4.4s, v4.4h, #16               // 0-3
+        shll2   v7.4s, v6.8h, #16               // 12-15
+        shll    v6.4s, v6.4h, #16               // 8-11
         DOT4ACC v0, v1, v2, v3, x1
         DOT4ACC v16, v17, v18, v19, x2
         DOT4ACC v20, v21, v22, v23, x3
@@ -1248,7 +1317,7 @@ moe_prof: .skip MPROF_LAST + 8          // MPROF: ticks per slot, the last mark
 tokp_n:   .skip 8                       // tok_prof_mark: marks so far
 tokp_t:   .skip TOKP_MAX * 8            // their counter values
         .endif
-mr_router: .skip 16                     // the router of moe_layer_batch's layer, n
+mr_router: .skip 24                     // the router of moe_layer_batch's layer, n, its BF16 rows
 mlb:       .skip 16                     // its group: the pairs' list entries, their count
-mrd:       .skip 8                      // moe_ffn's router (moe_rdot_item)
+mrd:       .skip 16                     // moe_ffn's router (moe_rdot_item), its BF16 rows
 mg:        .skip MG_SZ                  // moe_ffn's gate/up job (moe_gu_item)

@@ -405,6 +405,23 @@
         add     \reg, \reg, :lo12:\sym
         .endm
 
+// R16 rd, layer, off, tmp: rd = the layer's BF16 rows from q4_rows_bf16 (q4.s)
+// at off (R16_ROUTER: its router's, R16_BA: DeltaNet's b and a), or 0: then
+// the F32 rows of the file. Layers from Q4R16_MAX on have none. Clobbers tmp
+// and the flags.
+        .equ Q4R16_MAX, 128
+        .equ R16_ROUTER, 0
+        .equ R16_BA, 8
+        .macro R16 rd, layer, off, tmp
+        cmp     \layer, #Q4R16_MAX
+        csel    \tmp, \layer, xzr, lo
+        adrp    \rd, q4_r16
+        add     \rd, \rd, :lo12:q4_r16
+        add     \rd, \rd, \tmp, lsl #4
+        ldr     \rd, [\rd, #\off]
+        csel    \rd, \rd, xzr, lo
+        .endm
+
 // --defsym MOE_PROF=1 (tests): counter ticks since the last mark into slot
 // s of moe_prof (moe.s), printed after the prompt by moe_prof_print; x0-x3
 // and the flags kept. Slots 0-8 and 15: the prompt of a model with experts,

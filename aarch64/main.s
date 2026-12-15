@@ -234,6 +234,7 @@ _start:
 4:      ldr     x0, [x24, #O_TOKENIZE]  // the PLE projections in BF16 (no
         cbnz    x0, 2f                  // weights for --tokenize)
         bl      q4_ple_bf16
+        bl      q4_rows_bf16            // the routers', the indexer's
 2:      bl      sys_clock_ns
         ldr     x1, [x24, #O_T0]
         sub     x0, x0, x1

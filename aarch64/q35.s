@@ -46,6 +46,7 @@
         .equ    QP_PD, 136                      // q35_pack_item: the same
         .equ    QP_PS, 144
         .equ    QP_PK, 152
+        .equ    QP_BA16, 160                    // b, a's BF16 rows (q4_rows_bf16), or 0
 
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
@@ -308,47 +309,42 @@ dn_step:
         SET_KTAB0
         bl      tp_matmul
         MPROF   25                              // decode: the fused projection
-        // b and a: 2 nvh F32 rows of dim, four at a time
-        ldr     x27, [x21, #D_BA]
-        add     x27, x27, x22
-        ADR_L   x28, dn_ba
-        lsl     x20, x25, #1                    // rows left
-3:      ldr     x0, [x19, #CTX_BUF_XB]
-        ldr     x5, [x19, #CTX_DIM]
-        lsl     x9, x5, #2
-        mov     x1, x27
-        add     x2, x1, x9
-        add     x3, x2, x9
-        add     x4, x3, x9
-        add     x27, x4, x9
-        mov     x6, x28
-        mov     x7, #4
-        bl      moe_dot4
-        add     x28, x28, #16
-        subs    x20, x20, #4
-        b.hi    3b
+        // b and a: 2 nvh rows of dim (F32, or BF16 from q4_rows_bf16), four
+        // rows an item of the pool (dn_ba_item)
+        ldr     x10, [x21, #D_BA]
+        add     x10, x10, x22
+        mov     x11, #0
+        R16     x12, x20, R16_BA, x9
+        cbz     x12, 3f
+        mov     x10, x12
+        mov     x11, #1
+3:      ADR_L   x9, dn_bap
+        stp     x10, x11, [x9]
+        ADR_L   x0, dn_ba_item
+        lsl     x1, x25, #1
+        add     x1, x1, #3
+        lsr     x1, x1, #2
+        bl      tp_for
         MPROF   26                              // decode: b and a
-        // the convolution over the channels, in place, and its history
-        mov     x0, x26
+        // the convolution over the channels, in place, and its history, then
+        // the L2 norms of q (scaled by 1/sqrt(128)) and k: a block of 128
+        // channels an item of the pool (dn_conv_item)
+        ADR_L   x9, dn_cvp
         ldr     x2, [x19, #CTX_NVH]
         lsl     x1, x2, #16
         add     x1, x1, x23                     // history after the states
+        stp     x26, x1, [x9]
         ldr     x2, [x21, #D_CONV]
         add     x2, x2, x22
         add     x3, x25, x24, lsr #8
         lsl     x3, x3, #7                      // channels: 2 nkh 128 + nvh 128
         lsl     x4, x3, #2
-        bl      dn_conv
-        // L2 norms: q scaled by 1/sqrt(128), k
-        mov     x0, x26
-        lsr     x1, x24, #9
-        ADR_L   x9, dn_consts
-        ldr     s0, [x9]                        // 1/sqrt(128)
-        bl      dn_l2norm
-        add     x0, x26, x24
-        lsr     x1, x24, #9
-        fmov    s0, #1.0
-        bl      dn_l2norm
+        stp     x2, x4, [x9, #16]
+        lsr     x5, x24, #9
+        str     x5, [x9, #32]
+        ADR_L   x0, dn_conv_item
+        lsr     x1, x3, #7
+        bl      tp_for
         // the gates: beta = sigmoid(b), decay = exp(A softplus(a + dt))
         ADR_L   x0, dn_ba
         ldr     x1, [x21, #D_DTA]
@@ -385,6 +381,68 @@ dn_step:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #DS_SZ
+        ret
+
+// void dn_ba_item(uint64 i x0): b and a rows 4 i .. 4 i + 3 for buf_xb into
+// dn_ba (dn_step), from the layer's rows at dn_bap: F32 by moe_dot4, or BF16
+// (q4_rows_bf16) by moe_dot4_bf16, bit for bit the same.
+dn_ba_item:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, dn_bap
+        ldp     x10, x11, [x9]                  // the rows, 1: BF16
+        ADR_L   x12, g_ctx
+        ldr     x5, [x12, #CTX_DIM]
+        lsl     x13, x5, #2
+        lsr     x13, x13, x11                   // bytes of a row
+        lsl     x14, x0, #2
+        mul     x14, x14, x13
+        add     x1, x10, x14
+        add     x2, x1, x13
+        add     x3, x2, x13
+        add     x4, x3, x13
+        ADR_L   x6, dn_ba
+        add     x6, x6, x0, lsl #4
+        mov     x7, #4
+        ldr     x0, [x12, #CTX_BUF_XB]
+        cbnz    x11, 1f
+        bl      moe_dot4
+        ldp     x29, x30, [sp], #16
+        ret
+1:      bl      moe_dot4_bf16
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void dn_conv_item(uint64 i x0): dn_conv of channels 128 i .. 128 i + 127
+// (dn_cvp: x, the history, the taps, plane bytes, nkh), then, in a block of
+// q or k, its head's L2 norm (dn_l2norm; q scaled by 1/sqrt(128)): each
+// channel and head as dn_step ran them, bit for bit.
+dn_conv_item:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        ADR_L   x20, dn_cvp
+        lsl     x9, x19, #9                     // the block's byte offset
+        ldp     x0, x1, [x20]
+        add     x0, x0, x9
+        add     x1, x1, x9
+        ldp     x2, x4, [x20, #16]
+        add     x2, x2, x9
+        mov     x3, #128
+        bl      dn_conv
+        ldr     x9, [x20, #32]                  // nkh
+        cmp     x19, x9, lsl #1
+        b.hs    9f                              // v: no norm
+        ldr     x0, [x20]
+        add     x0, x0, x19, lsl #9
+        mov     x1, #1
+        fmov    s0, #1.0                        // k
+        cmp     x19, x9
+        b.hs    1f
+        ADR_L   x10, dn_consts
+        ldr     s0, [x10]                       // q: 1/sqrt(128)
+1:      bl      dn_l2norm
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // void dn_gates(const float *ba x0, const float *dta x1, float *beta x2,
@@ -1087,6 +1145,8 @@ q35_prefill:
         add     x0, x0, x22
         str     x0, [x28, #QP_\f]
         .endr
+        R16     x0, x24, R16_BA, x9             // b, a's BF16 rows, or 0
+        str     x0, [x28, #QP_BA16]
         ldr     x0, [x27, #D_KIND]
         str     x0, [x28, #QP_GATE]
         ldr     x1, [x19, #CTX_Q_DIM]           // rows of the fused projection
@@ -1972,10 +2032,11 @@ q35_rows_item:
 // void dnb_ba_item(uint64 t x0): b and a of token t (its row of buf_bxb)
 // into qp_ba[t].
 dnb_ba_item:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
+        str     x25, [sp, #64]
         ADR_L   x9, g_ctx
         ldr     x21, [x9, #CTX_DIM]
         ldr     x10, [x9, #CTX_NVH]
@@ -1988,6 +2049,10 @@ dnb_ba_item:
         ADR_L   x9, qp
         ldr     x23, [x9, #QP_BA]
         lsl     x24, x21, #2
+        ldr     x25, [x9, #QP_BA16]             // BF16 rows (q4_rows_bf16): by
+        cbz     x25, 1f                         // moe_dot4_bf16, bit for bit
+        mov     x23, x25
+        lsr     x24, x24, #1
 1:      mov     x0, x19
         mov     x1, x23
         add     x2, x1, x24
@@ -1997,14 +2062,18 @@ dnb_ba_item:
         mov     x5, x21
         mov     x6, x20
         mov     x7, #4
+        cbnz    x25, 2f
         bl      moe_dot4
-        add     x20, x20, #16
+        b       3f
+2:      bl      moe_dot4_bf16
+3:      add     x20, x20, #16
         subs    x22, x22, #4
         b.hi    1b
+        ldr     x25, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #80
         ret
 
 // void dnb_conv_item(uint64 i x0): the convolution of channels 128 i ..
@@ -2520,10 +2589,12 @@ qp_ring3: .asciz " ms of them before a matmul (not while the NPU ran)\n"
 g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
 g_dn_bytes: .skip 8                             // the bytes of all slots
 dn_ba:    .skip 4 * 128                         // b [nvh], a [nvh]
+dn_bap:   .skip 16                              // dn_ba_item: the layer's b, a rows, 1: BF16
+dn_cvp:   .skip 40                              // dn_conv_item: x, history, taps, plane, nkh
 dn_beta:  .skip 4 * 64
 dn_decay: .skip 4 * 64
 dn_par:   .skip 64                              // the heads' job (dn_head_item)
-qp:       .skip 160                             // q35_prefill's layer and pass
+qp:       .skip 168                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
 qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),
                                                 // beta [64], decay [64] a token

@@ -36,15 +36,20 @@
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
         .global q4_pf_ple_prefetch
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm, q4_ple_bf16
+        .global q4_rows_bf16, q4_r16
 
+        .equ    Q4BF_MAX, 2 + 2 * Q4R16_MAX     // q4_bf16's pairs at most: PLE's,
+                                                // the indexer's of every layer
         .macro  Q4BF16 w, r             // \r = the BF16 copy of the F32 rows at \w
-        ADR_L   x10, q4_bf16            // (q4_ple_bf16), else 0; x10-x12
-        ldp     x11, x12, [x10]
+        ADR_L   x10, q4_bf16            // (q4_ple_bf16, q4_rows_bf16), else 0;
+        mov     \r, #0                  // x10-x12
+.Lq4bf_a\@:
+        ldp     x11, x12, [x10], #16
+        cbz     x11, .Lq4bf_b\@
         cmp     \w, x11
-        csel    \r, x12, xzr, eq
-        ldp     x11, x12, [x10, #16]
-        cmp     \w, x11
-        csel    \r, x12, \r, eq
+        b.ne    .Lq4bf_a\@
+        mov     \r, x12
+.Lq4bf_b\@:
         .endm
 
         .macro  Q4CHK off, bytes        // offset nonzero, 64-byte aligned, off + bytes
@@ -329,24 +334,13 @@ q4_mix:
         ldr     x23, [x19, #CTX_MMAP_BASE]
         ldr     x24, [x19, #CTX_DIM]
         MPROF   40                              // decode: up to the mixer (the adds)
-        mov     x9, #0                          // the streams' RMSNorm
-1:      str     x9, [sp, #64]
-        mul     x10, x9, x24
-        lsl     x10, x10, #2
-        ldr     x0, [x19, #CTX_BUF_HN]
-        add     x0, x0, x10
-        ldr     x1, [x19, #CTX_BUF_H]
-        add     x1, x1, x10
-        ldr     x2, [x20]
-        add     x2, x2, x23
-        add     x2, x2, x10
-        mov     x3, x24
-        ldr     s0, [x19, #CTX_RMS_EPS]
-        bl      rmsnorm
-        ldr     x9, [sp, #64]
-        add     x9, x9, #1
-        cmp     x9, #HC
-        b.lo    1b
+        ldr     x9, [x20]                       // the streams' RMSNorm, a stream
+        add     x9, x9, x23                     // an item of the pool
+        ADR_L   x10, q4_mxp
+        stp     x9, x21, [x10]
+        ADR_L   x0, q4_norm_item
+        mov     x1, #HC
+        bl      tp_for
         MPROF   41                              // decode: the mixer's norms
         ldr     x0, [x20, #8]                   // r = down . Hn
         add     x0, x0, x23
@@ -372,11 +366,10 @@ q4_mix:
         SET_KTAB0Q4
         bl      tp_matmul
         MPROF   44                              // decode: the mixer's up
-        mov     x0, x21
-        ldr     x1, [x19, #CTX_BUF_HG]
-        ldr     x2, [x19, #CTX_BUF_HN]
-        mov     x3, x24
-        bl      q4_mean
+        ADR_L   x0, q4_mmean_item               // the gated mean, 256 values an
+        add     x1, x24, #255                   // item of the pool
+        lsr     x1, x1, #8
+        bl      tp_for
         MPROF   45                              // decode: its gated mean
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -408,10 +401,14 @@ q4_lo:
 
 // void q4_mean(float *out x0, const float *g x1, const float *hn x2, uint64
 // dim x3): out[i] = the mean over the streams s of sigmoid(g[s][i]) hn[s][i].
+// q4_mean_n: the same for i < n x4 (a multiple of 4), the streams dim apart.
 // Leaf, clobbers x0-x13, v0-v31.
 q4_mean:
+        mov     x4, x3
+q4_mean_n:
         EXP_CONSTS
         fmov    v8.4s, #0.25
+        lsl     x9, x4, #2                      // bytes of the n values
         lsl     x4, x3, #2
         add     x5, x1, x4
         add     x6, x5, x4
@@ -439,35 +436,75 @@ q4_mean:
         fmul    v9.4s, v9.4s, v8.4s
         str     q9, [x0, x13]
         add     x13, x13, #16
-        cmp     x13, x4
+        cmp     x13, x9
         b.lo    1b
         ret
 
-// void q4_add(const float *y x0): stream s of buf_h += w_s y, the weights of
-// the last q4_mix with inject (buf_hr + 4 lr).
-q4_add:
-        stp     x29, x30, [sp, #-48]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        ADR_L   x19, g_ctx
-        mov     x20, x0
-        mov     x21, #0
-1:      ldr     x0, [x19, #CTX_BUF_H]
-        ldr     x2, [x19, #CTX_DIM]
-        mul     x9, x21, x2
+// void q4_norm_item(uint64 s x0): q4_mix's RMSNorm of stream s of buf_h into
+// buf_hn, by its norm's weights (q4_mxp)
+q4_norm_item:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x12, g_ctx
+        ldr     x3, [x12, #CTX_DIM]
+        mul     x10, x0, x3
+        lsl     x10, x10, #2
+        ldr     x0, [x12, #CTX_BUF_HN]
+        add     x0, x0, x10
+        ldr     x1, [x12, #CTX_BUF_H]
+        add     x1, x1, x10
+        ADR_L   x9, q4_mxp
+        ldr     x2, [x9]
+        add     x2, x2, x10
+        ldr     s0, [x12, #CTX_RMS_EPS]
+        bl      rmsnorm
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void q4_mmean_item(uint64 i x0): q4_mix's gated mean of values 256 i ..
+// 256 i + 255 (q4_mxp: its output). Leaf (tail call).
+q4_mmean_item:
+        ADR_L   x12, g_ctx
+        ldr     x3, [x12, #CTX_DIM]
+        lsl     x10, x0, #8                     // the first value
+        sub     x4, x3, x10
+        mov     x9, #256
+        cmp     x4, x9
+        csel    x4, x4, x9, lo                  // values
+        ADR_L   x9, q4_mxp
+        ldr     x0, [x9, #8]
+        add     x0, x0, x10, lsl #2
+        ldr     x1, [x12, #CTX_BUF_HG]
+        add     x1, x1, x10, lsl #2
+        ldr     x2, [x12, #CTX_BUF_HN]
+        add     x2, x2, x10, lsl #2
+        b       q4_mean_n
+
+// void q4_add_item(uint64 s x0): stream s of buf_h += w_s y (q4_add). Leaf
+// (tail call).
+q4_add_item:
+        ADR_L   x12, g_ctx
+        ldr     x2, [x12, #CTX_DIM]
+        mul     x9, x0, x2
+        ldr     x10, [x12, #CTX_BUF_HR]
+        ldr     x11, [x12, #CTX_HC_LR]
+        add     x10, x10, x11, lsl #2
+        ldr     s0, [x10, x0, lsl #2]
+        ldr     x0, [x12, #CTX_BUF_H]
         add     x0, x0, x9, lsl #2
-        mov     x1, x20
-        ldr     x9, [x19, #CTX_BUF_HR]
-        ldr     x10, [x19, #CTX_HC_LR]
-        add     x9, x9, x10, lsl #2
-        ldr     s0, [x9, x21, lsl #2]
-        bl      moe_axpy
-        add     x21, x21, #1
-        cmp     x21, #HC
-        b.lo    1b
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ADR_L   x1, q4_mxp
+        ldr     x1, [x1, #16]
+        b       moe_axpy
+
+// void q4_add(const float *y x0): stream s of buf_h += w_s y, the weights of
+// the last q4_mix with inject (buf_hr + 4 lr); a stream an item of the pool.
+q4_add:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, q4_mxp
+        str     x0, [x9, #16]
+        ADR_L   x0, q4_add_item
+        mov     x1, #HC
+        bl      tp_for
+        ldp     x29, x30, [sp], #16
         ret
 
 // void q4_pre(uint64 layer x0, uint32 token w1, uint64 pos x2): PLE when
@@ -965,6 +1002,275 @@ q4_ple_bf16:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
+        ret
+
+// void q4_rows_bf16(void): F32 rows read for every token that are BF16 in
+// the GGUF they came from, as BF16 rows in memory of their own, each kind
+// only if every value of it is exactly a BF16: the layers' routers (F32
+// [experts][dim]; q4_r16, R16: moe_ffn, moe_layer_batch), the DeltaNet
+// layers' b and a rows (F32 [2 nvh][dim]; R16: dn_step, q35_prefill) and the
+// indexer's query and key rows (F32 [QSA_H x QSA_D][dim], [QSA_D][dim]; pairs
+// of q4_bf16 after PLE's: q4_mv, q4_bmm). Half the bytes, widened back
+// exactly; the F32 pages of a converted kind leave the page cache.
+        .equ    RB_PAIRS, 96                    // q4_bf16's pairs so far
+        .equ    RB_PAIRS0, 104                  // before this call (PLE's)
+        .equ    RB_KIND, 112                    // the kind of the pass (rb_pass)
+        .equ    RB_DONE, 120                    // kinds converted: bit 0 routers,
+                                                // 1 b and a, 2 the indexer
+q4_rows_bf16:
+        stp     x29, x30, [sp, #-128]!
+        mov     x29, sp                         // rb_index reads RB_PAIRS
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        ldr     x20, [x19, #CTX_MMAP_BASE]
+        ldr     x21, [x19, #CTX_N_LAYERS]
+        cmp     x21, #Q4R16_MAX
+        b.hi    9f
+        ldr     x22, [x19, #CTX_DIM]
+        tst     x22, #31                        // moe_dot4_bf16: 32 values a step
+        b.ne    9f
+        ldr     x9, [x19, #CTX_N_EXP]
+        tst     x9, #3                          // moe_rdot_item: four experts a
+        b.ne    9f                              // step
+        mul     x23, x9, x22                    // a router's values
+        ldr     x9, [x19, #CTX_NVH]
+        lsl     x9, x9, #1
+        tst     x9, #3                          // dn_ba_item: four rows an item
+        b.ne    9f
+        mul     x24, x9, x22                    // b and a's values
+        ADR_L   x9, q4_bf16                     // q4_bf16's pairs so far
+        mov     x10, #0
+0:      add     x11, x9, x10, lsl #4
+        ldr     x11, [x11]
+        cbz     x11, 1f
+        add     x10, x10, #1
+        b       0b
+1:      stp     x10, x10, [sp, #RB_PAIRS]
+        str     xzr, [sp, #RB_DONE]
+        mov     x0, #(QSA_H * QSA_D + QSA_D)    // the indexer's values
+        mul     x0, x0, x22
+        add     x0, x0, x23
+        add     x0, x0, x24
+        mul     x0, x0, x21
+        lsl     x28, x0, #1                     // BF16 bytes, at most
+        mov     x0, x28
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    9f
+        mov     x25, x0                         // the buffer
+        mov     x26, x0                         // its next row
+        mov     x0, #0                          // the routers, b and a, the
+        bl      rb_pass                         // indexer's rows
+        mov     x0, #1
+        bl      rb_pass
+        mov     x0, #2
+        bl      rb_pass
+        ldr     x9, [sp, #RB_DONE]
+        cbnz    x9, 2f
+        mov     x0, x25                         // none: the buffer back
+        mov     x1, x28
+        bl      sys_munmap
+        b       9f
+2:      mov     x0, #2
+        ADR_L   x1, q4r16_msg1
+        bl      write_cstr
+        ldr     x9, [sp, #RB_DONE]
+        and     x1, x9, #1
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, q4r16_msg2
+        bl      write_cstr
+        ldr     x9, [sp, #RB_DONE]
+        ubfx    x1, x9, #1, #1
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, q4r16_msg3
+        bl      write_cstr
+        ldr     x9, [sp, #RB_DONE]
+        ubfx    x1, x9, #2, #1
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, q4r16_msg4
+        bl      write_cstr
+        sub     x1, x26, x25                    // MiB
+        lsr     x1, x1, #20
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, q4bf_msg2
+        bl      write_cstr
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #128
+        ret
+
+// rb_pass(kind x0: 0 the routers, 1 b and a, 2 the indexer's rows): q4_rows_
+// bf16's pass over the layers for one kind (its registers and frame, x29):
+// every layer's rows of the kind into x26 on; all exact: the kind's bit in
+// RB_DONE and its F32 pages out, else its entries back to 0 and x26 back.
+rb_pass:
+        stp     x29, x30, [sp, #-32]!
+        str     x26, [sp, #16]                  // x26 at the start
+        str     x0, [x29, #RB_KIND]
+        mov     x27, #0                         // layer
+1:      mov     x0, #0                          // convert
+        bl      rb_layer
+        cbnz    x0, 7f
+        add     x27, x27, #1
+        cmp     x27, x21
+        b.lo    1b
+        mov     x27, #0                         // all exact: the pages out
+2:      mov     x0, #1
+        bl      rb_layer
+        add     x27, x27, #1
+        cmp     x27, x21
+        b.lo    2b
+        ldr     x9, [x29, #RB_KIND]
+        mov     x10, #1
+        lsl     x10, x10, x9
+        ldr     x11, [x29, #RB_DONE]
+        orr     x11, x11, x10
+        str     x11, [x29, #RB_DONE]
+        b       9f
+7:      ldr     x26, [sp, #16]                  // not all exact: F32 as before
+        ldr     x9, [x29, #RB_KIND]
+        cmp     x9, #2
+        b.eq    8f
+        ADR_L   x10, q4_r16                     // the kind's entries of q4_r16
+        add     x10, x10, x9, lsl #3            // (R16_ROUTER 0, R16_BA 8)
+        mov     x11, #Q4R16_MAX
+71:     str     xzr, [x10], #16
+        subs    x11, x11, #1
+        b.ne    71b
+        b       9f
+8:      ldr     x10, [x29, #RB_PAIRS0]          // q4_bf16 back to PLE's pairs
+        ldr     x11, [x29, #RB_PAIRS]
+        str     x10, [x29, #RB_PAIRS]
+        ADR_L   x9, q4_bf16
+        add     x9, x9, x10, lsl #4
+81:     cmp     x10, x11
+        b.hs    9f
+        stp     xzr, xzr, [x9], #16
+        add     x10, x10, #1
+        b       81b
+9:      ldp     x29, x30, [sp], #32
+        ret
+
+// rb_layer(out x0: 0 convert, 1 page out) -> x0 = 0, or 1 if a value is not
+// exactly a BF16: rb_pass's step for layer x27 and the kind RB_KIND.
+rb_layer:
+        stp     x29, x30, [sp, #-48]!
+        str     x0, [sp, #16]                   // out; [24] the entry, [32] values
+        ldr     x9, [x29, #RB_KIND]
+        cmp     x9, #1
+        b.eq    2f
+        b.hi    4f
+        ldr     x9, [x19, #CTX_LAYER_STRIDE]    // the router
+        ldr     x10, [x19, #CTX_LAYERS_PTR]
+        madd    x10, x27, x9, x10
+        ldr     x0, [x10, #D_ROUTER]
+        add     x0, x0, x20
+        mov     x2, x23
+        mov     x3, #R16_ROUTER
+        b       3f
+2:      ldr     x9, [x19, #CTX_LAYER_STRIDE]    // b and a: DeltaNet layers
+        ldr     x10, [x19, #CTX_LAYERS_PTR]
+        madd    x10, x27, x9, x10
+        ldr     x9, [x10, #D_KIND]
+        cbnz    x9, 8f
+        ldr     x0, [x10, #D_BA]
+        add     x0, x0, x20
+        mov     x2, x24
+        mov     x3, #R16_BA
+3:      ldr     x9, [sp, #16]
+        cbz     x9, 31f
+        lsl     x1, x2, #2                      // page out
+        bl      q4_pageout
+        b       8f
+31:     stp     x3, x2, [sp, #24]
+        mov     x1, x26
+        bl      f32_bf16_exact
+        cbnz    x0, 9f
+        ldp     x3, x2, [sp, #24]
+        ADR_L   x9, q4_r16
+        add     x9, x9, x27, lsl #4
+        str     x26, [x9, x3]
+        add     x26, x26, x2, lsl #1
+        b       8f
+4:      ldr     x9, [sp, #16]                   // the indexer's
+        cbz     x9, 5f
+        ldr     x9, [x19, #CTX_DESC7]           // page out
+        add     x9, x9, x27, lsl #7
+        ldr     x10, [x9, #D7_IQ]
+        ldr     x11, [x9, #D7_IK]
+        cbz     x10, 8f
+        cbz     x11, 8f
+        add     x0, x10, x20
+        mov     x1, #(QSA_H * QSA_D * 4)
+        mul     x1, x1, x22
+        bl      q4_pageout
+        ldr     x9, [x19, #CTX_DESC7]
+        add     x9, x9, x27, lsl #7
+        ldr     x0, [x9, #D7_IK]
+        add     x0, x0, x20
+        mov     x1, #(QSA_D * 4)
+        mul     x1, x1, x22
+        bl      q4_pageout
+        b       8f
+5:      mov     x0, #D7_IQ
+        bl      rb_index
+        cbnz    x0, 9f
+        mov     x0, #D7_IK
+        bl      rb_index
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x29, x30, [sp], #48
+        ret
+
+// rb_index(descriptor offset x0: D7_IQ or D7_IK) -> x0 = 0, or 1 if a value
+// is not exactly a BF16: rb_layer's step for layer x27's indexer rows at that
+// offset of its v7 descriptor (none: nothing), into x26 on, as a pair of
+// q4_bf16 (RB_PAIRS in q4_rows_bf16's frame, x29).
+rb_index:
+        stp     x29, x30, [sp, #-32]!
+        ldr     x9, [x19, #CTX_DESC7]
+        add     x9, x9, x27, lsl #7
+        ldr     x10, [x9, #D7_IQ]
+        ldr     x11, [x9, #D7_IK]
+        cbz     x10, 8f                         // no indexer
+        cbz     x11, 8f
+        ldr     x12, [x9, x0]
+        add     x12, x12, x20                   // the F32 rows
+        cmp     x0, #D7_IQ
+        mov     x2, #(QSA_H * QSA_D)
+        mov     x9, #QSA_D
+        csel    x2, x2, x9, eq
+        mul     x2, x2, x22                     // their values
+        stp     x12, x2, [sp, #16]
+        mov     x0, x12
+        mov     x1, x26
+        bl      f32_bf16_exact
+        cbnz    x0, 9f
+        ldp     x12, x2, [sp, #16]
+        ldr     x9, [x29, #RB_PAIRS]
+        ADR_L   x10, q4_bf16
+        add     x10, x10, x9, lsl #4
+        stp     x12, x26, [x10]
+        add     x9, x9, #1
+        str     x9, [x29, #RB_PAIRS]
+        add     x26, x26, x2, lsl #1
+8:      mov     x0, #0
+9:      ldp     x29, x30, [sp], #32
         ret
 
 // void q4_pageout(void *p x0, uint64 bytes x1): MADV_PAGEOUT on the whole
@@ -2008,12 +2314,19 @@ iq4nl_kv:  .byte -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69
 q4_consts: .double 1e-6, 700.0
 q4bf_msg1: .asciz "[asm-llm] ple    : key and value rows in BF16 (exactly the F32 values), "
 q4bf_msg2: .asciz " MiB\n"
+q4r16_msg1: .asciz "[asm-llm] rows   : in BF16 (exactly the F32 values): routers "
+q4r16_msg2: .asciz ", DeltaNet b and a "
+q4r16_msg3: .asciz ", the indexer "
+q4r16_msg4: .asciz "; "
 
         .bss
         .p2align 3
 q4_mvp: .skip   48
+q4_mxp: .skip   24                              // q4_mix's items: the norm's weights, out; q4_add's y
 q4pp:   .skip   128
-q4_bf16: .skip  32                              // PLE's key and value: F32 rows, their BF16 copy
+q4_bf16: .skip  16 * (Q4BF_MAX + 1)             // pairs of F32 rows, their BF16 copy (PLE's key and
+                                                // value, the indexer's); a zero pair ends them
+q4_r16: .skip   16 * Q4R16_MAX                  // per layer: the router's BF16 rows, b and a's (R16)
 q4pf_busy: .skip 8                              // 1 while a prefetch thread asks
 q4pf_args: .skip 24                             // its tokens, n, the first
         .equ    Q4PF_STACK, 16384
