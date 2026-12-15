@@ -650,10 +650,22 @@ _start:
         bl      q35_prefill
         SPEC_T1 0
         SPEC_T0
-        ADR_L   x10, spec_k             // the trunk's token at P + k
-        ldr     x10, [x10]
-        add     x0, x26, x10
-        bl      mtp_trunk_next
+        ADR_L   x10, spec_k             // the trunk's token at P + k and,
+        ldr     x10, [x10]              // with a Q6_K head, the one at P + k
+        add     x0, x26, x10            // + 1 in the same pass over the head
+        ADR_L   x9, g_lmh_wt            // (used if the draft is taken)
+        ldr     w9, [x9]
+        cmp     w9, #5
+        b.ne    82f
+        bl      mtp_trunk_next2
+        ADR_L   x9, spec_t2
+        str     x1, [x9]
+        mov     x9, #1
+        b       83f
+82:     bl      mtp_trunk_next
+        mov     x9, #0
+83:     ADR_L   x10, spec_h2
+        str     x9, [x10]
         SPEC_T1 1
         mov     x27, x0
         ADR_L   x11, mtp_drafts
@@ -669,7 +681,13 @@ _start:
         add     x12, x12, #1
         str     x12, [x11]
         SPEC_EMIT
-        SPEC_T0
+        ADR_L   x9, spec_h2             // the token at P + k + 1: from that
+        ldr     x9, [x9]                // pass, or its own head
+        cbz     x9, 84f
+        ADR_L   x9, spec_t2
+        ldr     x27, [x9]
+        b       86f
+84:     SPEC_T0
         ADR_L   x10, spec_k
         ldr     x10, [x10]
         add     x0, x26, x10
@@ -677,6 +695,7 @@ _start:
         bl      mtp_trunk_next
         SPEC_T1 1
         mov     x27, x0
+86:
         ADR_L   x10, spec_k
         ldr     x10, [x10]
         add     x11, x26, x10
@@ -1423,6 +1442,8 @@ spec_k:   .skip 8                       // --mtp-spec: tokens pending, the MTP
 spec_next: .skip 8                      // block's first entry not made, 1: the
 spec_ok:  .skip 8                       // snapshot holds the state after P - 1,
 spec_snap: .skip 8                      // the snapshot's buffer
+spec_t2:  .skip 8                       // the trunk's token after the draft's
+spec_h2:  .skip 8                       // position, 1: computed (mtp_trunk_next2)
 spec_t0:  .skip 8                       // SPEC_T0's counter, the ticks of the
 spec_t:   .skip 40                      // parts (SPEC_T1)
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on

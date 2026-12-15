@@ -57,7 +57,7 @@
         .text
         .global mtp_open, mtp_repack, mtp_step, mtp_prefill, g_mtp_path, mtp_on
         .global tf_first, tf_end, tf_mode, tf_fin, mtp_drafts, mtp_hits, mtp_draft
-        .global mtp_copy, mtp_trunk_next, mtp_draft_from
+        .global mtp_copy, mtp_trunk_next, mtp_draft_from, mtp_trunk_next2
 
         .macro  MCHK off, ctxf                  // the header's u32 at off = the
         ldr     w9, [x20, #\off]                // model's field, else 7f
@@ -645,6 +645,110 @@ mtp_trunk_next:
         ldp     x29, x30, [sp], #16
         ret
 
+// (uint32 x0, uint32 x1) mtp_trunk_next2(uint64 n x0): the trunk's next
+// tokens after positions n - 1 and n of the last q35_prefill: both final
+// mixers (q4_pf_final; the first one's output kept, as the mixers' GEMVs
+// quantize into q8_xq), both rows quantized (q8_xq / q8_xs and h2_xq /
+// h2_xs), one job over the LM head's rows with the two-x GEMV (the weights
+// read once, each output that of the GEMV bit for bit: mtp_h2_item), the
+// argmax of each. Q6_K heads only (the caller checks g_lmh_wt = 5).
+        .equ    H2_ROWS, 1024                   // LM head rows a pool item
+mtp_trunk_next2:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ADR_L   x19, g_ctx
+        mov     x20, x0
+        ADR_L   x9, h2_st                       // the second logits (once)
+        ldr     x0, [x9]
+        cbnz    x0, 1f
+        ldr     x0, [x19, #CTX_VOCAB_SIZE]
+        lsl     x0, x0, #2
+        ldr     x1, [x19, #CTX_DIM]
+        add     x0, x0, x1, lsl #2              // and a row of the first x
+        bl      sys_mmap_anon
+        ADR_L   x9, h2_st
+        str     x0, [x9]
+1:      mov     x0, x20                         // row n - 1: its final mixer,
+        bl      q4_pf_final                     // the output kept past the
+        ADR_L   x9, h2_st                       // second logits
+        ldr     x0, [x9]
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        add     x0, x0, x1, lsl #2
+        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        bl      mtp_copy
+        add     x0, x20, #1                     // row n
+        bl      q4_pf_final
+        ldr     x0, [x19, #CTX_BUF_X]           // both quantized now
+        ldr     x1, [x19, #CTX_DIM]
+        ADR_L   x2, h2_xq
+        ADR_L   x3, h2_xs
+        ADR_L   x5, h2_xf
+        bl      quantize_core
+        ADR_L   x9, h2_st
+        ldr     x0, [x9]
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        add     x0, x0, x1, lsl #2
+        ldr     x1, [x19, #CTX_DIM]
+        bl      quantize_x_q8_0
+        ADR_L   x9, q6h2                        // the deltas of the second
+        ADR_L   x10, h2_st                      // output, x and x scales
+        ldr     x10, [x10]
+        ldr     x11, [x19, #CTX_BUF_LOGITS]
+        sub     x10, x10, x11
+        ADR_L   x11, h2_xq
+        ADR_L   x12, q8_xq
+        sub     x11, x11, x12
+        ADR_L   x12, h2_xs
+        ADR_L   x13, q8_xs
+        sub     x12, x12, x13
+        stp     x10, x11, [x9]
+        str     x12, [x9, #16]
+        ADR_L   x0, mtp_h2_item
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        add     x1, x1, #(H2_ROWS - 1)
+        lsr     x1, x1, #10
+        bl      tp_for
+        ldr     x0, [x19, #CTX_BUF_LOGITS]
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        mov     x21, x0
+        ADR_L   x9, h2_st
+        ldr     x0, [x9]
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        mov     x1, x0
+        mov     x0, x21
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void mtp_h2_item(uint64 i x0, uint64 variant x1): rows of chunk i of the
+// LM head (H2_ROWS a chunk) by the two-x Q6_K GEMV of the calling core
+mtp_h2_item:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, g_ctx
+        lsl     x3, x0, #10                     // r0
+        add     x4, x3, #H2_ROWS
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        cmp     x4, x10
+        csel    x4, x4, x10, lo                 // r1
+        ADR_L   x10, h2_kernels
+        ldr     x10, [x10, x1, lsl #3]
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
+        ADR_L   x11, g_mm_delta
+        ldr     x11, [x11]
+        add     x0, x0, x11                     // the repacked head
+        ldr     x2, [x9, #CTX_DIM]
+        ldr     x1, [x9, #CTX_BUF_LOGITS]
+        blr     x10
+        ldp     x29, x30, [sp], #16
+        ret
+
 // uint32 mtp_draft_from(const uint32 *toks x0, uint64 a x1, uint64 b x2) ->
 // x0: the MTP block's entries of positions a .. b (each from the trunk's
 // streams there in buf_mh and the token after it in toks), the last one with
@@ -676,6 +780,10 @@ mtp_draft_from:
         ret
 
         .section .rodata
+        .balign 8
+h2_kernels:                             // mtp_h2_item, by kernel variant
+        .quad   matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
+        .quad   matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf
 mtp_msg_open:  .asciz "[asm-llm] mtp    : cannot open or map the MTP file\n"
 mtp_msg_bad:   .asciz "[asm-llm] mtp    : not an MTP file of this model\n"
 mtp_msg_norep: .asciz "[asm-llm] mtp    : the MTP block needs the repacked weights (no --norepack)\n"
@@ -695,3 +803,9 @@ tf_fin:     .skip 8                     // (0: the trunk's)
 mtp_drafts: .skip 8                     // --mtp-stats: drafts checked, and how
 mtp_hits:   .skip 8                     // many were the trunk's next token
 mtp_draft:  .skip 8                     // the last draft (main.s)
+h2_st:      .skip 8                     // mtp_trunk_next2: the second logits, then
+                                        // the first row's final mixer output
+        .balign 16
+h2_xq:      .skip 8192                  // its second x: int8 values, scales,
+h2_xs:      .skip 1024                  // sums (dim at most 8192)
+h2_xf:      .skip 1024

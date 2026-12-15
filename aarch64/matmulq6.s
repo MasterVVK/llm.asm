@@ -32,6 +32,8 @@
         .global repack_q6k_4x4
         .global matmul_q6k_4x4_a55, matmul_q6k_4x4_pf1, matmul_q6k_4x4_pf2
         .global matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf, matmul_q6k_4x4b_none
+        .global matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
+        .global matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf, q6h2
 
 // TRN6 a, b, c, d: the 16-byte vectors of rows 0..3 -> 4 k-groups of 16 bytes
 // (rows 0..3 x 4 bytes each), stored at x11
@@ -253,6 +255,174 @@ repack_q6k_4x4:
         MM4X4Q6K matmul_q6k_4x4_pf2, PLDL2KEEP, 3072
         MM4X4Q6K matmul_q6k_4x4_pf3, PLDL1STRM, 1536
         MM4X4Q6K matmul_q6k_4x4_pf, PLDL1STRM, 1024
+
+// Q6PAIR2: Q6PAIR with a second x (\ya, \yb, its sums \accc, \accd): each code
+// unpacked once, the SDOTs of both x in the same order. v25 = 0x0F, v26 = 0x30,
+// v29 = 32; clobbers v3-v7.
+        .macro  Q6PAIR2 lo0, lo1, h, xa, xb, ya, yb, la, lb, acca, accb, accc, accd
+        and     v3.16b, \lo0\().16b, v25.16b
+        shl     v7.16b, \h\().16b, #4
+        and     v7.16b, v7.16b, v26.16b
+        orr     v3.16b, v3.16b, v7.16b
+        sub     v3.16b, v3.16b, v29.16b
+        ushr    v4.16b, \lo0\().16b, #4
+        shl     v7.16b, \h\().16b, #2
+        and     v7.16b, v7.16b, v26.16b
+        orr     v4.16b, v4.16b, v7.16b
+        sub     v4.16b, v4.16b, v29.16b
+        sdot    \acca\().4s, v3.16b, \xa\().4b[\la]
+        sdot    \accb\().4s, v4.16b, \xb\().4b[\la]
+        sdot    \accc\().4s, v3.16b, \ya\().4b[\la]
+        sdot    \accd\().4s, v4.16b, \yb\().4b[\la]
+        and     v5.16b, \lo1\().16b, v25.16b
+        and     v7.16b, \h\().16b, v26.16b
+        orr     v5.16b, v5.16b, v7.16b
+        sub     v5.16b, v5.16b, v29.16b
+        ushr    v6.16b, \lo1\().16b, #4
+        ushr    v7.16b, \h\().16b, #2
+        and     v7.16b, v7.16b, v26.16b
+        orr     v6.16b, v6.16b, v7.16b
+        sub     v6.16b, v6.16b, v29.16b
+        sdot    \acca\().4s, v5.16b, \xa\().4b[\lb]
+        sdot    \accb\().4s, v6.16b, \xb\().4b[\lb]
+        sdot    \accc\().4s, v5.16b, \ya\().4b[\lb]
+        sdot    \accd\().4s, v6.16b, \yb\().4b[\lb]
+        .endm
+
+// ----------------------------------------------------------------------------
+// void matmul_q6k_4x4_2x_{a55,pf1,pf2,pf3,pf}(const void *Wr x0, float *out x1,
+//                            uint64 K x2, uint64 r0 x3, uint64 r1 x4)
+// MM4X4Q6K for two x at once, the weights read once: x as there (q8_xq,
+// q8_xs) into out, and a second x at q8_xq + q6h2[1], q8_xs + q6h2[2] into
+// out + q6h2[0] (byte deltas). Per x every sum and every float step is that
+// of MM4X4Q6K, so both outputs are its own bit for bit (mtp_trunk_next2: the
+// trunk's two heads of a --mtp-spec pass). Registers: v8-v11 the second x of
+// the 64 weights, v13 / v15 / v27 / v28 its sums, v30 its accumulator; the
+// scales of the 4 sub-blocks go into v3-v6 after the SDOTs, the x scales
+// into v7 / v31; x2 the second output, x3 / x7 the deltas, x18 temporary.
+// ----------------------------------------------------------------------------
+        .macro  MM4X4Q6K2 name, pfop, pfdist
+\name:
+        cmp     x4, x3
+        b.ls    9f
+        lsr     x5, x2, #8              // super-blocks
+        mov     x6, #18
+        mul     x6, x6, x5
+        lsr     x7, x2, #1
+        add     x7, x7, x2, lsr #2
+        add     x6, x6, x7              // row stride
+        lsl     x6, x6, #2              // group stride
+        lsr     x7, x3, #2
+        madd    x10, x7, x6, x0         // first group
+        add     x1, x1, x3, lsl #2
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        mov     x9, #72
+        mul     x9, x9, x5              // the headers' bytes in a group
+        ADR_L   x14, q8_xq
+        ADR_L   x15, q8_xs
+        ADR_L   x18, q6h2               // the second x and output
+        ldp     x2, x3, [x18]
+        ldr     x7, [x18, #16]
+        add     x2, x2, x1              // its output
+        movi    v25.16b, #0x0F
+        movi    v26.16b, #0x30
+        movi    v29.16b, #32
+1:      mov     x12, x10                // headers
+        add     x11, x10, x9            // codes
+        mov     x13, x14
+        mov     x16, x15
+        movi    v24.4s, #0
+        movi    v30.4s, #0
+        mov     x17, x5
+2:      ld1     {v8.16b, v9.16b, v10.16b, v11.16b}, [x12], #64
+        ldr     d14, [x12], #8
+        fcvtl   v14.4s, v14.4h          // d of rows 0..3
+        stp     q8, q9, [sp, #-64]!     // the 4 vectors of scales of this
+        stp     q10, q11, [sp, #32]     // super-block, one per 64 weights
+        mov     x8, #0
+3:      ldr     q12, [sp, x8, lsl #4]
+        add     x18, x13, x3            // the second x of the 64 weights
+        ldp     q8, q9, [x18]
+        ldp     q10, q11, [x18, #32]
+        ldp     q16, q17, [x13], #32    // x of the first half (block 2g)
+        ldp     q18, q19, [x13], #32    // of the second (2g + 1)
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        movi    v23.4s, #0
+        movi    v13.4s, #0
+        movi    v15.4s, #0
+        movi    v27.4s, #0
+        movi    v28.4s, #0
+        prfm    \pfop, [x11, #\pfdist]
+        prfm    \pfop, [x11, #(\pfdist + 64)]
+        prfm    \pfop, [x11, #(\pfdist + 128)]
+        ldp     q0, q1, [x11], #32      // low bits, k-groups 0, 1
+        ldr     q2, [x11, #96]          // high bits of the pair
+        Q6PAIR2 v0, v1, v2, v16, v18, v8, v10, 0, 1, v20, v22, v13, v27
+        ldp     q0, q1, [x11], #32      // k-groups 2, 3
+        ldr     q2, [x11, #80]
+        Q6PAIR2 v0, v1, v2, v16, v18, v8, v10, 2, 3, v20, v22, v13, v27
+        ldp     q0, q1, [x11], #32      // k-groups 4, 5
+        ldr     q2, [x11, #64]
+        Q6PAIR2 v0, v1, v2, v17, v19, v9, v11, 0, 1, v21, v23, v15, v28
+        ldp     q0, q1, [x11], #32      // k-groups 6, 7
+        ldr     q2, [x11, #48]
+        Q6PAIR2 v0, v1, v2, v17, v19, v9, v11, 2, 3, v21, v23, v15, v28
+        add     x11, x11, #64           // past the high bits
+        sxtl    v4.8h, v12.8b           // the sub-blocks' scales: 4g, 4g + 1
+        sxtl2   v6.8h, v12.16b          // 4g + 2, 4g + 3
+        sxtl    v3.4s, v4.4h
+        sxtl2   v4.4s, v4.8h
+        sxtl    v5.4s, v6.4h
+        sxtl2   v6.4s, v6.8h
+        mul     v20.4s, v20.4s, v3.4s   // the sums of a block times their
+        mla     v20.4s, v21.4s, v4.4s   // scales, in int32
+        mul     v22.4s, v22.4s, v5.4s
+        mla     v22.4s, v23.4s, v6.4s
+        mul     v13.4s, v13.4s, v3.4s
+        mla     v13.4s, v15.4s, v4.4s
+        mul     v27.4s, v27.4s, v5.4s
+        mla     v27.4s, v28.4s, v6.4s
+        ldr     d31, [x16, x7]          // the second x's scales of blocks 2g, 2g + 1
+        ldr     d7, [x16], #8           // x scales of blocks 2g, 2g + 1
+        scvtf   v20.4s, v20.4s
+        scvtf   v22.4s, v22.4s
+        scvtf   v13.4s, v13.4s
+        scvtf   v27.4s, v27.4s
+        fmul    v3.4s, v14.4s, v7.s[0]
+        fmul    v4.4s, v14.4s, v7.s[1]
+        fmla    v24.4s, v20.4s, v3.4s
+        fmla    v24.4s, v22.4s, v4.4s
+        fmul    v5.4s, v14.4s, v31.s[0]
+        fmul    v6.4s, v14.4s, v31.s[1]
+        fmla    v30.4s, v13.4s, v5.4s
+        fmla    v30.4s, v27.4s, v6.4s
+        add     x8, x8, #1
+        cmp     x8, #4
+        b.lo    3b
+        add     sp, sp, #64
+        subs    x17, x17, #1
+        b.ne    2b
+        str     q24, [x1], #16          // rows 4g .. 4g + 3
+        str     q30, [x2], #16
+        add     x10, x10, x6
+        subs    x4, x4, #1
+        b.ne    1b
+9:      ret
+        .endm
+
+        MM4X4Q6K2 matmul_q6k_4x4_2x_a55, PLDL1KEEP, 512
+        MM4X4Q6K2 matmul_q6k_4x4_2x_pf1, PLDL2KEEP, 6144
+        MM4X4Q6K2 matmul_q6k_4x4_2x_pf2, PLDL2KEEP, 3072
+        MM4X4Q6K2 matmul_q6k_4x4_2x_pf3, PLDL1STRM, 1536
+        MM4X4Q6K2 matmul_q6k_4x4_2x_pf, PLDL1STRM, 1024
+
+        .bss
+        .balign 8
+q6h2:   .skip   24                      // MM4X4Q6K2: the second output's, x's
+        .text                           // and x scales' byte deltas
 
 // matmul_q6k_4x4b_none: the batched prefill GEMM's place for Q6_K, which only
 // the LM head has (computed by the GEMV): a trap, should anything call it
