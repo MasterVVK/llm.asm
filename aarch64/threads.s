@@ -706,6 +706,20 @@ tp_matmul:
         str     x21, [x0, #JOB_M]
         mov     x0, x21
         bl      tp_rows
+        ADR_L   x9, tp_chunk_even       // claimed chunks (16 rows): rows of at
+        ldr     x9, [x9]                // most 256 values in chunks of 64, so a
+        cbnz    x9, 75f                 // claim streams more than 4 KB; matrices
+        cmp     x22, #256               // of at most 512 rows in chunks of 4, so
+        b.hi    76f                     // the threads finish together (Qwen4's
+        mov     x0, #64                 // mixers: up 8192 x 256, down 260 x
+        b       77f                     // 8192)
+76:     cmp     x21, #512
+        b.hi    75f
+        mov     x0, #4
+77:     add     x1, x21, x0             // chunks = ceil(M / rows)
+        sub     x1, x1, #1
+        udiv    x1, x1, x0
+75:
         ADR_L   x2, tp_job
         str     x0, [x2, #JOB_ROWS]
         str     w1, [x2, #JOB_NCHUNKS]
