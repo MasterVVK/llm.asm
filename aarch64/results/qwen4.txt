@@ -325,3 +325,17 @@
 #     tok/s; from 68 C, 363 s below 2304 MHz, 1782 MHz on average).
 #   The n-gram table's rows of a prompt not seen before come from the eMMC at its PLE layer: 34 434 major faults in
 #   13 s for 4181 tokens and some 86 000 in 25 s for 10914 (up to 5 950 a second), most of PLE's 8.3 and 21.7 s.
+#
+# 14. The n-gram table and the PLE projections (15 December, 14:34-15:03 UTC; profile builds, --npu, each from 57-66
+# C). A prompt's PLE layer read its tokens' table rows from the eMMC one page fault after another on each of the
+# four threads; a thread of its own now asks for all of them (MADV_WILLNEED) before the prompt's first layer. Two
+# prompts of 4178 tokens whose n-grams the board had not read (the first and the second 4181 tokens of the
+# 10914-token prompt, backwards, without special tokens), one per build: the n-gram step 4.63 s with the thread,
+# 8.78 s without; the 4181-token prompt, its rows cached, 3.87 s and the logits of section 12's window. (The whole
+# prompts, 95.6 and 100.4 s, are no measure of the thread: the second started at 66 C instead of 57 and ran 41 s
+# below 2304 MHz.)
+#   The PLE layer's key and value projections, BF16 in the GGUF and F32 in the file (80 MB read for every decoded
+#   token), are kept as BF16 rows (40 MiB) after a check that every value's low 16 bits are 0, and widened back
+#   (SHLL #16) into the registers the F32 kernel loads: decode after the sky prompt 163.8 ms a token (mean of 46)
+#   instead of 166.9, the n-gram step 3.66 ms instead of 6.91; the logits after the sky and 4181-token prompts are
+#   those of sections 12 and 13.
