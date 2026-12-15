@@ -8,7 +8,8 @@
 # sha256 abc32169...fe77f3080, and its n-gram table (-00002-of-00002, IQ4_NL,
 # 128 x 160 003 584), 11 520 258 240 bytes, sha256 419b9385...7b808dc4b4.
 # Sections 1-6: the CPU only; section 7: the prompt's projections on the NPU (--npu); section 8: the
-# mixers there too; section 9: their weights in a ring (--npu-mem); section 10: --serve's last prompt.
+# mixers there too; section 9: their weights in a ring (--npu-mem); section 10: --serve's last prompt;
+# section 11: the LM head in Q6_K and where decode spends its time.
 #
 # 1. Conversion: 21.10 GiB, 40 layers, 354 s on one A76; the same file by md5 on an
 # x86-64 host (277 s; NumPy 2.4.1 on the board, 1.21.5 on the host):
@@ -242,3 +243,37 @@
 #     a software NPU  84 s (231 taken over)      867 s                all four as the single runs
 #     QSA, budget 32  15.2 s (231 taken over)    138.9 s              all four as the single runs
 #   The single runs give the earlier build's logits bit for bit.
+#
+# 11. The LM head in Q6_K (15 December, 09:30-09:47 UTC): the GGUF's output.weight kept in Q6_K (asm Q6_K rows,
+# 210 bytes per 256 weights, matmulq6.s) instead of requantized to Q8_0 (264 bytes per 256): the engine now runs on
+# llama.cpp's weights exactly. On the board scripts/lm_head_q6k.py appended the head to the file of section 8
+# (22 653 292 224 -> 23 070 469 824 bytes); a new conversion gives 22 530 125 504 bytes, identical to the old file
+# up to the head. Under QEMU (the first 4 layers of UD-IQ4_XS, 215 tokens) against the reference with the head in
+# Q6_K: a cosine of 0.999160 and KL 7.35e-5 (the head in Q8_0: 0.999145, 7.60e-5), the same greedy tokens.
+#   Server, the four A76, --npu (2048 MiB pinned), ready after 129.1 s:
+#     45 tokens   run 1 / 2     first token 1.50 / 1.43 s, prompt 30.04 / 31.38 tok/s, decode 5.90 / 6.09
+#     238 tokens  run 1 / 2     first token 5.51 / 5.14 s, prompt 43.23 / 46.34 tok/s, decode 5.68 / 5.85
+#     886 tokens                first token 19.32 s, prompt 45.86 tok/s, decode 5.12
+#     1750 tokens               first token 39.98 s, prompt 43.78 tok/s, decode 4.54
+#     VmHWM 23 887 948 kB; at least 6862 MB available, no swap
+#   The CLI with --npu, the first token against the reference: the largest |difference| at llama.cpp's top 20
+#   (mean |difference|), KL: sky 1.30 (0.33), 4.0e-4; capital 2.21 (0.57), 6.3e-6; code 1.58 (0.77), 1.3e-5 -
+#   section 8's within a few hundredths: the 40 layers' error is far larger than the head's requantization. The
+#   same greedy tokens as in section 8.
+#   Passes of a few tokens on the threads, each request extending the last prompt (238 tokens) by 1, 2, 3, 4 and 8
+#   tokens, from its state (section 10): 218, 257, 267, 291 and 387 ms, while decoding takes 171-178 ms a token.
+#   Each token past the first adds 10-40 ms, but the first costs 47 ms more than decoding it; so verifying the
+#   draft of the model's MTP layer (75 % accepted with one draft token in llama.cpp b13171) would not pay off on
+#   this path.
+#   Where decode spends a token after 886 tokens (the profile build, 64 tokens, 177 ms a token): the fused
+#   projections 40.2 ms (1.0 GB, 25 GB/s), O 19.2 (0.36 GB, 18.6 GB/s), the experts' gate/up 17.8 and down 13.2,
+#   the LM head and the final mixer 18.3, DeltaNet's and the attention's cores 14.1, the MLP mixer and an add 12.3,
+#   the attention mixer, an add and the n-gram step 27.1 (the 16 rows of the table read one after the other from
+#   the eMMC when they are not cached), the shared expert 6.5, the router 4.0, DeltaNet's b, a and gates on one
+#   thread 3.8. The thread pool runs 763 jobs a token; the main thread waits 1.7 ms for the others.
+#   The n-gram step's 16 rows, read one after the other from the eMMC when they are not in the page cache, then
+#   cost up to 15 ms a token; decode now asks for them at once before the first layer (MADV_WILLNEED). 64 tokens
+#   after questions the board had not seen (profile builds, --npu, the two builds in turn, at least 5.9 GB
+#   available in both runs): with the prefetch 165.0 ms a token (5.97 tok/s), without it 177.9 (5.53); the
+#   attention mixer and the n-gram step 19.2 and 26.1 ms a token. With the rows cached that step takes 16-18.5 ms.
+
