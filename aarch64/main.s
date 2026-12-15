@@ -99,6 +99,7 @@ _start:
         FLAG    flg_kv, .Lopt_kv
         FLAG    flg_npu, .Lopt_npu
         FLAG    flg_npuany, .Lopt_npuany
+        FLAG    flg_npumem, .Lopt_npumem
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
         b       .Lusage
@@ -155,6 +156,12 @@ _start:
 .Lopt_npuany:
         mov     x0, #1
         str     x0, [x24, #O_NPUANY]
+        b       .Lnext
+.Lopt_npumem: NEXT_ARG x0                // npu.s: MiB + 1
+        bl      parse_u64
+        add     x0, x0, #1
+        ADR_L   x1, npu_mem_cap
+        str     x0, [x1]
         b       .Lnext
 .Lopt_serve:
         mov     x0, #1
@@ -991,6 +998,7 @@ flg_tokenize: .asciz "--tokenize"
 flg_kv: .asciz "--kv"
 flg_npu: .asciz "--npu"
 flg_npuany: .asciz "--npu-any"
+flg_npumem: .asciz "--npu-mem"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
 val_f16: .asciz "f16"
@@ -1035,6 +1043,8 @@ msg_usage:
         .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
         .ascii "  --npu                Prompt matmuls on the RK3588 NPU in fp16 (Qwen3; passes of 256 tokens)\n"
         .ascii "  --npu-any            NPU layout for any prompt up to the KV length (as --serve)\n"
+        .ascii "  --npu-mem <MiB>      Qwen3.6/Qwen4: at most this much fp16 weights pinned for the NPU (default 2048, at least\n"
+        .ascii "                       two layers); the other layers take turns in two buffers, converted again for each prompt\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
         .asciz "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
 

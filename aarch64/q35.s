@@ -1452,6 +1452,32 @@ q35_prefill:
         stp     xzr, xzr, [x9, #(8 * 9)]
         stp     xzr, xzr, [x9, #(8 * 11)]
         str     xzr, [x9, #(8 * 13)]
+        ADR_L   x9, npu_ring_ns         // the NPU's ring (npu.s): its
+        ldp     x23, x24, [x9]          // conversions, and those that ran
+        stp     xzr, xzr, [x9]          // before a matmul, not meanwhile
+        cbz     x23, 19f
+        mov     x25, #16960
+        movk    x25, #15, lsl #16       // 1e6
+        mov     x0, #2
+        ADR_L   x1, qp_ring1
+        bl      write_cstr
+        ucvtf   d0, x23
+        ucvtf   d1, x25
+        fdiv    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        mov     x0, #2
+        ADR_L   x1, qp_ring2
+        bl      write_cstr
+        ucvtf   d0, x24
+        ucvtf   d1, x25
+        fdiv    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        mov     x0, #2
+        ADR_L   x1, qp_ring3
+        bl      write_cstr
+19:
         .endif
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -2459,6 +2485,9 @@ dn_consts:
         .ifdef MOE_PROF
         .section .rodata
 qp_prof7: .asciz " v7 (attention mixer, O, adds to the streams, MLP mixer, PLE):"
+qp_ring1: .asciz "[asm-llm] npu ring: "
+qp_ring2: .asciz " ms converting layers, "
+qp_ring3: .asciz " ms of them before a matmul (not while the NPU ran)\n"
         .text
         .endif
 
