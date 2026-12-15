@@ -372,3 +372,14 @@
 #   With --mtp-spec (passes of the trunk over the known tokens and the draft, a refused draft undone from a q35_snap
 #   snapshot) the same runs gave the same tokens: sky 46 tokens in 26 passes (20 drafts taken), code 64 in 34 (30
 #   taken); on the 4-layer copy with the full budget (q4-4l-q5, every draft refused) the same 24 tokens as without it.
+#
+# 17. Window 26 (15 December, 20:33-21:07 UTC; one profile build of these sources, four A76 at 2304 MHz throughout,
+# each step from 63-66 C, at most 81 C). The experts' down as one job (sky, --npu, 46 tokens, three runs of each
+# build in turn): down 12.9-13.1 ms a token instead of 13.75-13.9 in every run; decode by the mean / median / minimum
+# 155.2 / 154.4 / 147.9, 151.2 / 150.6 / 147.5, 151.1 / 150.4 / 147.4 against 151.9 / 151.2 / 147.7, 150.9 / 150.0 /
+# 147.6, 151.4 / 149.8 / 147.4 ms a token: within the spread; the logits are window 14's. The sky prompt on the CPU:
+# 4.76 s token by token (--batch 1), 1.61, 1.60 and 1.62 s in passes of 2, 4 and 8 tokens, the logits of all four bit
+# for bit the same (the experts run once a layer for the whole prompt, so this is no measure of one pass of two
+# tokens). --mtp-spec (the prompt with --npu, decode on the CPU): sky 46 tokens in 6911 ms without it, 7197 ms with
+# it (26 passes, 20 drafts taken); code 128 tokens in 19573 ms without it, 18563 ms with it (67 passes, 62 taken);
+# the same tokens; the least memory available 6649 and 6624 MB with --mtp, 7284 and 7252 MB without.
