@@ -47,6 +47,8 @@
         .equ    QP_PS, 144
         .equ    QP_PK, 152
         .equ    QP_BA16, 160                    // b, a's BF16 rows (q4_rows_bf16), or 0
+        .equ    SNP_SHIFT, 18                   // q35_snap: chunks of the DeltaNet slots
+        .equ    SNP_CHUNK, 1 << SNP_SHIFT       // for the pool (q35_snap_item)
 
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
@@ -1810,10 +1812,19 @@ q35_snap:
         mov     x19, x0                         // restore
         mov     x20, x1                         // the snapshot's next byte
         ADR_L   x21, g_ctx
-        ldr     x0, [x21, #CTX_BUF_DN]
-        ADR_L   x9, g_dn_bytes
-        ldr     x1, [x9]
-        bl      9f
+        ADR_L   x9, snp                         // the DeltaNet slots: chunks of
+        ldr     x0, [x21, #CTX_BUF_DN]          // SNP_CHUNK bytes, items of the
+        ADR_L   x10, g_dn_bytes                 // pool (q35_snap_item)
+        ldr     x1, [x10]
+        stp     x0, x20, [x9]
+        stp     x1, x19, [x9, #16]
+        add     x20, x20, x1
+        mov     x9, #SNP_CHUNK
+        sub     x9, x9, #1
+        add     x1, x1, x9
+        lsr     x1, x1, #SNP_SHIFT
+        ADR_L   x0, q35_snap_item
+        bl      tp_for
         ldr     x9, [x21, #CTX_IS_Q4]
         cbz     x9, 8f
         ADR_L   x9, qsa_ring
@@ -1851,6 +1862,30 @@ q35_snap:
         subs    x1, x1, #32
         b.hi    11b
 12:     ret
+
+// void q35_snap_item(uint64 i x0): chunk i of q35_snap's copy of the
+// DeltaNet slots (snp: the slots, the snapshot's part, its bytes, restore)
+q35_snap_item:
+        ADR_L   x9, snp
+        ldp     x10, x11, [x9]
+        ldp     x12, x13, [x9, #16]
+        lsl     x14, x0, #SNP_SHIFT             // the chunk's offset
+        sub     x1, x12, x14
+        mov     x15, #SNP_CHUNK
+        cmp     x1, x15
+        csel    x1, x1, x15, lo                 // its bytes (a multiple of 32)
+        add     x0, x10, x14                    // the slots -> the snapshot,
+        add     x2, x11, x14                    // or back
+        cbz     x13, 1f
+        mov     x3, x0
+        mov     x0, x2
+        mov     x2, x3
+1:      cbz     x1, 3f
+2:      ldp     q0, q1, [x0], #32
+        stp     q0, q1, [x2], #32
+        subs    x1, x1, #32
+        b.hi    2b
+3:      ret
 
 // int q35_mixn(const uint64 *slots x0, uint64 B x1, uint64 pos0 x2, float
 // *inj x3, uint64 zbx x4, uint64 m x5, uint64 layer x6) -> 0, or the NPU's
@@ -2596,6 +2631,7 @@ dn_cvp:   .skip 40                              // dn_conv_item: x, history, tap
 dn_beta:  .skip 4 * 64
 dn_decay: .skip 4 * 64
 dn_par:   .skip 64                              // the heads' job (dn_head_item)
+snp:      .skip 32                              // q35_snap_item's slots, snapshot, bytes, restore
 qp:       .skip 168                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
 qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),

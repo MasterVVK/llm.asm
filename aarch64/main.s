@@ -64,6 +64,21 @@
         b       sys_exit_group
         .endm
 
+        .macro  SPEC_T0                 // --mtp-spec: the counter now (spec_t0)
+        mrs     x9, cntvct_el0
+        ADR_L   x10, spec_t0
+        str     x9, [x10]
+        .endm
+        .macro  SPEC_T1 slot            // the ticks since SPEC_T0 into spec_t[slot]:
+        mrs     x9, cntvct_el0          // 0 passes, 1 the trunk's heads, 2 the MTP
+        ADR_L   x10, spec_t0            // block's steps, 3 snapshots, 4 restores
+        ldr     x11, [x10]              // (x0 kept)
+        sub     x9, x9, x11
+        ADR_L   x10, spec_t
+        ldr     x11, [x10, #(8 * \slot)]
+        add     x11, x11, x9
+        str     x11, [x10, #(8 * \slot)]
+        .endm
         .macro  SPEC_EMIT               // --mtp-spec: x27 out as the decode
         ldr     x0, [x24, #O_MAX_TOK]   // loop does (an end at -n and at the
         mov     x21, #1                 // end tokens: 8f)
@@ -610,10 +625,12 @@ _start:
         ADR_L   x9, spec_ok             // the state after P - 1 into the
         ldr     x9, [x9]                // snapshot unless it holds it
         cbnz    x9, 81f
+        SPEC_T0
         mov     x0, #0
         ADR_L   x1, spec_snap
         ldr     x1, [x1]
         bl      q35_snap
+        SPEC_T1 3
         ADR_L   x9, spec_ok
         mov     x10, #1
         str     x10, [x9]
@@ -624,16 +641,20 @@ _start:
         ldr     x9, [x9]
         ldr     x12, [x25, #CTX_BUF_PROMPT]
         str     w9, [x12, x11, lsl #2]
+        SPEC_T0
         mov     x0, x12
         add     x1, x11, #1
         mov     x2, #0
         add     x3, x10, #1
         mov     x4, x26
         bl      q35_prefill
+        SPEC_T1 0
+        SPEC_T0
         ADR_L   x10, spec_k             // the trunk's token at P + k
         ldr     x10, [x10]
         add     x0, x26, x10
         bl      mtp_trunk_next
+        SPEC_T1 1
         mov     x27, x0
         ADR_L   x11, mtp_drafts
         ldr     x12, [x11]
@@ -648,11 +669,13 @@ _start:
         add     x12, x12, #1
         str     x12, [x11]
         SPEC_EMIT
+        SPEC_T0
         ADR_L   x10, spec_k
         ldr     x10, [x10]
         add     x0, x26, x10
         add     x0, x0, #1
         bl      mtp_trunk_next
+        SPEC_T1 1
         mov     x27, x0
         ADR_L   x10, spec_k
         ldr     x10, [x10]
@@ -661,6 +684,7 @@ _start:
         ldr     x12, [x25, #CTX_BUF_PROMPT]
         str     w27, [x12, x11, lsl #2]
         SPEC_EMIT
+        SPEC_T0
         ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
         ADR_L   x9, spec_next                   // P + k, the last one drafting
         ldr     x1, [x9]
@@ -668,6 +692,7 @@ _start:
         ldr     x10, [x10]
         add     x2, x26, x10
         bl      mtp_draft_from
+        SPEC_T1 2
         ADR_L   x9, mtp_draft
         str     x0, [x9]
         ADR_L   x10, spec_k             // P = P + k + 1, one token pending
@@ -688,10 +713,13 @@ _start:
         add     x11, x26, x10
         ldr     x12, [x25, #CTX_BUF_PROMPT]
         str     w27, [x12, x11, lsl #2]
+        SPEC_T0
         mov     x0, #1
         ADR_L   x1, spec_snap
         ldr     x1, [x1]
         bl      q35_snap
+        SPEC_T1 4
+        SPEC_T0
         ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
         ADR_L   x9, spec_next                   // P + k - 1, the last one drafting
         ldr     x1, [x9]
@@ -700,6 +728,7 @@ _start:
         add     x2, x26, x10
         sub     x2, x2, #1
         bl      mtp_draft_from
+        SPEC_T1 2
         ADR_L   x9, mtp_draft
         str     x0, [x9]
         ADR_L   x10, spec_k
@@ -869,6 +898,27 @@ _start:
         mov     x0, #2
         ADR_L   x1, msg_mtp3
         bl      write_cstr
+        ldr     x0, [x24, #O_MTPSPEC]   // --mtp-spec: where the time went
+        cbz     x0, 76f
+        mov     x0, #2
+        ADR_L   x1, msg_mtp4
+        bl      write_cstr
+        mov     x22, #0
+77:     ADR_L   x9, spec_t
+        ldr     x0, [x9, x22, lsl #3]
+        mov     x1, #1000
+        mul     x0, x0, x1
+        mrs     x1, cntfrq_el0
+        udiv    x1, x0, x1
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_mtp5
+        add     x1, x1, x22, lsl #4
+        bl      write_cstr
+        add     x22, x22, #1
+        cmp     x22, #5
+        b.lo    77b
 76:     mov     x0, #0
         b       sys_exit_group
 
@@ -1309,6 +1359,13 @@ flg_mtpspec: .asciz "--mtp-spec"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
+msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
+        .balign 16
+msg_mtp5: .asciz " passes, \0\0\0\0\0\0"
+        .asciz " heads, \0\0\0\0\0\0\0"
+        .asciz " drafts, \0\0\0\0\0\0"
+        .asciz " snapshots, \0\0\0"
+        .asciz " restores\n\0\0\0\0\0"
 val_f16: .asciz "f16"
 val_f32: .asciz "f32"
 msg_empty: .asciz ""
@@ -1366,6 +1423,8 @@ spec_k:   .skip 8                       // --mtp-spec: tokens pending, the MTP
 spec_next: .skip 8                      // block's first entry not made, 1: the
 spec_ok:  .skip 8                       // snapshot holds the state after P - 1,
 spec_snap: .skip 8                      // the snapshot's buffer
+spec_t0:  .skip 8                       // SPEC_T0's counter, the ticks of the
+spec_t:   .skip 40                      // parts (SPEC_T1)
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
 srv_hdr:  .skip 16                      // a request's header
 srv_rec:  .skip 48                      // ready, end and error frames
