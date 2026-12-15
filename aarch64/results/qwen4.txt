@@ -391,3 +391,9 @@
 # against 150.0 ms a token (sky) and 147.7 against 149.6 (code). With the experts of a pass of at most 3 tokens as
 # decode's: the pass 195 ms (sky) and 180 ms (code); decode 147.4 against 154.0 (sky, 26 passes, 20 drafts taken) and
 # 130.3 against 152.3 (code, 67 passes, 62 taken). The least memory available on the --mtp steps 6418-6564 MB.
+#
+# 19. Window 29 (15 December, 22:10-22:26 UTC; a regular build, four A76; the steps from 63-67 C, the code run with
+# --mtp-spec up to 85 C with the A76 at 2208 MHz for a while, the others at 2304 MHz throughout): both of a pass's
+# trunk heads in one pass over the Q6_K head, 22.9 ms a cycle instead of 32.7 (sky) and 35.3 (code); decode 142.6
+# against 152.6 ms a token (sky) and 127.2 against 155.2 (code), the same tokens; the least memory available on the
+# --mtp steps 6597 and 6544 MB.
