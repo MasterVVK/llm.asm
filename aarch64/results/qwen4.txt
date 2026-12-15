@@ -383,3 +383,11 @@
 # tokens). --mtp-spec (the prompt with --npu, decode on the CPU): sky 46 tokens in 6911 ms without it, 7197 ms with
 # it (26 passes, 20 drafts taken); code 128 tokens in 19573 ms without it, 18563 ms with it (67 passes, 62 taken);
 # the same tokens; the least memory available 6649 and 6624 MB with --mtp, 7284 and 7252 MB without.
+#
+# 18. Windows 27 and 28 (15 December, 21:26-21:50 UTC; regular builds, four A76 at 2304 MHz throughout, each step
+# from 55-67 C, at most 81 C; the prompt with --npu, decode on the CPU; the same tokens with and without --mtp-spec
+# in every pair). The time of a --mtp-spec cycle (--mtp-stats): the pass over two tokens 213-214 ms, a trunk head
+# 18.4-18.5 ms, the block's steps with the draft's head 25-27 ms, a snapshot or a restore 6.3-6.6 ms; decode 157.7
+# against 150.0 ms a token (sky) and 147.7 against 149.6 (code). With the experts of a pass of at most 3 tokens as
+# decode's: the pass 195 ms (sky) and 180 ms (code); decode 147.4 against 154.0 (sky, 26 passes, 20 drafts taken) and
+# 130.3 against 152.3 (code, 67 passes, 62 taken). The least memory available on the --mtp steps 6418-6564 MB.
