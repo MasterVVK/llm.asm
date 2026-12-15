@@ -1513,6 +1513,8 @@ repack_q4k_4x4:
         .global repack_q5k_4x4
         .global matmul_q5k_4x4_a55, matmul_q5k_4x4_pf1, matmul_q5k_4x4_pf2
         .global matmul_q5k_4x4_pf3, matmul_q5k_4x4_pf
+        .global matmul_q5k_4x4_a55_x, matmul_q5k_4x4_pf1_x, matmul_q5k_4x4_pf2_x
+        .global matmul_q5k_4x4_pf3_x, matmul_q5k_4x4_pf_x
         .global matmul_q5k_4x4b_a55, matmul_q5k_4x4b_pf1, matmul_q5k_4x4b_pf2
         .global matmul_q5k_4x4b_pf3, matmul_q5k_4x4b_pf
 
@@ -1649,7 +1651,11 @@ repack_q5k_4x4:
 
         .macro MM4X4Q5K name, pfn, pfop, pfdist
 \name:
-        cmp     x4, x3
+        ADR_L   x14, q8_xq
+        ADR_L   x15, q8_xs
+        ADR_L   x8, q8_xf
+\name\()_x:                    // x14, x15, x8: x's int8 values, scales and sums
+        cmp     x4, x3                  // (moe_down_item: an expert's own x)
         b.ls    9f
         lsr     x5, x2, #1
         add     x5, x5, x2, lsr #4
@@ -1661,9 +1667,6 @@ repack_q5k_4x4:
         sub     x4, x4, x3
         lsr     x4, x4, #2              // groups
         lsr     x7, x2, #8              // super-blocks
-        ADR_L   x14, q8_xq
-        ADR_L   x15, q8_xs
-        ADR_L   x8, q8_xf
         movi    v25.16b, #0x0F
 1:      mov     x11, x10
         mov     x13, x14
@@ -1689,7 +1692,8 @@ repack_q5k_4x4:
         MM4X4Q5K matmul_q5k_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4Q5K matmul_q5k_4x4_pf2, 2, PLDL2KEEP, 3072
         MM4X4Q5K matmul_q5k_4x4_pf3, 2, PLDL1STRM, 1536
-        MM4X4Q5K matmul_q5k_4x4_pf, 2, PLDL1STRM, 1024
+        MM4X4Q5K matmul_q5k_4x4_pf, 2, PLDL1STRM, 1024  // a third prefetch for the 176 B of
+                                                        // a pair: down +1 ms a token (window 25)
 
 // ----------------------------------------------------------------------------
 // Batched prefill GEMM on the Q5_K repack, 4 rows x 4 tokens: MM4X4BQ4K with

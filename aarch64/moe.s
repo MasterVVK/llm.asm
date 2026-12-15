@@ -19,6 +19,7 @@
         .equ MG_CHUNK,  152
         .equ MG_CPE,    160
         .equ MG_SZ,     168
+        .equ MD_KMAX,   1024                    // moe_down_item: expert_dim at most
 
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
@@ -346,7 +347,56 @@ moe_ffn:
         mul     x1, x11, x26
         bl      tp_for
         MPROF   11
-        mov     x25, #0                         // j: SwiGLU and down
+        ldr     x9, [sp, #ME_ENTRY]             // down in Q5_K (Qwen4's) on the
+        ldr     w10, [x9, #MOE_TAB_TDOWN]       // repacked copy: one job over the
+        cmp     w10, #4                         // chosen experts' rows, each on
+        b.ne    30f                             // its own x (moe_down_item)
+        ldr     x13, [x19, #CTX_EXP_DIM]
+        cmp     x13, #MD_KMAX
+        b.hi    30f
+        ADR_L   x9, g_mm_delta
+        ldr     x9, [x9]
+        cbz     x9, 30f
+        ADR_L   x0, moe_sq_item                 // each expert's SwiGLU and x
+        mov     x1, x26                         // quantized, an item each
+        bl      tp_for
+        ldr     x0, [x19, #CTX_EXP_DIM]
+        mov     w1, #4
+        bl      moe_rowbytes
+        mul     x15, x0, x24                    // bytes of an expert's down
+        ldr     x9, [sp, #ME_ENTRY]
+        ldr     x10, [x9, #MOE_TAB_DOWN]
+        ldr     x12, [x19, #CTX_MMAP_BASE]
+        add     x10, x10, x12
+        ADR_L   x12, g_mm_delta
+        ldr     x12, [x12]
+        add     x10, x10, x12                   // repacked down of expert 0
+        ADR_L   x13, md
+        mov     x25, #0
+32:     ldr     w12, [x27, x25, lsl #2]
+        madd    x12, x12, x15, x10
+        str     x12, [x13, x25, lsl #3]         // MG_W
+        add     x25, x25, #1
+        cmp     x25, x26
+        b.lo    32b
+        str     x24, [x13, #MG_ROWS]            // dim rows of expert_dim
+        ldr     x9, [x19, #CTX_EXP_DIM]
+        str     x9, [x13, #MG_K]
+        bl      moe_outputs
+        str     x2, [x13, #MG_OUT]
+        lsr     x10, x24, #3                    // chunks: an eighth of the rows,
+        add     x10, x10, #3                    // whole 4-row groups
+        and     x10, x10, #~3
+        str     x10, [x13, #MG_CHUNK]
+        add     x11, x24, x10
+        sub     x11, x11, #1
+        udiv    x11, x11, x10
+        str     x11, [x13, #MG_CPE]
+        ADR_L   x0, moe_down_item
+        mul     x1, x11, x26
+        bl      tp_for
+        b       34f
+30:     mov     x25, #0                         // j: SwiGLU and down
 3:      ldr     x13, [x19, #CTX_EXP_DIM]
         lsl     x14, x13, #1
         ldr     x2, [x19, #CTX_BUF_GATE]
@@ -383,7 +433,7 @@ moe_ffn:
         add     x25, x25, #1
         cmp     x25, x26
         b.lo    3b
-        MPROF   12
+34:     MPROF   12
         mov     x25, #0                         // buf_x += weight j * output j
 4:      bl      moe_outputs
         mul     x3, x25, x24
@@ -913,6 +963,80 @@ moe_gu_item:
         ldp     x29, x30, [sp], #16
         ret
 
+// void moe_sq_item(uint64 j x0): chosen expert j's SwiGLU (gate = silu(gate)
+// * up in its slot of buf_gate) and that x quantized for down into md_xq,
+// md_xs, md_xf (moe_ffn)
+moe_sq_item:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        ADR_L   x9, g_ctx
+        ldr     x13, [x9, #CTX_EXP_DIM]
+        lsl     x14, x13, #1
+        ldr     x2, [x9, #CTX_BUF_GATE]
+        mul     x3, x19, x14
+        add     x0, x2, x3, lsl #2
+        str     x0, [sp, #24]
+        add     x1, x0, x13, lsl #2
+        mov     x2, x13
+        bl      silu_mul
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_EXP_DIM]
+        ldr     x0, [sp, #24]
+        mul     x9, x19, x1                     // j K
+        ADR_L   x2, md_xq
+        add     x2, x2, x9
+        ADR_L   x3, md_xs
+        add     x3, x3, x9, lsr #3              // a float a block of 32
+        ADR_L   x5, md_xf
+        add     x5, x5, x9, lsr #3
+        bl      quantize_core
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void moe_down_item(uint64 i x0, uint64 variant x1): rows of chunk i % cpe
+// of the Q5_K down of chosen expert i / cpe (md, laid out as mg) by the GEMV
+// kernel of the calling core, on that expert's own x (md_xq, md_xs, md_xf;
+// moe_ffn): the rows and sums of the tp_matmul it replaces, bit for bit
+moe_down_item:
+        stp     x29, x30, [sp, #-16]!
+        mov     x17, x1                         // kernel variant
+        ADR_L   x9, md
+        ldr     x10, [x9, #MG_CPE]
+        udiv    x11, x0, x10                    // j
+        msub    x12, x11, x10, x0               // chunk
+        ldr     x13, [x9, #MG_CHUNK]
+        mul     x3, x12, x13                    // r0
+        add     x4, x3, x13
+        ldr     x16, [x9, #MG_ROWS]
+        cmp     x4, x16
+        csel    x4, x4, x16, lo                 // r1
+        ldr     x0, [x9, x11, lsl #3]           // MG_W: expert j's down
+        ldr     x1, [x9, #MG_OUT]
+        mul     x16, x11, x16
+        add     x1, x1, x16, lsl #2             // output j
+        ldr     x2, [x9, #MG_K]
+        mul     x16, x11, x2                    // j K
+        ADR_L   x14, md_xq
+        add     x14, x14, x16
+        ADR_L   x15, md_xs
+        add     x15, x15, x16, lsr #3
+        ADR_L   x8, md_xf
+        add     x8, x8, x16, lsr #3
+        ADR_L   x9, q5k_x_kernels
+        ldr     x9, [x9, x17, lsl #3]
+        blr     x9
+        ldp     x29, x30, [sp], #16
+        ret
+
+        .section .rodata
+        .balign 8
+q5k_x_kernels:                          // moe_down_item, by kernel variant
+        .quad   matmul_q5k_4x4_a55_x, matmul_q5k_4x4_pf1_x, matmul_q5k_4x4_pf2_x
+        .quad   matmul_q5k_4x4_pf3_x, matmul_q5k_4x4_pf_x
+        .text
+
 // void moe_rdot_item(uint64 i x0): router logits of experts 8 i .. 8 i + 7
 // (fewer in the last item) for buf_xb into buf_moe, by moe_dot (moe_ffn)
 moe_rdot_item:
@@ -1321,3 +1445,8 @@ mr_router: .skip 24                     // the router of moe_layer_batch's layer
 mlb:       .skip 16                     // its group: the pairs' list entries, their count
 mrd:       .skip 16                     // moe_ffn's router (moe_rdot_item), its BF16 rows
 mg:        .skip MG_SZ                  // moe_ffn's gate/up job (moe_gu_item)
+md:        .skip MG_SZ                  // its Q5_K down job (moe_down_item)
+        .balign 16
+md_xq:     .skip MOE_MAX_USED * MD_KMAX         // the experts' x for down: int8,
+md_xs:     .skip MOE_MAX_USED * MD_KMAX / 8     // a scale and a scaled sum per
+md_xf:     .skip MOE_MAX_USED * MD_KMAX / 8     // block of 32
