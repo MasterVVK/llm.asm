@@ -444,3 +444,30 @@
 # runs' spread. Decode without MTP on the code prompt, the attention by pairs (a) and by kv head (b), a b b a and b a a
 # b: 143.4 / 145.2 / 144.8 / 146.0 and 145.2 / 144.5 / 145.1 / 145.6 ms a token, the attention's and DeltaNet's core
 # 0.4-0.5 ms shorter in b, the experts' down 0.4 ms longer in both orders (not explained).
+#
+# 25. Windows 46-47 (16 December, 20:33-22:05 UTC; four A76 at 2304 MHz throughout but for the two seconds marked).
+# Window 46: --mtp-spec on the sky prompt by the builds without and with moe_few (section 24), a b b a: 6570 (the first
+# run, the n-gram rows read from the disk), 6076, 6063 and 6370 ms for 46 tokens, the passes 5187, 4783, 4777 and
+# 5087 ms; 20 of 26 drafts taken and the tokens of window 38 in every run.
+# Window 47: the drafts' LM head by product quantization (--mtp-pq, scripts/export_head_pq.py): per subspace of 4 of
+# the head's 2048 dimensions 16 centroids, a row 512 codes of 4 bits (63,701,056 bytes); a draft scores every row by
+# the sum of its codes' entries in tables of x's dot products with the centroids and gets the exact logits of the
+# about 256 best rows from the Q6_K head on their groups of 4 rows. One build, without (a) and with (b) --mtp-pq, a b b
+# a on each prompt; the generation, then the drafts (the MTP block's step with the draft's head), in ms:
+#   code, 128 tokens, 66 drafts: 15182 / 1949 (the n-gram rows from the disk), 13941 / 837, 13963 / 835 (one second at
+#   2208 MHz on cpu4-5 at 85 C), 15058 / 1864 (one second at 2208 MHz on cpu6-7 at 84 C);
+#   sky, 46 tokens, 26 drafts: 6285 / 694 (the rows from the disk), 5720 / 298, 5849 / 297, 6107 / 685.
+# The tokens of window 38 and the same drafts taken (61 of 66, 20 of 26) in every run; the least MemAvailable of the
+# steps 6658-6680 MB. The board's file: the k-means seeded by k-means++ with each dimension weighted by the RMS of the
+# head's input over 303 drafts of three prompts (sky 47, code 128, Russian 128).
+# Offline, those 303 drafts (x before the head from the engine; the draft's row among the 256 best scores with the
+# engine's integer tables): 0.977 of them with codes made without the weights (the worst at rank 69,055), all of them
+# with the weights (the worst 187; subspaces of 8 dimensions, half the bytes: 0.984), 0.977 with the weights taken from
+# the norm of the MTP block's head mixer instead. The board's file: 301 of 303 (two Russian ones at ranks 343 and
+# 1030); with the three prompts' --mtp-xrms files (bit for bit the RMS of the same drafts; the exporter takes the
+# mean of their squares): 303 of 303, the worst at ranks 43, 146 and 127. Under QEMU, the full model: --mtp-spec takes
+# the same drafts with and without --mtp-pq on sky (20 of 26), code (30 of 34 for 64 tokens) and the Russian prompt
+# (53 of 74 for 128 tokens), the tokens those of decode without MTP; --mtp-stats on code, 121 of 127 with both heads.
+# Heat: even with the fan at full speed, the hot runs (--mtp-spec on code) meet the 85 C ceiling, and in the evening
+# the board took 3-4 minutes between runs to cool from 81-85 C back to 66 C (waits of 166-250 s before six of the
+# eight steps of window 47).
