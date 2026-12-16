@@ -414,3 +414,9 @@
 # taken over); code; code stopped by the client after three tokens; a one-word answer. The same tokens in all five;
 # decode 6.43 -> 7.11 tok/s (sky), 6.28 -> 7.78 (the next turn), 6.47 -> 8.20 (code); the first token 1.39 -> 1.47,
 # 1.96 -> 2.18 and 1.25 -> 1.40 s; ready after 129 and 133 s; the least memory available 7231 and 6569 MB.
+#
+# 22. Window 38 (16 December, 11:53-12:08 UTC; four A76 at 2304 MHz throughout, up to 79 C): DeltaNet's states in
+# blocks of 32 columns, each block's 16 KiB one stream, against rows of 128 columns. --mtp-spec on the code prompt
+# 118.6 -> 114.6 ms a token; decode by MOE_PROF builds, code 149.5 -> 144.8 and sky 150.5 -> 148.3 ms a token (sky
+# with the n-gram rows of the new build's run read first), DeltaNet's core with the attention's 9.13 -> 5.52 and 8.90
+# -> 5.35 ms a token; the same tokens in every pair.
