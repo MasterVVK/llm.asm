@@ -420,3 +420,13 @@
 # 118.6 -> 114.6 ms a token; decode by MOE_PROF builds, code 149.5 -> 144.8 and sky 150.5 -> 148.3 ms a token (sky
 # with the n-gram rows of the new build's run read first), DeltaNet's core with the attention's 9.13 -> 5.52 and 8.90
 # -> 5.35 ms a token; the same tokens in every pair.
+#
+# 23. Windows 41-42 (16 December, 15:15-15:58 UTC; four A76 at 2304 MHz throughout): the decode attention by kv head
+# (attn_kv_dec: each K and V row read once for the 8 query heads of its kv head, the scores in tiles of 4 heads x 4
+# positions, the sums over V for 4 heads x 16 values) against pairs of query heads (attn_pair_dec). Decode after the
+# 4181-token prompt (p4k, QSA's 2048 rows) by MOE_PROF builds in the order a b b a, a by pairs, b by kv head: 164.4,
+# 158.9, 157.5 and 161.8 ms a token (the first run with the n-gram rows read from the disk), the core of the attention
+# with DeltaNet's 17.39, 10.91, 11.42 and 17.41 ms a token; the same tokens and logits. --mtp-spec on the code prompt:
+# the tokens and drafts of window 38. A micro-bench of one attention layer (synthetic caches, 16 query heads, 2 kv
+# heads; not part of the engine's build): QSA's 2051 rows 1548-1570 -> 816-839 us with an f32 cache, 1092-1094 ->
+# 593-610 with an f16 one; the cache's 301 rows 174-184 -> 152-157, 66 rows 38 -> 25-27.
