@@ -756,6 +756,8 @@ dequant_row_q4_0:
 // M_j * scale * sum(x) (q8_xf / q8b_xf) out of it.
 // ============================================================================
         .global repack_q4k_4x4
+        .global matmul_q4k_4x4_a55_x, matmul_q4k_4x4_pf1_x, matmul_q4k_4x4_pf2_x
+        .global matmul_q4k_4x4_pf3_x, matmul_q4k_4x4_pf_x
         .global matmul_q4k_4x4_a55, matmul_q4k_4x4_pf1, matmul_q4k_4x4_pf2
         .global matmul_q4k_4x4_pf3, matmul_q4k_4x4_pf
         .global matmul_q4k_4x4b_a55, matmul_q4k_4x4b_pf1, matmul_q4k_4x4b_pf2
@@ -964,7 +966,11 @@ repack_q4k_4x4:
 
         .macro MM4X4Q4K name, pfn, pfop, pfdist
 \name:
-        cmp     x4, x3
+        ADR_L   x14, q8_xq
+        ADR_L   x15, q8_xs
+        ADR_L   x8, q8_xf
+\name\()_x:                    // x14, x15, x8: x's int8 values, scales and sums
+        cmp     x4, x3                  // (moe_few: a token's own x)
         b.ls    9f
         lsr     x5, x2, #1
         add     x5, x5, x2, lsr #4      // row stride
@@ -975,9 +981,6 @@ repack_q4k_4x4:
         sub     x4, x4, x3
         lsr     x4, x4, #2              // groups
         lsr     x7, x2, #8              // super-blocks
-        ADR_L   x14, q8_xq
-        ADR_L   x15, q8_xs
-        ADR_L   x8, q8_xf
         movi    v25.16b, #0x0F
 1:      mov     x11, x10
         mov     x13, x14

@@ -1564,6 +1564,9 @@ q4_repack_final:
         .equ    PP_D7, 96                       // the PLE layer's v7 descriptor
         .equ    PP_NOQ, 104                     // 1: the mixer's items fill no q8b slots
         .equ    PP_RS, 112                      // bytes between the rows of r (buf_bhr)
+        .equ    QM_FINE, 4                      // passes of fewer tokens: the mixer's
+                                                // norms and mean in finer items
+        .equ    QM_VALS, 512                    // values of a token in a mean item
         .equ    PP_W16, 120                     // q4_bmm: the matrix's BF16 rows, or 0
         .global q4_pf_streams, q4_pf_mix, q4_pf_hadd, q4_pf_hy, q4_pf_ple, q4_pf_final
         .global q4_pf_mix_norms, q4_pf_mix_lo, q4_pf_mix_mean
@@ -1633,9 +1636,13 @@ q4_pf_mix:
         mul     x10, x2, x23
         add     x9, x9, x10, lsl #4
         str     x9, [x24, #PP_HROW]
-        ADR_L   x0, q4_hn_item                  // the normalized streams
-        mov     x1, x21
-        bl      tp_for
+        ADR_L   x0, q4_hn_item                  // the normalized streams: a
+        mov     x1, x21                         // token an item, a stream an
+        cmp     x21, #QM_FINE                   // item in passes of fewer
+        b.hs    1f                              // tokens (--mtp-spec), so every
+        ADR_L   x0, q4_hns_item                 // core has one
+        lsl     x1, x21, #2
+1:      bl      tp_for
         ldr     x0, [x20, #8]                   // r = down . Hn
         add     x0, x0, x22
         ldr     x1, [x19, #CTX_BUF_BHR]
@@ -1654,9 +1661,15 @@ q4_pf_mix:
         ldr     x3, [x19, #CTX_HC_LR]
         mov     x4, #0
         bl      q4_rmm
-        ADR_L   x0, q4_mean_item
-        mov     x1, x21
-        bl      tp_for
+        ADR_L   x0, q4_mean_item                // the gated mean: a token an
+        mov     x1, x21                         // item, QM_VALS values of a
+        cmp     x21, #QM_FINE                   // token an item in passes of
+        b.hs    2f                              // fewer tokens
+        ADR_L   x0, q4_means_item
+        mov     x9, #QM_VALS
+        udiv    x9, x23, x9
+        mul     x1, x21, x9
+2:      bl      tp_for
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -1711,7 +1724,20 @@ q4_pf_mix_mean:
 q4_rmm:
         stp     x29, x30, [sp, #-16]!
         bl      fb_mm
-        mov     x1, x0
+        ADR_L   x9, q4pp                        // few tokens and at most 512
+        ldr     x9, [x9, #PP_B]                 // rows (the mixer's down of
+        cmp     x9, #QM_FINE                    // --mtp-spec's passes): chunks
+        b.hs    1f                              // of 4 rows as in decode, so
+        ADR_L   x9, fb_m                        // the cores finish together
+        ldr     x10, [x9]
+        cmp     x10, #512
+        b.hi    1f
+        mov     x11, #4
+        ADR_L   x9, fb_rows
+        str     x11, [x9]
+        add     x0, x10, #3
+        lsr     x0, x0, #2
+1:      mov     x1, x0
         ADR_L   x0, mm_item
         ADR_L   x2, tp_pstep
         ldr     x2, [x2]
@@ -1837,6 +1863,108 @@ q4_mean_item:
         subs    x1, x1, #4
         b.ne    1b
 2:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void q4_hns_item(uint64 i x0): q4_hn_item for stream s = i mod HC of token
+// t = i / HC alone: its normalized row and its part of the token's q8b slot
+// (none with PP_NOQ); the blocks are independent: the same bytes.
+        .if     HC != 4
+        .error  "q4_hns_item: 4 streams a token"
+        .endif
+q4_hns_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        lsr     x20, x0, #2                     // t
+        ldr     x21, [x19, #CTX_DIM]
+        and     x9, x0, #3
+        mul     x22, x9, x21                    // the stream's first element
+        mul     x9, x20, x21
+        lsl     x9, x9, #2                      // t's [HC][dim]: element 4 t dim
+        add     x9, x9, x22
+        lsl     x9, x9, #2                      // the stream's bytes
+        ldr     x0, [x19, #CTX_BUF_BHN]
+        add     x0, x0, x9
+        ADR_L   x10, q4pp
+        ldr     x1, [x10, #PP_HROW]
+        add     x1, x1, x9
+        ldr     x2, [x10, #PP_NORM]
+        add     x2, x2, x22, lsl #2
+        mov     x3, x21
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        ADR_L   x9, q4pp
+        ldr     x9, [x9, #PP_NOQ]
+        cbnz    x9, 1f
+        mul     x9, x20, x21
+        lsl     x9, x9, #2
+        add     x9, x9, x22
+        ldr     x0, [x19, #CTX_BUF_BHN]
+        add     x0, x0, x9, lsl #2
+        mov     x1, x21
+        mov     x2, x20
+        mov     x3, x22
+        bl      quantize_x_slot
+1:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void q4_means_item(uint64 i x0): q4_mean_item for the QM_VALS values from
+// v = c QM_VALS of token t (i = t (dim / QM_VALS) + c): their gated mean
+// into its row of buf_bxb and their part of its q8b slot (none with
+// PP_NOQ); with PP_ZBX those of its row of buf_bx = 0. The same operations on
+// each value: the same bits.
+q4_means_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        ldr     x21, [x19, #CTX_DIM]
+        mov     x9, #QM_VALS
+        udiv    x10, x21, x9                    // chunks of a token
+        udiv    x20, x0, x10                    // t
+        msub    x22, x20, x10, x0
+        mul     x22, x22, x9                    // v
+        mul     x9, x20, x21                    // t dim
+        add     x10, x9, x22
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        add     x0, x0, x10, lsl #2
+        lsl     x11, x9, #2                     // t's [HC][dim] from 4 t dim
+        add     x11, x11, x22
+        ldr     x1, [x19, #CTX_BUF_BHG]
+        add     x1, x1, x11, lsl #2
+        ldr     x2, [x19, #CTX_BUF_BHN]
+        add     x2, x2, x11, lsl #2
+        mov     x3, x21
+        mov     x4, #QM_VALS
+        bl      q4_mean_n
+        ADR_L   x9, q4pp
+        ldr     x9, [x9, #PP_NOQ]
+        cbnz    x9, 1f
+        mul     x9, x20, x21
+        add     x9, x9, x22
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        add     x0, x0, x9, lsl #2
+        mov     x1, #QM_VALS
+        mov     x2, x20
+        mov     x3, x22
+        bl      quantize_x_slot
+1:      ADR_L   x9, q4pp
+        ldr     x9, [x9, #PP_ZBX]
+        cbz     x9, 3f
+        mul     x9, x20, x21
+        add     x9, x9, x22
+        ldr     x0, [x19, #CTX_BUF_BX]
+        add     x0, x0, x9, lsl #2
+        mov     x1, #QM_VALS
+2:      stp     xzr, xzr, [x0], #16
+        subs    x1, x1, #4
+        b.ne    2b
+3:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret

@@ -12,7 +12,7 @@
         .text
         .global g_ctx, model_init, transformer_forward, gqa_attn_head, transformer_forward_batch
         .global g_wt, g_kv16, g_proj_off, g_q4_on, g_batch_cap
-        .global moe_prefill, fb_mm, mm_item
+        .global moe_prefill, fb_mm, mm_item, fb_rows, fb_m
         .global fb_t0
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, g_lmh_wt, emb_row, g_emb_rs
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
