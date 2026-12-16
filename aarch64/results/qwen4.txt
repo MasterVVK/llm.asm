@@ -397,3 +397,14 @@
 # trunk heads in one pass over the Q6_K head, 22.9 ms a cycle instead of 32.7 (sky) and 35.3 (code); decode 142.6
 # against 152.6 ms a token (sky) and 127.2 against 155.2 (code), the same tokens; the least memory available on the
 # --mtp steps 6597 and 6544 MB.
+#
+# 20. Windows 30-34 (16 December, four A76, up to 78 C, the A76 at 2304 MHz throughout). The draft head from the high
+# 2 bits of the Q6_K head's codes, the best 64 rows exact (the same drafts in every check): reading every third cache
+# line of the head (window 30) left the draft's part of a cycle at 28.3 ms (27.8 before); with the headers and high
+# bits as one region (window 33) it took 23.4 ms instead of 27.7, but the trunk's heads 23.6 instead of 21.2 (code
+# 118.9 against 121.3 ms a token, sky 138.5 against 137.2): neither kept. A profile of a cycle (window 32): a pass of
+# two tokens 180.6 ms, of it the fused projection 43.7, the experts about 62, the mixers about 27, PLE about 10 with
+# the n-gram rows partly from the eMMC. Window 34, the n-gram table's page cache dropped before each step: a pass
+# writing DeltaNet's states into other slots instead of a 60 MB snapshot, code 120.9 -> 118.9 and sky 141.5 -> 138.1
+# ms a token, the same tokens; asking for the next pass's known token's n-gram rows right after the heads another
+# 0.4-0.6 ms (within the spread, not kept).
