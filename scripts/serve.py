@@ -21,6 +21,9 @@ temperature, top_p, seed and the like are accepted and ignored. Thinking
 comes as "reasoning_content". Qwen4 also takes "reasoning_effort" (xhigh,
 high, low or off; thinking on is high), its template's first system line.
 Qwen4 needs its n-gram table: --ple FILE (the GGUF it was converted with).
+With --mtp FILE (Qwen4's MTP block, scripts/export_gguf_q4_mtp.py) the engine
+decodes in passes over the block's drafts (asm-llm --mtp-spec), the same
+tokens as without it.
 The template is rendered as text, so special-token strings inside messages
 become those tokens (as with the Jinja templates of other servers; Qwen4's
 reference encoder keeps them as text).
@@ -439,6 +442,8 @@ def main():
     ap.add_argument("--cpus", default="", help="CPU list of the engine, e.g. 4-7 (the A76 of the RK3588)")
     ap.add_argument("--think", action="store_true", help="thinking on by default (Qwen4: effort high)")
     ap.add_argument("--ple", default="", help="Qwen4: the n-gram table's GGUF (asm-llm --ple)")
+    ap.add_argument("--mtp", default="", help="Qwen4: the MTP block's file, decode with its drafts "
+                    "(asm-llm --mtp FILE --mtp-spec)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--api-key", default=os.environ.get("ASM_LLM_API_KEY", ""),
@@ -451,7 +456,8 @@ def main():
         magic, version = struct.unpack("<4sI", f.read(8))
     cfg.family = "qwen4" if magic == b"ASML" and version == 7 else "qwen3"
     argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + \
-        (["--ple", cfg.ple] if cfg.ple else []) + cfg.engine_args
+        (["--ple", cfg.ple] if cfg.ple else []) + (["--mtp", cfg.mtp, "--mtp-spec"] if cfg.mtp else []) + \
+        cfg.engine_args
     t0 = time.time()
     cpus = cpu_list(cfg.cpus) if cfg.cpus else None
     engine = Engine(argv, cpus)

@@ -80,9 +80,9 @@
         str     x11, [x10, #(8 * \slot)]
         .endm
         .macro  SPEC_EMIT               // --mtp-spec: x27 out as the decode
-        ldr     x0, [x24, #O_MAX_TOK]   // loop does (an end at -n and at the
-        mov     x21, #1                 // end tokens: 8f)
-        cmp     x28, x0
+        ldr     x0, [x24, #O_MAX_TOK]   // loop does (an end at -n, at the end
+        mov     x21, #1                 // tokens and at the client's stop of
+        cmp     x28, x0                 // --serve: 8f)
         b.hs    8f
         mov     x21, #0
         ldr     x0, [x25, #CTX_EOS_1]
@@ -95,7 +95,15 @@
         str     w27, [x0, x28, lsl #2]
         add     x28, x28, #1
         mov     w0, w27
+        ldr     x1, [x24, #O_SERVE]
+        cbnz    x1, 97f
         bl      tok_write_stdout
+        b       98f
+97:     bl      srv_emit
+        bl      srv_stopped
+        mov     x21, #3
+        cbnz    x0, 8f
+98:
         .endm
 
 _start:
@@ -540,8 +548,10 @@ _start:
         ldr     x9, [x9]
         cbz     x9, 60f
         ldr     x0, [x25, #CTX_BUF_PROMPT]
-        ldr     x1, [x24, #O_START]
-        sub     x2, x23, #1
+        ldr     x1, [x24, #O_START]     // (--serve: from the last position of
+        subs    x1, x1, #1              // the prefix taken over, whose entry
+        csel    x1, x1, xzr, hs         // the last request made with its own
+        sub     x2, x23, #1             // next token)
         bl      mtp_prefill
         ldr     x0, [x25, #CTX_BUF_H]
         ldr     x1, [x25, #CTX_BUF_MH]
@@ -577,7 +587,7 @@ _start:
         .endif
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
-        // --mtp-spec (not --serve): greedy decode in passes of the trunk over
+        // --mtp-spec: greedy decode in passes of the trunk over
         // the pending tokens and the MTP block's draft. P (x26): the trunk's
         // state is that after position P - 1, the snapshot's too when spec_ok;
         // spec_k tokens wait at P .. P + k - 1 (known, not yet run), the draft
@@ -589,19 +599,20 @@ _start:
         // (spec_next: the first one not made).
         ldr     x0, [x24, #O_MTPSPEC]
         cbz     x0, 7f
-        ldr     x0, [x24, #O_SERVE]
-        cbnz    x0, 7f
         ADR_L   x9, mtp_on
         ldr     x9, [x9]
         cbz     x9, 7f
-        ADR_L   x9, g_npu_on
-        str     xzr, [x9]
+        ADR_L   x9, spec_snap           // the snapshot's buffer, once (--serve
+        ldr     x0, [x9]                // comes here for each request)
+        cbnz    x0, 79f
         bl      q35_snap_bytes
         bl      sys_mmap_anon
         cmn     x0, #4096
         b.hi    7f
         ADR_L   x9, spec_snap
         str     x0, [x9]
+79:     ADR_L   x9, g_npu_on
+        str     xzr, [x9]
         ldr     x9, [x25, #CTX_BUF_PROMPT]
         str     w27, [x9, x26, lsl #2]  // the first token, at n_prompt
         SPEC_EMIT
@@ -612,7 +623,11 @@ _start:
         str     x26, [x10]
         ADR_L   x10, spec_ok
         str     xzr, [x10]
-80:     ADR_L   x10, spec_k
+80:     ldr     x0, [x24, #O_MAX_TOK]   // -n reached: no pass after it
+        mov     x21, #1
+        cmp     x28, x0
+        b.hs    8f
+        ADR_L   x10, spec_k
         ldr     x10, [x10]
         add     x11, x26, x10
         add     x9, x11, #1
