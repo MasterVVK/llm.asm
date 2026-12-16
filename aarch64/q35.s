@@ -53,6 +53,7 @@
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
+        .global g_dn_bytes, dn_delta, snp_nodn
 
         .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
         ADR_L   x9, g_wt
@@ -1812,6 +1813,9 @@ q35_snap:
         mov     x19, x0                         // restore
         mov     x20, x1                         // the snapshot's next byte
         ADR_L   x21, g_ctx
+        ADR_L   x9, snp_nodn                    // (--mtp-spec: the slots stay,
+        ldr     x9, [x9]                        // a pass writes the other ones)
+        cbnz    x9, 7f
         ADR_L   x9, snp                         // the DeltaNet slots: chunks of
         ldr     x0, [x21, #CTX_BUF_DN]          // SNP_CHUNK bytes, items of the
         ADR_L   x10, g_dn_bytes                 // pool (q35_snap_item)
@@ -1825,7 +1829,7 @@ q35_snap:
         lsr     x1, x1, #SNP_SHIFT
         ADR_L   x0, q35_snap_item
         bl      tp_for
-        ldr     x9, [x21, #CTX_IS_Q4]
+7:      ldr     x9, [x21, #CTX_IS_Q4]
         cbz     x9, 8f
         ADR_L   x9, qsa_ring
         ldr     x0, [x9]
@@ -2113,6 +2117,34 @@ dnb_ba_item:
         ldp     x29, x30, [sp], #80
         ret
 
+// DN_COPY src, dst, bytes, tmp: bytes (a multiple of 64) from src to dst, each
+// 64-byte line of dst zeroed first with DC ZVA (no read of the line it
+// replaces) when DCZID_EL0 allows 64-byte blocks; clobbers v0-v3, tmp, and
+// leaves src and dst as they were.
+        .macro  DN_COPY src, dst, bytes, tmp
+        stp     \src, \dst, [sp, #-16]!
+        mrs     \tmp, dczid_el0
+        and     \tmp, \tmp, #0x1f
+        cmp     \tmp, #4                       // BS 4 (64 bytes), DZP 0
+        mov     \tmp, #\bytes
+        b.ne    92f
+91:     ldp     q0, q1, [\src], #32
+        ldp     q2, q3, [\src], #32
+        dc      zva, \dst
+        stp     q0, q1, [\dst], #32
+        stp     q2, q3, [\dst], #32
+        subs    \tmp, \tmp, #64
+        b.ne    91b
+        b       93f
+92:     ldp     q0, q1, [\src], #32
+        ldp     q2, q3, [\src], #32
+        stp     q0, q1, [\dst], #32
+        stp     q2, q3, [\dst], #32
+        subs    \tmp, \tmp, #64
+        b.ne    92b
+93:     ldp     \src, \dst, [sp], #16
+        .endm
+
 // void dnb_conv_item(uint64 i x0): the convolution of channels 128 i ..
 // 128 i + 127 for the pass's tokens in turn (their rows of buf_dnb).
 dnb_conv_item:
@@ -2132,7 +2164,19 @@ dnb_conv_item:
         ldr     x10, [x10, #CTX_NVH]
         add     x21, x21, x10, lsl #16          // the history
         add     x21, x21, x20
-        ldr     x22, [x9, #QP_CONV]
+        ADR_L   x10, dn_delta                   // --mtp-spec: this block's
+        ldr     x10, [x10]                      // history (3 planes of 512
+        cbz     x10, 4f                         // bytes) into the other slots,
+        mov     x11, #3                         // which the pass then updates
+        mov     x12, x21
+3:      add     x13, x12, x10
+        DN_COPY x12, x13, 512, x14
+        add     x12, x12, x19
+        subs    x11, x11, #1
+        b.ne    3b
+        add     x21, x21, x10
+        ADR_L   x9, qp
+4:      ldr     x22, [x9, #QP_CONV]
         add     x22, x22, x20
         ldr     x23, [x9, #QP_DNB]
         add     x23, x23, x20
@@ -2196,6 +2240,13 @@ dnb_head_item:
         ldr     x23, [x20, #QP_B]
         ldr     x24, [x20, #QP_S]
         add     x24, x24, x19, lsl #16          // S of head j
+        ADR_L   x10, dn_delta                   // --mtp-spec: S into the other
+        ldr     x10, [x10]                      // slots (64 KiB), which the
+        cbz     x10, 3f                         // pass's tokens then update in
+        add     x11, x24, x10                   // place: the slots of the
+        DN_COPY x24, x11, 65536, x12            // state before the pass stay
+        mov     x24, x11
+3:
         ADR_L   x9, g_ctx
         ldr     x25, [x9, #CTX_BUF_BATT]
         add     x25, x25, x19, lsl #9           // its output in the token's row
@@ -2625,6 +2676,10 @@ qp_ring3: .asciz " ms of them before a matmul (not while the NPU ran)\n"
         .p2align 6
 g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
 g_dn_bytes: .skip 8                             // the bytes of all slots
+dn_delta: .skip 8                               // --mtp-spec: the slots a pass
+                                                // writes minus those it reads (0:
+                                                // in place; dnb_conv/head_item)
+snp_nodn: .skip 8                               // 1: q35_snap without the slots
 dn_ba:    .skip 4 * 128                         // b [nvh], a [nvh]
 dn_bap:   .skip 16                              // dn_ba_item: the layer's b, a rows, 1: BF16
 dn_cvp:   .skip 40                              // dn_conv_item: x, history, taps, plane, nkh

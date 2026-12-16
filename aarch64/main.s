@@ -595,8 +595,11 @@ _start:
         // path) runs the k + 1; the trunk's token after P + k - 1 decides: the
         // draft taken, P moves past it and the token after it (its logits too);
         // refused, the trunk's token joins the pending ones and the snapshot's
-        // state comes back. The MTP block's entries follow the kept positions
-        // (spec_next: the first one not made).
+        // state comes back. A pass writes DeltaNet's states into the other
+        // slots (spec_dn, dn_delta), which become the trunk's when the draft
+        // is taken, so the snapshot (spec_snap, past spec_dn's slots) holds
+        // only the rest of the state. The MTP block's entries follow the kept
+        // positions (spec_next: the first one not made).
         ldr     x0, [x24, #O_MTPSPEC]
         cbz     x0, 7f
         ADR_L   x9, mtp_on
@@ -611,6 +614,8 @@ _start:
         b.hi    7f
         ADR_L   x9, spec_snap
         str     x0, [x9]
+        ADR_L   x9, spec_dn             // its first g_dn_bytes: the other
+        str     x0, [x9]                // DeltaNet slots
 79:     ADR_L   x9, g_npu_on
         str     xzr, [x9]
         ldr     x9, [x25, #CTX_BUF_PROMPT]
@@ -642,9 +647,7 @@ _start:
         cbnz    x9, 81f
         SPEC_T0
         mov     x0, #0
-        ADR_L   x1, spec_snap
-        ldr     x1, [x1]
-        bl      q35_snap
+        bl      spec_snapshot
         SPEC_T1 3
         ADR_L   x9, spec_ok
         mov     x10, #1
@@ -657,12 +660,20 @@ _start:
         ldr     x12, [x25, #CTX_BUF_PROMPT]
         str     w9, [x12, x11, lsl #2]
         SPEC_T0
+        ADR_L   x9, spec_dn             // the pass's states into the other
+        ldr     x9, [x9]                // slots
+        ldr     x13, [x25, #CTX_BUF_DN]
+        sub     x9, x9, x13
+        ADR_L   x13, dn_delta
+        str     x9, [x13]
         mov     x0, x12
         add     x1, x11, #1
         mov     x2, #0
-        add     x3, x10, #1
+        sub     x3, x1, x26             // k + 1 (SPEC_T0 took x10)
         mov     x4, x26
         bl      q35_prefill
+        ADR_L   x9, dn_delta
+        str     xzr, [x9]
         SPEC_T1 0
         SPEC_T0
         ADR_L   x10, spec_k             // the trunk's token at P + k and,
@@ -738,6 +749,11 @@ _start:
         mov     x10, #1
         ADR_L   x9, spec_k
         str     x10, [x9]
+        ADR_L   x9, spec_dn             // the pass's slots are the trunk's
+        ldr     x10, [x9]               // now, the others free for the next
+        ldr     x11, [x25, #CTX_BUF_DN]
+        str     x10, [x25, #CTX_BUF_DN]
+        str     x11, [x9]
         ADR_L   x9, spec_ok
         str     xzr, [x9]
         b       80b
@@ -749,9 +765,7 @@ _start:
         str     w27, [x12, x11, lsl #2]
         SPEC_T0
         mov     x0, #1
-        ADR_L   x1, spec_snap
-        ldr     x1, [x1]
-        bl      q35_snap
+        bl      spec_snapshot
         SPEC_T1 4
         SPEC_T0
         ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
@@ -1168,6 +1182,24 @@ srv_reuse:
 9:      ldp     x29, x30, [sp], #16
         ret
 
+// void spec_snapshot(int restore x0): --mtp-spec's snapshot of the state but
+// DeltaNet's slots (q35_snap with snp_nodn), past spec_dn's slots in spec_snap
+spec_snapshot:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, snp_nodn
+        mov     x10, #1
+        str     x10, [x9]
+        ADR_L   x1, spec_snap
+        ldr     x1, [x1]
+        ADR_L   x9, g_dn_bytes
+        ldr     x9, [x9]
+        add     x1, x1, x9
+        bl      q35_snap
+        ADR_L   x9, snp_nodn
+        str     xzr, [x9]
+        ldp     x29, x30, [sp], #16
+        ret
+
 // void srv_snapshot(void): after a prompt of --serve (v6, v7): q35_snap of
 // the state it leaves, its x23 tokens after it in the buffer
 srv_snapshot:
@@ -1457,6 +1489,7 @@ spec_k:   .skip 8                       // --mtp-spec: tokens pending, the MTP
 spec_next: .skip 8                      // block's first entry not made, 1: the
 spec_ok:  .skip 8                       // snapshot holds the state after P - 1,
 spec_snap: .skip 8                      // the snapshot's buffer
+spec_dn:  .skip 8                       // the DeltaNet slots a pass writes
 spec_t2:  .skip 8                       // the trunk's token after the draft's
 spec_h2:  .skip 8                       // position, 1: computed (mtp_trunk_next2)
 spec_t0:  .skip 8                       // SPEC_T0's counter, the ticks of the
