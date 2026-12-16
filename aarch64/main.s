@@ -32,7 +32,9 @@
         .equ O_MTP,     200             // v7: Qwen4's MTP file (--mtp)
         .equ O_MTPS,    208             // 1: drafts of the MTP block counted (--mtp-stats)
         .equ O_MTPSPEC, 216             // 1: greedy decode with its drafts (--mtp-spec)
-        .equ O_SIZE,    224
+        .equ O_MTPPQ,   224             // the draft head's PQ file (--mtp-pq)
+        .equ O_MTPXRMS, 232             // the drafts' head input RMS out (--mtp-xrms)
+        .equ O_SIZE,    240
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
@@ -150,6 +152,8 @@ _start:
         FLAG    flg_mtp, .Lopt_mtp
         FLAG    flg_mtps, .Lopt_mtps
         FLAG    flg_mtpspec, .Lopt_mtpspec
+        FLAG    flg_mtppq, .Lopt_mtppq
+        FLAG    flg_mtpxrms, .Lopt_mtpxrms
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -229,6 +233,12 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_MTPSPEC]
         b       .Lnext
+.Lopt_mtppq: NEXT_ARG x0
+        str     x0, [x24, #O_MTPPQ]
+        b       .Lnext
+.Lopt_mtpxrms: NEXT_ARG x0
+        str     x0, [x24, #O_MTPXRMS]
+        b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
         b       .Lnext
@@ -299,7 +309,20 @@ _start:
         cbnz    x0, 2f                  // weights for --tokenize)
         bl      q4_ple_bf16
         bl      q4_rows_bf16            // the routers', the indexer's
-2:      bl      sys_clock_ns
+2:      ldr     x0, [x24, #O_MTPPQ]     // --mtp-pq: the draft head's PQ file
+        cbz     x0, 3f                  // (with the MTP block only)
+        ADR_L   x9, mtp_on
+        ldr     x9, [x9]
+        cbz     x9, 3f
+        bl      mtp_pq_open
+        cbz     x0, 3f
+        ERR     msg_err_pq
+3:      ldr     x0, [x24, #O_MTPXRMS]   // --mtp-xrms
+        cbz     x0, 4f
+        bl      mtp_xrms_init
+        cbz     x0, 4f
+        ERR     msg_err_xrms
+4:      bl      sys_clock_ns
         ldr     x1, [x24, #O_T0]
         sub     x0, x0, x1
         ucvtf   d0, x0
@@ -562,11 +585,7 @@ _start:
         bl      mtp_copy
         mov     w0, w27
         sub     x1, x23, #1
-        mov     x2, #1
-        bl      mtp_step
-        ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        bl      mtp_draft_tok
         ADR_L   x9, mtp_draft
         str     x0, [x9]
 60:
@@ -847,11 +866,7 @@ _start:
         str     x12, [x11]
 74:     mov     w0, w27
         sub     x1, x26, #1
-        mov     x2, #1
-        bl      mtp_step
-        ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        bl      mtp_draft_tok
         ADR_L   x9, mtp_draft
         str     x0, [x9]
 75:
@@ -967,7 +982,8 @@ _start:
         add     x22, x22, #1
         cmp     x22, #5
         b.lo    77b
-76:     mov     x0, #0
+76:     bl      mtp_xrms_write          // --mtp-xrms
+        mov     x0, #0
         b       sys_exit_group
 
         // ---------------- --serve ----------------
@@ -1422,6 +1438,8 @@ flg_ple: .asciz "--ple"
 flg_mtp: .asciz "--mtp"
 flg_mtps: .asciz "--mtp-stats"
 flg_mtpspec: .asciz "--mtp-spec"
+flg_mtppq: .asciz "--mtp-pq"
+flg_mtpxrms: .asciz "--mtp-xrms"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
@@ -1454,6 +1472,8 @@ msg_close_nl: .asciz ")\n"
 msg_err_model: .asciz "error: failed to load the model (.asmbin v2 / v4 or ALF2)\n"
 msg_err_prompt: .asciz "error: empty prompt or invalid token ID\n"
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
+msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
+msg_err_xrms: .asciz "error: --mtp-xrms: the model's dim is above 4096\n"
 msg_usage:
         .ascii "asm-llm (pure AArch64 NEON+SDOT Qwen3 Q8_0 / Q4_0 / Q4_K, LFM2-700M Q8_0, zero libc)\n"
         .ascii "Usage: asm-llm -m <model.asmbin or LFM2 ALF2 .bin> [options]\n"
@@ -1480,7 +1500,10 @@ msg_usage:
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"
         .ascii "  --mtp-stats          With --mtp: draft each next token's next and count the drafts the trunk confirms\n"
-        .asciz "  --mtp-spec           With --mtp: greedy decode checking each draft in one pass with the token before it\n"
+        .ascii "  --mtp-spec           With --mtp: greedy decode checking each draft in one pass with the token before it\n"
+        .ascii "  --mtp-pq <file>      With --mtp: the drafts' LM head by product quantization (scripts/export_head_pq.py):\n"
+        .ascii "                       scores of all rows from 4-bit codes, exact logits for the best 256 (Q6_K heads)\n"
+        .asciz "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
 
         .bss
         .balign 8

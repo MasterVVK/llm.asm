@@ -1489,7 +1489,9 @@ transformer_forward:
         mov     x3, x21
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
-69:
+69:     ADR_L   x9, tf_nohead           // mtp_draft_tok with --mtp-pq: the
+        ldr     x9, [x9]                // head's input in buf_x, no head
+        cbnz    x9, 9f
         ADR_L   x0, g_lmh_ptr
         ldr     x0, [x0]
         ldr     x1, [x19, #CTX_BUF_X]

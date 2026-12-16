@@ -58,6 +58,7 @@
         .global mtp_open, mtp_repack, mtp_step, mtp_prefill, g_mtp_path, mtp_on
         .global tf_first, tf_end, tf_mode, tf_fin, mtp_drafts, mtp_hits, mtp_draft
         .global mtp_copy, mtp_trunk_next, mtp_draft_from, mtp_trunk_next2
+        .global mtp_draft_tok, mtp_pq_open, mtp_xrms_init, mtp_xrms_write, tf_nohead
 
         .macro  MCHK off, ctxf                  // the header's u32 at off = the
         ldr     w9, [x20, #\off]                // model's field, else 7f
@@ -769,13 +770,623 @@ mtp_draft_from:
         add     x9, x20, #1
         ldr     w0, [x19, x9, lsl #2]
         mov     x1, x20
+        bl      mtp_draft_tok
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// ---------------------------------------------------------------------------
+// The draft head by product quantization (--mtp-pq FILE, from
+// scripts/export_head_pq.py). The file: a header of 64 bytes (u32 'APQ1',
+// vocab, dim, 4, 16, 16), per subspace s of 4 dimensions the components of its
+// 16 centroids ([s][j][c] f32), then per block of 16 rows of the LM head and
+// per pair of subspaces (2p, 2p + 1) 16 bytes: byte r holds row r's code of
+// subspace 2p in bits 0-3 and of 2p + 1 in bits 4-7.
+// A draft (mtp_pq_head): per subspace the 16 dot products of x with its
+// centroids, minus the least of them (every row's sum shifts by the same), in
+// units that make the widest subspace span 0..pq_qmax (127 at dim 2048, so a
+// row's sum fits 16 bits), rounded to bytes; a row's score is the sum of its
+// codes' entries (NEON TBL, 16 rows at a time: mtp_pq_item). About the PQ_K
+// best rows (pq_pick) get exact logits from the head itself, each on its
+// group of 4 rows (the head's GEMV on those rows: bit for bit the logits of
+// the full head), and the draft is the first of the largest of them: the
+// full head's argmax whenever that row is among the candidates.
+// ---------------------------------------------------------------------------
+        .equ    PQ_HDR, 64
+        .equ    PQ_K, 256                       // candidates
+        .equ    PQ_CAP, 1024                    // pq_pick's buffer
+        .equ    PQ_RB, 64                       // blocks of 16 rows an item
+        .equ    PQ_DMAX, 4096                   // dim at most
+
+// int64 mtp_pq_open(const char *path x0) -> 0, or -1: the PQ file mapped,
+// checked against the model (vocab, dim; a Q6_K LM head, whose GEMV gives the
+// candidates' logits) and its pages read once; the scores' memory
+mtp_pq_open:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        bl      sys_open_ro
+        cmp     x0, #0
+        b.lt    9f
+        mov     x20, x0                         // fd
+        bl      sys_fstat_size
+        mov     x21, x0                         // its size: 64 + 64 dim +
+        ldr     x9, [x19, #CTX_VOCAB_SIZE]      // vocab dim / 8
+        ldr     x10, [x19, #CTX_DIM]
+        mul     x11, x9, x10
+        lsr     x11, x11, #3
+        add     x11, x11, x10, lsl #6
+        add     x11, x11, #PQ_HDR
+        cmp     x21, x11
+        b.ne    8f
+        mov     x0, x21
+        mov     x1, x20
+        bl      sys_mmap_file
+        cmn     x0, #4096
+        b.hi    8f
+        mov     x22, x0
+        mov     x0, x20
+        bl      sys_close
+        ldr     w9, [x22]                       // the header
+        movz    w10, #0x5041
+        movk    w10, #0x3151, lsl #16           // 'APQ1'
+        cmp     w9, w10
+        b.ne    7f
+        ldr     w9, [x22, #4]
+        ldr     x10, [x19, #CTX_VOCAB_SIZE]
+        cmp     x9, x10
+        b.ne    7f
+        tst     x9, #15                         // whole blocks of 16 rows
+        b.ne    7f
+        ldr     w9, [x22, #8]
+        ldr     x10, [x19, #CTX_DIM]
+        cmp     x9, x10
+        b.ne    7f
+        tst     x9, #31                         // pairs a multiple of 4
+        b.ne    7f
+        cmp     x9, #PQ_DMAX
+        b.hi    7f
+        ldr     x9, [x22, #12]                  // 4 dimensions, 16 centroids,
+        movz    x10, #4                         // blocks of 16 rows
+        movk    x10, #16, lsl #32
+        cmp     x9, x10
+        b.ne    7f
+        ldr     w9, [x22, #20]
+        cmp     w9, #16
+        b.ne    7f
+        ADR_L   x9, g_lmh_wt
+        ldr     w9, [x9]
+        cmp     w9, #5
+        b.ne    6f
+        mov     x0, x22                         // its pages in memory now, not
+        mov     x1, x21                         // during the first drafts
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        mov     x9, #0
+1:      ldrb    w10, [x22, x9]
+        add     x9, x9, #4096
+        cmp     x9, x21
+        b.lo    1b
+        ldr     x0, [x19, #CTX_VOCAB_SIZE]      // the rows' scores (u16)
+        lsl     x0, x0, #1
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    9f
+        ADR_L   x9, pq_sc
+        str     x0, [x9]
+        ADR_L   x9, pq_map
+        str     x22, [x9]
+        add     x10, x22, #PQ_HDR
+        ADR_L   x9, pq_cent
+        str     x10, [x9]
+        ldr     x11, [x19, #CTX_DIM]
+        add     x10, x10, x11, lsl #6
+        ADR_L   x9, pq_codes
+        str     x10, [x9]
+        lsr     x11, x11, #2                    // subspaces: a row's sum at
+        mov     x12, #65535                     // most 65535, a pair's at most
+        udiv    x12, x12, x11                   // 255
+        mov     x13, #127
+        cmp     x12, x13
+        csel    x12, x12, x13, lo
+        ucvtf   s0, x12
+        ADR_L   x9, pq_qmax
+        str     s0, [x9]
+        mov     x0, #2
+        ADR_L   x1, pq_msg_1
+        bl      write_cstr
+        mov     x0, #2
+        lsr     x1, x21, #20
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, pq_msg_2
+        bl      write_cstr
+        mov     x0, #0
+        b       10f
+6:      mov     x0, #2
+        ADR_L   x1, pq_msg_q6
+        bl      write_cstr
+        b       9f
+7:      mov     x0, #2
+        ADR_L   x1, pq_msg_bad
+        bl      write_cstr
+        b       9f
+8:      mov     x0, x20
+        bl      sys_close
+9:      mov     x0, #-1
+10:     ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint32 mtp_draft_tok(uint32 next w0, uint64 pos x1) -> x0: the MTP block
+// at pos (mtp_step) and its draft of the token at pos + 2: with --mtp-pq by
+// mtp_pq_head (the block's forward without the LM head: tf_nohead), else the
+// argmax of the head's logits. With --mtp-xrms the head's input adds to the
+// sums of squares (mtp_xrms_add).
+mtp_draft_tok:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, pq_map
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        ADR_L   x9, tf_nohead
+        mov     x10, #1
+        str     x10, [x9]
         mov     x2, #1
         bl      mtp_step
+        ADR_L   x9, tf_nohead
+        str     xzr, [x9]
+        bl      mtp_xrms_add
+        bl      mtp_pq_head
+        ldp     x29, x30, [sp], #16
+        ret
+1:      mov     x2, #1
+        bl      mtp_step
+        bl      mtp_xrms_add
         ADR_L   x9, g_ctx
         ldr     x0, [x9, #CTX_BUF_LOGITS]
         ldr     x1, [x9, #CTX_VOCAB_SIZE]
         bl      argmax_f32
-        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #16
+        ret
+
+// uint32 mtp_pq_head(void) -> x0: the draft for buf_x (the MTP block's head
+// mixer output) as described above; with no candidate (no score above 0) the
+// head over all rows
+mtp_pq_head:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, g_ctx
+        ldr     x0, [x19, #CTX_BUF_X]           // the tables
+        ADR_L   x1, pq_cent
+        ldr     x1, [x1]
+        ADR_L   x2, pq_lut8
+        ADR_L   x3, pq_lutf
+        ldr     x4, [x19, #CTX_DIM]
+        lsr     x4, x4, #2
+        bl      pq_lut
+        ADR_L   x0, mtp_pq_item                 // the scores
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        lsr     x1, x1, #4
+        add     x1, x1, #(PQ_RB - 1)
+        lsr     x1, x1, #6                      // PQ_RB = 64
+        bl      tp_for
+        bl      pq_pick                         // the candidates
+        mov     x20, x0
+        cbz     x20, 5f
+        ldr     x0, [x19, #CTX_BUF_X]           // their groups' logits: x as
+        ldr     x1, [x19, #CTX_DIM]             // the head's GEMV takes it
+        bl      quantize_x_q8_0
+        ADR_L   x0, mtp_pqx_item
+        mov     x1, x20
+        bl      tp_for
+        ADR_L   x9, pq_br                       // the first of the largest
+        ADR_L   x10, pq_out
+        ldr     w11, [x9]
+        and     w0, w11, #~3
+        ldr     s0, [x10]
+        mov     x12, #0                         // candidate j
+1:      ldr     w11, [x9, x12, lsl #2]
+        and     w11, w11, #~3
+        add     x13, x10, x12, lsl #4
+        mov     x14, #0                         // its row r0 + lane
+2:      ldr     s1, [x13, x14, lsl #2]
+        add     w15, w11, w14
+        fcmp    s1, s0
+        b.gt    3f
+        b.ne    4f
+        cmp     w15, w0
+        b.hs    4f
+3:      fmov    s0, s1
+        mov     w0, w15
+4:      add     x14, x14, #1
+        cmp     x14, #4
+        b.lo    2b
+        add     x12, x12, #1
+        cmp     x12, x20
+        b.lo    1b
+        b       9f
+5:      ADR_L   x0, g_lmh_ptr                   // no candidate: the head
+        ldr     x0, [x0]
+        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_BUF_LOGITS]
+        ldr     x3, [x19, #CTX_VOCAB_SIZE]
+        ldr     x4, [x19, #CTX_DIM]
+        ADR_L   x9, g_lmh_wt
+        ldr     w10, [x9]
+        mov     x9, #40
+        mul     x10, x10, x9
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
+        bl      tp_matmul
+        ldr     x0, [x19, #CTX_BUF_LOGITS]
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void pq_lut(const float *x x0, const float *cent x1, uint8 *lut x2, float
+// *tmp x3, uint64 subspaces x4): tmp[s][c] = sum_j cent[s][j][c] x[4 s + j]
+// (j in order) minus the least over c; lut[s][c] = round(tmp[s][c] * pq_qmax /
+// the largest range of the subspaces), at most pq_qmax. Leaf.
+pq_lut:
+        mov     x5, x3
+        mov     x6, x4
+        movi    v26.4s, #0                      // the largest range
+1:      ldr     q0, [x0], #16
+        ld1     {v4.4s-v7.4s}, [x1], #64
+        fmul    v20.4s, v4.4s, v0.s[0]
+        fmul    v21.4s, v5.4s, v0.s[0]
+        fmul    v22.4s, v6.4s, v0.s[0]
+        fmul    v23.4s, v7.4s, v0.s[0]
+        ld1     {v4.4s-v7.4s}, [x1], #64
+        fmla    v20.4s, v4.4s, v0.s[1]
+        fmla    v21.4s, v5.4s, v0.s[1]
+        fmla    v22.4s, v6.4s, v0.s[1]
+        fmla    v23.4s, v7.4s, v0.s[1]
+        ld1     {v4.4s-v7.4s}, [x1], #64
+        fmla    v20.4s, v4.4s, v0.s[2]
+        fmla    v21.4s, v5.4s, v0.s[2]
+        fmla    v22.4s, v6.4s, v0.s[2]
+        fmla    v23.4s, v7.4s, v0.s[2]
+        ld1     {v4.4s-v7.4s}, [x1], #64
+        fmla    v20.4s, v4.4s, v0.s[3]
+        fmla    v21.4s, v5.4s, v0.s[3]
+        fmla    v22.4s, v6.4s, v0.s[3]
+        fmla    v23.4s, v7.4s, v0.s[3]
+        fmin    v16.4s, v20.4s, v21.4s
+        fmin    v17.4s, v22.4s, v23.4s
+        fmin    v16.4s, v16.4s, v17.4s
+        fminv   s16, v16.4s
+        fmax    v17.4s, v20.4s, v21.4s
+        fmax    v18.4s, v22.4s, v23.4s
+        fmax    v17.4s, v17.4s, v18.4s
+        fmaxv   s17, v17.4s
+        fsub    s17, s17, s16
+        fmax    s26, s26, s17
+        dup     v16.4s, v16.s[0]
+        fsub    v20.4s, v20.4s, v16.4s
+        fsub    v21.4s, v21.4s, v16.4s
+        fsub    v22.4s, v22.4s, v16.4s
+        fsub    v23.4s, v23.4s, v16.4s
+        st1     {v20.4s-v23.4s}, [x3], #64
+        subs    x6, x6, #1
+        b.ne    1b
+        movi    v27.4s, #0                      // the scale: 0 if every range is 0
+        fcmp    s26, #0.0
+        b.le    2f
+        ADR_L   x9, pq_qmax
+        ldr     s27, [x9]
+        fdiv    s27, s27, s26
+2:      dup     v27.4s, v27.s[0]
+3:      ld1     {v20.4s-v23.4s}, [x5], #64
+        fmul    v20.4s, v20.4s, v27.4s
+        fmul    v21.4s, v21.4s, v27.4s
+        fmul    v22.4s, v22.4s, v27.4s
+        fmul    v23.4s, v23.4s, v27.4s
+        fcvtnu  v20.4s, v20.4s
+        fcvtnu  v21.4s, v21.4s
+        fcvtnu  v22.4s, v22.4s
+        fcvtnu  v23.4s, v23.4s
+        uqxtn   v20.4h, v20.4s
+        uqxtn2  v20.8h, v21.4s
+        uqxtn   v22.4h, v22.4s
+        uqxtn2  v22.8h, v23.4s
+        uqxtn   v20.8b, v20.8h
+        uqxtn2  v20.16b, v22.8h
+        str     q20, [x2], #16
+        subs    x4, x4, #1
+        b.ne    3b
+        ret
+
+// void mtp_pq_item(uint64 i x0, uint64 variant x1): the scores of the rows of
+// blocks [PQ_RB i, PQ_RB (i + 1)) of 16 rows (pq_scan)
+mtp_pq_item:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        lsr     x10, x10, #4                    // blocks
+        lsl     x11, x0, #6                     // b0 = PQ_RB i
+        add     x12, x11, #PQ_RB
+        cmp     x12, x10
+        csel    x12, x12, x10, lo
+        sub     x4, x12, x11                    // its blocks
+        ldr     x13, [x9, #CTX_DIM]
+        ADR_L   x0, pq_codes
+        ldr     x0, [x0]
+        mul     x14, x11, x13
+        add     x0, x0, x14, lsl #1             // a block: 2 dim bytes
+        ADR_L   x1, pq_lut8
+        ADR_L   x2, pq_sc
+        ldr     x2, [x2]
+        add     x2, x2, x11, lsl #5             // 16 scores a block
+        lsr     x3, x13, #3                     // pairs of subspaces
+        b       pq_scan
+
+// void pq_scan(const uint8 *codes x0, const uint8 *lut x1, uint16 *out x2,
+// uint64 pairs x3 (a multiple of 4), uint64 blocks x4): per block of 16 rows
+// their 16 sums of the tables' entries of their codes (lut: 16 bytes per
+// subspace) into out. A pair of entries is added in bytes (at most 2 * 127),
+// then into four u16 sums of even and odd pairs. Leaf.
+        .equ    PQ_PF, 1024                     // its prefetch distance
+pq_scan:
+        movi    v31.16b, #0x0f
+1:      movi    v24.8h, #0
+        movi    v25.8h, #0
+        movi    v26.8h, #0
+        movi    v27.8h, #0
+        mov     x9, x1
+        mov     x10, x3
+2:      prfm    pldl1strm, [x0, #PQ_PF]
+        ld1     {v0.16b-v3.16b}, [x0], #64
+        ld1     {v4.16b-v7.16b}, [x9], #64
+        ld1     {v16.16b-v19.16b}, [x9], #64
+        and     v20.16b, v0.16b, v31.16b
+        ushr    v21.16b, v0.16b, #4
+        and     v22.16b, v1.16b, v31.16b
+        ushr    v23.16b, v1.16b, #4
+        tbl     v20.16b, {v4.16b}, v20.16b
+        tbl     v21.16b, {v5.16b}, v21.16b
+        tbl     v22.16b, {v6.16b}, v22.16b
+        tbl     v23.16b, {v7.16b}, v23.16b
+        add     v20.16b, v20.16b, v21.16b
+        add     v22.16b, v22.16b, v23.16b
+        uaddw   v24.8h, v24.8h, v20.8b
+        uaddw2  v25.8h, v25.8h, v20.16b
+        uaddw   v26.8h, v26.8h, v22.8b
+        uaddw2  v27.8h, v27.8h, v22.16b
+        and     v20.16b, v2.16b, v31.16b
+        ushr    v21.16b, v2.16b, #4
+        and     v22.16b, v3.16b, v31.16b
+        ushr    v23.16b, v3.16b, #4
+        tbl     v20.16b, {v16.16b}, v20.16b
+        tbl     v21.16b, {v17.16b}, v21.16b
+        tbl     v22.16b, {v18.16b}, v22.16b
+        tbl     v23.16b, {v19.16b}, v23.16b
+        add     v20.16b, v20.16b, v21.16b
+        add     v22.16b, v22.16b, v23.16b
+        uaddw   v24.8h, v24.8h, v20.8b
+        uaddw2  v25.8h, v25.8h, v20.16b
+        uaddw   v26.8h, v26.8h, v22.8b
+        uaddw2  v27.8h, v27.8h, v22.16b
+        subs    x10, x10, #4
+        b.ne    2b
+        add     v24.8h, v24.8h, v26.8h
+        add     v25.8h, v25.8h, v27.8h
+        st1     {v24.8h, v25.8h}, [x2], #32
+        subs    x4, x4, #1
+        b.ne    1b
+        ret
+
+// uint64 pq_pick(void) -> x0: the candidates' rows in pq_br (in order), about
+// the PQ_K rows of the largest scores in pq_sc: rows that tie at the
+// threshold may be left out, and none is a candidate without a score above
+// 0. The buffer pq_bs / pq_br (x14 / x15, x13 entries) keeps the rows above
+// the threshold T (w12, and v30 in each lane); full, it keeps only those
+// above the PQ_K-th largest of its scores, which becomes T (pq_cut).
+pq_pick:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, pq_sc
+        ldr     x9, [x9]
+        ADR_L   x10, g_ctx
+        ldr     x10, [x10, #CTX_VOCAB_SIZE]
+        ADR_L   x14, pq_bs
+        ADR_L   x15, pq_br
+        mov     x13, #0
+        mov     w12, #0
+        movi    v30.8h, #0
+        mov     x11, #0
+1:      str     xzr, [x14, x11, lsl #3]         // the buffer's scores 0
+        add     x11, x11, #1
+        cmp     x11, #(PQ_CAP / 4)
+        b.lo    1b
+        mov     x11, #0                         // row
+2:      cmp     x11, x10
+        b.hs    6f
+        add     x16, x9, x11, lsl #1
+        ldr     q0, [x16]
+        cmhi    v1.8h, v0.8h, v30.8h
+        umaxv   h1, v1.8h
+        fmov    w16, s1
+        cbnz    w16, 3f
+        add     x11, x11, #8
+        b       2b
+3:      add     x17, x11, #8                    // one of the 8 above T: each
+4:      ldrh    w16, [x9, x11, lsl #1]          // against T in turn
+        cmp     w16, w12
+        b.ls    5f
+        strh    w16, [x14, x13, lsl #1]
+        str     w11, [x15, x13, lsl #2]
+        add     x13, x13, #1
+        cmp     x13, #PQ_CAP
+        b.lo    5f
+        bl      pq_cut
+5:      add     x11, x11, #1
+        cmp     x11, x17
+        b.lo    4b
+        b       2b
+6:      cmp     x13, #PQ_K
+        b.ls    7f
+        bl      pq_cut
+7:      mov     x0, x13
+        ldp     x29, x30, [sp], #16
+        ret
+
+// pq_cut (pq_pick): T = the PQ_K-th largest of the scores at x14 (PQ_CAP of
+// them, the unused ones 0), then only the x13 entries above it kept, in
+// order, and the rest of the scores 0; x13, w12, v30 updated. Leaf; clobbers
+// x0-x7, v1-v5.
+pq_cut:
+        mov     w0, #0                          // count(>= lo) >= PQ_K
+        mov     w1, #65536                      // count(>= hi) < PQ_K
+1:      sub     w2, w1, w0
+        cmp     w2, #1
+        b.ls    3f
+        add     w2, w0, w1
+        lsr     w2, w2, #1
+        dup     v1.8h, w2
+        movi    v2.8h, #0
+        mov     x3, #0
+        mov     x6, x14
+2:      ldr     q3, [x6], #16
+        cmhs    v4.8h, v3.8h, v1.8h
+        sub     v2.8h, v2.8h, v4.8h
+        add     x3, x3, #8
+        cmp     x3, #PQ_CAP
+        b.lo    2b
+        uaddlv  s5, v2.8h
+        fmov    w4, s5
+        cmp     w4, #PQ_K
+        csel    w0, w2, w0, hs
+        csel    w1, w1, w2, hs
+        b       1b
+3:      mov     w12, w0
+        dup     v30.8h, w12
+        mov     x5, #0
+        mov     x3, #0
+4:      cmp     x3, x13
+        b.hs    6f
+        ldrh    w6, [x14, x3, lsl #1]
+        cmp     w6, w12
+        b.ls    5f
+        ldr     w7, [x15, x3, lsl #2]
+        strh    w6, [x14, x5, lsl #1]
+        str     w7, [x15, x5, lsl #2]
+        add     x5, x5, #1
+5:      add     x3, x3, #1
+        b       4b
+6:      mov     x3, x5
+7:      cmp     x3, #PQ_CAP
+        b.hs    8f
+        strh    wzr, [x14, x3, lsl #1]
+        add     x3, x3, #1
+        b       7b
+8:      mov     x13, x5
+        ret
+
+// void mtp_pqx_item(uint64 j x0, uint64 variant x1): the logits of the group
+// of 4 rows of candidate j by the calling core's Q6_K GEMV of the head on
+// those rows alone (the same sums as over all rows) into pq_out[4 j ..]
+mtp_pqx_item:
+        ADR_L   x9, pq_br
+        ldr     w3, [x9, x0, lsl #2]
+        and     x3, x3, #~3                     // r0
+        ADR_L   x10, pq_out
+        add     x10, x10, x0, lsl #4
+        sub     x10, x10, x3, lsl #2            // out[r0] at pq_out[4 j]
+        ADR_L   x11, pqx_kernels
+        ldr     x11, [x11, x1, lsl #3]
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
+        ADR_L   x12, g_mm_delta
+        ldr     x12, [x12]
+        add     x0, x0, x12                     // the repacked head
+        mov     x1, x10
+        ADR_L   x9, g_ctx
+        ldr     x2, [x9, #CTX_DIM]
+        add     x4, x3, #4
+        br      x11
+
+// int64 mtp_xrms_init(const char *path x0) -> 0, or -1 (dim above PQ_DMAX):
+// --mtp-xrms: the drafts' head inputs summed up for their RMS at the end
+mtp_xrms_init:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_DIM]
+        cmp     x10, #PQ_DMAX
+        b.hi    1f
+        ADR_L   x9, g_xrms_path
+        str     x0, [x9]
+        mov     x0, #0
+        ret
+1:      mov     x0, #-1
+        ret
+
+// void mtp_xrms_add(void): with --mtp-xrms, pq_xss[i] += buf_x[i]^2 (f64) for
+// i < dim and pq_xn += 1. Leaf.
+mtp_xrms_add:
+        ADR_L   x9, g_xrms_path
+        ldr     x9, [x9]
+        cbz     x9, 2f
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_BUF_X]
+        ldr     x11, [x9, #CTX_DIM]
+        ADR_L   x12, pq_xss
+1:      ldr     q0, [x10], #16
+        fcvtl   v1.2d, v0.2s
+        fcvtl2  v2.2d, v0.4s
+        ldp     q3, q4, [x12]
+        fmla    v3.2d, v1.2d, v1.2d
+        fmla    v4.2d, v2.2d, v2.2d
+        stp     q3, q4, [x12], #32
+        subs    x11, x11, #4
+        b.ne    1b
+        ADR_L   x9, pq_xn
+        ldr     x10, [x9]
+        add     x10, x10, #1
+        str     x10, [x9]
+2:      ret
+
+// void mtp_xrms_write(void): with --mtp-xrms and any draft, sqrt(pq_xss[i] /
+// pq_xn) for i < dim as f32 to its file (scripts/export_head_pq.py --xrms)
+mtp_xrms_write:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, g_xrms_path
+        ldr     x19, [x9]
+        cbz     x19, 9f
+        ADR_L   x9, pq_xn
+        ldr     x10, [x9]
+        cbz     x10, 9f
+        ucvtf   d1, x10
+        ADR_L   x9, g_ctx
+        ldr     x20, [x9, #CTX_DIM]
+        ADR_L   x12, pq_xss
+        ADR_L   x13, pq_lutf
+        mov     x14, #0
+1:      ldr     d0, [x12, x14, lsl #3]
+        fdiv    d0, d0, d1
+        fsqrt   d0, d0
+        fcvt    s0, d0
+        str     s0, [x13, x14, lsl #2]
+        add     x14, x14, #1
+        cmp     x14, x20
+        b.lo    1b
+        mov     x0, x19
+        bl      sys_open_wr
+        cmp     x0, #0
+        b.lt    8f
+        mov     x19, x0
+        ADR_L   x1, pq_lutf
+        lsl     x2, x20, #2
+        bl      sys_write_all
+        mov     x0, x19
+        bl      sys_close
+        b       9f
+8:      mov     x0, #2
+        ADR_L   x1, pq_msg_wr
+        bl      write_cstr
+9:      ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 
@@ -784,12 +1395,20 @@ mtp_draft_from:
 h2_kernels:                             // mtp_h2_item, by kernel variant
         .quad   matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
         .quad   matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf
+pqx_kernels:                            // mtp_pqx_item, by kernel variant
+        .quad   matmul_q6k_4x4_a55, matmul_q6k_4x4_pf1, matmul_q6k_4x4_pf2
+        .quad   matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf
 mtp_msg_open:  .asciz "[asm-llm] mtp    : cannot open or map the MTP file\n"
 mtp_msg_bad:   .asciz "[asm-llm] mtp    : not an MTP file of this model\n"
 mtp_msg_norep: .asciz "[asm-llm] mtp    : the MTP block needs the repacked weights (no --norepack)\n"
 mtp_msg_1:     .asciz "[asm-llm] mtp    : the MTP block, "
 mtp_msg_2:     .asciz " MiB, as layer "
 mtp_msg_nl:    .asciz "\n"
+pq_msg_1:      .asciz "[asm-llm] mtp    : the draft head by product quantization, "
+pq_msg_2:      .asciz " MiB\n"
+pq_msg_bad:    .asciz "[asm-llm] mtp    : not a PQ file of this model's LM head\n"
+pq_msg_q6:     .asciz "[asm-llm] mtp    : --mtp-pq needs a Q6_K LM head\n"
+pq_msg_wr:     .asciz "[asm-llm] mtp    : cannot write the --mtp-xrms file\n"
 
         .bss
         .balign 8
@@ -800,6 +1419,14 @@ tf_first:   .skip 8                     // transformer_forward: its first layer,
 tf_end:     .skip 8                     // its end (0: n_layers), 1: the streams
 tf_mode:    .skip 8                     // given (no embedding), its final mixer
 tf_fin:     .skip 8                     // (0: the trunk's)
+tf_nohead:  .skip 8                     // 1: no LM head after it (mtp_draft_tok)
+pq_map:     .skip 8                     // --mtp-pq: the file's mapping (0: none),
+pq_cent:    .skip 8                     // its centroids and codes, the rows'
+pq_codes:   .skip 8                     // scores (u16) and the tables' largest
+pq_sc:      .skip 8                     // entry (f32)
+pq_qmax:    .skip 8
+g_xrms_path: .skip 8                    // --mtp-xrms: its file, the drafts
+pq_xn:      .skip 8                     // summed up
 mtp_drafts: .skip 8                     // --mtp-stats: drafts checked, and how
 mtp_hits:   .skip 8                     // many were the trunk's next token
 mtp_draft:  .skip 8                     // the last draft (main.s)
@@ -809,3 +1436,10 @@ h2_st:      .skip 8                     // mtp_trunk_next2: the second logits, t
 h2_xq:      .skip 8192                  // its second x: int8 values, scales,
 h2_xs:      .skip 1024                  // sums (dim at most 8192)
 h2_xf:      .skip 1024
+        .balign 16
+pq_lut8:    .skip PQ_DMAX * 4           // the tables (16 bytes a subspace)
+pq_lutf:    .skip PQ_DMAX * 16          // their f32 values
+pq_bs:      .skip 2 * PQ_CAP            // pq_pick's buffer: scores, rows
+pq_br:      .skip 4 * PQ_CAP
+pq_out:     .skip 16 * PQ_K             // the candidates' groups' logits
+pq_xss:     .skip 8 * PQ_DMAX           // --mtp-xrms: the sums of squares
