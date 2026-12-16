@@ -408,3 +408,9 @@
 # writing DeltaNet's states into other slots instead of a 60 MB snapshot, code 120.9 -> 118.9 and sky 141.5 -> 138.1
 # ms a token, the same tokens; asking for the next pass's known token's n-gram rows right after the heads another
 # 0.4-0.6 ms (within the spread, not kept).
+#
+# 21. Window 35 (16 December, 10:32-10:38 UTC; four A76 at 2304 MHz throughout, up to 79 C): the server (--serve, the
+# prompts on the NPU) without and with the MTP block's drafts, five requests each: sky; its next turn (34 tokens
+# taken over); code; code stopped by the client after three tokens; a one-word answer. The same tokens in all five;
+# decode 6.43 -> 7.11 tok/s (sky), 6.28 -> 7.78 (the next turn), 6.47 -> 8.20 (code); the first token 1.39 -> 1.47,
+# 1.96 -> 2.18 and 1.25 -> 1.40 s; ready after 129 and 133 s; the least memory available 7231 and 6569 MB.
