@@ -606,7 +606,7 @@ dn_head_item:
         ldr     x4, [x9, #DP_V]
         add     x4, x4, x0, lsl #9              // v
         ldr     x5, [x9, #DP_S]
-        add     x5, x5, x0, lsl #16             // S [128][128]
+        add     x5, x5, x0, lsl #16             // S (64 KiB, see dn_head_core)
         ldr     x6, [x9, #DP_OUT]
         add     x6, x6, x0, lsl #9              // o
         ldr     x12, [x9, #DP_Z]
@@ -617,7 +617,10 @@ dn_head_item:
         ADR_L   x10, dn_beta
         ldr     s27, [x10, x0, lsl #2]
 // dn_head_core: one value head for one token. x2 = q, x3 = k (128 f32 each),
-// x4 = v, x5 = S [128][128], x6 = o (out), x12 = z, x13 = the gated norm's
+// x4 = v, x5 = S: four blocks of 32 columns one after the other, each its 128
+// rows of 32 f32 (16 KiB), so a block is read as one stream (rows of 128
+// columns read a block's 128 bytes of each 512-byte row, every fourth pair of
+// cache lines), x6 = o (out), x12 = z, x13 = the gated norm's
 // weight, s26 = decay, s27 = beta. Leaf, clobbers x7-x11, v0-v31.
 dn_head_core:
         // k . q
@@ -642,7 +645,7 @@ dn_head_core:
         .irp    r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
         movi    v\r\().4s, #0
         .endr
-        add     x8, x5, x7                      // row 0 of the block
+        add     x8, x5, x7, lsl #7              // row 0 of the block
         mov     x10, #0                         // key dim i (bytes)
 3:      ldr     q24, [x3, x10]                  // k[i .. i+3]
         ldr     q25, [x2, x10]                  // q[i .. i+3]
@@ -651,7 +654,7 @@ dn_head_core:
         ldp     q18, q19, [x8, #32]
         ldp     q20, q21, [x8, #64]
         ldp     q22, q23, [x8, #96]
-        add     x8, x8, #512
+        add     x8, x8, #128
         fmla    v0.4s, v16.4s, v24.s[\lane]
         fmla    v1.4s, v17.4s, v24.s[\lane]
         fmla    v2.4s, v18.4s, v24.s[\lane]
@@ -716,7 +719,7 @@ dn_head_core:
         stp     q12, q13, [x8, #64]
         stp     q14, q15, [x8, #96]
         // pass 2: S = decay S + k delta^T on the block
-        add     x8, x5, x7
+        add     x8, x5, x7, lsl #7
         mov     x10, #0
 4:      ldr     q24, [x3, x10]
         .irp    lane, 0, 1, 2, 3
@@ -744,7 +747,7 @@ dn_head_core:
         stp     q18, q19, [x8, #32]
         stp     q20, q21, [x8, #64]
         stp     q22, q23, [x8, #96]
-        add     x8, x8, #512
+        add     x8, x8, #128
         .endr
         add     x10, x10, #16
         cmp     x10, #512
