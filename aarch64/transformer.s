@@ -1351,8 +1351,9 @@ transformer_forward:
         add     x7, x7, x4
         subs    x12, x12, #1
         b.ne    3b
-        // parallel GQA attention: pairs of query heads by attn_pair_dec, the
-        // three of a kv head of LFM2 by attn_tri_dec, else one head per chunk
+        // parallel GQA attention: by kv head (attn_kv_dec) or pairs of query
+        // heads (attn_pair_dec), the three of a kv head of LFM2 by
+        // attn_tri_dec, else one head per chunk
         ldr     x0, [sp, #F_PAIR]
         cbz     x0, 73f
         cmp     x0, #2
@@ -1363,11 +1364,20 @@ transformer_forward:
         mov     x0, x24
         mov     x1, x20
         bl      qsa_dec
-1:      ADR_L   x0, attn_pair_dec
+1:      ldr     x0, [sp, #F_PAIR]       // heads of 256 (3) and a multiple of
+        ADR_L   x9, tp_gqa              // 4 query heads per kv head: by kv
+        ldr     w9, [x9]                // head (attn_kv_dec), else by pairs
+        and     x9, x9, #3
+        cmp     x0, #3
+        ccmp    x9, #0, #0, eq
+        b.ne    2f
+        bl      attn_kv_dec
+        b       3f
+2:      ADR_L   x0, attn_pair_dec
         ldr     x1, [x19, #CTX_N_HEADS]
         lsr     x1, x1, #1
         bl      tp_for
-        ADR_L   x9, ap_prep
+3:      ADR_L   x9, ap_prep
         str     xzr, [x9]
         ADR_L   x9, qsa_st
         str     xzr, [x9]
@@ -5039,6 +5049,570 @@ ap_kern256:
         .quad   ap_values_256, ap_values_pf_256, ap_values_h_pf_256
         .popsection
 
+// void attn_kv_dec(void) — decode attention of every query head for the
+// token at tp_pos with heads of 256 values (F_PAIR 3: QK-norm, RoPE and the
+// cache rows done before) and a multiple of 4 query heads per kv head, by kv
+// head instead of by pair of query heads: each of the n rows of K and V (the
+// qsa_st[0] rows QSA lists in qsa_rl, else the cache's tp_pos + 1) comes from
+// the cache once for all query heads of its kv head instead of once per pair,
+// in three jobs:
+//  1. ak_sc_item, kv head g x block of AK_SP positions: the scores of g's
+//     query heads, tiles of 4 heads x 4 positions by ap_scores4 (its two heads
+//     h, h + 1 and, as its second token, h + 2, h + 3: one q or K load per two
+//     multiply-adds), the tile's 4 rows (a block of QSA, consecutive in the
+//     cache) loaded for all quads of heads; the last n mod 4 positions by the
+//     pair kernel;
+//  2. ak_sm_item, a query head: the softmax of its n scores;
+//  3. ak_vl_item, kv head g x slice of AK_VS outputs: the outputs of g's query
+//     heads in the slice over the n positions in order, chunks of AK_VC rows
+//     staged as f32 on the stack (copied, or widened from f16), 4 heads x 16
+//     outputs in registers over a chunk (ap_values4: one V load per four
+//     multiply-adds).
+// Every score is dot_f32's (ap_scores4 and ap_scores keep its order), the
+// softmax the same call on the same row, every output the same chain of
+// fused multiply-adds over the positions in order from zero as in
+// attn_pair_dec: the outputs are bit-identical to it. For Qwen4 after 4181
+// tokens (QSA's 2048 rows) the attention's and DeltaNet's core took 11.2 ms a
+// token instead of 17.4 by pairs (results/qwen4.txt, section 23).
+        .equ AK_SP,     64              // positions of a scores item (a multiple of 4)
+        .equ AK_VS,     64              // outputs of a values item
+        .equ AK_VSH,    6               // log2 of AK_VS
+        .equ AK_VC,     64              // rows of a staged chunk of V (a multiple of 4)
+        .equ AK_VPF,    64              // V rows prefetched this many rows ahead (L1)
+        .equ AK_KPF,    1               // K rows prefetched this many tiles ahead (L2)
+        .if     (AK_VS != 32) && (AK_VS != 64)
+        .error  "AK_VS: 32 or 64 values (whole lines of f16 rows)"
+        .endif
+attn_kv_dec:
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, g_ctx
+        ADR_L   x9, qsa_st              // the rows: QSA's list, else the
+        ldr     x10, [x9]               // cache up to the token
+        ADR_L   x11, qsa_rl
+        ldr     x11, [x11]
+        ADR_L   x12, tp_pos
+        ldr     x12, [x12]
+        add     x12, x12, #1
+        cmp     x10, #0
+        csel    x10, x12, x10, eq       // n
+        csel    x11, xzr, x11, eq       // the list (0: in order)
+        ADR_L   x9, ak_n
+        stp     x10, x11, [x9]
+        add     x20, x10, #(AK_SP - 1)
+        mov     x13, #AK_SP
+        udiv    x20, x20, x13           // blocks of a kv head
+        str     x20, [x9, #16]
+        ADR_L   x0, ak_sc_item
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        mul     x1, x1, x20
+        bl      tp_for
+        ADR_L   x0, ak_sm_item
+        ldr     x1, [x19, #CTX_N_HEADS]
+        bl      tp_for
+        ADR_L   x0, ak_vl_item
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        ldr     x2, [x19, #CTX_HEAD_DIM]
+        lsr     x2, x2, #AK_VSH
+        mul     x1, x1, x2
+        bl      tp_for
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// ak_sm_item(head x0): the softmax of the head's n scores (as attn_pair_dec).
+ak_sm_item:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_BUF_ATT_SCR]
+        ldr     x11, [x9, #CTX_MAX_SEQ]
+        lsl     x11, x11, #2
+        madd    x0, x0, x11, x10
+        ADR_L   x9, ak_n
+        ldr     x1, [x9]
+        b       softmax
+
+// ak_sc_item(item x0): kv head g = item / blocks, the scores of its query
+// heads at the positions of block b = item mod blocks (AK_SP of them, the
+// last block to n). With an f16 cache a tile's 4 rows are widened onto the
+// stack first (exact), as ap_cvt does for the prompt's kernels.
+        .equ AKS_KB,    96              // K rows of the kv head in the cache
+        .equ AKS_RL,    104             // the list (0: the cache in order)
+        .equ AKS_RS,    112             // bytes of a score row
+        .equ AKS_NQ,    120             // quads of query heads of a kv head
+        .equ AKS_PT,    128             // end of the item's tiles
+        .equ AKS_P1,    136             // end of the item's positions
+        .equ AKS_SH,    144             // log2 of the bytes of a cache row
+        .equ AKS_SH32,  152             // of an f32 row
+        .equ AKS_K16,   160             // 1: f16 cache
+        .equ AKS_SC4,   168             // ap_scores4(_256)
+        .equ AKS_SC,    176             // the pair kernel of the last rows
+        .equ AKS_HB,    184             // bytes of a head's q (f32)
+        .equ AKS_P,     192             // the first of the last rows
+        .equ AKS_SZ,    208
+        .equ AKS_STG,   4096            // above the frame: 4 rows widened (heads of 256)
+ak_sc_item:
+        sub     sp, sp, #AKS_STG
+        stp     x29, x30, [sp, #-AKS_SZ]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        ADR_L   x9, ak_n
+        ldp     x10, x11, [x9]          // n, the list
+        ldr     x12, [x9, #16]          // blocks of a kv head
+        str     x11, [sp, #AKS_RL]
+        udiv    x20, x0, x12            // kv head g
+        msub    x21, x20, x12, x0
+        mov     x9, #AK_SP
+        mul     x21, x21, x9            // p0
+        add     x22, x21, x9
+        cmp     x22, x10
+        csel    x22, x22, x10, lo       // p1 = min(p0 + AK_SP, n)
+        str     x22, [sp, #AKS_P1]
+        and     x9, x22, #~3            // tiles to p1 & ~3 (p1 = n only in the
+        str     x9, [sp, #AKS_PT]       // last block)
+        ldr     x14, [x19, #CTX_HEAD_DIM]
+        lsl     x9, x14, #2
+        str     x9, [sp, #AKS_HB]
+        cmp     x14, #256
+        ADR_L   x12, ap_kern128
+        ADR_L   x9, ap_kern256
+        csel    x12, x9, x12, eq
+        ldr     x9, [x12, #APK_SC4]
+        str     x9, [sp, #AKS_SC4]
+        ADR_L   x9, g_kv16
+        ldr     x10, [x9]
+        str     x10, [sp, #AKS_K16]
+        ldr     x9, [x12, #APK_SC]      // the last rows: f32 rows, or f16 ones
+        ldr     x11, [x12, #APK_SCH]    // widened in registers
+        cmp     x10, #0
+        csel    x9, x9, x11, eq
+        str     x9, [sp, #AKS_SC]
+        clz     x11, x14                // log2 of an f32 row's bytes: 10 for
+        mov     x9, #65                 // heads of 256, 9 for 128
+        sub     x11, x9, x11
+        str     x11, [sp, #AKS_SH32]
+        sub     x11, x11, x10           // of a cache row (f16: half)
+        str     x11, [sp, #AKS_SH]
+        ldr     x3, [x19, #CTX_MAX_SEQ]
+        lsl     x9, x3, #2
+        str     x9, [sp, #AKS_RS]
+        mul     x6, x20, x3             // the kv head's rows, g max_seq rows
+        lsl     x6, x6, x11             // into the layer's
+        ADR_L   x9, tp_kv_base
+        ldr     x7, [x9]
+        add     x6, x6, x7
+        ldr     x7, [x19, #CTX_BUF_K_CACHE]
+        add     x6, x7, x6
+        str     x6, [sp, #AKS_KB]
+        ADR_L   x9, tp_gqa
+        ldr     w9, [x9]
+        lsr     x10, x9, #2
+        str     x10, [sp, #AKS_NQ]
+        mul     x10, x20, x9            // h0 = g gqa
+        ldr     x11, [sp, #AKS_HB]
+        ldr     x27, [x19, #CTX_BUF_Q]
+        madd    x27, x10, x11, x27      // q of h0
+        ldr     x9, [sp, #AKS_RS]
+        ldr     x28, [x19, #CTX_BUF_ATT_SCR]
+        madd    x28, x10, x9, x28       // its score row
+1:      ldr     x9, [sp, #AKS_PT]       // tiles of 4 positions
+        cmp     x21, x9
+        b.hs    5f
+        ldr     x10, [sp, #AKS_RL]
+        mov     x11, x21
+        cbz     x10, 2f
+        ldr     w11, [x10, x21, lsl #2] // the cache row of position p
+2:      ldr     x12, [sp, #AKS_SH]
+        ldr     x13, [sp, #AKS_KB]
+        lsl     x11, x11, x12
+        add     x0, x13, x11            // the tile's 4 rows
+        add     x9, x21, #(4 * AK_KPF)  // a later tile's rows into L2 (QSA's
+        ldr     x14, [sp, #AKS_PT]      // blocks are apart: no stream for the
+        cmp     x9, x14                 // hardware's prefetch)
+        b.hs    22f
+        mov     x14, x9
+        cbz     x10, 21f
+        ldr     w14, [x10, x9, lsl #2]
+21:     lsl     x14, x14, x12
+        add     x14, x13, x14
+        mov     x15, #4
+        lsl     x15, x15, x12
+        add     x15, x14, x15
+23:     prfm    pldl2keep, [x14]
+        add     x14, x14, #64
+        cmp     x14, x15
+        b.lo    23b
+22:     ldr     x9, [sp, #AKS_K16]
+        cbz     x9, 3f
+        ldr     x1, [sp, #AKS_HB]       // f16: widened above the frame
+        lsl     x1, x1, #1
+        add     x2, sp, #AKS_SZ
+        bl      kv_f16_f32
+        add     x0, sp, #AKS_SZ
+3:      ldr     x12, [sp, #AKS_SH32]    // as the rows of an f32 layout from p
+        lsl     x13, x21, x12
+        sub     x26, x0, x13
+        mov     x20, #0                 // quad j: heads h0 + 4 j .. h0 + 4 j + 3
+4:      ldr     x3, [sp, #AKS_HB]
+        lsl     x9, x3, #2
+        madd    x23, x20, x9, x27       // q of its first head
+        lsl     x3, x3, #1              // ap_scores4's second token: 2 heads on
+        ldr     x9, [sp, #AKS_RS]
+        lsl     x10, x9, #2
+        madd    x24, x20, x10, x28      // score rows of its heads
+        add     x25, x24, x9
+        lsl     x4, x9, #1              // (2 rows on)
+        mov     x0, x21
+        add     x1, x21, #4
+        ldr     x9, [sp, #AKS_SC4]
+        blr     x9
+        add     x20, x20, #1
+        ldr     x9, [sp, #AKS_NQ]
+        cmp     x20, x9
+        b.lo    4b
+        add     x21, x21, #4
+        b       1b
+5:      cmp     x21, x22                // the last n mod 4 positions (the last
+        b.hs    9f                      // block only: consecutive rows), by the
+        str     x21, [sp, #AKS_P]       // pair kernel, a pair of heads at a time
+        ldr     x10, [sp, #AKS_RL]
+        mov     x11, x21
+        cbz     x10, 6f
+        ldr     w11, [x10, x21, lsl #2]
+6:      sub     x11, x11, x21
+        ldr     x12, [sp, #AKS_SH]
+        ldr     x13, [sp, #AKS_KB]
+        lsl     x11, x11, x12
+        add     x26, x13, x11           // row of position t at x26 + t << sh
+        ldr     x22, [sp, #AKS_NQ]
+        lsl     x22, x22, #1            // pairs of the kv head
+        mov     x21, #0
+7:      ldr     x9, [sp, #AKS_HB]
+        lsl     x9, x9, #1
+        madd    x23, x21, x9, x27       // q of head h0 + 2 k
+        ldr     x9, [sp, #AKS_RS]
+        lsl     x10, x9, #1
+        madd    x24, x21, x10, x28
+        add     x25, x24, x9
+        ldr     x0, [sp, #AKS_P]
+        ldr     x1, [sp, #AKS_P1]
+        ldr     x9, [sp, #AKS_SC]
+        blr     x9                      // (clobbers x9-x15, x20)
+        add     x21, x21, #1
+        cmp     x21, x22
+        b.lo    7b
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #AKS_SZ
+        add     sp, sp, #AKS_STG
+        ret
+
+// ak_vl_item(item x0): kv head g = item / (head_dim / AK_VS), the outputs
+// d0 .. d0 + AK_VS - 1 of its query heads, d0 = (item mod that) AK_VS, over
+// the n positions: per chunk of AK_VC rows their AK_VS values staged as f32
+// (the row AK_VPF ahead prefetched meanwhile), then every quad of heads and
+// 16 outputs on from its sums (ap_values4).
+        .equ AKV_VB,    96              // the slice's values in the kv head's row 0
+        .equ AKV_RL,    104             // the list (0: the cache in order)
+        .equ AKV_RS,    112             // bytes of a weight row
+        .equ AKV_NQ,    120             // quads of query heads of a kv head
+        .equ AKV_N,     128
+        .equ AKV_SH,    136             // log2 of the bytes of a cache row
+        .equ AKV_K16,   144             // 1: f16 cache
+        .equ AKV_VL4,   152             // ap_values4(_256)
+        .equ AKV_HB,    160             // bytes of a head's outputs
+        .equ AKV_SZ,    176
+        .equ AKV_STG,   (AK_VC * AK_VS * 4)     // above the frame: the chunk as f32
+ak_vl_item:
+        sub     sp, sp, #AKV_STG
+        stp     x29, x30, [sp, #-AKV_SZ]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        ldr     x14, [x19, #CTX_HEAD_DIM]
+        lsr     x12, x14, #AK_VSH       // slices of a kv head
+        udiv    x20, x0, x12            // g
+        msub    x21, x20, x12, x0
+        lsl     x21, x21, #AK_VSH       // d0
+        ADR_L   x9, ak_n
+        ldp     x10, x11, [x9]
+        str     x10, [sp, #AKV_N]
+        str     x11, [sp, #AKV_RL]
+        lsl     x9, x14, #2
+        str     x9, [sp, #AKV_HB]
+        ADR_L   x12, ap_vl4k
+        cmp     x14, #256
+        cset    x9, eq
+        ldr     x9, [x12, x9, lsl #3]
+        str     x9, [sp, #AKV_VL4]
+        ADR_L   x9, g_kv16
+        ldr     x10, [x9]
+        str     x10, [sp, #AKV_K16]
+        clz     x11, x14
+        mov     x9, #65
+        sub     x11, x9, x11
+        sub     x11, x11, x10
+        str     x11, [sp, #AKV_SH]
+        ldr     x3, [x19, #CTX_MAX_SEQ]
+        lsl     x9, x3, #2
+        str     x9, [sp, #AKV_RS]
+        mul     x6, x20, x3
+        lsl     x6, x6, x11
+        ADR_L   x9, tp_kv_base
+        ldr     x7, [x9]
+        add     x6, x6, x7
+        ldr     x7, [x19, #CTX_BUF_V_CACHE]
+        add     x6, x7, x6
+        mov     x9, #2
+        sub     x9, x9, x10             // log2 of a value's bytes
+        lsl     x9, x21, x9
+        add     x6, x6, x9
+        str     x6, [sp, #AKV_VB]
+        ADR_L   x9, tp_gqa
+        ldr     w9, [x9]
+        lsr     x10, x9, #2
+        str     x10, [sp, #AKV_NQ]
+        mul     x10, x20, x9            // h0 = g gqa
+        ldr     x11, [sp, #AKV_HB]
+        ldr     x28, [x19, #CTX_BUF_ATT_OUT]
+        madd    x28, x10, x11, x28
+        add     x28, x28, x21, lsl #2   // h0's outputs in the slice
+        ldr     x9, [sp, #AKV_RS]
+        ldr     x27, [x19, #CTX_BUF_ATT_SCR]
+        madd    x27, x10, x9, x27       // h0's weights
+        mov     x22, #0                 // chunk c0 .. c1 - 1
+1:      ldr     x15, [sp, #AKV_N]
+        cmp     x22, x15
+        b.hs    9f
+        add     x23, x22, #AK_VC
+        cmp     x23, x15
+        csel    x23, x23, x15, lo
+        ldr     x10, [sp, #AKV_RL]
+        ldr     x11, [sp, #AKV_SH]
+        ldr     x12, [sp, #AKV_VB]
+        ldr     x13, [sp, #AKV_K16]
+        add     x2, sp, #AKV_SZ
+        mov     x9, x22
+2:      add     x14, x9, #AK_VPF        // the row AK_VPF ahead into L1
+        cmp     x14, x15
+        b.hs    22f
+        mov     x0, x14
+        cbz     x10, 21f
+        ldr     w0, [x10, x14, lsl #2]
+21:     lsl     x0, x0, x11
+        add     x0, x12, x0
+        .set    ak_o, 0
+        .rept   AK_VS / 32              // f16: the slice's lines
+        prfm    pldl1keep, [x0, #ak_o]
+        .set    ak_o, ak_o + 64
+        .endr
+        cbnz    x13, 22f
+        .rept   AK_VS / 32              // f32: twice as many
+        prfm    pldl1keep, [x0, #ak_o]
+        .set    ak_o, ak_o + 64
+        .endr
+22:     mov     x0, x9
+        cbz     x10, 23f
+        ldr     w0, [x10, x9, lsl #2]
+23:     lsl     x0, x0, x11
+        add     x0, x12, x0
+        cbnz    x13, 24f
+        .set    ak_o, 0
+        .rept   AK_VS / 16              // f32: copied
+        ldp     q0, q1, [x0, #ak_o]
+        ldp     q2, q3, [x0, #(ak_o + 32)]
+        stp     q0, q1, [x2, #ak_o]
+        stp     q2, q3, [x2, #(ak_o + 32)]
+        .set    ak_o, ak_o + 64
+        .endr
+        b       25f
+24:
+        .set    ak_o, 0
+        .rept   AK_VS / 32              // f16: widened (exact)
+        ldp     q0, q2, [x0, #ak_o]
+        ldp     q4, q6, [x0, #(ak_o + 32)]
+        fcvtl2  v1.4s, v0.8h
+        fcvtl   v0.4s, v0.4h
+        fcvtl2  v3.4s, v2.8h
+        fcvtl   v2.4s, v2.4h
+        fcvtl2  v5.4s, v4.8h
+        fcvtl   v4.4s, v4.4h
+        fcvtl2  v7.4s, v6.8h
+        fcvtl   v6.4s, v6.4h
+        stp     q0, q1, [x2, #(2 * ak_o)]
+        stp     q2, q3, [x2, #(2 * ak_o + 32)]
+        stp     q4, q5, [x2, #(2 * ak_o + 64)]
+        stp     q6, q7, [x2, #(2 * ak_o + 96)]
+        .set    ak_o, ak_o + 64
+        .endr
+25:     add     x2, x2, #(AK_VS * 4)
+        add     x9, x9, #1
+        cmp     x9, x23
+        b.lo    2b
+        mov     x20, #0                 // quad j
+3:      mov     x21, #0                 // 16 outputs s
+4:      ldr     x9, [sp, #AKV_HB]
+        lsl     x10, x9, #2
+        madd    x3, x20, x10, x28
+        add     x3, x3, x21, lsl #6     // outputs of head h0 + 4 j, s
+        ldr     x4, [sp, #AKV_RS]
+        lsl     x10, x4, #2
+        madd    x5, x20, x10, x27       // its weights
+        add     x6, sp, #AKV_SZ
+        add     x6, x6, x21, lsl #6     // the chunk's values of s
+        mov     x0, x22
+        mov     x1, x23
+        cmp     x22, #0
+        cset    x2, eq                  // first chunk: from zero
+        ldr     x9, [sp, #AKV_VL4]
+        blr     x9
+        add     x21, x21, #1
+        cmp     x21, #(AK_VS / 16)
+        b.lo    4b
+        add     x20, x20, #1
+        ldr     x9, [sp, #AKV_NQ]
+        cmp     x20, x9
+        b.lo    3b
+        mov     x22, x23
+        b       1b
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #AKV_SZ
+        add     sp, sp, #AKV_STG
+        ret
+
+// ap_values4: the outputs of 4 heads (16 values each: head h at x3, the
+// others 4 head_dim bytes apart) over positions x0 .. x1 - 1: weights of
+// head h at x5 + 4 t (the others x4 bytes apart), values of row t at x6 +
+// (t - x0) 4 AK_VS (16 f32); the sums start at zero if x2 != 0, else at the
+// stored outputs. Each output takes one fused multiply-add per position in
+// order, as in ap_values. Leaf, clobbers x9-x15, v0-v31.
+        .macro  AV4_POS a, b, c, d, l   // a position's 16 values into the 4 heads
+        fmla    v16.4s, \a\().4s, v8.s[\l]
+        fmla    v17.4s, \b\().4s, v8.s[\l]
+        fmla    v18.4s, \c\().4s, v8.s[\l]
+        fmla    v19.4s, \d\().4s, v8.s[\l]
+        fmla    v20.4s, \a\().4s, v9.s[\l]
+        fmla    v21.4s, \b\().4s, v9.s[\l]
+        fmla    v22.4s, \c\().4s, v9.s[\l]
+        fmla    v23.4s, \d\().4s, v9.s[\l]
+        fmla    v24.4s, \a\().4s, v10.s[\l]
+        fmla    v25.4s, \b\().4s, v10.s[\l]
+        fmla    v26.4s, \c\().4s, v10.s[\l]
+        fmla    v27.4s, \d\().4s, v10.s[\l]
+        fmla    v28.4s, \a\().4s, v11.s[\l]
+        fmla    v29.4s, \b\().4s, v11.s[\l]
+        fmla    v30.4s, \c\().4s, v11.s[\l]
+        fmla    v31.4s, \d\().4s, v11.s[\l]
+        .endm
+        .macro  AP_VALUES4 hd
+        cbz     x2, 1f
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v19.4s, #0
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        movi    v23.4s, #0
+        movi    v24.4s, #0
+        movi    v25.4s, #0
+        movi    v26.4s, #0
+        movi    v27.4s, #0
+        movi    v28.4s, #0
+        movi    v29.4s, #0
+        movi    v30.4s, #0
+        movi    v31.4s, #0
+        b       2f
+1:      ldp     q16, q17, [x3]
+        ldp     q18, q19, [x3, #32]
+        add     x9, x3, #(4 * \hd)
+        ldp     q20, q21, [x9]
+        ldp     q22, q23, [x9, #32]
+        add     x9, x9, #(4 * \hd)
+        ldp     q24, q25, [x9]
+        ldp     q26, q27, [x9, #32]
+        add     x9, x9, #(4 * \hd)
+        ldp     q28, q29, [x9]
+        ldp     q30, q31, [x9, #32]
+2:      add     x11, x5, x0, lsl #2     // weights of position x0: head h
+        add     x12, x11, x4            // h + 1
+        add     x13, x12, x4            // h + 2
+        add     x14, x13, x4            // h + 3
+        mov     x10, x6
+        sub     x15, x1, x0
+        subs    x15, x15, #4
+        b.lo    4f
+3:      ldr     q8, [x11], #16          // positions t .. t + 3 of each head
+        ldr     q9, [x12], #16
+        ldr     q10, [x13], #16
+        ldr     q11, [x14], #16
+        ldp     q0, q1, [x10]           // row t
+        ldp     q2, q3, [x10, #32]
+        ldp     q4, q5, [x10, #(4 * AK_VS)]     // row t + 1
+        ldp     q6, q7, [x10, #(4 * AK_VS + 32)]
+        AV4_POS v0, v1, v2, v3, 0
+        AV4_POS v4, v5, v6, v7, 1
+        ldp     q0, q1, [x10, #(8 * AK_VS)]     // rows t + 2, t + 3
+        ldp     q2, q3, [x10, #(8 * AK_VS + 32)]
+        ldp     q4, q5, [x10, #(12 * AK_VS)]
+        ldp     q6, q7, [x10, #(12 * AK_VS + 32)]
+        AV4_POS v0, v1, v2, v3, 2
+        AV4_POS v4, v5, v6, v7, 3
+        add     x10, x10, #(16 * AK_VS)
+        subs    x15, x15, #4
+        b.hs    3b
+4:      adds    x15, x15, #4
+        b.eq    6f
+5:      ldr     s8, [x11], #4           // the last positions one at a time
+        ldr     s9, [x12], #4
+        ldr     s10, [x13], #4
+        ldr     s11, [x14], #4
+        ldp     q0, q1, [x10]
+        ldp     q2, q3, [x10, #32]
+        AV4_POS v0, v1, v2, v3, 0
+        add     x10, x10, #(4 * AK_VS)
+        subs    x15, x15, #1
+        b.ne    5b
+6:      stp     q16, q17, [x3]
+        stp     q18, q19, [x3, #32]
+        add     x9, x3, #(4 * \hd)
+        stp     q20, q21, [x9]
+        stp     q22, q23, [x9, #32]
+        add     x9, x9, #(4 * \hd)
+        stp     q24, q25, [x9]
+        stp     q26, q27, [x9, #32]
+        add     x9, x9, #(4 * \hd)
+        stp     q28, q29, [x9]
+        stp     q30, q31, [x9, #32]
+        ret
+        .endm
+ap_values4:
+        AP_VALUES4 128
+ap_values4_256:                         // heads of 256 values
+        AP_VALUES4 256
+
+        .pushsection .rodata
+        .balign 8
+ap_vl4k:                                // ap_values4 by head size: 128, 256
+        .quad   ap_values4, ap_values4_256
+        .popsection
+
 // void attn_tri_dec(uint64 kv head x0, uint64 variant x1) — decode attention
 // of LFM2 query heads h = 3 g .. 3 g + 2 of kv head g for the token at tp_pos
 // by the code of attn_tri_item below, a group of one token: q from buf_q,
@@ -5697,6 +6271,9 @@ ap_knorm: .skip 8
 ap_qsrc:  .skip 8                       // v6 prefill: q of token t at ap_qsrc +
 ap_qrow:  .skip 8                       // t * ap_qrow when ap_qsrc != 0 (attn_pair_item)
 ap_stamp: .skip 4                       // decode layers run through attn_pair_dec
+        .balign 8
+ak_n:     .skip 24                      // attn_kv_dec: rows, their list (0: the
+                                        // cache in order), blocks of a kv head
         .balign 4
 kv_ready: .skip 4 * 128                 // per kv head: ap_stamp once its K/V rows are in
 fb_k:     .skip 8                       // K of the matrix

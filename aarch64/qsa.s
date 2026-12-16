@@ -16,9 +16,11 @@
 // attends to every position up to itself: the full attention. Past that, to
 // the positions of the keep blocks of the highest scores (of equal scores the
 // earlier block) and to the positions of its incomplete block up to itself.
-// Their positions are listed in order (qsa_rl), and the attention stages each
-// chunk of those rows of K and V from the cache onto its stack (.Lap_kv,
-// ap_cvt), so the attention over them is the full attention's code. The
+// Their positions are listed in order (qsa_rl), and the attention reads those
+// rows of K and V from the cache by their positions: decode by kv head
+// (attn_kv_dec: a block's 4 rows a tile of scores, chunks of V staged), the
+// prompt chunk by chunk onto its stack (.Lap_kv, ap_cvt), so the attention
+// over them is the full attention's code. The
 // prompt (q35_prefill) takes the tokens of a pass in groups of QSA_G: the
 // union of their rows is listed the same way, and per token a mask of its own
 // rows over the union turns the others' scores to -inf before the softmax
@@ -961,7 +963,7 @@ qsa_select:
 // pos (nvis > keep visible blocks) in position order, into qsa_rl: the four
 // of each keep block of qsa_sel, then the positions QSA_B nvis .. pos;
 // qsa_st[0] = their count (no masks). The attention reads them from the
-// cache by these positions (attn_pair_dec, ap_cvt). Leaf.
+// cache by these positions (attn_kv_dec). Leaf.
 qsa_list:
         ADR_L   x9, qsa_sel
         ldr     x9, [x9]
