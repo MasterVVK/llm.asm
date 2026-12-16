@@ -430,3 +430,17 @@
 # the tokens and drafts of window 38. A micro-bench of one attention layer (synthetic caches, 16 query heads, 2 kv
 # heads; not part of the engine's build): QSA's 2051 rows 1548-1570 -> 816-839 us with an f32 cache, 1092-1094 ->
 # 593-610 with an f16 one; the cache's 301 rows 174-184 -> 152-157, 66 rows 38 -> 25-27.
+#
+# 24. Windows 43-45 (16 December, 16:16-17:22 UTC; four A76 at 2304 MHz throughout): the passes of --mtp-spec. A profile
+# of a pass of 2 tokens on the code prompt: the fused projection 43.4 ms, the experts' gate/up 34.9 and down with the
+# MLP's mixer 34.7 (each token's experts read on their own), O with the routers 23, the attention's mixer 11.2,
+# DeltaNet's core 12.1, the n-gram step about 8, the shared expert 7.0; the trunk's heads 20.8 and the draft 18.8 a
+# cycle. Consecutive tokens share 3.36 (code) and 3.52 (sky) of their 8 experts (the full model under QEMU, all 40
+# layers). With an expert chosen by both tokens of a pass read once for both (moe_few) and the pass's mixer in finer
+# items, --mtp-spec on the code prompt (plain builds, a b b a): 15488 (the first run, the n-gram rows read from the
+# disk), 14584, 14566 and 15164 ms for 128 tokens, the passes 12174, 11264, 11243 and 11832 ms; 61 of 66 drafts taken
+# and the tokens of window 38 in every run. The sky prompt, b then a: 6119 and 6146 ms for 46 tokens (b with the rows
+# read from the disk), 20 of 26 drafts taken in both. The mixer's finer items alone (window 44, a then b): within the
+# runs' spread. Decode without MTP on the code prompt, the attention by pairs (a) and by kv head (b), a b b a and b a a
+# b: 143.4 / 145.2 / 144.8 / 146.0 and 145.2 / 144.5 / 145.1 / 145.6 ms a token, the attention's and DeltaNet's core
+# 0.4-0.5 ms shorter in b, the experts' down 0.4 ms longer in both orders (not explained).
