@@ -471,3 +471,27 @@
 # Heat: even with the fan at full speed, the hot runs (--mtp-spec on code) meet the 85 C ceiling, and in the evening
 # the board took 3-4 minutes between runs to cool from 81-85 C back to 66 C (waits of 166-250 s before six of the
 # eight steps of window 47).
+#
+# 26. Windows 48-49 (17 December, 04:43-06:41 UTC; four A76 at 2304 MHz throughout): more than one draft a pass.
+# Under QEMU, the full model, --mtp-stats with the MTP block run again on its own output streams after each draft (the
+# second with the first draft, the third with the second): the first draft was the trunk's token in 0.953 (code),
+# 0.733 (sky) and 0.724 (Russian) of the cases, the second when the first was in 0.908, 0.594 and 0.587, the third
+# when both were in 0.935, 0.579 and 0.481.
+# Window 48, a bench of the passes (no generation): after a prompt of 34 tokens on the CPU, 8 rounds of passes of B
+# tokens at the same positions, the state back after each as --mtp-spec does it; the least / mean ms of a pass, B = 1-5:
+#   code: 131.1/136.5, 160.1/165.3, 188.7/192.3, 215.9/221.5, 300.1/308.0
+#   sky:  132.9/137.0, 164.7/168.1, 195.6/198.7, 223.3/226.2, 301.6/302.8
+# (passes of up to 4 tokens with their experts read once for the tokens that chose them; with that up to 3 tokens, B = 4
+# took 248.6/251.4 and 262.9/267.6). Each token more: 27-32 ms, of it 22-26 the experts (gate/up 12-14, down 8-10, the
+# router 1.2-1.6), the mixers 1.5 together, the fused projection 0.4-1.9, DeltaNet's heads 0.5-1.2, the n-gram step
+# 0.5-0.75. A second token on an expert already in the cache costs about 60% of reading it from memory.
+# Window 49, --mtp-spec with --mtp-pq, one build, --mtp-draft 1 (a) and 3 (b, --mtp-gate 0.8), a b b a on each
+# prompt; the prompt on the CPU, the engine stopped after its load until the SoC was at 66 C or below; the generation in
+# ms, the drafts taken of those made:
+#   code, 128 tokens: 13819 (the n-gram rows from the disk) 62/66, 11572 91/97, 11565 91/97, 13644 62/66 (-15.2%)
+#   sky, 46 tokens:   5740 (the rows from the disk) 20/26, 5291 27/36, 5351 27/36, 5912 20/26 (-10.5/-9.5%)
+#   Russian, 128:     16383 (the rows from the disk) 53/74, 15206 62/84, 15156 62/84, 15901 53/74 (-4.4/-4.7%)
+# The prompts on the CPU (no NPU): these times do not compare directly with those of windows 45-47 (prompts on the NPU).
+# The tokens in all twelve those of the CPU path under QEMU; the least MemAvailable of the steps 8178-8659 MB. A cycle
+# of b on code: the pass about 246 ms, the trunk's heads about 41 (22.5 in a: one pass over the Q6_K head for four x
+# reads it once but runs the two-x GEMV twice), the drafts about 34.
