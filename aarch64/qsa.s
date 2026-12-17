@@ -316,6 +316,9 @@ qsa_pf:
         ldr     x10, [x10]
         cmp     x9, x10
         b.ls    9f
+        ADR_L   x10, tf_kvonly                  // the MTP block's entries alone
+        ldr     x10, [x10]                      // (mtp_kv_batch): no queries
+        cbnz    x10, 9f
         mov     x26, #1
         ldr     x0, [x23, #D7_IQ]               // the queries
         add     x0, x0, x24

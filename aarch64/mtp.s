@@ -603,6 +603,9 @@ mtp_step:
 // (buf_mh rows of the prompt) and the token after each (mtp_step, no logits).
 // An entry is the block's K and V rows and its indexer's raw key: the steps
 // run the block only up to them (tf_kvonly), as nothing reads its output.
+// While MPB or more remain, MPB positions at a time (mtp_kv_batch: the same
+// entries, each matrix read once for them).
+        .equ    MPB, 8                          // positions of mtp_kv_batch (HC MPB <= MAX_BATCH)
 mtp_prefill:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -614,6 +617,15 @@ mtp_prefill:
         ADR_L   x9, tf_kvonly
         mov     x10, #1
         str     x10, [x9]
+2:      sub     x9, x22, x21
+        cmp     x9, #MPB
+        b.lo    1f
+        mov     x0, x20
+        mov     x1, x21
+        mov     x2, #MPB
+        bl      mtp_kv_batch
+        add     x21, x21, #MPB
+        b       2b
 1:      cmp     x21, x22
         b.hs    9f
         ldr     x0, [x19, #CTX_BUF_H]
@@ -635,6 +647,268 @@ mtp_prefill:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// void mtp_kv_batch(const uint32 *toks x0, uint64 s x1, uint64 g x2): the
+// block's entries of positions s .. s + g - 1 (g <= MPB, tf_kvonly set), as g
+// of mtp_prefill's steps make them: per position its hnorm and the next
+// token's enorm into the q8b slots HC i .. HC i + HC - 1 (as mtp_step's slots
+// 0 .. HC - 1); eh_proj of the HC g slots in one batch job (each output the
+// GEMV's bit for bit) into mpb_h; the attention mixer of the g positions
+// over those streams (q4_pf_mix with buf_mh pointing at them: the block's
+// inputs in buf_bxb rows 0 .. g - 1 and their q8b slots, the prompt's path,
+// bit for bit decode's q4_mix); the K and V rows of the fused projection for
+// the g slots in one batch job; per position K's norm and RoPE and the cache
+// (mpb_kv_put); the indexer's raw keys and the blocks' keys (qsa_pf, which
+// with tf_kvonly makes no queries).
+mtp_kv_batch:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        mov     x20, x0                         // toks
+        mov     x21, x1                         // s
+        mov     x22, x2                         // g
+        ldr     x23, [x19, #CTX_DIM]
+        ADR_L   x9, mpb_h                       // the buffers (once)
+        ldr     x0, [x9]
+        cbnz    x0, 1f
+        mov     x0, #(MPB * HC * 4)
+        mul     x0, x0, x23
+        ldr     x10, [x19, #CTX_KV_DIM]
+        mov     x11, #(MPB * 8)
+        madd    x0, x10, x11, x0
+        bl      sys_mmap_anon
+        ADR_L   x9, mpb_h
+        str     x0, [x9]
+1:      mov     x24, #0                         // position i
+2:      ldr     x0, [x19, #CTX_BUF_HN]          // hnorm of the trunk's streams
+        ldr     x1, [x19, #CTX_BUF_MH]          // of s + i
+        add     x9, x21, x24
+        mul     x9, x9, x23
+        add     x1, x1, x9, lsl #4
+        ADR_L   x9, mtp_st
+        ldr     x2, [x9, #MS_HNORM]
+        lsl     x3, x23, #2
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        add     x9, x21, x24                    // enorm of the token after it
+        add     x9, x9, #1
+        ldr     w0, [x20, x9, lsl #2]
+        ADR_L   x2, g_emb_rs
+        ldr     x2, [x2]
+        ldr     x9, [x19, #CTX_EMB_PTR]
+        madd    x0, x0, x2, x9
+        ldr     x1, [x19, #CTX_BUF_X]
+        mov     x2, x23
+        bl      emb_row
+        ldr     x0, [x19, #CTX_BUF_XB]
+        ldr     x1, [x19, #CTX_BUF_X]
+        ADR_L   x9, mtp_st
+        ldr     x2, [x9, #MS_ENORM]
+        mov     x3, x23
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        mov     x25, #0                         // stream: slot HC i + it gets
+3:      add     x26, x25, x24, lsl #2           // [enorm ; hnorm of the stream]
+        ldr     x0, [x19, #CTX_BUF_XB]
+        mov     x1, x23
+        mov     x2, x26
+        mov     x3, #0
+        bl      quantize_x_slot
+        ldr     x0, [x19, #CTX_BUF_HN]
+        mul     x9, x25, x23
+        add     x0, x0, x9, lsl #2
+        mov     x1, x23
+        mov     x2, x26
+        mov     x3, x23
+        bl      quantize_x_slot
+        add     x25, x25, #1
+        cmp     x25, #HC
+        b.lo    3b
+        add     x24, x24, #1
+        cmp     x24, x22
+        b.lo    2b
+        lsl     x9, x22, #2                     // eh_proj of the HC g slots
+        ADR_L   x10, g_mm_b
+        str     x9, [x10]
+        ADR_L   x9, mtp_st
+        ldr     x0, [x9, #MS_EH]
+        ldr     x10, [x19, #CTX_MMAP_BASE]
+        add     x0, x0, x10
+        ADR_L   x1, mpb_h
+        ldr     x1, [x1]
+        mov     x2, x23
+        lsl     x3, x23, #1
+        mov     x4, #0                          // (Q8_0: g_wt[0] in v7)
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        ldr     x27, [x19, #CTX_N_LAYERS]       // the block's layer
+        ldr     x28, [x19, #CTX_BUF_MH]         // its attention mixer over the
+        ADR_L   x9, mpb_h                       // g positions' streams
+        ldr     x9, [x9]
+        str     x9, [x19, #CTX_BUF_MH]
+        ldr     x0, [x19, #CTX_DESC7]
+        add     x0, x0, x27, lsl #7
+        mov     x1, x22
+        mov     x2, #0
+        ADR_L   x3, mpb_inj
+        mov     x4, #0
+        bl      q4_pf_mix
+        str     x28, [x19, #CTX_BUF_MH]
+        ADR_L   x10, g_mm_b                     // the K and V rows for the g
+        str     x22, [x10]                      // slots
+        ldr     x9, [x19, #CTX_LAYER_STRIDE]
+        ldr     x10, [x19, #CTX_LAYERS_PTR]
+        madd    x28, x27, x9, x10               // the layer's descriptor
+        ldr     x0, [x28, #D_PROJ]
+        ldr     x10, [x19, #CTX_MMAP_BASE]
+        add     x0, x0, x10
+        ldr     x9, [x19, #CTX_Q_DIM]
+        lsr     x10, x23, #5                    // a Q8_0 row: dim / 32 blocks
+        mov     x11, #34                        // of 34 bytes
+        mul     x10, x10, x11
+        madd    x0, x9, x10, x0
+        ADR_L   x1, mpb_h
+        ldr     x1, [x1]
+        mov     x9, #(MPB * HC * 4)
+        madd    x1, x9, x23, x1                 // mpb_kv: [g][K ; V]
+        ldr     x2, [x19, #CTX_KV_DIM]
+        lsl     x2, x2, #1
+        mov     x3, x23
+        mov     x4, #0
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
+        mov     x24, #0                         // per position: K's norm and
+4:      ADR_L   x26, mpb_h                      // RoPE, the cache
+        ldr     x26, [x26]
+        mov     x9, #(MPB * HC * 4)
+        madd    x26, x9, x23, x26
+        ldr     x9, [x19, #CTX_KV_DIM]
+        lsl     x10, x9, #3                     // a position's K and V bytes
+        madd    x26, x24, x10, x26              // its K (V after kv_dim floats)
+        mov     x25, x26
+        ldr     x9, [x19, #CTX_N_KV_HEADS]
+5:      mov     x0, x25
+        mov     x1, x25
+        ldr     x2, [x28, #D_KN]
+        ldr     x10, [x19, #CTX_MMAP_BASE]
+        add     x2, x2, x10
+        ldr     x3, [x19, #CTX_HEAD_DIM]
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        str     x9, [sp, #-16]!
+        bl      rmsnorm
+        ldr     x9, [sp], #16
+        ldr     x10, [x19, #CTX_HEAD_DIM]
+        add     x25, x25, x10, lsl #2
+        subs    x9, x9, #1
+        b.ne    5b
+        ldr     x0, [x19, #CTX_BUF_COS]         // RoPE at s + i (the rotary dims
+        ldr     x1, [x19, #CTX_BUF_SIN]         // of a head, as transformer_forward)
+        ldr     x2, [x19, #CTX_BUF_INV_FREQ]
+        ldr     x3, [x19, #CTX_HEAD_DIM]
+        lsr     x3, x3, #1
+        ldr     x9, [x19, #CTX_IS_HYB]
+        cbz     x9, 6f
+        ldr     x3, [x19, #CTX_ROT]
+        lsr     x3, x3, #1
+6:      add     x4, x21, x24
+        bl      compute_rope_cs
+        mov     x0, x26
+        ldr     x1, [x19, #CTX_BUF_COS]
+        ldr     x2, [x19, #CTX_BUF_SIN]
+        ldr     x3, [x19, #CTX_N_KV_HEADS]
+        ldr     x4, [x19, #CTX_HEAD_DIM]
+        bl      rope_any
+        mov     x0, x26
+        ldr     x9, [x19, #CTX_KV_DIM]
+        add     x1, x26, x9, lsl #2
+        add     x2, x21, x24
+        bl      mpb_kv_put
+        add     x24, x24, #1
+        cmp     x24, x22
+        b.lo    4b
+        ldr     x0, [x19, #CTX_Q4F]             // the indexer's raw keys and the
+        tbz     x0, #2, 7f                      // blocks' keys of the g positions
+        mov     x0, x27
+        mov     x1, x22
+        mov     x2, x21
+        bl      qsa_pf
+7:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
+// void mpb_kv_put(const float *k x0, const float *v x1, uint64 pos x2): the
+// block's K and V rows at pos into its layer's cache, as transformer_forward
+// writes them (f32, or f16 by FCVTN with g_kv16). Leaf.
+mpb_kv_put:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_N_LAYERS]
+        ADR_L   x11, g_kv_off
+        ldr     x11, [x11, x10, lsl #3]         // the layer's KV base
+        ldr     x12, [x9, #CTX_HEAD_DIM]
+        lsl     x3, x12, #2                     // a head's bytes
+        ADR_L   x13, g_kv16
+        ldr     x13, [x13]
+        lsr     x8, x3, x13                     // a cache row's bytes
+        ldr     x14, [x9, #CTX_MAX_SEQ]
+        mul     x4, x14, x8                     // a kv head's stride
+        madd    x5, x2, x8, x11
+        ldr     x6, [x9, #CTX_BUF_K_CACHE]
+        add     x6, x6, x5
+        ldr     x7, [x9, #CTX_BUF_V_CACHE]
+        add     x7, x7, x5
+        ldr     x12, [x9, #CTX_N_KV_HEADS]
+1:      mov     x14, #0
+        cbnz    x13, 3f
+2:      add     x15, x0, x14
+        ldp     q0, q1, [x15]
+        add     x15, x1, x14
+        ldp     q2, q3, [x15]
+        add     x15, x6, x14
+        stp     q0, q1, [x15]
+        add     x15, x7, x14
+        stp     q2, q3, [x15]
+        add     x14, x14, #32
+        cmp     x14, x3
+        b.lo    2b
+        b       4f
+3:      add     x15, x0, x14
+        ldp     q0, q1, [x15]
+        add     x15, x1, x14
+        ldp     q2, q3, [x15]
+        fcvtn   v0.4h, v0.4s
+        fcvtn2  v0.8h, v1.4s
+        fcvtn   v2.4h, v2.4s
+        fcvtn2  v2.8h, v3.4s
+        add     x15, x6, x14, lsr #1
+        str     q0, [x15]
+        add     x15, x7, x14, lsr #1
+        str     q2, [x15]
+        add     x14, x14, #32
+        cmp     x14, x3
+        b.lo    3b
+4:      add     x0, x0, x3
+        add     x1, x1, x3
+        add     x6, x6, x4
+        add     x7, x7, x4
+        subs    x12, x12, #1
+        b.ne    1b
         ret
 
 // uint32 mtp_trunk_next(uint64 n x0) -> x0: the trunk's next token after
@@ -1767,6 +2041,9 @@ tf_fin:     .skip 8                     // (0: the trunk's)
 tf_nohead:  .skip 8                     // 1: no LM head after it (mtp_draft_tok)
 tf_kvonly:  .skip 8                     // 1: the attention layer's K, V and indexer
                                         // key only (mtp_prefill)
+mpb_h:      .skip 8                     // mtp_kv_batch: its streams [MPB][HC][dim],
+                                        // then its K and V rows [MPB][2 kv_dim]
+mpb_inj:    .skip 4 * HC * MPB          // the mixer's weights of the streams (unread)
 pq_map:     .skip 8                     // --mtp-pq: the file's mapping (0: none),
 pq_cent:    .skip 8                     // its centroids and codes, the rows'
 pq_codes:   .skip 8                     // scores (u16) and the tables' largest
