@@ -59,6 +59,7 @@
         .global tf_first, tf_end, tf_mode, tf_fin, mtp_drafts, mtp_hits, mtp_draft
         .global mtp_copy, mtp_trunk_next, mtp_draft_from, mtp_trunk_next2
         .global mtp_draft_tok, mtp_pq_open, mtp_xrms_init, mtp_xrms_write, tf_nohead
+        .global tf_kvonly
         .global mtp_trunk_nextn, mtp_chain, hn_tok, hn_xq, hn_xs, mtp_dr, mtp_prob, mtp_wantp
         .global mtp_csteps
 
@@ -599,7 +600,9 @@ mtp_step:
 
 // void mtp_prefill(const uint32 *toks x0, uint64 a x1, uint64 b x2): the
 // block's entries of positions a .. b - 1 from the trunk's streams there
-// (buf_mh rows of the prompt) and the token after each (mtp_step, no logits)
+// (buf_mh rows of the prompt) and the token after each (mtp_step, no logits).
+// An entry is the block's K and V rows and its indexer's raw key: the steps
+// run the block only up to them (tf_kvonly), as nothing reads its output.
 mtp_prefill:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -608,6 +611,9 @@ mtp_prefill:
         mov     x20, x0
         mov     x21, x1
         mov     x22, x2
+        ADR_L   x9, tf_kvonly
+        mov     x10, #1
+        str     x10, [x9]
 1:      cmp     x21, x22
         b.hs    9f
         ldr     x0, [x19, #CTX_BUF_H]
@@ -624,7 +630,9 @@ mtp_prefill:
         bl      mtp_step
         add     x21, x21, #1
         b       1b
-9:      ldp     x21, x22, [sp, #32]
+9:      ADR_L   x9, tf_kvonly
+        str     xzr, [x9]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -1704,6 +1712,8 @@ tf_end:     .skip 8                     // its end (0: n_layers), 1: the streams
 tf_mode:    .skip 8                     // given (no embedding), its final mixer
 tf_fin:     .skip 8                     // (0: the trunk's)
 tf_nohead:  .skip 8                     // 1: no LM head after it (mtp_draft_tok)
+tf_kvonly:  .skip 8                     // 1: the attention layer's K, V and indexer
+                                        // key only (mtp_prefill)
 pq_map:     .skip 8                     // --mtp-pq: the file's mapping (0: none),
 pq_cent:    .skip 8                     // its centroids and codes, the rows'
 pq_codes:   .skip 8                     // scores (u16) and the tables' largest

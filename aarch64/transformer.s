@@ -1222,7 +1222,16 @@ transformer_forward:
         bl      lfm2_shortconv_step
         b       .Lo_proj
 .Lattn: // fused Q + K + V
-        ldr     x0, [sp, #F_QKV]
+        ADR_L   x9, tf_kvonly                   // mtp_prefill's step: K and V
+        ldr     x9, [x9]                        // only (.Lkv_only: heads of
+        cbz     x9, 89f                         // 256, Q8_0 projections)
+        ldr     x9, [sp, #F_PAIR]
+        cmp     x9, #3
+        b.ne    89f
+        ADR_L   x9, g_wt
+        ldr     w9, [x9]
+        cbz     w9, .Lkv_only
+89:     ldr     x0, [sp, #F_QKV]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_Q]
         ldr     x3, [x19, #CTX_Q_DIM]
@@ -1298,6 +1307,7 @@ transformer_forward:
         bl      rope_any
         // K, V -> head-major cache[slot of l, kv_h, pos, head_dim], f32, or
         // f16 with g_kv16 (FCVTN: round to nearest even)
+.Lkv_write:
         ldr     x0, [x19, #CTX_MAX_SEQ]
         ADR_L   x9, g_kv_off
         ldr     x2, [x9, x24, lsl #3]   // layer_kv_base
@@ -1364,7 +1374,13 @@ transformer_forward:
         mov     x0, x24
         mov     x1, x20
         bl      qsa_dec
-1:      ldr     x0, [sp, #F_PAIR]       // heads of 256 (3) and a multiple of
+1:      ADR_L   x9, tf_kvonly           // mtp_prefill's step: the entry is
+        ldr     x9, [x9]                // made, nothing after it runs
+        cbz     x9, 76f
+        ADR_L   x9, qsa_st
+        str     xzr, [x9]
+        b       .Llayers_done
+76:     ldr     x0, [sp, #F_PAIR]       // heads of 256 (3) and a multiple of
         ADR_L   x9, tp_gqa              // 4 query heads per kv head: by kv
         ldr     w9, [x9]                // head (attn_kv_dec), else by pairs
         and     x9, x9, #3
@@ -1469,6 +1485,44 @@ transformer_forward:
         bl      vec_add
         add     x24, x24, #1
         b       .Llayer
+// mtp_prefill's step (tf_kvonly, heads of 256): the block's entry at this
+// position is its K and V rows and its indexer's raw key, and nothing reads
+// its output: of the fused projection (Q8_0) only the K and V rows after the
+// q_dim rows of Q, the same values as in the whole GEMV; K's norm and RoPE;
+// then the cache and qsa_dec as on the whole path, and the layer ends there
+.Lkv_only:
+        ldr     x0, [sp, #F_QKV]
+        ldr     x9, [x19, #CTX_Q_DIM]
+        lsr     x10, x21, #5                    // a Q8_0 row: dim / 32 blocks
+        mov     x11, #34                        // of 34 bytes
+        mul     x10, x10, x11
+        madd    x0, x9, x10, x0
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_BUF_K]
+        ldr     x3, [x19, #CTX_KV_DIM]
+        lsl     x3, x3, #1
+        mov     x4, x21
+        SET_KTAB 0
+        bl      tp_matmul
+        ldr     x25, [x19, #CTX_BUF_K]
+        ldr     x26, [x19, #CTX_N_KV_HEADS]
+1:      mov     x0, x25
+        mov     x1, x25
+        ldr     x2, [sp, #F_K_NORM]
+        mov     x3, x22
+        ldr     s0, [x19, #CTX_RMS_EPS]
+        bl      rmsnorm
+        add     x25, x25, x22, lsl #2
+        subs    x26, x26, #1
+        b.ne    1b
+        ldr     x0, [x19, #CTX_BUF_K]
+        ldr     x1, [x19, #CTX_BUF_COS]
+        ldr     x2, [x19, #CTX_BUF_SIN]
+        ldr     x3, [x19, #CTX_N_KV_HEADS]
+        mov     x4, x22
+        bl      rope_any
+        b       .Lkv_write
+
 .Llayers_done:
         ldr     x0, [sp, #F_LOGITS]
         cbz     x0, 9f
