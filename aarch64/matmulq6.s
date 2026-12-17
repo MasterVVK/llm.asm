@@ -37,6 +37,8 @@
         .global matmul_q6k_h3_a55, matmul_q6k_h3_pf1, matmul_q6k_h3_pf2, matmul_q6k_h3_pf3
         .global matmul_q6k_h3_pf, matmul_q6k_h4_a55, matmul_q6k_h4_pf1, matmul_q6k_h4_pf2
         .global matmul_q6k_h4_pf3, matmul_q6k_h4_pf
+        .global matmul_q6k_h1_a55, matmul_q6k_h1_pf1, matmul_q6k_h1_pf2, matmul_q6k_h1_pf3
+        .global matmul_q6k_h1_pf
 
 // TRN6 a, b, c, d: the 16-byte vectors of rows 0..3 -> 4 k-groups of 16 bytes
 // (rows 0..3 x 4 bytes each), stored at x11
@@ -619,6 +621,12 @@ repack_q6k_4x4:
         MM4X4Q6KN matmul_q6k_h4_pf2, PLDL2KEEP, 3072, 4
         MM4X4Q6KN matmul_q6k_h4_pf3, PLDL1STRM, 1536, 4
         MM4X4Q6KN matmul_q6k_h4_pf, PLDL1STRM, 1024, 4
+        // x 4 of mtp_trunk_nextn (5 x: after h4 on the same rows, from the cache)
+        MM4X4Q6K matmul_q6k_h1_a55, PLDL1KEEP, 512, hn_xq+(4*HN_XQ), hn_xs+(4*HN_XS)
+        MM4X4Q6K matmul_q6k_h1_pf1, PLDL2KEEP, 6144, hn_xq+(4*HN_XQ), hn_xs+(4*HN_XS)
+        MM4X4Q6K matmul_q6k_h1_pf2, PLDL2KEEP, 3072, hn_xq+(4*HN_XQ), hn_xs+(4*HN_XS)
+        MM4X4Q6K matmul_q6k_h1_pf3, PLDL1STRM, 1536, hn_xq+(4*HN_XQ), hn_xs+(4*HN_XS)
+        MM4X4Q6K matmul_q6k_h1_pf, PLDL1STRM, 1024, hn_xq+(4*HN_XQ), hn_xs+(4*HN_XS)
 
         .bss
         .balign 8

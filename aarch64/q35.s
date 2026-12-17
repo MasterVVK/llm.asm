@@ -1807,10 +1807,10 @@ q35_snap_bytes:
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_IS_Q4]
         cbz     x10, 9f
-        ldr     x10, [x9, #CTX_N_LAYERS]        // QSA rings: 2 KiB a layer (the
+        ldr     x10, [x9, #CTX_N_LAYERS]        // QSA rings: 4 KiB a layer (the
                                                 // trunk's: the MTP block's entries
                                                 // are only ever of kept tokens)
-        add     x0, x0, x10, lsl #11
+        add     x0, x0, x10, lsl #12
         ldr     x10, [x9, #CTX_DIM]             // PLE's ring, its context
         mov     x11, #(PLE_RING * HC * 4)
         madd    x0, x10, x11, x0
@@ -1844,7 +1844,7 @@ q35_snap:
         ADR_L   x9, qsa_ring
         ldr     x0, [x9]
         ldr     x1, [x21, #CTX_N_LAYERS]
-        lsl     x1, x1, #11
+        lsl     x1, x1, #12
         cbz     x0, 1f                          // no indexer: zeros kept
         bl      9f
         b       2f
@@ -1880,7 +1880,7 @@ q35_snap:
 // void q35_snap_slots(const void *snap x0, uint64 first x1, uint64 last x2):
 // the rings' slots of positions first .. last back from a snapshot of
 // q35_snap without the DeltaNet slots (main.s, spec_snapshot): QSA's raw keys
-// of each layer (slot pos mod 4) and PLE's convolution history (pos mod
+// of each layer (slot pos mod QSA_R) and PLE's convolution history (pos mod
 // PLE_RING). For a --mtp-spec pass that keeps its first tokens only: the
 // later ones rewrote these slots, which hold positions the next ones read.
 // Leaf, x3-x14, v0, v1.
@@ -1895,16 +1895,16 @@ q35_snap_slots:
         ADR_L   x12, qsa_ring
         ldr     x12, [x12]
         ldr     x13, [x9, #CTX_BUF_RING]
-        add     x14, x0, x10, lsl #11           // PLE's ring in the snapshot
+        add     x14, x0, x10, lsl #12           // PLE's ring in the snapshot
 1:      cmp     x1, x2
         b.hi    9f
         cbz     x12, 4f                         // no indexer
-        and     x3, x1, #3
+        and     x3, x1, #(QSA_R - 1)
         lsl     x3, x3, #9                      // the slot's 512 bytes
         mov     x4, #0                          // layer
-2:      add     x5, x0, x4, lsl #11
+2:      add     x5, x0, x4, lsl #12
         add     x5, x5, x3
-        add     x6, x12, x4, lsl #11
+        add     x6, x12, x4, lsl #12
         add     x6, x6, x3
         mov     x7, #512
 3:      ldp     q0, q1, [x5], #32

@@ -104,6 +104,9 @@
         .equ QSA_H,             4               // the indexer's shapes the code assumes
         .equ QSA_D,             128
         .equ QSA_B,             4               // positions of a block
+        .equ QSA_R,             8               // positions of the raw keys' ring (two
+                                                // blocks: a --mtp-spec pass of up to 8
+                                                // tokens rewrites no slot of a kept one)
         .equ QSA_G,             8               // tokens of a group of the prompt (q35_prefill)
         .equ Q4F_SIG,           1               // DeltaNet's output gate is sigmoid(z)
         .equ Q4F_PLE,           2
@@ -111,8 +114,9 @@
         .equ Q4F_LMH6,          8               // the LM head (offset 112) in asm Q6_K rows
         .equ HC,                4               // streams of the residual
         .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
-        .equ SPEC_DMAX,         3               // --mtp-spec: drafts of a pass, at most
-        .equ SPEC_BMAX,         4               // its tokens with more than one draft
+        .equ SPEC_DMAX,         4               // --mtp-spec: drafts of a pass, at most
+        .equ SPEC_BMAX,         5               // its tokens with more than one draft
+        .equ SPEC_GATE4,        0x3F666666      // the 4th draft's threshold at least (0.9)
         .equ HN_XQ,             8192            // mtp_trunk_nextn: bytes between its x
         .equ HN_XS,             1024            // (int8) and between their scales
         // v7 descriptor (16 u64 per layer, absolute file offsets)

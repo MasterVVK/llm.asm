@@ -88,8 +88,8 @@ qsa_init:
         ldr     x22, [x19, #CTX_N_ALL]          // (with --mtp its block too)
         ldr     x23, [x19, #CTX_DESC7]
         mov     x24, #0                         // the next offset
-        lsl     x9, x22, #11
-        QALLOC  qsa_ring, x9                    // [layers][QSA_B][QSA_D]
+        lsl     x9, x22, #12
+        QALLOC  qsa_ring, x9                    // [layers][QSA_R][QSA_D]
         ADR_L   x10, g_batch_cap
         ldr     x10, [x10]
         lsl     x9, x10, #11
@@ -205,8 +205,8 @@ qsa_dec:
         ldr     x1, [x19, #CTX_BUF_XB]
         ADR_L   x2, qsa_ring
         ldr     x2, [x2]
-        add     x2, x2, x20, lsl #11
-        and     x9, x21, #(QSA_B - 1)
+        add     x2, x2, x20, lsl #12
+        and     x9, x21, #(QSA_R - 1)
         add     x2, x2, x9, lsl #9
         mov     x3, #QSA_D
         ldr     x4, [x19, #CTX_DIM]
@@ -289,8 +289,8 @@ qsa_pf:
         add     x9, x22, x25                    // its position
         ADR_L   x0, qsa_ring
         ldr     x0, [x0]
-        add     x0, x0, x20, lsl #11
-        and     x10, x9, #(QSA_B - 1)
+        add     x0, x0, x20, lsl #12
+        and     x10, x9, #(QSA_R - 1)
         add     x0, x0, x10, lsl #9
         ADR_L   x1, qsa_kb
         ldr     x1, [x1]
@@ -753,7 +753,9 @@ qsa_pool:
         mov     x21, x1
         ADR_L   x9, qsa_ring
         ldr     x9, [x9]
-        add     x9, x9, x20, lsl #11
+        add     x9, x9, x20, lsl #12
+        and     x10, x21, #1                    // the block's half of the ring
+        add     x9, x9, x10, lsl #11
         ADR_L   x10, qsa_tmp
         fmov    v7.4s, #0.25
         mov     x11, #(QSA_D / 4)
@@ -1014,7 +1016,7 @@ qsa_st:   .skip 64              // rows listed in qsa_rl (0: the cache), three
                                 // bytes of a mask, the group's first token
 qsa_keep: .skip 8               // budget / QSA_B
 qsa_rows: .skip 8               // keep QSA_B + QSA_B - 1
-qsa_ring: .skip 8               // [layers][QSA_B][QSA_D] raw keys of the block
+qsa_ring: .skip 8               // [layers][QSA_R][QSA_D] raw keys of the last positions
 qsa_q:    .skip 8               // [cap][QSA_H x QSA_D] queries (decode: row 0)
 qsa_kb:   .skip 8               // [cap][QSA_D] raw keys of a pass
 qsa_sc:   .skip 8               // [QSA_G][blocks] scores (decode: row 0)

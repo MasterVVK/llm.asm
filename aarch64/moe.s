@@ -456,7 +456,7 @@ moe_ffn:
 
 // int moe_few(uint64 l x0, const float *router x1, uint64 n x2): layer l's
 // experts for the n <= MOE_SMALL rows of buf_mbxb and buf_mbx of a pass
-// (--mtp-spec's passes of 2 or 3 tokens), each token's as moe_ffn computes
+// (--mtp-spec's passes of 2 to 5 tokens), each token's as moe_ffn computes
 // them, but an expert chosen by several of the tokens read once for them:
 // the router's logits of each token (mf_rdot_item) and its choices and
 // weights as moe_ffn's; the union of the chosen experts; gate/up as one job
@@ -595,7 +595,7 @@ moe_few:
         ADR_L   x14, mf_un                      // a token before chose it
         ldr     w15, [x14, x12, lsl #2]
         ADR_L   x16, mf_us
-        add     x16, x16, x12, lsl #4           // MOE_SMALL (<= 4) u32 an entry
+        add     x16, x16, x12, lsl #5           // MOE_SMALL (<= 8) u32 an entry
         str     w11, [x16, x15, lsl #2]
         add     w15, w15, #1
         str     w15, [x14, x12, lsl #2]
@@ -607,7 +607,7 @@ moe_few:
         mov     w15, #1
         str     w15, [x14, x27, lsl #2]
         ADR_L   x16, mf_us
-        lsl     x17, x27, #4
+        lsl     x17, x27, #5
         str     w11, [x16, x17]
         add     x27, x27, #1
 81:     add     x20, x20, #1
@@ -836,7 +836,7 @@ mf_down_item:
         cmp     x25, x9
         b.hs    9f
         ADR_L   x9, mf_us
-        add     x9, x9, x20, lsl #4
+        add     x9, x9, x20, lsl #5
         ldr     w10, [x9, x25, lsl #2]          // slot s
         mov     x0, x23
         ldr     x2, [x19, #MF_K]
@@ -874,7 +874,7 @@ mf_down_item:
         cmp     x11, x9
         b.hs    7f
         ADR_L   x9, mf_us
-        add     x9, x9, x20, lsl #4
+        add     x9, x9, x20, lsl #5
         ldr     w11, [x9, x11, lsl #2]          // the next slot
         sub     x12, x11, x10
         cbnz    x26, 8f
@@ -978,9 +978,9 @@ iq4xs_x_kernels:
 // each, on their rows copied into buf_xb and buf_x: the same choices, weights
 // and sums, with one job of gate/up and one of down over a token's experts
 // instead of the jobs of every expert and group below.
-        .equ MOE_SMALL, 4
-        .if     MOE_MAX_USED != 16 || MOE_SMALL > 4
-        .error  "moe_few: slots t * 16 + j and 4 u32 an entry"
+        .equ MOE_SMALL, 5
+        .if     MOE_MAX_USED != 16 || MOE_SMALL > 8
+        .error  "moe_few: slots t * 16 + j and 8 u32 an entry"
         .endif
         .equ ML_ENTRY,  96
         .equ ML_G,      104
@@ -2010,7 +2010,7 @@ mf_ch:     .skip MF_SLOTS * 4                   // choices and weights
 mf_w:      .skip MF_SLOTS * 4
 mf_ue:     .skip MF_SLOTS * 4                   // the union: an entry's expert,
 mf_un:     .skip MF_SLOTS * 4                   // its slots' count, its slots
-mf_us:     .skip MF_SLOTS * 16
+mf_us:     .skip MF_SLOTS * 32
         .balign 64
 mf_xq:     .skip MOE_SMALL * MF_KMAX            // each token's x for gate/up
 mf_xs:     .skip MOE_SMALL * MF_KMAX / 8

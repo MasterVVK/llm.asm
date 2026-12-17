@@ -633,7 +633,7 @@ _start:
         // the pending tokens and the MTP block's drafts. P (x26): the trunk's
         // state is that after position P - 1, the snapshot's too when spec_ok;
         // spec_k tokens wait at P .. P + k - 1 (known, not yet run), the nd
-        // drafts (mtp_dr, spec_nd: with --mtp-draft up to 3, the MTP block on
+        // drafts (mtp_dr, spec_nd: with --mtp-draft up to 4, the MTP block on
         // its own streams after the first while the product of their
         // probabilities stays at --mtp-gate) go at P + k ... One q35_prefill on
         // the CPU (bit for bit the token path) runs the k + nd; the trunk's
@@ -1459,16 +1459,20 @@ spec_setup:
 
 // void spec_chain_n(uint64 b x0, uint64 k x1): the drafts of the next pass
 // after the one just made at b (mtp_draft): up to spec_dmax, with more than
-// one at most SPEC_BMAX tokens with the k pending, the block's entries of the
-// later ones (b + 1 ..) inside the context (mtp_chain; spec_nd of them in
-// mtp_dr)
+// one at most SPEC_BMAX tokens with the k pending (SPEC_BMAX - 1 when k > 1:
+// a pass of 5 tokens pays when a cycle before kept its draft), the block's
+// entries of the later ones (b + 1 ..) inside the context (mtp_chain; spec_nd
+// of them in mtp_dr)
 spec_chain_n:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, spec_dmax
         ldr     x2, [x9]
-        mov     x10, #SPEC_BMAX
+        mov     x10, #SPEC_BMAX                 // a pass's tokens: SPEC_BMAX after
+        cmp     x1, #1                          // a pass that kept a draft, one
+        b.ls    1f                              // fewer with refused ones pending
+        sub     x10, x10, #1
+1:      cmp     x1, x10
         sub     x10, x10, x1
-        cmp     x1, #SPEC_BMAX
         csel    x10, x10, xzr, lo
         cmp     x2, x10
         csel    x2, x2, x10, ls
@@ -1803,7 +1807,7 @@ msg_usage:
         .ascii "  --mtp-pq <file>      With --mtp: the drafts' LM head by product quantization (scripts/export_head_pq.py):\n"
         .ascii "                       scores of all rows from 4-bit codes, exact logits for the best 256 (Q6_K heads)\n"
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
-        .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-3, default 1; more need a Q6_K LM head)\n"
+        .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .asciz "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
 
         .bss
@@ -1814,8 +1818,12 @@ spec_next: .skip 8                      // block's first entry not made, 1: the
 spec_ok:  .skip 8                       // snapshot holds the state after P - 1,
 spec_snap: .skip 8                      // the snapshot's buffer
 spec_dn:  .skip 8                       // the DeltaNet slots a pass writes,
-spec_dn1: .skip 8                       // sets 1 and 2 (more drafts: the
-spec_dn2: .skip 8                       // states after the first ones)
+spec_dn1: .skip 8                       // sets 1 .. SPEC_DMAX - 1 (more drafts:
+spec_dn2: .skip 8                       // the states after the first ones)
+spec_dn3: .skip 8
+        .if     SPEC_DMAX > 4
+        .error  "spec_dn: a set per draft"
+        .endif
 spec_nd:  .skip 8                       // drafts of the next pass (mtp_dr)
 spec_a:   .skip 8                       // the drafts the trunk took
 spec_c:   .skip 8                       // the last position kept
