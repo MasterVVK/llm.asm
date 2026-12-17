@@ -495,3 +495,20 @@
 # The tokens in all twelve those of the CPU path under QEMU; the least MemAvailable of the steps 8178-8659 MB. A cycle
 # of b on code: the pass about 246 ms, the trunk's heads about 41 (22.5 in a: one pass over the Q6_K head for four x
 # reads it once but runs the two-x GEMV twice), the drafts about 34.
+#
+# 27. Window 50 (17 December, 09:08-09:43 UTC; four A76 at 2304 MHz throughout): the cycles with three drafts made
+# cheaper (the MTP block's eh_proj in one batch job; the chain's entries of the drafts taken kept; DeltaNet's state
+# after a refused later draft run again from the trunk's instead of copied after each draft). The pushed build (a) and
+# the new one (b), both --mtp-pq --mtp-draft 3 --mtp-gate 0.8, a b b a on each prompt, the prompts on the CPU, the
+# engine stopped after its load until the SoC was at 66 C or below; the generation in ms, the drafts taken of those made:
+#   code, 128 tokens: 11689 (the n-gram rows from the disk) 91/97, 11199 90/99, 11155 90/99, 11573 91/97 (-3.2/-3.6%)
+#   sky, 46 tokens:   5413 (the rows from the disk) 27/36, 4993 28/35, 4947 28/35, 5313 27/36 (-6.0/-6.9%)
+#   Russian, 128:     15730 (the rows from the disk) 62/84, 14709 62/83, 14670 62/83, 15193 62/84 (-3.2/-3.4%)
+# The MTP block's steps on code 800-814 ms instead of 1201, the passes 8806-8835 instead of 8877; the tokens in all
+# twelve those of the CPU path under QEMU. The least MemAvailable of the steps 6422-6466 MB in a and b alike (the
+# board had 2 GB less free before the window than for window 49).
+# The Russian prompt's 83 drafts against 82 under QEMU: there the PQ file was another one (from the three prompts'
+# --mtp-xrms files, not the board's from the 303 drafts' RMS), whose candidates move a draft's probability in the
+# fourth digit; with the board's file QEMU makes the same 83 drafts, and a record of every MTP step (the hashes of the
+# block's streams, of the draft head's input and of its candidates' logits, the probabilities: window 51) is the same
+# bytes on both.
