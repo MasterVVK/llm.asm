@@ -555,3 +555,23 @@
 # Q4_K, Q5_K and Q6_K, the experts' too, into a CPU_REPACK buffer: its cgroup held 19.1-19.9 GiB of anonymous memory
 # and stood at the limit of 26 GiB with up to 14.8 GiB of file pages, its memory.events max 5743-6960 and its major
 # faults 9,300-12,200 a step; the least MemAvailable 10487-10750 MB.
+#
+# 31. Under QEMU (17 December, evening): the trunk's heads of 3 or 4 x in one sweep of the Q6_K head (matmul_q6k_h3_*,
+# h4_*), the K/V-only entries of the MTP block, --mtp-draft 4, passes of at most 5 tokens one token at a time past the
+# QSA budget. Checks:
+#   - every head call's logits, a hash of all 248,320 of each x: the same as the build before on the 4-layer slice
+#     (3 and 2 drafts at gate 0) and on the full model's code prompt (17 calls of 4 and 3 x); a build that gives x 2's
+#     float step x 1's scales changes x 2's hashes only;
+#   - with 4 drafts, each head call's logits (3, 4 and 5 x) equal its x's one-x GEMV bit for bit (16 calls on code);
+#   - the record of every MTP step and draft head (hashes of the streams, the head's input, the candidates' logits, the
+#     probabilities): with 3 drafts the same bytes as the build before (the slice, and the full model on code, 64
+#     tokens); the K/V-only entries leave the draft heads' records and the steps with logits the same bytes, a build
+#     that leaves K unrotated changes them from the first draft after the prompt;
+#   - 4 drafts on the full model's code prompt: the reference's 64 tokens (52 drafts, 46 taken; with the fourth draft
+#     let in under gate 0.8 alone, 56 and 46);
+#   - the QSA block keys after 64 tokens with the fourth draft let in at gate 0 (passes of 5 tokens that keep only their
+#     first drafts): with a ring of 8 positions the bytes of plain decode's on code and the Russian prompt, with the old
+#     ring of 4 they differ;
+#   - a copy of the model with the budget cut to 32 positions: 3 drafts parted from plain decode at the 8th token of the
+#     code prompt (the prompt's groups of 8 tokens past the budget); with passes of at most 5 tokens one at a time, 3
+#     and 4 drafts give plain decode's 64 tokens.
