@@ -34,10 +34,9 @@
         .global matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf, matmul_q6k_4x4b_none
         .global matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
         .global matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf, q6h2
-        .global matmul_q6k_hA_a55, matmul_q6k_hA_pf1, matmul_q6k_hA_pf2, matmul_q6k_hA_pf3
-        .global matmul_q6k_hA_pf, matmul_q6k_hB_a55, matmul_q6k_hB_pf1, matmul_q6k_hB_pf2
-        .global matmul_q6k_hB_pf3, matmul_q6k_hB_pf, matmul_q6k_hC_a55, matmul_q6k_hC_pf1
-        .global matmul_q6k_hC_pf2, matmul_q6k_hC_pf3, matmul_q6k_hC_pf, q6hA, q6hB
+        .global matmul_q6k_h3_a55, matmul_q6k_h3_pf1, matmul_q6k_h3_pf2, matmul_q6k_h3_pf3
+        .global matmul_q6k_h3_pf, matmul_q6k_h4_a55, matmul_q6k_h4_pf1, matmul_q6k_h4_pf2
+        .global matmul_q6k_h4_pf3, matmul_q6k_h4_pf
 
 // TRN6 a, b, c, d: the 16-byte vectors of rows 0..3 -> 4 k-groups of 16 bytes
 // (rows 0..3 x 4 bytes each), stored at x11
@@ -130,38 +129,45 @@ repack_q6k_4x4:
 // Q6PAIR lo, h, xa, xb, la, lb, acca, accb: the codes of k-groups 2P (low bits
 // \lo, lanes \la of x) and 2P + 1 (\lo + 1, lanes \lb) from the high bits \h,
 // minus 32, into the sums \acca (first halves, x \xa) and \accb (second
-// halves, x \xb). v25 = 0x0F, v26 = 0x30, v29 = 32; clobbers v3-v7.
+// halves, x \xb). Q6C4 makes the codes. v25 = 0x0F, v26 = 0x30, v29 = 32;
+// clobbers v3-v6.
         .macro  Q6PAIR lo0, lo1, h, xa, xb, la, lb, acca, accb
-        and     v3.16b, \lo0\().16b, v25.16b
-        shl     v7.16b, \h\().16b, #4
-        and     v7.16b, v7.16b, v26.16b
-        orr     v3.16b, v3.16b, v7.16b
-        sub     v3.16b, v3.16b, v29.16b
-        ushr    v4.16b, \lo0\().16b, #4
-        shl     v7.16b, \h\().16b, #2
-        and     v7.16b, v7.16b, v26.16b
-        orr     v4.16b, v4.16b, v7.16b
-        sub     v4.16b, v4.16b, v29.16b
+        Q6C4    \lo0, \lo1, \h
         sdot    \acca\().4s, v3.16b, \xa\().4b[\la]
         sdot    \accb\().4s, v4.16b, \xb\().4b[\la]
-        and     v5.16b, \lo1\().16b, v25.16b
-        and     v7.16b, \h\().16b, v26.16b
-        orr     v5.16b, v5.16b, v7.16b
-        sub     v5.16b, v5.16b, v29.16b
-        ushr    v6.16b, \lo1\().16b, #4
-        ushr    v7.16b, \h\().16b, #2
-        and     v7.16b, v7.16b, v26.16b
-        orr     v6.16b, v6.16b, v7.16b
-        sub     v6.16b, v6.16b, v29.16b
         sdot    \acca\().4s, v5.16b, \xa\().4b[\lb]
         sdot    \accb\().4s, v6.16b, \xb\().4b[\lb]
+        .endm
+
+// Q6C4 lo0, lo1, h: the 4 code vectors of a pair of k-groups, minus 32: v3 =
+// 2P's first halves (\lo0's low bits, \h's bits 0-1 above them), v4 its second
+// halves (\lo0's high bits, bits 2-3), v5 2P + 1's first halves (\lo1's low
+// bits, bits 4-5), v6 its second halves (\lo1's high bits, bits 6-7): the high
+// bits masked into place, the low ones inserted (BIT) or added (USRA) under
+// them. v25 = 0x0F, v26 = 0x30, v29 = 32.
+        .macro  Q6C4 lo0, lo1, h
+        shl     v3.16b, \h\().16b, #4
+        and     v3.16b, v3.16b, v26.16b
+        bit     v3.16b, \lo0\().16b, v25.16b
+        shl     v4.16b, \h\().16b, #2
+        and     v4.16b, v4.16b, v26.16b
+        usra    v4.16b, \lo0\().16b, #4
+        and     v5.16b, \h\().16b, v26.16b
+        bit     v5.16b, \lo1\().16b, v25.16b
+        ushr    v6.16b, \h\().16b, #2
+        and     v6.16b, v6.16b, v26.16b
+        usra    v6.16b, \lo1\().16b, #4
+        sub     v3.16b, v3.16b, v29.16b
+        sub     v4.16b, v4.16b, v29.16b
+        sub     v5.16b, v5.16b, v29.16b
+        sub     v6.16b, v6.16b, v29.16b
         .endm
 
 // ----------------------------------------------------------------------------
 // void matmul_q6k_4x4_{a55,pf1,pf2,pf3,pf}(const void *Wr x0, float *out x1,
 //                            uint64 K x2, uint64 r0 x3, uint64 r1 x4)
-// GEMV on the Q6_K repack (x: q8_xq, q8_xs; matmul_q6k_hC_*: the third x of
-// mtp_trunk_nextn), rows r0 .. r1 - 1 (multiples of 4). Registers: v0-v2 low bits / high bits of a pair, v3-v7 codes, v8-v11
+// GEMV on the Q6_K repack (x: q8_xq, q8_xs), rows r0 .. r1 - 1 (multiples of
+// 4). Registers: v0-v2 low bits / high bits of a pair, v3-v6 codes, v8-v11
 // the scales of the 4 sub-blocks of 64 weights (int32), v12 their bytes,
 // v14 d (f32), v16-v19 x of the 64 weights, v20-v23 the sub-blocks' sums,
 // v24 the accumulator, v27 the x scales of the two blocks, v28/v30/v31 f32.
@@ -261,32 +267,13 @@ repack_q6k_4x4:
         MM4X4Q6K matmul_q6k_4x4_pf, PLDL1STRM, 1024
 
 // Q6PAIR2: Q6PAIR with a second x (\ya, \yb, its sums \accc, \accd): each code
-// unpacked once, the SDOTs of both x in the same order. v25 = 0x0F, v26 = 0x30,
-// v29 = 32; clobbers v3-v7.
+// unpacked once (Q6C4). v25 = 0x0F, v26 = 0x30, v29 = 32; clobbers v3-v6.
         .macro  Q6PAIR2 lo0, lo1, h, xa, xb, ya, yb, la, lb, acca, accb, accc, accd
-        and     v3.16b, \lo0\().16b, v25.16b
-        shl     v7.16b, \h\().16b, #4
-        and     v7.16b, v7.16b, v26.16b
-        orr     v3.16b, v3.16b, v7.16b
-        sub     v3.16b, v3.16b, v29.16b
-        ushr    v4.16b, \lo0\().16b, #4
-        shl     v7.16b, \h\().16b, #2
-        and     v7.16b, v7.16b, v26.16b
-        orr     v4.16b, v4.16b, v7.16b
-        sub     v4.16b, v4.16b, v29.16b
+        Q6C4    \lo0, \lo1, \h
         sdot    \acca\().4s, v3.16b, \xa\().4b[\la]
         sdot    \accb\().4s, v4.16b, \xb\().4b[\la]
         sdot    \accc\().4s, v3.16b, \ya\().4b[\la]
         sdot    \accd\().4s, v4.16b, \yb\().4b[\la]
-        and     v5.16b, \lo1\().16b, v25.16b
-        and     v7.16b, \h\().16b, v26.16b
-        orr     v5.16b, v5.16b, v7.16b
-        sub     v5.16b, v5.16b, v29.16b
-        ushr    v6.16b, \lo1\().16b, #4
-        ushr    v7.16b, \h\().16b, #2
-        and     v7.16b, v7.16b, v26.16b
-        orr     v6.16b, v6.16b, v7.16b
-        sub     v6.16b, v6.16b, v29.16b
         sdot    \acca\().4s, v5.16b, \xa\().4b[\lb]
         sdot    \accb\().4s, v6.16b, \xb\().4b[\lb]
         sdot    \accc\().4s, v5.16b, \ya\().4b[\lb]
@@ -300,8 +287,7 @@ repack_q6k_4x4:
 // q8_xs) into out, and a second x at q8_xq + q6h2[1], q8_xs + q6h2[2] into
 // out + q6h2[0] (byte deltas). Per x every sum and every float step is that
 // of MM4X4Q6K, so both outputs are its own bit for bit (mtp_trunk_next2: the
-// trunk's two heads of a --mtp-spec pass). matmul_q6k_hA_* / hB_*: x 0 and 1 /
-// 2 and 3 of mtp_trunk_nextn (hn_xq, hn_xs), their deltas at q6hA / q6hB. Registers: v8-v11 the second x of
+// trunk's two heads of a --mtp-spec pass). Registers: v8-v11 the second x of
 // the 64 weights, v13 / v15 / v27 / v28 its sums, v30 its accumulator; the
 // scales of the 4 sub-blocks go into v3-v6 after the SDOTs, the x scales
 // into v7 / v31; x2 the second output, x3 / x7 the deltas, x18 temporary.
@@ -424,27 +410,220 @@ repack_q6k_4x4:
         MM4X4Q6K2 matmul_q6k_4x4_2x_pf3, PLDL1STRM, 1536
         MM4X4Q6K2 matmul_q6k_4x4_2x_pf, PLDL1STRM, 1024
 
-        MM4X4Q6K2 matmul_q6k_hA_a55, PLDL1KEEP, 512, hn_xq, hn_xs, q6hA
-        MM4X4Q6K2 matmul_q6k_hA_pf1, PLDL2KEEP, 6144, hn_xq, hn_xs, q6hA
-        MM4X4Q6K2 matmul_q6k_hA_pf2, PLDL2KEEP, 3072, hn_xq, hn_xs, q6hA
-        MM4X4Q6K2 matmul_q6k_hA_pf3, PLDL1STRM, 1536, hn_xq, hn_xs, q6hA
-        MM4X4Q6K2 matmul_q6k_hA_pf, PLDL1STRM, 1024, hn_xq, hn_xs, q6hA
-        MM4X4Q6K2 matmul_q6k_hB_a55, PLDL1KEEP, 512, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
-        MM4X4Q6K2 matmul_q6k_hB_pf1, PLDL2KEEP, 6144, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
-        MM4X4Q6K2 matmul_q6k_hB_pf2, PLDL2KEEP, 3072, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
-        MM4X4Q6K2 matmul_q6k_hB_pf3, PLDL1STRM, 1536, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
-        MM4X4Q6K2 matmul_q6k_hB_pf, PLDL1STRM, 1024, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
-        MM4X4Q6K matmul_q6k_hC_a55, PLDL1KEEP, 512, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
-        MM4X4Q6K matmul_q6k_hC_pf1, PLDL2KEEP, 6144, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
-        MM4X4Q6K matmul_q6k_hC_pf2, PLDL2KEEP, 3072, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
-        MM4X4Q6K matmul_q6k_hC_pf3, PLDL1STRM, 1536, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
-        MM4X4Q6K matmul_q6k_hC_pf, PLDL1STRM, 1024, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
+
+// Q6UNP: the codes of k-groups 2P (low bits v0) and 2P + 1 (v1) from their high
+// bits v2, minus 32: v3 = 2P's first halves, v4 its second halves, v5 2P + 1's
+// first halves, v2 its second halves (the values of Q6PAIR's v3 / v4 / v5 / v6).
+// v29 = 0x0F, v30 = 0x30, v31 = 32.
+        .macro  Q6UNP
+        and     v5.16b, v2.16b, v30.16b         // 2P + 1, first halves: bits 4-5
+        bit     v5.16b, v1.16b, v29.16b         // and the low bits
+        shl     v3.16b, v2.16b, #4              // 2P, first halves: bits 0-1
+        and     v3.16b, v3.16b, v30.16b
+        bit     v3.16b, v0.16b, v29.16b
+        shl     v4.16b, v2.16b, #2              // 2P, second halves: bits 2-3
+        and     v4.16b, v4.16b, v30.16b
+        usra    v4.16b, v0.16b, #4
+        ushr    v2.16b, v2.16b, #2              // 2P + 1, second halves: bits 6-7
+        and     v2.16b, v2.16b, v30.16b
+        usra    v2.16b, v1.16b, #4
+        sub     v3.16b, v3.16b, v31.16b
+        sub     v4.16b, v4.16b, v31.16b
+        sub     v5.16b, v5.16b, v31.16b
+        sub     v2.16b, v2.16b, v31.16b
+        .endm
+
+// Q6XD sa, sb, i, la, lb, off: the SDOTs of x i (hn_xq + i HN_XQ, x13 its 64
+// weights) with the codes of Q6UNP: its 16 bytes at off (first halves, lanes
+// la / lb) and off + 32 (second halves) into the sums \sa / \sb
+        .macro  Q6XD sa, sb, i, la, lb, off
+        ldr     q6, [x13, #(\i * HN_XQ + \off)]
+        ldr     q7, [x13, #(\i * HN_XQ + \off + 32)]
+        sdot    \sa\().4s, v3.16b, v6.4b[\la]
+        sdot    \sb\().4s, v4.16b, v7.4b[\la]
+        sdot    \sa\().4s, v5.16b, v6.4b[\lb]
+        sdot    \sb\().4s, v2.16b, v7.4b[\lb]
+        .endm
+
+// Q6PN p, la, lb, off, nx: pair p of k-groups (low bits at 32 p, high bits at
+// 128 + 16 p of the step's 192 bytes at x11) for the nx x
+        .macro  Q6PN p, la, lb, off, nx
+        ldp     q0, q1, [x11, #(32 * \p)]
+        ldr     q2, [x11, #(128 + 16 * \p)]
+        Q6UNP
+        Q6XD    v16, v20, 0, \la, \lb, \off
+        Q6XD    v17, v21, 1, \la, \lb, \off
+        Q6XD    v18, v22, 2, \la, \lb, \off
+        .if \nx == 4
+        Q6XD    v19, v23, 3, \la, \lb, \off
+        .endif
+        .endm
+
+// Q6FX acc, ba, bb, i: x i's float step of a step (MM4X4Q6K's): its two block
+// sums in f32, times d times its scales of blocks 2g / 2g + 1, into \acc
+        .macro  Q6FX acc, ba, bb, i
+        ldr     d0, [x16, #(\i * HN_XS)]
+        scvtf   \ba\().4s, \ba\().4s
+        scvtf   \bb\().4s, \bb\().4s
+        fmul    v1.4s, v28.4s, v0.s[0]
+        fmul    v2.4s, v28.4s, v0.s[1]
+        fmla    \acc\().4s, \ba\().4s, v1.4s
+        fmla    \acc\().4s, \bb\().4s, v2.4s
+        .endm
+
+// ----------------------------------------------------------------------------
+// void matmul_q6k_h{3,4}_{a55,pf1,pf2,pf3,pf}(const void *Wr x0, float *out0 x1,
+//      uint64 K x2, uint64 r0 x3, uint64 r1 x4, float *out1 x5, float *out2 x6,
+//      float *out3 x7)
+// MM4X4Q6K for 3 or 4 x at once (x i of mtp_trunk_nextn: hn_xq + i HN_XQ,
+// hn_xs + i HN_XS) into out0 .. out3: the weights read once and each code
+// unpacked once for all of them. Per x every sum and every float step is that
+// of MM4X4Q6K, so each output is its own bit for bit. A step of 64 weights in
+// two halves (k-groups 0-3 and 4-7): the SDOT sums of a half in v16-v19 (first
+// block of the step, x 0..3) and v20-v23 (second block); after the first half
+// they times the scales of sub-blocks 4g / 4g + 2 into v8-v11 / v12-v15, after
+// the second those of 4g + 1 / 4g + 3 added (the same int32 values as
+// MM4X4Q6K's). The x of a half are reloaded for each pair of k-groups (v6 /
+// v7: 32 registers hold the rest). Registers: v0-v2 the low / high bits, v3-v5
+// and v2 the codes, v24-v27 the accumulators, v28 d, v29 0x0F, v30 0x30, v31 32.
+// ----------------------------------------------------------------------------
+        .macro  MM4X4Q6KN name, pfop, pfdist, nx
+\name:
+        cmp     x4, x3
+        b.ls    9f
+        lsr     x9, x2, #8              // super-blocks
+        mov     x10, #18
+        mul     x10, x10, x9
+        lsr     x11, x2, #1
+        add     x11, x11, x2, lsr #2
+        add     x10, x10, x11           // row stride
+        lsl     x2, x10, #2             // group stride
+        lsr     x10, x3, #2
+        madd    x10, x10, x2, x0        // first group
+        add     x1, x1, x3, lsl #2
+        add     x5, x5, x3, lsl #2
+        add     x6, x6, x3, lsl #2
+        add     x7, x7, x3, lsl #2
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        mov     x3, #72
+        mul     x3, x3, x9              // the headers' bytes in a group
+        ADR_L   x14, hn_xq
+        ADR_L   x15, hn_xs
+        movi    v29.16b, #0x0F
+        movi    v30.16b, #0x30
+        movi    v31.16b, #32
+1:      mov     x12, x10                // headers
+        add     x11, x10, x3            // codes
+        mov     x13, x14
+        mov     x16, x15
+        movi    v24.4s, #0
+        movi    v25.4s, #0
+        movi    v26.4s, #0
+        movi    v27.4s, #0
+        mov     x17, x9
+2:      ldr     d28, [x12, #64]
+        fcvtl   v28.4s, v28.4h          // d of rows 0..3
+        mov     x8, #0
+3:      movi    v16.4s, #0              // the first half: k-groups 0-3
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        .if \nx == 4
+        movi    v19.4s, #0
+        movi    v23.4s, #0
+        .endif
+        prfm    \pfop, [x11, #\pfdist]
+        prfm    \pfop, [x11, #(\pfdist + 64)]
+        prfm    \pfop, [x11, #(\pfdist + 128)]
+        Q6PN    0, 0, 1, 0, \nx
+        Q6PN    1, 2, 3, 0, \nx
+        ldr     q0, [x12, x8, lsl #4]   // the scales of the 4 sub-blocks x 4 rows
+        sxtl    v1.8h, v0.8b            // 4g, 4g + 1
+        sxtl2   v2.8h, v0.16b           // 4g + 2, 4g + 3
+        sxtl    v3.4s, v1.4h            // 4g
+        sxtl    v4.4s, v2.4h            // 4g + 2
+        mul     v8.4s, v16.4s, v3.4s
+        mul     v12.4s, v20.4s, v4.4s
+        mul     v9.4s, v17.4s, v3.4s
+        mul     v13.4s, v21.4s, v4.4s
+        mul     v10.4s, v18.4s, v3.4s
+        mul     v14.4s, v22.4s, v4.4s
+        .if \nx == 4
+        mul     v11.4s, v19.4s, v3.4s
+        mul     v15.4s, v23.4s, v4.4s
+        .endif
+        movi    v16.4s, #0              // the second half: k-groups 4-7
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v20.4s, #0
+        movi    v21.4s, #0
+        movi    v22.4s, #0
+        .if \nx == 4
+        movi    v19.4s, #0
+        movi    v23.4s, #0
+        .endif
+        Q6PN    2, 0, 1, 16, \nx
+        Q6PN    3, 2, 3, 16, \nx
+        ldr     q0, [x12, x8, lsl #4]
+        sxtl    v1.8h, v0.8b
+        sxtl2   v2.8h, v0.16b
+        sxtl2   v3.4s, v1.8h            // 4g + 1
+        sxtl2   v4.4s, v2.8h            // 4g + 3
+        mla     v8.4s, v16.4s, v3.4s
+        mla     v12.4s, v20.4s, v4.4s
+        mla     v9.4s, v17.4s, v3.4s
+        mla     v13.4s, v21.4s, v4.4s
+        mla     v10.4s, v18.4s, v3.4s
+        mla     v14.4s, v22.4s, v4.4s
+        .if \nx == 4
+        mla     v11.4s, v19.4s, v3.4s
+        mla     v15.4s, v23.4s, v4.4s
+        .endif
+        Q6FX    v24, v8, v12, 0
+        Q6FX    v25, v9, v13, 1
+        Q6FX    v26, v10, v14, 2
+        .if \nx == 4
+        Q6FX    v27, v11, v15, 3
+        .endif
+        add     x11, x11, #192
+        add     x13, x13, #64
+        add     x16, x16, #8
+        add     x8, x8, #1
+        cmp     x8, #4
+        b.lo    3b
+        add     x12, x12, #72
+        subs    x17, x17, #1
+        b.ne    2b
+        str     q24, [x1], #16          // rows 4g .. 4g + 3 of each x
+        str     q25, [x5], #16
+        str     q26, [x6], #16
+        .if \nx == 4
+        str     q27, [x7], #16
+        .endif
+        add     x10, x10, x2
+        subs    x4, x4, #1
+        b.ne    1b
+9:      ret
+        .endm
+
+        MM4X4Q6KN matmul_q6k_h3_a55, PLDL1KEEP, 512, 3
+        MM4X4Q6KN matmul_q6k_h3_pf1, PLDL2KEEP, 6144, 3
+        MM4X4Q6KN matmul_q6k_h3_pf2, PLDL2KEEP, 3072, 3
+        MM4X4Q6KN matmul_q6k_h3_pf3, PLDL1STRM, 1536, 3
+        MM4X4Q6KN matmul_q6k_h3_pf, PLDL1STRM, 1024, 3
+        MM4X4Q6KN matmul_q6k_h4_a55, PLDL1KEEP, 512, 4
+        MM4X4Q6KN matmul_q6k_h4_pf1, PLDL2KEEP, 6144, 4
+        MM4X4Q6KN matmul_q6k_h4_pf2, PLDL2KEEP, 3072, 4
+        MM4X4Q6KN matmul_q6k_h4_pf3, PLDL1STRM, 1536, 4
+        MM4X4Q6KN matmul_q6k_h4_pf, PLDL1STRM, 1024, 4
 
         .bss
         .balign 8
 q6h2:   .skip   24                      // MM4X4Q6K2: the second output's, x's
-q6hA:   .skip   24                      // and x scales' byte deltas (q6hA /
-q6hB:   .skip   24                      // q6hB: mtp_trunk_nextn's pairs)
+                                        // and x scales' byte deltas
         .text
 
 // matmul_q6k_4x4b_none: the batched prefill GEMM's place for Q6_K, which only

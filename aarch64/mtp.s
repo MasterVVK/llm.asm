@@ -761,16 +761,14 @@ mtp_h2_item:
         ret
 
 // void mtp_trunk_nextn(uint64 n x0, uint64 m x1): the trunk's next tokens
-// after positions n - 1 .. n + m - 2 of the last q35_prefill (2 <= m <= 4, a
+// after positions n - 1 .. n + m - 2 of the last q35_prefill (3 <= m <= 4, a
 // Q6_K head; --mtp-spec's passes with more than one draft) into hn_tok[0 ..
 // m - 1]: the final mixers of the m rows (q4_pf_final, each output kept: the
 // mixers' GEMVs quantize into q8_xq), the rows quantized into hn_xq / hn_xs
-// (HN_XQ / HN_XS bytes apart), one job over the LM head's rows: per HN_SUB
-// rows the two-x GEMV of x 0 and 1 from memory, then the two-x GEMV of x 2 and
-// 3 or the GEMV of x 2 over the same rows from the core's cache (mtp_hn_item);
-// every output that of the GEMV bit for bit. The logits: x 0 in buf_logits,
-// x 1 .. 3 in hn_st.
-        .equ    HN_SUB, 16                      // rows of a step of mtp_hn_item
+// (HN_XQ / HN_XS bytes apart), one job over the LM head's rows: the GEMV of
+// all m x at once, the weights read and unpacked once (mtp_hn_item); every
+// output that of the GEMV bit for bit. The logits: x 0 in buf_logits, x 1 .. 3
+// in hn_st.
 mtp_trunk_nextn:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -817,20 +815,6 @@ mtp_trunk_nextn:
         add     x22, x22, #1
         cmp     x22, x21
         b.lo    3b
-        ADR_L   x9, hn_st                       // the deltas of the second x of
-        ldr     x10, [x9]                       // each pair: its output (x 1:
-        ldr     x11, [x19, #CTX_BUF_LOGITS]     // hn_st from buf_logits; x 3:
-        sub     x10, x10, x11                   // vocab floats after x 2), its
-        mov     x11, #HN_XQ                     // values and scales
-        mov     x12, #HN_XS
-        ADR_L   x9, q6hA
-        stp     x10, x11, [x9]
-        str     x12, [x9, #16]
-        ldr     x10, [x19, #CTX_VOCAB_SIZE]
-        lsl     x10, x10, #2
-        ADR_L   x9, q6hB
-        stp     x10, x11, [x9]
-        str     x12, [x9, #16]
         ADR_L   x9, hn_m
         str     x21, [x9]
         ADR_L   x0, mtp_hn_item
@@ -874,68 +858,36 @@ hn_row:
         ret
 
 // void mtp_hn_item(uint64 i x0, uint64 variant x1): rows of chunk i of the
-// LM head (H2_ROWS a chunk) HN_SUB at a time: x 0 and 1 (matmul_q6k_hA_*),
-// then on the same rows x 2 and 3 (hB) or x 2 alone (hC) when hn_m > 2
+// LM head (H2_ROWS a chunk) for the hn_m x: x 0 .. 2 (matmul_q6k_h3_*) or x 0
+// .. 3 (h4), each row group's weights read once
 mtp_hn_item:
-        stp     x29, x30, [sp, #-96]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        stp     x23, x24, [sp, #48]
-        stp     x25, x26, [sp, #64]
-        str     x27, [sp, #80]
+        stp     x29, x30, [sp, #-16]!
         ADR_L   x9, g_ctx
-        lsl     x19, x0, #10                    // r0
-        add     x20, x19, #H2_ROWS
+        lsl     x3, x0, #10                     // r0
+        add     x4, x3, #H2_ROWS
         ldr     x10, [x9, #CTX_VOCAB_SIZE]
-        cmp     x20, x10
-        csel    x20, x20, x10, lo               // r1
-        ldr     x21, [x9, #CTX_DIM]             // K
-        ldr     x25, [x9, #CTX_BUF_LOGITS]      // x 0's output
-        ADR_L   x26, hn_st
-        ldr     x26, [x26]
-        add     x26, x26, x10, lsl #2           // x 2's
-        ADR_L   x11, hA_kernels
-        ldr     x22, [x11, x1, lsl #3]
-        mov     x23, #0                         // x 2 (and 3): none, or its kernel
+        cmp     x4, x10
+        csel    x4, x4, x10, lo                 // r1
+        ldr     x2, [x9, #CTX_DIM]              // K
         ADR_L   x11, hn_m
         ldr     x11, [x11]
+        ADR_L   x12, h3_kernels
+        ADR_L   x13, h4_kernels
         cmp     x11, #3
-        b.lo    1f
-        ADR_L   x12, hC_kernels
-        ADR_L   x13, hB_kernels
         csel    x12, x12, x13, eq
-        ldr     x23, [x12, x1, lsl #3]
-1:      ADR_L   x24, g_lmh_ptr
-        ldr     x24, [x24]
+        ldr     x12, [x12, x1, lsl #3]
+        ldr     x1, [x9, #CTX_BUF_LOGITS]       // x 0's output
+        ADR_L   x5, hn_st                       // x 1's .. 3's
+        ldr     x5, [x5]
+        add     x6, x5, x10, lsl #2
+        add     x7, x6, x10, lsl #2
+        ADR_L   x0, g_lmh_ptr
+        ldr     x0, [x0]
         ADR_L   x11, g_mm_delta
         ldr     x11, [x11]
-        add     x24, x24, x11                   // the repacked head
-2:      cmp     x19, x20
-        b.hs    9f
-        add     x27, x19, #HN_SUB
-        cmp     x27, x20
-        csel    x27, x27, x20, lo
-        mov     x0, x24
-        mov     x1, x25
-        mov     x2, x21
-        mov     x3, x19
-        mov     x4, x27
-        blr     x22
-        cbz     x23, 3f
-        mov     x0, x24
-        mov     x1, x26
-        mov     x2, x21
-        mov     x3, x19
-        mov     x4, x27
-        blr     x23
-3:      mov     x19, x27
-        b       2b
-9:      ldr     x27, [sp, #80]
-        ldp     x25, x26, [sp, #64]
-        ldp     x23, x24, [sp, #48]
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        add     x0, x0, x11                     // the repacked head
+        blr     x12
+        ldp     x29, x30, [sp], #16
         ret
 
 // uint64 mtp_chain(uint64 b x0, uint64 n x1, float theta s0) -> x0: the
@@ -1721,15 +1673,12 @@ mtp_xrms_write:
 h2_kernels:                             // mtp_h2_item, by kernel variant
         .quad   matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
         .quad   matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf
-hA_kernels:                             // mtp_hn_item: x 0 and 1, by variant
-        .quad   matmul_q6k_hA_a55, matmul_q6k_hA_pf1, matmul_q6k_hA_pf2
-        .quad   matmul_q6k_hA_pf3, matmul_q6k_hA_pf
-hB_kernels:                             // x 2 and 3
-        .quad   matmul_q6k_hB_a55, matmul_q6k_hB_pf1, matmul_q6k_hB_pf2
-        .quad   matmul_q6k_hB_pf3, matmul_q6k_hB_pf
-hC_kernels:                             // x 2
-        .quad   matmul_q6k_hC_a55, matmul_q6k_hC_pf1, matmul_q6k_hC_pf2
-        .quad   matmul_q6k_hC_pf3, matmul_q6k_hC_pf
+h3_kernels:                             // mtp_hn_item: x 0 .. 2, by variant
+        .quad   matmul_q6k_h3_a55, matmul_q6k_h3_pf1, matmul_q6k_h3_pf2
+        .quad   matmul_q6k_h3_pf3, matmul_q6k_h3_pf
+h4_kernels:                             // x 0 .. 3
+        .quad   matmul_q6k_h4_a55, matmul_q6k_h4_pf1, matmul_q6k_h4_pf2
+        .quad   matmul_q6k_h4_pf3, matmul_q6k_h4_pf
 pqx_kernels:                            // mtp_pqx_item, by kernel variant
         .quad   matmul_q6k_4x4_a55, matmul_q6k_4x4_pf1, matmul_q6k_4x4_pf2
         .quad   matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf
