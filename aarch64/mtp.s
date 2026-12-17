@@ -60,6 +60,7 @@
         .global mtp_copy, mtp_trunk_next, mtp_draft_from, mtp_trunk_next2
         .global mtp_draft_tok, mtp_pq_open, mtp_xrms_init, mtp_xrms_write, tf_nohead
         .global mtp_trunk_nextn, mtp_chain, hn_tok, hn_xq, hn_xs, mtp_dr, mtp_prob, mtp_wantp
+        .global mtp_csteps
 
         .macro  MCHK off, ctxf                  // the header's u32 at off = the
         ldr     w9, [x20, #\off]                // model's field, else 7f
@@ -532,31 +533,39 @@ mtp_step:
         mov     x3, x23
         ldr     s0, [x19, #CTX_RMS_EPS]
         bl      rmsnorm
-        mov     x24, #0                         // stream s: eh_proj . [enorm ;
-1:      ldr     x0, [x19, #CTX_BUF_Q]           // hnorm_s] into buf_h's stream s
-        ldr     x1, [x19, #CTX_BUF_XB]
-        lsl     x2, x23, #2
-        bl      mtp_copy
-        ldr     x1, [x19, #CTX_BUF_HN]
+        mov     x24, #0                         // stream s: [enorm ; hnorm_s]
+1:      ldr     x0, [x19, #CTX_BUF_XB]          // into the q8b slot of token s
+        mov     x1, x23                         // (its blocks as the GEMV's x)
+        mov     x2, x24
+        mov     x3, #0
+        bl      quantize_x_slot
+        ldr     x0, [x19, #CTX_BUF_HN]
         mul     x9, x24, x23
-        add     x1, x1, x9, lsl #2
-        lsl     x2, x23, #2
-        bl      mtp_copy
-        ADR_L   x9, mtp_st
-        ldr     x0, [x9, #MS_EH]
-        ldr     x10, [x19, #CTX_MMAP_BASE]
-        add     x0, x0, x10
-        ldr     x1, [x19, #CTX_BUF_Q]
-        ldr     x2, [x19, #CTX_BUF_H]
-        mul     x9, x24, x23
-        add     x2, x2, x9, lsl #2
+        add     x0, x0, x9, lsl #2
+        mov     x1, x23
+        mov     x2, x24
         mov     x3, x23
-        lsl     x4, x23, #1
-        SET_KTAB0M
-        bl      tp_matmul
+        bl      quantize_x_slot
         add     x24, x24, #1
         cmp     x24, #HC
         b.lo    1b
+        mov     x9, #HC                         // eh_proj of the 4 streams with
+        ADR_L   x10, g_mm_b                     // its rows read once (the batch
+        str     x9, [x10]                       // kernel, each output the GEMV's
+        ADR_L   x9, mtp_st                      // bit for bit) into buf_h's
+        ldr     x0, [x9, #MS_EH]                // streams
+        ldr     x10, [x19, #CTX_MMAP_BASE]
+        add     x0, x0, x10
+        ldr     x1, [x19, #CTX_BUF_H]
+        mov     x2, x23
+        lsl     x3, x23, #1
+        mov     x4, #0                          // (Q8_0: g_wt[0] in v7)
+        bl      fb_mm
+        mov     x1, x0
+        ADR_L   x0, mm_item
+        ADR_L   x2, tp_pstep
+        ldr     x2, [x2]
+        bl      tp_for_steps
         ldr     x9, [x19, #CTX_N_LAYERS]        // the block alone, then its head
         ADR_L   x10, tf_first                   // mixer and the LM head
         str     x9, [x10]
@@ -935,8 +944,11 @@ mtp_hn_item:
 // probabilities stays at theta or above and up to n drafts in all, the MTP
 // block once more on its own output streams (buf_h) at b + i with the draft
 // before: the draft of b + 2 + i. The block's entries of b + 1 .. they write
-// are remade from the trunk's streams when those positions are kept
-// (mtp_draft_from).
+// (mtp_csteps of them) stay for the positions whose drafts the trunk takes:
+// made with the right tokens, on the block's streams instead of the trunk's
+// (under QEMU the drafts after them as good: 28/35, 62/82 and 90/99 of sky,
+// Russian and code against 27/36, 62/84 and 91/97 with them remade); the
+// others are remade from the trunk's streams (mtp_draft_from).
 mtp_chain:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -952,6 +964,8 @@ mtp_chain:
         ADR_L   x9, mtp_prob
         ldr     w22, [x9]                       // the product
         mov     x21, #1                         // drafts
+        ADR_L   x9, mtp_csteps
+        str     xzr, [x9]
 1:      cmp     x21, x20
         b.hs    9f
         fmov    s0, w22
@@ -963,6 +977,10 @@ mtp_chain:
         ldr     x0, [x9, x10, lsl #3]
         add     x1, x19, x21
         bl      mtp_draft_tok
+        ADR_L   x9, mtp_csteps
+        ldr     x10, [x9]
+        add     x10, x10, #1
+        str     x10, [x9]
         ADR_L   x9, mtp_prob
         ldr     s1, [x9]
         fmov    s0, w22
@@ -1762,6 +1780,7 @@ hn_tok:     .skip 32                    // their tokens
 mtp_dr:     .skip 8 * SPEC_DMAX         // mtp_chain: the drafts of a pass
 mtp_prob:   .skip 8                     // mtp_draft_tok: the draft's probability
 mtp_wantp:  .skip 8                     // 1: also without --mtp-pq
+mtp_csteps: .skip 8                     // mtp_chain's steps (entries b + 1 ..)
         .balign 16
 pq_lut8:    .skip PQ_DMAX * 4           // the tables (16 bytes a subspace)
 pq_lutf:    .skip PQ_DMAX * 16          // their f32 values
