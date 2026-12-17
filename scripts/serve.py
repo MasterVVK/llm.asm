@@ -24,7 +24,9 @@ Qwen4 needs its n-gram table: --ple FILE (the GGUF it was converted with).
 With --mtp FILE (Qwen4's MTP block, scripts/export_gguf_q4_mtp.py) the engine
 decodes in passes over the block's drafts (asm-llm --mtp-spec), the same
 tokens as without it; --mtp-pq FILE (scripts/export_head_pq.py) takes the
-drafts' tokens from the LM head's 4-bit codes.
+drafts' tokens from the LM head's 4-bit codes; --mtp-draft N checks up to N
+drafts a pass, the later ones while the product of their probabilities is at
+least --mtp-gate (0.8).
 The template is rendered as text, so special-token strings inside messages
 become those tokens (as with the Jinja templates of other servers; Qwen4's
 reference encoder keeps them as text).
@@ -447,6 +449,9 @@ def main():
                     "(asm-llm --mtp FILE --mtp-spec)")
     ap.add_argument("--mtp-pq", default="", help="with --mtp: the drafts' LM head by its 4-bit codes "
                     "(asm-llm --mtp-pq FILE)")
+    ap.add_argument("--mtp-draft", type=int, default=0, help="with --mtp: up to N drafts a pass, the later ones "
+                    "while the product of their probabilities is at least --mtp-gate (asm-llm --mtp-draft N)")
+    ap.add_argument("--mtp-gate", default="", help="with --mtp-draft: that threshold (asm-llm --mtp-gate P, 0.8)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--api-key", default=os.environ.get("ASM_LLM_API_KEY", ""),
@@ -460,7 +465,9 @@ def main():
     cfg.family = "qwen4" if magic == b"ASML" and version == 7 else "qwen3"
     argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + \
         (["--ple", cfg.ple] if cfg.ple else []) + (["--mtp", cfg.mtp, "--mtp-spec"] if cfg.mtp else []) + \
-        (["--mtp-pq", cfg.mtp_pq] if cfg.mtp and cfg.mtp_pq else []) + cfg.engine_args
+        (["--mtp-pq", cfg.mtp_pq] if cfg.mtp and cfg.mtp_pq else []) + \
+        (["--mtp-draft", str(cfg.mtp_draft)] if cfg.mtp and cfg.mtp_draft else []) + \
+        (["--mtp-gate", cfg.mtp_gate] if cfg.mtp and cfg.mtp_gate else []) + cfg.engine_args
     t0 = time.time()
     cpus = cpu_list(cfg.cpus) if cfg.cpus else None
     engine = Engine(argv, cpus)

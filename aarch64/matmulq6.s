@@ -34,6 +34,10 @@
         .global matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf, matmul_q6k_4x4b_none
         .global matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
         .global matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf, q6h2
+        .global matmul_q6k_hA_a55, matmul_q6k_hA_pf1, matmul_q6k_hA_pf2, matmul_q6k_hA_pf3
+        .global matmul_q6k_hA_pf, matmul_q6k_hB_a55, matmul_q6k_hB_pf1, matmul_q6k_hB_pf2
+        .global matmul_q6k_hB_pf3, matmul_q6k_hB_pf, matmul_q6k_hC_a55, matmul_q6k_hC_pf1
+        .global matmul_q6k_hC_pf2, matmul_q6k_hC_pf3, matmul_q6k_hC_pf, q6hA, q6hB
 
 // TRN6 a, b, c, d: the 16-byte vectors of rows 0..3 -> 4 k-groups of 16 bytes
 // (rows 0..3 x 4 bytes each), stored at x11
@@ -156,13 +160,13 @@ repack_q6k_4x4:
 // ----------------------------------------------------------------------------
 // void matmul_q6k_4x4_{a55,pf1,pf2,pf3,pf}(const void *Wr x0, float *out x1,
 //                            uint64 K x2, uint64 r0 x3, uint64 r1 x4)
-// GEMV on the Q6_K repack (x: q8_xq, q8_xs), rows r0 .. r1 - 1 (multiples of
-// 4). Registers: v0-v2 low bits / high bits of a pair, v3-v7 codes, v8-v11
+// GEMV on the Q6_K repack (x: q8_xq, q8_xs; matmul_q6k_hC_*: the third x of
+// mtp_trunk_nextn), rows r0 .. r1 - 1 (multiples of 4). Registers: v0-v2 low bits / high bits of a pair, v3-v7 codes, v8-v11
 // the scales of the 4 sub-blocks of 64 weights (int32), v12 their bytes,
 // v14 d (f32), v16-v19 x of the 64 weights, v20-v23 the sub-blocks' sums,
 // v24 the accumulator, v27 the x scales of the two blocks, v28/v30/v31 f32.
 // ----------------------------------------------------------------------------
-        .macro  MM4X4Q6K name, pfop, pfdist
+        .macro  MM4X4Q6K name, pfop, pfdist, xq=q8_xq, xs=q8_xs
 \name:
         cmp     x4, x3
         b.ls    9f
@@ -180,8 +184,8 @@ repack_q6k_4x4:
         lsr     x4, x4, #2              // groups
         mov     x9, #72
         mul     x9, x9, x5              // the headers' bytes in a group
-        ADR_L   x14, q8_xq
-        ADR_L   x15, q8_xs
+        ADR_L   x14, \xq
+        ADR_L   x15, \xs
         movi    v25.16b, #0x0F
         movi    v26.16b, #0x30
         movi    v29.16b, #32
@@ -296,12 +300,13 @@ repack_q6k_4x4:
 // q8_xs) into out, and a second x at q8_xq + q6h2[1], q8_xs + q6h2[2] into
 // out + q6h2[0] (byte deltas). Per x every sum and every float step is that
 // of MM4X4Q6K, so both outputs are its own bit for bit (mtp_trunk_next2: the
-// trunk's two heads of a --mtp-spec pass). Registers: v8-v11 the second x of
+// trunk's two heads of a --mtp-spec pass). matmul_q6k_hA_* / hB_*: x 0 and 1 /
+// 2 and 3 of mtp_trunk_nextn (hn_xq, hn_xs), their deltas at q6hA / q6hB. Registers: v8-v11 the second x of
 // the 64 weights, v13 / v15 / v27 / v28 its sums, v30 its accumulator; the
 // scales of the 4 sub-blocks go into v3-v6 after the SDOTs, the x scales
 // into v7 / v31; x2 the second output, x3 / x7 the deltas, x18 temporary.
 // ----------------------------------------------------------------------------
-        .macro  MM4X4Q6K2 name, pfop, pfdist
+        .macro  MM4X4Q6K2 name, pfop, pfdist, xq=q8_xq, xs=q8_xs, dt=q6h2
 \name:
         cmp     x4, x3
         b.ls    9f
@@ -319,9 +324,9 @@ repack_q6k_4x4:
         lsr     x4, x4, #2              // groups
         mov     x9, #72
         mul     x9, x9, x5              // the headers' bytes in a group
-        ADR_L   x14, q8_xq
-        ADR_L   x15, q8_xs
-        ADR_L   x18, q6h2               // the second x and output
+        ADR_L   x14, \xq
+        ADR_L   x15, \xs
+        ADR_L   x18, \dt               // the second x and output
         ldp     x2, x3, [x18]
         ldr     x7, [x18, #16]
         add     x2, x2, x1              // its output
@@ -419,10 +424,28 @@ repack_q6k_4x4:
         MM4X4Q6K2 matmul_q6k_4x4_2x_pf3, PLDL1STRM, 1536
         MM4X4Q6K2 matmul_q6k_4x4_2x_pf, PLDL1STRM, 1024
 
+        MM4X4Q6K2 matmul_q6k_hA_a55, PLDL1KEEP, 512, hn_xq, hn_xs, q6hA
+        MM4X4Q6K2 matmul_q6k_hA_pf1, PLDL2KEEP, 6144, hn_xq, hn_xs, q6hA
+        MM4X4Q6K2 matmul_q6k_hA_pf2, PLDL2KEEP, 3072, hn_xq, hn_xs, q6hA
+        MM4X4Q6K2 matmul_q6k_hA_pf3, PLDL1STRM, 1536, hn_xq, hn_xs, q6hA
+        MM4X4Q6K2 matmul_q6k_hA_pf, PLDL1STRM, 1024, hn_xq, hn_xs, q6hA
+        MM4X4Q6K2 matmul_q6k_hB_a55, PLDL1KEEP, 512, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
+        MM4X4Q6K2 matmul_q6k_hB_pf1, PLDL2KEEP, 6144, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
+        MM4X4Q6K2 matmul_q6k_hB_pf2, PLDL2KEEP, 3072, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
+        MM4X4Q6K2 matmul_q6k_hB_pf3, PLDL1STRM, 1536, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
+        MM4X4Q6K2 matmul_q6k_hB_pf, PLDL1STRM, 1024, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS), q6hB
+        MM4X4Q6K matmul_q6k_hC_a55, PLDL1KEEP, 512, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
+        MM4X4Q6K matmul_q6k_hC_pf1, PLDL2KEEP, 6144, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
+        MM4X4Q6K matmul_q6k_hC_pf2, PLDL2KEEP, 3072, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
+        MM4X4Q6K matmul_q6k_hC_pf3, PLDL1STRM, 1536, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
+        MM4X4Q6K matmul_q6k_hC_pf, PLDL1STRM, 1024, hn_xq+(2*HN_XQ), hn_xs+(2*HN_XS)
+
         .bss
         .balign 8
 q6h2:   .skip   24                      // MM4X4Q6K2: the second output's, x's
-        .text                           // and x scales' byte deltas
+q6hA:   .skip   24                      // and x scales' byte deltas (q6hA /
+q6hB:   .skip   24                      // q6hB: mtp_trunk_nextn's pairs)
+        .text
 
 // matmul_q6k_4x4b_none: the batched prefill GEMM's place for Q6_K, which only
 // the LM head has (computed by the GEMV): a trap, should anything call it

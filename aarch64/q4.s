@@ -36,7 +36,7 @@
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
         .global q4_pf_ple_prefetch
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm, q4_ple_bf16
-        .global q4_rows_bf16, q4_r16, q4_mix
+        .global q4_rows_bf16, q4_r16, q4_mix, q4_ple_ctx
 
         .equ    Q4BF_MAX, 2 + 2 * Q4R16_MAX     // q4_bf16's pairs at most: PLE's,
                                                 // the indexer's of every layer
@@ -2157,23 +2157,35 @@ q4_pf_ple:
         b       3b
 5:      add     x25, x25, x26
         b       2b
-6:      ldr     w12, [x22, #(HDR7_PLE + 16)]    // the next token's context
-        sub     x9, x21, #1
-        ldr     w10, [x20, x9, lsl #2]          // E1: the last token
-        mov     w11, w12
-        cmp     x21, #2
-        b.lo    7f
-        cmp     w10, w12
-        b.eq    7f
-        sub     x9, x21, #2
-        ldr     w11, [x20, x9, lsl #2]          // E2: the one before, unless cut
-7:      add     x9, x19, #CTX_PLE_CTX
-        stp     w10, w11, [x9]
+6:      mov     x0, x20                         // the next token's context
+        mov     x1, x21
+        bl      q4_ple_ctx
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #80
+        ret
+
+// void q4_ple_ctx(const uint32 *toks x0, uint64 n x1): PLE's context as
+// after tokens 0 .. n - 1 (n >= 1): E1 the last token, E2 the one before
+// unless the sequence is cut at the PLE's eos (also --mtp-spec's passes that
+// keep their first tokens only). Leaf, x9-x12.
+q4_ple_ctx:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_MMAP_BASE]
+        ldr     w12, [x10, #(HDR7_PLE + 16)]
+        sub     x10, x1, #1
+        ldr     w10, [x0, x10, lsl #2]          // E1: the last token
+        mov     w11, w12
+        cmp     x1, #2
+        b.lo    1f
+        cmp     w10, w12
+        b.eq    1f
+        sub     x11, x1, #2
+        ldr     w11, [x0, x11, lsl #2]          // E2: the one before, unless cut
+1:      add     x9, x9, #CTX_PLE_CTX
+        stp     w10, w11, [x9]
         ret
 
 // void q4_pe_item(uint64 t x0): e of token t of the pass into its row of

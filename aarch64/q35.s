@@ -53,7 +53,7 @@
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
-        .global g_dn_bytes, dn_delta, snp_nodn
+        .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, dn_keep0, q35_snap_slots
 
         .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
         ADR_L   x9, g_wt
@@ -1870,6 +1870,58 @@ q35_snap:
         b.hi    11b
 12:     ret
 
+// void q35_snap_slots(const void *snap x0, uint64 first x1, uint64 last x2):
+// the rings' slots of positions first .. last back from a snapshot of
+// q35_snap without the DeltaNet slots (main.s, spec_snapshot): QSA's raw keys
+// of each layer (slot pos mod 4) and PLE's convolution history (pos mod
+// PLE_RING). For a --mtp-spec pass that keeps its first tokens only: the
+// later ones rewrote these slots, which hold positions the next ones read.
+// Leaf, x3-x14, v0, v1.
+q35_snap_slots:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_IS_Q4]
+        cbz     x10, 9f
+        ldr     x10, [x9, #CTX_N_LAYERS]
+        ldr     x11, [x9, #CTX_DIM]
+        mov     x12, #(HC * 4)
+        mul     x11, x11, x12                   // bytes of a PLE slot
+        ADR_L   x12, qsa_ring
+        ldr     x12, [x12]
+        ldr     x13, [x9, #CTX_BUF_RING]
+        add     x14, x0, x10, lsl #11           // PLE's ring in the snapshot
+1:      cmp     x1, x2
+        b.hi    9f
+        cbz     x12, 4f                         // no indexer
+        and     x3, x1, #3
+        lsl     x3, x3, #9                      // the slot's 512 bytes
+        mov     x4, #0                          // layer
+2:      add     x5, x0, x4, lsl #11
+        add     x5, x5, x3
+        add     x6, x12, x4, lsl #11
+        add     x6, x6, x3
+        mov     x7, #512
+3:      ldp     q0, q1, [x5], #32
+        stp     q0, q1, [x6], #32
+        subs    x7, x7, #32
+        b.ne    3b
+        add     x4, x4, #1
+        cmp     x4, x10
+        b.lo    2b
+4:      mov     x3, #PLE_RING
+        udiv    x4, x1, x3
+        msub    x4, x4, x3, x1
+        mul     x4, x4, x11
+        add     x5, x14, x4
+        add     x6, x13, x4
+        mov     x7, x11
+5:      ldp     q0, q1, [x5], #32
+        stp     q0, q1, [x6], #32
+        subs    x7, x7, #32
+        b.ne    5b
+        add     x1, x1, #1
+        b       1b
+9:      ret
+
 // void q35_snap_item(uint64 i x0): chunk i of q35_snap's copy of the
 // DeltaNet slots (snp: the slots, the snapshot's part, its bytes, restore)
 q35_snap_item:
@@ -2149,12 +2201,18 @@ dnb_ba_item:
         .endm
 
 // void dnb_conv_item(uint64 i x0): the convolution of channels 128 i ..
-// 128 i + 127 for the pass's tokens in turn (their rows of buf_dnb).
+// 128 i + 127 for the pass's tokens in turn (their rows of buf_dnb). With
+// --mtp-spec's dn_delta the history goes into the other slots first; with
+// more than one draft the history after each of the tokens dn_keep0 .. B - 2
+// is kept there and the next tokens update a copy of it in the next set of
+// slots (dn_dlt), as dnb_head_item does with S.
 dnb_conv_item:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        str     x27, [sp, #80]
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_NKH]
         ldr     x11, [x9, #CTX_NVH]
@@ -2167,24 +2225,23 @@ dnb_conv_item:
         ldr     x10, [x10, #CTX_NVH]
         add     x21, x21, x10, lsl #16          // the history
         add     x21, x21, x20
+        mov     x25, x21                        // (the trunk's)
         ADR_L   x10, dn_delta                   // --mtp-spec: this block's
         ldr     x10, [x10]                      // history (3 planes of 512
         cbz     x10, 4f                         // bytes) into the other slots,
-        mov     x11, #3                         // which the pass then updates
-        mov     x12, x21
-3:      add     x13, x12, x10
-        DN_COPY x12, x13, 512, x14
-        add     x12, x12, x19
-        subs    x11, x11, #1
-        b.ne    3b
-        add     x21, x21, x10
-        ADR_L   x9, qp
-4:      ldr     x22, [x9, #QP_CONV]
+        add     x13, x21, x10                   // which the pass then updates
+        bl      dnb_hist
+        mov     x21, x13
+4:      ADR_L   x9, qp
+        ldr     x22, [x9, #QP_CONV]
         add     x22, x22, x20
         ldr     x23, [x9, #QP_DNB]
         add     x23, x23, x20
         ldr     x24, [x9, #QP_B]
-1:      cbz     x24, 2f
+        mov     x26, #0                         // tokens done
+        mov     x27, #0                         // the set of slots (dn_dlt)
+1:      cmp     x26, x24
+        b.hs    2f
         mov     x0, x23
         mov     x1, x21
         mov     x2, x22
@@ -2194,12 +2251,42 @@ dnb_conv_item:
         ADR_L   x9, qp
         ldr     x9, [x9, #QP_ROW]
         add     x23, x23, x9
-        sub     x24, x24, #1
+        add     x26, x26, #1
+        cmp     x26, x24                        // the last token: no copy
+        b.hs    1b
+        ADR_L   x9, dn_delta
+        ldr     x9, [x9]
+        cbz     x9, 1b
+        ADR_L   x9, dn_keep0                    // the token just done at or
+        ldr     x9, [x9]                        // past dn_keep0: the history
+        cmp     x26, x9                         // kept, the next tokens on a
+        b.ls    1b                              // copy in the next set
+        add     x27, x27, #1
+        ADR_L   x9, dn_dlt
+        ldr     x9, [x9, x27, lsl #3]
+        add     x13, x25, x9
+        bl      dnb_hist
+        mov     x21, x13
         b       1b
-2:      ldp     x23, x24, [sp, #48]
+2:      ldr     x27, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #96
+        ret
+
+// dnb_hist: the 3 history planes of a block of channels (512 bytes each, x19
+// apart) from x21 to x13. Leaf, x11, x12, x14, x15, v0-v3.
+dnb_hist:
+        mov     x11, #3
+        mov     x12, x21
+        mov     x15, x13
+1:      DN_COPY x12, x15, 512, x14
+        add     x12, x12, x19
+        add     x15, x15, x19
+        subs    x11, x11, #1
+        b.ne    1b
         ret
 
 // void dnb_norm_item(uint64 t x0): the L2 norms of q (scaled) and k of
@@ -2226,9 +2313,13 @@ dnb_norm_item:
         ret
 
 // void dnb_head_item(uint64 j x0): value head j over the pass's tokens in
-// turn (dn_head_core), the outputs into the tokens' rows of buf_batt.
+// turn (dn_head_core), the outputs into the tokens' rows of buf_batt. With
+// --mtp-spec's dn_delta S goes into the other slots first; with more than one
+// draft S after each of the tokens dn_keep0 .. B - 2 is kept there (the state
+// a pass keeps when its later drafts are refused) and the next tokens update
+// a copy of it in the next set of slots (dn_dlt[1], [2]).
 dnb_head_item:
-        stp     x29, x30, [sp, #-96]!
+        stp     x29, x30, [sp, #-128]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -2243,6 +2334,8 @@ dnb_head_item:
         ldr     x23, [x20, #QP_B]
         ldr     x24, [x20, #QP_S]
         add     x24, x24, x19, lsl #16          // S of head j
+        str     x24, [sp, #96]                  // (the trunk's)
+        str     xzr, [sp, #104]                 // the set of slots (dn_dlt)
         ADR_L   x10, dn_delta                   // --mtp-spec: S into the other
         ldr     x10, [x10]                      // slots (64 KiB), which the
         cbz     x10, 3f                         // pass's tokens then update in
@@ -2279,13 +2372,32 @@ dnb_head_item:
         add     x25, x25, x26
         add     x27, x27, #512
         sub     x23, x23, #1
+        cbz     x23, 1b                         // the last token: no copy
+        ADR_L   x9, dn_delta
+        ldr     x9, [x9]
+        cbz     x9, 1b
+        ldr     x10, [x20, #QP_B]               // the token just done at or past
+        sub     x10, x10, x23                   // dn_keep0: S kept, the next
+        ADR_L   x9, dn_keep0                    // tokens on a copy in the next
+        ldr     x9, [x9]                        // set
+        cmp     x10, x9
+        b.ls    1b
+        ldr     x12, [sp, #104]
+        add     x12, x12, #1
+        str     x12, [sp, #104]
+        ADR_L   x9, dn_dlt
+        ldr     x9, [x9, x12, lsl #3]
+        ldr     x11, [sp, #96]
+        add     x11, x11, x9
+        DN_COPY x24, x11, 65536, x12
+        mov     x24, x11
         b       1b
 2:      ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #128
         ret
 
 // void qa_item(uint64 t x0): token t of an attention pass: QK-norm of its q
@@ -2679,6 +2791,9 @@ qp_ring3: .asciz " ms of them before a matmul (not while the NPU ran)\n"
         .p2align 6
 g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
 g_dn_bytes: .skip 8                             // the bytes of all slots
+dn_dlt:   .skip 8 * SPEC_DMAX                   // --mtp-spec: the sets of slots of a
+dn_keep0: .skip 8                               // pass (dn_delta = dn_dlt[0]), its
+                                                // pending tokens (dnb_head_item)
 dn_delta: .skip 8                               // --mtp-spec: the slots a pass
                                                 // writes minus those it reads (0:
                                                 // in place; dnb_conv/head_item)

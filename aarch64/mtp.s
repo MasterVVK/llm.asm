@@ -59,6 +59,7 @@
         .global tf_first, tf_end, tf_mode, tf_fin, mtp_drafts, mtp_hits, mtp_draft
         .global mtp_copy, mtp_trunk_next, mtp_draft_from, mtp_trunk_next2
         .global mtp_draft_tok, mtp_pq_open, mtp_xrms_init, mtp_xrms_write, tf_nohead
+        .global mtp_trunk_nextn, mtp_chain, hn_tok, hn_xq, hn_xs, mtp_dr, mtp_prob, mtp_wantp
 
         .macro  MCHK off, ctxf                  // the header's u32 at off = the
         ldr     w9, [x20, #\off]                // model's field, else 7f
@@ -750,6 +751,237 @@ mtp_h2_item:
         ldp     x29, x30, [sp], #16
         ret
 
+// void mtp_trunk_nextn(uint64 n x0, uint64 m x1): the trunk's next tokens
+// after positions n - 1 .. n + m - 2 of the last q35_prefill (2 <= m <= 4, a
+// Q6_K head; --mtp-spec's passes with more than one draft) into hn_tok[0 ..
+// m - 1]: the final mixers of the m rows (q4_pf_final, each output kept: the
+// mixers' GEMVs quantize into q8_xq), the rows quantized into hn_xq / hn_xs
+// (HN_XQ / HN_XS bytes apart), one job over the LM head's rows: per HN_SUB
+// rows the two-x GEMV of x 0 and 1 from memory, then the two-x GEMV of x 2 and
+// 3 or the GEMV of x 2 over the same rows from the core's cache (mtp_hn_item);
+// every output that of the GEMV bit for bit. The logits: x 0 in buf_logits,
+// x 1 .. 3 in hn_st.
+        .equ    HN_SUB, 16                      // rows of a step of mtp_hn_item
+mtp_trunk_nextn:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, g_ctx
+        mov     x20, x0
+        mov     x21, x1
+        ADR_L   x9, hn_st                       // the logits of x 1 .. 3 and the
+        ldr     x0, [x9]                        // rows of the 4 x (once)
+        cbnz    x0, 1f
+        ldr     x0, [x19, #CTX_VOCAB_SIZE]
+        mov     x9, #12
+        mul     x0, x0, x9
+        ldr     x1, [x19, #CTX_DIM]
+        add     x0, x0, x1, lsl #4
+        bl      sys_mmap_anon
+        ADR_L   x9, hn_st
+        str     x0, [x9]
+1:      mov     x22, #0                         // row i: its final mixer, kept
+2:      add     x0, x20, x22
+        bl      q4_pf_final
+        mov     x0, x22
+        bl      hn_row
+        ldr     x1, [x19, #CTX_BUF_X]
+        ldr     x2, [x19, #CTX_DIM]
+        lsl     x2, x2, #2
+        bl      mtp_copy
+        add     x22, x22, #1
+        cmp     x22, x21
+        b.lo    2b
+        mov     x22, #0                         // each row quantized
+3:      mov     x0, x22
+        bl      hn_row
+        ldr     x1, [x19, #CTX_DIM]
+        ADR_L   x2, hn_xq
+        mov     x9, #HN_XQ
+        madd    x2, x22, x9, x2
+        ADR_L   x3, hn_xs
+        mov     x9, #HN_XS
+        madd    x3, x22, x9, x3
+        ADR_L   x5, hn_xf
+        madd    x5, x22, x9, x5
+        bl      quantize_core
+        add     x22, x22, #1
+        cmp     x22, x21
+        b.lo    3b
+        ADR_L   x9, hn_st                       // the deltas of the second x of
+        ldr     x10, [x9]                       // each pair: its output (x 1:
+        ldr     x11, [x19, #CTX_BUF_LOGITS]     // hn_st from buf_logits; x 3:
+        sub     x10, x10, x11                   // vocab floats after x 2), its
+        mov     x11, #HN_XQ                     // values and scales
+        mov     x12, #HN_XS
+        ADR_L   x9, q6hA
+        stp     x10, x11, [x9]
+        str     x12, [x9, #16]
+        ldr     x10, [x19, #CTX_VOCAB_SIZE]
+        lsl     x10, x10, #2
+        ADR_L   x9, q6hB
+        stp     x10, x11, [x9]
+        str     x12, [x9, #16]
+        ADR_L   x9, hn_m
+        str     x21, [x9]
+        ADR_L   x0, mtp_hn_item
+        ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        add     x1, x1, #(H2_ROWS - 1)
+        lsr     x1, x1, #10
+        bl      tp_for
+        mov     x22, #0                         // the argmax of each
+4:      ldr     x0, [x19, #CTX_BUF_LOGITS]
+        cbz     x22, 5f
+        ADR_L   x9, hn_st
+        ldr     x0, [x9]
+        ldr     x10, [x19, #CTX_VOCAB_SIZE]
+        sub     x11, x22, #1
+        mul     x10, x10, x11
+        add     x0, x0, x10, lsl #2
+5:      ldr     x1, [x19, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        ADR_L   x9, hn_tok
+        str     x0, [x9, x22, lsl #3]
+        add     x22, x22, #1
+        cmp     x22, x21
+        b.lo    4b
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// hn_row(uint64 i x0) -> x0: mtp_trunk_nextn's f32 row of x i (after the
+// logits of x 1 .. 3 in hn_st). Leaf, x9, x10.
+hn_row:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_DIM]
+        mul     x0, x0, x10
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        add     x0, x0, x10
+        add     x0, x0, x10, lsl #1
+        ADR_L   x9, hn_st
+        ldr     x9, [x9]
+        add     x0, x9, x0, lsl #2
+        ret
+
+// void mtp_hn_item(uint64 i x0, uint64 variant x1): rows of chunk i of the
+// LM head (H2_ROWS a chunk) HN_SUB at a time: x 0 and 1 (matmul_q6k_hA_*),
+// then on the same rows x 2 and 3 (hB) or x 2 alone (hC) when hn_m > 2
+mtp_hn_item:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        str     x27, [sp, #80]
+        ADR_L   x9, g_ctx
+        lsl     x19, x0, #10                    // r0
+        add     x20, x19, #H2_ROWS
+        ldr     x10, [x9, #CTX_VOCAB_SIZE]
+        cmp     x20, x10
+        csel    x20, x20, x10, lo               // r1
+        ldr     x21, [x9, #CTX_DIM]             // K
+        ldr     x25, [x9, #CTX_BUF_LOGITS]      // x 0's output
+        ADR_L   x26, hn_st
+        ldr     x26, [x26]
+        add     x26, x26, x10, lsl #2           // x 2's
+        ADR_L   x11, hA_kernels
+        ldr     x22, [x11, x1, lsl #3]
+        mov     x23, #0                         // x 2 (and 3): none, or its kernel
+        ADR_L   x11, hn_m
+        ldr     x11, [x11]
+        cmp     x11, #3
+        b.lo    1f
+        ADR_L   x12, hC_kernels
+        ADR_L   x13, hB_kernels
+        csel    x12, x12, x13, eq
+        ldr     x23, [x12, x1, lsl #3]
+1:      ADR_L   x24, g_lmh_ptr
+        ldr     x24, [x24]
+        ADR_L   x11, g_mm_delta
+        ldr     x11, [x11]
+        add     x24, x24, x11                   // the repacked head
+2:      cmp     x19, x20
+        b.hs    9f
+        add     x27, x19, #HN_SUB
+        cmp     x27, x20
+        csel    x27, x27, x20, lo
+        mov     x0, x24
+        mov     x1, x25
+        mov     x2, x21
+        mov     x3, x19
+        mov     x4, x27
+        blr     x22
+        cbz     x23, 3f
+        mov     x0, x24
+        mov     x1, x26
+        mov     x2, x21
+        mov     x3, x19
+        mov     x4, x27
+        blr     x23
+3:      mov     x19, x27
+        b       2b
+9:      ldr     x27, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
+// uint64 mtp_chain(uint64 b x0, uint64 n x1, float theta s0) -> x0: the
+// drafts of a --mtp-spec pass into mtp_dr: the one just made (mtp_draft, of
+// position b + 2, its probability mtp_prob), then, while the product of the
+// probabilities stays at theta or above and up to n drafts in all, the MTP
+// block once more on its own output streams (buf_h) at b + i with the draft
+// before: the draft of b + 2 + i. The block's entries of b + 1 .. they write
+// are remade from the trunk's streams when those positions are kept
+// (mtp_draft_from).
+mtp_chain:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        str     x23, [sp, #48]
+        mov     x19, x0                         // b
+        mov     x20, x1                         // n
+        fmov    w23, s0                         // theta
+        ADR_L   x9, mtp_draft
+        ldr     x10, [x9]
+        ADR_L   x9, mtp_dr
+        str     x10, [x9]
+        ADR_L   x9, mtp_prob
+        ldr     w22, [x9]                       // the product
+        mov     x21, #1                         // drafts
+1:      cmp     x21, x20
+        b.hs    9f
+        fmov    s0, w22
+        fmov    s1, w23
+        fcmp    s0, s1
+        b.lt    9f
+        ADR_L   x9, mtp_dr
+        sub     x10, x21, #1
+        ldr     x0, [x9, x10, lsl #3]
+        add     x1, x19, x21
+        bl      mtp_draft_tok
+        ADR_L   x9, mtp_prob
+        ldr     s1, [x9]
+        fmov    s0, w22
+        fmul    s0, s0, s1
+        fmov    s1, w23
+        fcmp    s0, s1
+        b.lt    9f
+        fmov    w22, s0
+        ADR_L   x9, mtp_dr
+        str     x0, [x9, x21, lsl #3]
+        add     x21, x21, #1
+        b       1b
+9:      mov     x0, x21
+        ldr     x23, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
 // uint32 mtp_draft_from(const uint32 *toks x0, uint64 a x1, uint64 b x2) ->
 // x0: the MTP block's entries of positions a .. b (each from the trunk's
 // streams there in buf_mh and the token after it in toks), the last one with
@@ -924,7 +1156,9 @@ mtp_pq_open:
 // at pos (mtp_step) and its draft of the token at pos + 2: with --mtp-pq by
 // mtp_pq_head (the block's forward without the LM head: tf_nohead), else the
 // argmax of the head's logits. With --mtp-xrms the head's input adds to the
-// sums of squares (mtp_xrms_add).
+// sums of squares (mtp_xrms_add). mtp_prob: the draft's probability (the
+// softmax of the candidates' logits with --mtp-pq; else of all the logits
+// when mtp_wantp, 1 otherwise).
 mtp_draft_tok:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, pq_map
@@ -948,15 +1182,80 @@ mtp_draft_tok:
         ldr     x0, [x9, #CTX_BUF_LOGITS]
         ldr     x1, [x9, #CTX_VOCAB_SIZE]
         bl      argmax_f32
+        fmov    s0, #1.0
+        ADR_L   x9, mtp_wantp
+        ldr     x9, [x9]
+        cbz     x9, 2f
+        str     x0, [sp, #-16]!
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_BUF_LOGITS]
+        ldr     s0, [x10, x0, lsl #2]
+        mov     x0, x10
+        ldr     x1, [x9, #CTX_VOCAB_SIZE]
+        bl      logits_prob
+        ldr     x0, [sp], #16
+2:      ADR_L   x9, mtp_prob
+        str     s0, [x9]
         ldp     x29, x30, [sp], #16
+        ret
+
+// float logits_prob(const float *l x0, uint64 n x1, float best s0) -> s0:
+// 1 / the sum of exp(l - best) over the n logits (a multiple of 4; best their
+// largest): the softmax of the largest. Leaf, x9, v0-v5, v18-v31.
+logits_prob:
+        dup     v18.4s, v0.s[0]
+        EXP_CONSTS
+        movi    v19.4s, #0
+1:      ldr     q0, [x0], #16
+        fsub    v0.4s, v0.4s, v18.4s
+        EXP1    v0, v1, v2, v3, v4, v5
+        fadd    v19.4s, v19.4s, v0.4s
+        subs    x1, x1, #4
+        b.hi    1b
+        faddp   v19.4s, v19.4s, v19.4s
+        faddp   s19, v19.2s
+        fmov    s0, #1.0
+        fdiv    s0, s0, s19
+        ret
+
+// float pq_prob(uint64 n x0, float best s0) -> s0: 1 / the sum of exp(l -
+// best) over the logits of the groups of the n candidates (pq_out; pq_br in
+// order, so a group shared by candidates comes once): the softmax of the
+// largest among them. Leaf, x9-x14, v0-v5, v18-v31.
+pq_prob:
+        dup     v18.4s, v0.s[0]
+        EXP_CONSTS
+        movi    v19.4s, #0
+        ADR_L   x10, pq_br
+        ADR_L   x11, pq_out
+        mov     x12, #0
+        mov     w13, #-1                        // the group before (none)
+1:      cmp     x12, x0
+        b.hs    2f
+        ldr     w14, [x10, x12, lsl #2]
+        and     w14, w14, #~3
+        cmp     w14, w13
+        b.eq    3f
+        mov     w13, w14
+        ldr     q0, [x11, x12, lsl #4]
+        fsub    v0.4s, v0.4s, v18.4s
+        EXP1    v0, v1, v2, v3, v4, v5
+        fadd    v19.4s, v19.4s, v0.4s
+3:      add     x12, x12, #1
+        b       1b
+2:      faddp   v19.4s, v19.4s, v19.4s
+        faddp   s19, v19.2s
+        fmov    s0, #1.0
+        fdiv    s0, s0, s19
         ret
 
 // uint32 mtp_pq_head(void) -> x0: the draft for buf_x (the MTP block's head
 // mixer output) as described above; with no candidate (no score above 0) the
 // head over all rows
 mtp_pq_head:
-        stp     x29, x30, [sp, #-32]!
+        stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
         ADR_L   x19, g_ctx
         ldr     x0, [x19, #CTX_BUF_X]           // the tables
         ADR_L   x1, pq_cent
@@ -1006,8 +1305,16 @@ mtp_pq_head:
         add     x12, x12, #1
         cmp     x12, x20
         b.lo    1b
+        mov     w21, w0                         // its probability among them
+        mov     x0, x20
+        bl      pq_prob
+        ADR_L   x9, mtp_prob
+        str     s0, [x9]
+        mov     w0, w21
         b       9f
-5:      ADR_L   x0, g_lmh_ptr                   // no candidate: the head
+5:      ADR_L   x9, mtp_prob                    // no candidate (an unsure
+        str     wzr, [x9]                       // draft: no more after it): the
+        ADR_L   x0, g_lmh_ptr                   // head
         ldr     x0, [x0]
         ldr     x1, [x19, #CTX_BUF_X]
         ldr     x2, [x19, #CTX_BUF_LOGITS]
@@ -1023,8 +1330,9 @@ mtp_pq_head:
         ldr     x0, [x19, #CTX_BUF_LOGITS]
         ldr     x1, [x19, #CTX_VOCAB_SIZE]
         bl      argmax_f32
-9:      ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #32
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void pq_lut(const float *x x0, const float *cent x1, uint8 *lut x2, float
@@ -1395,6 +1703,15 @@ mtp_xrms_write:
 h2_kernels:                             // mtp_h2_item, by kernel variant
         .quad   matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
         .quad   matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf
+hA_kernels:                             // mtp_hn_item: x 0 and 1, by variant
+        .quad   matmul_q6k_hA_a55, matmul_q6k_hA_pf1, matmul_q6k_hA_pf2
+        .quad   matmul_q6k_hA_pf3, matmul_q6k_hA_pf
+hB_kernels:                             // x 2 and 3
+        .quad   matmul_q6k_hB_a55, matmul_q6k_hB_pf1, matmul_q6k_hB_pf2
+        .quad   matmul_q6k_hB_pf3, matmul_q6k_hB_pf
+hC_kernels:                             // x 2
+        .quad   matmul_q6k_hC_a55, matmul_q6k_hC_pf1, matmul_q6k_hC_pf2
+        .quad   matmul_q6k_hC_pf3, matmul_q6k_hC_pf
 pqx_kernels:                            // mtp_pqx_item, by kernel variant
         .quad   matmul_q6k_4x4_a55, matmul_q6k_4x4_pf1, matmul_q6k_4x4_pf2
         .quad   matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf
@@ -1436,6 +1753,15 @@ h2_st:      .skip 8                     // mtp_trunk_next2: the second logits, t
 h2_xq:      .skip 8192                  // its second x: int8 values, scales,
 h2_xs:      .skip 1024                  // sums (dim at most 8192)
 h2_xf:      .skip 1024
+hn_xq:      .skip 4 * HN_XQ             // mtp_trunk_nextn: its 4 x (the same,
+hn_xs:      .skip 4 * HN_XS             // HN_XQ / HN_XS bytes apart)
+hn_xf:      .skip 4 * HN_XS
+hn_st:      .skip 8                     // the logits of x 1 .. 3, the x rows
+hn_m:       .skip 8                     // the rows
+hn_tok:     .skip 32                    // their tokens
+mtp_dr:     .skip 8 * SPEC_DMAX         // mtp_chain: the drafts of a pass
+mtp_prob:   .skip 8                     // mtp_draft_tok: the draft's probability
+mtp_wantp:  .skip 8                     // 1: also without --mtp-pq
         .balign 16
 pq_lut8:    .skip PQ_DMAX * 4           // the tables (16 bytes a subspace)
 pq_lutf:    .skip PQ_DMAX * 16          // their f32 values

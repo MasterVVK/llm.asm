@@ -924,7 +924,7 @@ iq4xs_x_kernels:
 // each, on their rows copied into buf_xb and buf_x: the same choices, weights
 // and sums, with one job of gate/up and one of down over a token's experts
 // instead of the jobs of every expert and group below.
-        .equ MOE_SMALL, 3
+        .equ MOE_SMALL, 4
         .if     MOE_MAX_USED != 16 || MOE_SMALL > 4
         .error  "moe_few: slots t * 16 + j and 4 u32 an entry"
         .endif

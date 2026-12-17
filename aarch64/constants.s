@@ -111,6 +111,10 @@
         .equ Q4F_LMH6,          8               // the LM head (offset 112) in asm Q6_K rows
         .equ HC,                4               // streams of the residual
         .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
+        .equ SPEC_DMAX,         3               // --mtp-spec: drafts of a pass, at most
+        .equ SPEC_BMAX,         4               // its tokens with more than one draft
+        .equ HN_XQ,             8192            // mtp_trunk_nextn: bytes between its x
+        .equ HN_XS,             1024            // (int8) and between their scales
         // v7 descriptor (16 u64 per layer, absolute file offsets)
         .equ D7_ANORM,  0               // the attention mixer's norm (F32 [HC x dim])
         .equ D7_ADI,    8               // its down + inject rows (Q8_0)
