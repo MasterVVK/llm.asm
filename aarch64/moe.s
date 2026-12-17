@@ -484,7 +484,8 @@ moe_ffn:
         .equ MF_CH,     64                      //   rows of a chunk
         .equ MF_CPE,    72                      //   chunks per expert
         .equ MF_KT,     80                      //   the kernels by variant
-        .equ MF_SZ,     88
+        .equ MF_KT2,    88                      //   the two-x kernels of gate/up, or 0
+        .equ MF_SZ,     96
 moe_few:
         stp     x29, x30, [sp, #-96]!
         mov     x29, sp
@@ -639,6 +640,10 @@ moe_few:
         cmp     w10, #2
         csel    x11, x11, x12, eq
         str     x11, [x24, #MF_KT]
+        ADR_L   x11, q4k_x2_kernels             // the two-x kernels
+        ADR_L   x12, iq4xs_x2_kernels
+        csel    x11, x11, x12, eq
+        str     x11, [x24, #MF_KT2]
         ADR_L   x0, mf_gu_item
         ldr     x1, [x24, #MF_CPE]
         mul     x1, x1, x27
@@ -782,19 +787,21 @@ mf_rdot_item:
 // mf_down_item: the same for down, on the slot's own x (mf_dq, mf_ds, mf_df)
 // into its row of mf_o.
 mf_gu_item:
-        stp     x29, x30, [sp, #-80]!
+        stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
+        str     x27, [sp, #80]
         mov     x26, #0                         // gate/up
         b       1f
 mf_down_item:
-        stp     x29, x30, [sp, #-80]!
+        stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
+        str     x27, [sp, #80]
         mov     x26, #1                         // down
 1:      ADR_L   x19, mf_st
         ldr     x9, [x19, #MF_CPE]
@@ -816,7 +823,14 @@ mf_down_item:
         b       3f
 2:      ADR_L   x24, q5k_x_kernels
 3:      ldr     x24, [x24, x1, lsl #3]          // the kernel of the core
-        mov     x25, #0                         // k
+        ldr     x9, [x19, #MF_KT2]              // and its two-x one (none on an
+        ADR_L   x10, q5k_x2_kernels             // A55)
+        cmp     x26, #0
+        csel    x9, x9, x10, eq
+        mov     x27, #0
+        cbz     x9, 31f
+        ldr     x27, [x9, x1, lsl #3]
+31:     mov     x25, #0                         // k
 4:      ADR_L   x9, mf_un
         ldr     w9, [x9, x20, lsl #2]
         cmp     x25, x9
@@ -853,14 +867,45 @@ mf_down_item:
         add     x15, x15, x12, lsr #3
         ADR_L   x8, mf_df
         add     x8, x8, x12, lsr #3
-6:      blr     x24
+6:      cbz     x27, 7f                         // two slots in turn: the two-x
+        ADR_L   x9, mf_un                       // kernel on both, its second x
+        ldr     w9, [x9, x20, lsl #2]           // and output by their deltas
+        add     x11, x25, #1
+        cmp     x11, x9
+        b.hs    7f
+        ADR_L   x9, mf_us
+        add     x9, x9, x20, lsl #4
+        ldr     w11, [x9, x11, lsl #2]          // the next slot
+        sub     x12, x11, x10
+        cbnz    x26, 8f
+        mov     x9, #MF_GS
+        mul     x5, x12, x9                     // gate/up: its rows from the
+        lsr     x11, x11, #4                    // first's, its token's x
+        lsr     x12, x10, #4
+        sub     x11, x11, x12
+        mov     x12, #MF_KMAX
+        mul     x9, x11, x12                    // (int8)
+        lsr     x18, x9, #3                     // its scales and sums
+        blr     x27
+        add     x25, x25, #2
+        b       4b
+8:      mov     x9, #(MF_KMAX * 4)              // down: its output and its x
+        mul     x5, x12, x9
+        mov     x9, #MD_KMAX
+        mul     x9, x12, x9
+        lsr     x18, x9, #3
+        blr     x27
+        add     x25, x25, #2
+        b       4b
+7:      blr     x24
         add     x25, x25, #1
         b       4b
-9:      ldp     x25, x26, [sp, #64]
+9:      ldr     x27, [sp, #80]
+        ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
+        ldp     x29, x30, [sp], #96
         ret
 
 // void mf_sq_item(uint64 i x0): slot (t = i / NU, j = i mod NU)'s SwiGLU (gate
@@ -903,6 +948,15 @@ mf_sq_item:
 q4k_x_kernels:                          // mf_gu_item, by kernel variant
         .quad   matmul_q4k_4x4_a55_x, matmul_q4k_4x4_pf1_x, matmul_q4k_4x4_pf2_x
         .quad   matmul_q4k_4x4_pf3_x, matmul_q4k_4x4_pf_x
+q4k_x2_kernels:                         // the same for two slots (0: none)
+        .quad   0, matmul_q4k_4x4_pf1_x2, matmul_q4k_4x4_pf2_x2
+        .quad   matmul_q4k_4x4_pf3_x2, matmul_q4k_4x4_pf_x2
+iq4xs_x2_kernels:
+        .quad   0, matmul_iq4xs_4x4_pf1_x2, matmul_iq4xs_4x4_pf2_x2
+        .quad   matmul_iq4xs_4x4_pf3_x2, matmul_iq4xs_4x4_pf_x2
+q5k_x2_kernels:                         // mf_down_item's
+        .quad   0, matmul_q5k_4x4_pf1_x2, matmul_q5k_4x4_pf2_x2
+        .quad   matmul_q5k_4x4_pf3_x2, matmul_q5k_4x4_pf_x2
 iq4xs_x_kernels:
         .quad   matmul_iq4xs_4x4_a55_x, matmul_iq4xs_4x4_pf1_x, matmul_iq4xs_4x4_pf2_x
         .quad   matmul_iq4xs_4x4_pf3_x, matmul_iq4xs_4x4_pf_x

@@ -22,6 +22,8 @@
         .global repack_iq4xs_4x4
         .global matmul_iq4xs_4x4_a55_x, matmul_iq4xs_4x4_pf1_x, matmul_iq4xs_4x4_pf2_x
         .global matmul_iq4xs_4x4_pf3_x, matmul_iq4xs_4x4_pf_x
+        .global matmul_iq4xs_4x4_pf1_x2, matmul_iq4xs_4x4_pf2_x2, matmul_iq4xs_4x4_pf3_x2
+        .global matmul_iq4xs_4x4_pf_x2
         .global matmul_iq4xs_4x4_a55, matmul_iq4xs_4x4_pf1, matmul_iq4xs_4x4_pf2
         .global matmul_iq4xs_4x4_pf3, matmul_iq4xs_4x4_pf
         .global matmul_iq4xs_4x4b_a55, matmul_iq4xs_4x4b_pf1, matmul_iq4xs_4x4b_pf2
@@ -211,6 +213,127 @@ repack_iq4xs_4x4:
         MM4X4IQ4 matmul_iq4xs_4x4_pf2, 2, PLDL2KEEP, 3072
         MM4X4IQ4 matmul_iq4xs_4x4_pf3, 2, PLDL1STRM, 1536
         MM4X4IQ4 matmul_iq4xs_4x4_pf, 2, PLDL1STRM, 1024
+
+// ----------------------------------------------------------------------------
+// matmul_iq4xs_4x4_{pf1,pf2,pf3,pf}_x2: MM4X4IQ4's _x entry for two x at once
+// (moe_few's gate/up of an expert two tokens chose; the arguments as for
+// matmul_q4k_4x4_*_x2 but no sums: x9, x18, x5 the second x's, its scales'
+// and its output's deltas). The low halves of the codes first, then the high
+// ones, for both x (integer sums); per x every float step is MM4X4IQ4's in its
+// order, so both outputs are its own bit for bit. v16, v17 / v18, v19 the x
+// halves, v22 / v23 the second x's sums, v26 its accumulator, v31 its scales,
+// v12 / v13 S times the x scales; x19, x20 saved.
+// ----------------------------------------------------------------------------
+        .macro  IQ4X_LO2 a, b, xa, xb, l0, l1
+        and     v8.16b, \a\().16b, v25.16b
+        and     v9.16b, \b\().16b, v25.16b
+        tbl     v8.16b, {v29.16b}, v8.16b
+        tbl     v9.16b, {v29.16b}, v9.16b
+        sdot    v28.4s, v8.16b, \xa\().4b[\l0]
+        sdot    v28.4s, v9.16b, \xa\().4b[\l1]
+        sdot    v22.4s, v8.16b, \xb\().4b[\l0]
+        sdot    v22.4s, v9.16b, \xb\().4b[\l1]
+        .endm
+        .macro  IQ4X_HI2 a, b, xa, xb, l0, l1
+        ushr    v8.16b, \a\().16b, #4
+        ushr    v9.16b, \b\().16b, #4
+        tbl     v8.16b, {v29.16b}, v8.16b
+        tbl     v9.16b, {v29.16b}, v9.16b
+        sdot    v30.4s, v8.16b, \xa\().4b[\l0]
+        sdot    v30.4s, v9.16b, \xa\().4b[\l1]
+        sdot    v23.4s, v8.16b, \xb\().4b[\l0]
+        sdot    v23.4s, v9.16b, \xb\().4b[\l1]
+        .endm
+
+        .macro  IQ4X_PAIR2 sc, lo, pfn, pfop, pfdist
+        IQ4X_S2 \sc, \lo
+        ld1     {v0.16b, v1.16b, v2.16b, v3.16b}, [x11], #64
+        ld1     {v4.16b, v5.16b, v6.16b, v7.16b}, [x11], #64
+        add     x20, x13, x9
+        ldp     q16, q17, [x13], #32    // the first x of the low sub-block
+        ldp     q18, q19, [x20]         // the second's
+        movi    v28.4s, #0
+        movi    v30.4s, #0
+        movi    v22.4s, #0
+        movi    v23.4s, #0
+        IQ4X_LO2 v0, v1, v16, v18, 0, 1
+        IQ4X_LO2 v2, v3, v16, v18, 2, 3
+        IQ4X_LO2 v4, v5, v17, v19, 0, 1
+        IQ4X_LO2 v6, v7, v17, v19, 2, 3
+        add     x20, x13, x9
+        ldp     q16, q17, [x13], #32    // the first x of the high sub-block
+        ldp     q18, q19, [x20]         // the second's
+        IQ4X_HI2 v0, v1, v16, v18, 0, 1
+        IQ4X_HI2 v2, v3, v16, v18, 2, 3
+        IQ4X_HI2 v4, v5, v17, v19, 0, 1
+        IQ4X_HI2 v6, v7, v17, v19, 2, 3
+        ldr     d31, [x16, x18]         // the second x's scales
+        ldr     d27, [x16], #8          // the first's
+        scvtf   v28.4s, v28.4s
+        scvtf   v30.4s, v30.4s
+        scvtf   v22.4s, v22.4s
+        scvtf   v23.4s, v23.4s
+        fmul    v12.4s, v20.4s, v27.s[0]
+        fmul    v13.4s, v21.4s, v27.s[1]
+        .if \pfn
+        prfm    #\pfop, [x11, #\pfdist]
+        .if \pfn > 1
+        prfm    #\pfop, [x11, #(\pfdist + 64)]
+        .endif
+        .endif
+        fmla    v24.4s, v28.4s, v12.4s
+        fmla    v24.4s, v30.4s, v13.4s
+        fmul    v12.4s, v20.4s, v31.s[0]
+        fmul    v13.4s, v21.4s, v31.s[1]
+        fmla    v26.4s, v22.4s, v12.4s
+        fmla    v26.4s, v23.4s, v13.4s
+        .endm
+
+        .macro MM4X4IQ42 name, pfn, pfop, pfdist
+\name\()_x2:
+        stp     x19, x20, [sp, #-16]!
+        cmp     x4, x3
+        b.ls    9f
+        lsr     x19, x2, #1
+        add     x19, x19, x2, lsr #4    // row stride
+        lsl     x6, x19, #2             // group stride
+        lsr     x7, x3, #2
+        madd    x10, x7, x6, x0         // first group
+        add     x1, x1, x3, lsl #2
+        add     x19, x1, x5             // the second output
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        lsr     x7, x2, #8              // super-blocks
+        movi    v25.16b, #0x0F
+        ADR_L   x20, iq4_kv
+        ldr     q29, [x20]
+1:      mov     x11, x10
+        mov     x13, x14
+        mov     x16, x15
+        movi    v24.4s, #0
+        movi    v26.4s, #0
+        mov     x17, x7
+2:      ld1     {v10.16b, v11.16b, v12.16b, v13.16b}, [x11], #64
+        fcvtl   v14.4s, v12.4h          // d of rows 0..3
+        IQ4X_PAIR2 v10, 1, \pfn, \pfop, \pfdist   // sub-blocks 0, 1
+        IQ4X_PAIR2 v10, 0, \pfn, \pfop, \pfdist   // 2, 3
+        IQ4X_PAIR2 v11, 1, \pfn, \pfop, \pfdist   // 4, 5
+        IQ4X_PAIR2 v11, 0, \pfn, \pfop, \pfdist   // 6, 7
+        subs    x17, x17, #1
+        b.ne    2b
+        str     q24, [x1], #16          // rows 4g .. 4g+3
+        str     q26, [x19], #16
+        add     x10, x10, x6
+        subs    x4, x4, #1
+        b.ne    1b
+9:      ldp     x19, x20, [sp], #16
+        ret
+        .endm
+
+        MM4X4IQ42 matmul_iq4xs_4x4_pf1, 2, PLDL2KEEP, 6144
+        MM4X4IQ42 matmul_iq4xs_4x4_pf2, 2, PLDL2KEEP, 3072
+        MM4X4IQ42 matmul_iq4xs_4x4_pf3, 2, PLDL1STRM, 1536
+        MM4X4IQ42 matmul_iq4xs_4x4_pf, 2, PLDL1STRM, 1024
 
 // ----------------------------------------------------------------------------
 // Batched prefill GEMM on the IQ4_XS repack, 4 rows x 4 tokens, as
