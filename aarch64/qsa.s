@@ -183,7 +183,8 @@ qsa_init:
 // the token at pos (decode: buf_xb its input, buf_cos / buf_sin its
 // rotation): its raw key into the layer's ring, the block's key when pos
 // ends a block; past the budget the token's query and qsa_pick (the copies
-// of its rows, qsa_st[0] their count), else qsa_st[0] = 0: the cache.
+// of its rows, qsa_st[0] their count), else qsa_st[0] = 0: the cache. With
+// tf_kvonly (an entry of the MTP block that runs no attention) the key only.
 qsa_dec:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -223,6 +224,9 @@ qsa_dec:
         ldr     x10, [x10]
         cmp     x9, x10
         b.ls    9f                              // all: the cache
+        ADR_L   x10, tf_kvonly                  // the MTP block's entry alone
+        ldr     x10, [x10]                      // (mtp_prefill): no attention,
+        cbnz    x10, 9f                         // no query or picks
         ldr     x0, [x23, #D7_IQ]               // the query
         add     x0, x0, x24
         ldr     x1, [x19, #CTX_BUF_XB]
