@@ -525,3 +525,33 @@
 # Under QEMU a record of every MTP step (the hashes of the trunk's streams of the passes, of the draft heads' inputs
 # and candidates' logits, the probabilities) is the same bytes with and without the new kernels (a 4-layer copy, the
 # full model on code and Russian), and changes when either kernel's second output is moved on purpose.
+#
+# 29. Window 53 (17 December, 15:54-16:13 UTC; four A76 at 2304 MHz throughout, the A76 sensors at most 86.7 and
+# 88.5 C): the engine as it serves, the pushed build (4b93e0d), asm-llm --serve through a pipe, the prompts on the NPU
+# (--npu --npu-mem 0), without the MTP block and with three drafts a pass (--mtp --mtp-spec --mtp-pq --mtp-draft 3,
+# gate 0.8). The sky, code and Russian questions of windows 49-52 twice each (at most 128 tokens), then prompts of 238
+# and 886 tokens once (64 tokens); the board idle until the SoC was at 66 C or below before each request. Decode in
+# tokens per second, without / with the drafts:
+#   sky (46 tokens):  6.80, 6.66 / 9.57, 9.70     code (128): 6.79, 6.76 / 11.92, 12.02
+#   Russian (128):    6.67, 6.70 / 8.81, 8.93     238 (64):   6.40 / 8.08      886 (64): 6.45 / 8.69
+# The prompt: 24-25 tok/s for 34 tokens, 29.4-29.8 for 47, 42.1 / 45.3 for 238, 48.2 / 47.7 for 886. The ids of all
+# eight requests the same with and without the drafts; sky and code those of the CPU path under QEMU, the Russian
+# question's from its 11th token on not (the prompt's fp16 logits on the NPU), with and without the drafts alike. The
+# server's cgroup held at most 23.3 GiB without the drafts and 24.1 GiB with them; the least MemAvailable 8260 and
+# 7480 MB.
+#
+# 30. Window 54 (17 December, 16:53-17:20 UTC; four A76 at 2304 MHz throughout, the A76 sensors at most 89.4 C):
+# llama.cpp b13171 (88405c1af) on the same UD-Q4_K_S GGUF, llama-server -t 4 -c 2048 -np 1 on the four A76, without
+# speculation and with its MTP (--spec-type draft-mtp --spec-draft-n-max 1 or 3); a warm-up of 8 tokens, then the
+# same three questions (128 greedy tokens, the template with reasoning off), the second round where time allowed;
+# the SoC at 66 C or below before each request. Decode in tokens per second (drafts taken of those made):
+#   no speculation:   sky 3.97, 4.90; code 4.63, 5.03; Russian 4.87, 5.02
+#   MTP, 1 draft:     sky 4.19 (24/29), 4.85; code 4.97 (61/65); Russian 4.40 (52/75)
+#   MTP, 3 drafts:    sky 3.88 (29/75), 4.24; code 6.46 (91/105), 7.00; Russian 4.24 (70/168)
+# The prompt 8-12 tok/s. Without speculation its tokens are this engine's on code (128 of 128), on sky up to the 6th
+# (the near tie " nitrogen" / " air") and on the Russian question up to the 11th (where this engine's NPU prompt
+# leaves its CPU path, too); with 1 draft its tokens are its own without speculation, with 3 they leave them from the
+# 21st token on sky and from the 36th on the Russian question. On the A76 (dot product, no i8mm) llama.cpp repacks
+# Q4_K, Q5_K and Q6_K, the experts' too, into a CPU_REPACK buffer: its cgroup held 19.1-19.9 GiB of anonymous memory
+# and stood at the limit of 26 GiB with up to 14.8 GiB of file pages, its memory.events max 5743-6960 and its major
+# faults 9,300-12,200 a step; the least MemAvailable 10487-10750 MB.
