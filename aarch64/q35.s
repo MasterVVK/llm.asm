@@ -1343,13 +1343,21 @@ q35_prefill:
         ADR_L   x9, ap_qsrc                     // QSA_G tokens (tp_ab_b of them
         ldr     x0, [x28, #QP_DNB]              // from fb_t0), each over the union
         ldr     x1, [x28, #QP_ROW]              // of their rows with a mask of its
-        stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache
+        stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache;
+                                                // a pass of at most SPEC_BMAX tokens
+                                                // (--mtp-spec) one token at a time:
+                                                // the union is then the token's own
+                                                // rows, in the lanes decode adds
+                                                // them, so the pass is decode's
+                                                // bit for bit past the budget too
         mov     x23, #0
 .Lqp_qsa_grp:
         cmp     x23, x26
         b.hs    .Lqp_qsa_done
         sub     x2, x26, x23
         mov     x9, #QSA_G
+        cmp     x26, #SPEC_BMAX
+        csinc   x9, x9, xzr, hi
         cmp     x2, x9
         csel    x2, x2, x9, ls
         mov     x0, x24
@@ -1361,6 +1369,8 @@ q35_prefill:
         str     x23, [x9]
         sub     x2, x26, x23
         mov     x9, #QSA_G
+        cmp     x26, #SPEC_BMAX
+        csinc   x9, x9, xzr, hi
         cmp     x2, x9
         csel    x2, x2, x9, ls
         ADR_L   x9, tp_ab_b
@@ -1378,7 +1388,10 @@ q35_prefill:
         ADR_L   x0, attn_pair_item
         bl      tp_for
         MPROF   37                              // the attention of the group
-        add     x23, x23, #QSA_G
+        mov     x9, #QSA_G
+        cmp     x26, #SPEC_BMAX
+        csinc   x9, x9, xzr, hi
+        add     x23, x23, x9
         b       .Lqp_qsa_grp
 .Lqp_qsa_done:
         MPROF   20
