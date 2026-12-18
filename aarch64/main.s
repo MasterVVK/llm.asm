@@ -36,9 +36,10 @@
         .equ O_MTPXRMS, 232             // the drafts' head input RMS out (--mtp-xrms)
         .equ O_MTPDRAFT, 240            // --mtp-spec: drafts a pass at most (--mtp-draft)
         .equ O_MTPGATE, 248             // their threshold, f32 | 1 << 32 (--mtp-gate)
-        .equ O_MTPFIRST, 256            // the first draft's at least, f32 (--mtp-first; 0: any)
+        .equ O_MTPFIRST, 256            // the first draft's at least, f32 (--mtp-first, 0.4; 0: any)
         .equ O_SIZE,    264
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
+        .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
@@ -121,6 +122,9 @@ _start:
         str     x0, [x24, #O_PROMPT]
         mov     x0, #128
         str     x0, [x24, #O_MAX_TOK]
+        movz    w0, #(SPEC_FIRST_DEF & 0xffff)
+        movk    w0, #(SPEC_FIRST_DEF >> 16), lsl #16
+        str     x0, [x24, #O_MTPFIRST]
         str     xzr, [x24, #O_THREADS]  // 0 = auto (big cores of the taskset mask)
         str     xzr, [x24, #O_BATCH]   // 0 = by the core set (tp_batch)
         mov     x0, #2048
@@ -1896,7 +1900,7 @@ msg_usage:
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
-        .asciz "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0: always drafts)\n"
+        .asciz "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0.4; 0: always drafts)\n"
 
         .bss
         .balign 8
