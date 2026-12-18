@@ -37,7 +37,8 @@
         .equ O_MTPDRAFT, 240            // --mtp-spec: drafts a pass at most (--mtp-draft)
         .equ O_MTPGATE, 248             // their threshold, f32 | 1 << 32 (--mtp-gate)
         .equ O_MTPFIRST, 256            // the first draft's at least, f32 (--mtp-first, 0.4; 0: any)
-        .equ O_SIZE,    264
+        .equ O_GPU,     264             // 1: the prompt's experts partly on the GPU (--gpu)
+        .equ O_SIZE,    272
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
 
@@ -155,6 +156,11 @@ _start:
         FLAG    flg_npu, .Lopt_npu
         FLAG    flg_npuany, .Lopt_npuany
         FLAG    flg_npumem, .Lopt_npumem
+        FLAG    flg_gpu, .Lopt_gpu
+        FLAG    flg_gpushare, .Lopt_gpushare
+        FLAG    flg_gpucpu, .Lopt_gpucpu
+        FLAG    flg_gpukern, .Lopt_gpukern
+        FLAG    flg_gpulayers, .Lopt_gpulayers
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
         FLAG    flg_mtp, .Lopt_mtp
@@ -224,6 +230,31 @@ _start:
         bl      parse_u64
         add     x0, x0, #1
         ADR_L   x1, npu_mem_cap
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpu:
+        mov     x0, #1
+        str     x0, [x24, #O_GPU]
+        b       .Lnext
+.Lopt_gpushare: NEXT_ARG x0              // gpux.s: percent of a layer's pairs
+        bl      parse_u64
+        cmp     x0, #100
+        b.hi    .Lusage
+        ADR_L   x1, gx_share
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpucpu: NEXT_ARG x0                // gpux.s: the GPU thread's CPU
+        bl      parse_u64
+        ADR_L   x1, gx_cpu_req
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpukern: NEXT_ARG x0               // gpux.s: the kernels' directory
+        ADR_L   x1, gx_kdir
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpulayers:                        // gpux.s: a line per layer
+        mov     x0, #1
+        ADR_L   x1, gx_verbose
         str     x0, [x1]
         b       .Lnext
 .Lopt_serve:
@@ -365,6 +396,10 @@ _start:
         bl      write_cstr
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
+        ldr     x0, [x24, #O_GPU]       // --gpu: the GPU's context and thread, on
+        cbz     x0, .Lgpu_ready         // a CPU the pool leaves
+        bl      gpux_init
+.Lgpu_ready:
         ADR_L   x25, g_ctx
         ldr     x0, [x24, #O_SERVE]
         cbnz    x0, .Lsrv_init
@@ -570,6 +605,10 @@ _start:
         bl      srv_snapshot
 58:     bl      sys_clock_ns
         str     x0, [x24, #O_T1]
+        ldr     x0, [x24, #O_GPU]       // --gpu: what the GPU took of the prompt
+        cbz     x0, .Lgpu_reported
+        bl      gpux_report
+.Lgpu_reported:
         .ifdef NPU_PROF
         bl      npu_prof_print
         .endif
@@ -1221,6 +1260,10 @@ _start:
         cmp     x22, #5
         b.lo    77b
 76:     bl      mtp_xrms_write          // --mtp-xrms
+        ldr     x0, [x24, #O_GPU]       // --gpu: the thread ends, the context
+        cbz     x0, .Lgpu_closed        // closes
+        bl      gpux_close
+.Lgpu_closed:
         mov     x0, #0
         b       sys_exit_group
 
@@ -1400,6 +1443,10 @@ _start:
         bl      sys_write_all
         b       .Lsrv_loop
 .Lsrv_exit:
+        ldr     x0, [x24, #O_GPU]
+        cbz     x0, .Lsrv_gpu_closed
+        bl      gpux_close
+.Lsrv_gpu_closed:
         mov     x0, #0
         b       sys_exit_group
 
@@ -1823,6 +1870,11 @@ flg_kv: .asciz "--kv"
 flg_npu: .asciz "--npu"
 flg_npuany: .asciz "--npu-any"
 flg_npumem: .asciz "--npu-mem"
+flg_gpu: .asciz "--gpu"
+flg_gpushare: .asciz "--gpu-share"
+flg_gpucpu: .asciz "--gpu-cpu"
+flg_gpukern: .asciz "--gpu-kernels"
+flg_gpulayers: .asciz "--gpu-layers"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
 flg_mtp: .asciz "--mtp"
@@ -1890,6 +1942,13 @@ msg_usage:
         .ascii "  --npu-any            NPU layout for any prompt up to the KV length (as --serve)\n"
         .ascii "  --npu-mem <MiB>      Qwen3.6/Qwen4: at most this much fp16 weights pinned for the NPU (default 2048, at least\n"
         .ascii "                       two layers); the other layers take turns in two buffers, converted again for each prompt\n"
+        .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K gate/up, Q4_K or Q5_K\n"
+        .ascii "                       down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
+        .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default 50)\n"
+        .ascii "  --gpu-cpu <n>        With --gpu: the CPU of the GPU thread, which makes the weight tiles (default: the\n"
+        .ascii "                       first CPU of the taskset mask that the threads leave)\n"
+        .ascii "  --gpu-kernels <dir>  With --gpu: the kernels' .bin and .meta files (default build/shaders)\n"
+        .ascii "  --gpu-layers         With --gpu: a line per layer (tiles, rows, GPU and CPU times, waits)\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"

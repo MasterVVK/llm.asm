@@ -973,6 +973,11 @@ iq4xs_x_kernels:
 // buf_my[t][j]; the steps by rows are jobs of the pool too (moe_items). Then
 // items add w_tj buf_my[t][j] to buf_mbx[t] for j = 0, 1, .. in turn, as
 // moe_ffn adds them, so the sums are its own bit for bit.
+// With --gpu (gx_on, gpux.s) gpux_select gives the GPU the experts with the
+// most tokens before the loop (gx_sel[e] = 1 + its batch), whose rows of
+// buf_my its thread writes while the loop runs the others; gpux_wait then
+// says whether it did, else (no kernel yet, a failure) a second pass of the
+// loop runs those experts here, so the sums keep the same order.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
 // At most MOE_SMALL tokens (the passes of --mtp-spec) run as decode's moe_ffn
 // each, on their rows copied into buf_xb and buf_x: the same choices, weights
@@ -984,7 +989,9 @@ iq4xs_x_kernels:
         .endif
         .equ ML_ENTRY,  96
         .equ ML_G,      104
-        .equ ML_SZ,     112
+        .equ ML_GX,     112                     // experts the GPU took (gpux.s)
+        .equ ML_PASS,   120                     // 0: the others, 1: the GPU's here
+        .equ ML_SZ,     128
 moe_layer_batch:
         stp     x29, x30, [sp, #-ML_SZ]!
         stp     x19, x20, [sp, #16]
@@ -1104,11 +1111,29 @@ moe_layer_batch:
         ADR_L   x12, g_wt
         str     w10, [x12, #16]
         str     w11, [x12, #24]
-        mov     x26, #0                         // expert e
+        str     xzr, [sp, #ML_GX]
+        str     xzr, [sp, #ML_PASS]
+        ADR_L   x9, gx_on                       // --gpu: its experts of the layer
+        ldr     x9, [x9]
+        cbz     x9, 12f
+        mov     x0, x20
+        mov     x1, x21
+        bl      gpux_select
+        str     x0, [sp, #ML_GX]
+12:     mov     x26, #0                         // expert e
 .Lml_exp:
         cmp     x26, x23
-        b.hs    .Lml_acc
-        ldr     w27, [x22, x26, lsl #2]         // its first pair
+        b.hs    .Lml_end
+        ldr     x9, [sp, #ML_GX]                // with the GPU: the experts of this
+        cbz     x9, 13f                         // pass only (gx_sel[e] = 0 the first,
+        ADR_L   x10, gx_sel                     // else the second)
+        ldrb    w10, [x10, x26]
+        cmp     w10, #0
+        cset    x10, ne
+        ldr     x11, [sp, #ML_PASS]
+        cmp     x10, x11
+        b.ne    .Lml_next
+13:     ldr     w27, [x22, x26, lsl #2]         // its first pair
         add     x9, x26, #1
         ldr     w28, [x22, x9, lsl #2]          // its end
 .Lml_group:
@@ -1187,6 +1212,17 @@ moe_layer_batch:
         b       .Lml_group
 .Lml_next:
         add     x26, x26, #1
+        b       .Lml_exp
+.Lml_end:
+        ldr     x9, [sp, #ML_GX]                // the GPU's experts: their rows of
+        cbz     x9, .Lml_acc                    // buf_my written, or a second pass
+        ldr     x9, [sp, #ML_PASS]              // runs them here
+        cbnz    x9, .Lml_acc
+        bl      gpux_wait
+        cbnz    x0, .Lml_acc
+        mov     x9, #1
+        str     x9, [sp, #ML_PASS]
+        mov     x26, #0
         b       .Lml_exp
 .Lml_acc:
         ADR_L   x0, moe_acc_item

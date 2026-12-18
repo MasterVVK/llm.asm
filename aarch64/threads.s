@@ -76,6 +76,7 @@
         .global tp_kv_base, tp_pos, tp_scale, tp_gqa
         .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
         .global tp_mixed, g_ktab, gemv_kernels, tp_little_off
+        .global tp_pin, tp_cpu_list, tp_cpu_count       // gpux.s: the GPU thread
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
