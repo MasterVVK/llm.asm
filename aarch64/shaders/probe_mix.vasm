@@ -1,0 +1,89 @@
+; SPDX-License-Identifier: MIT
+; probe_mix: checks the v10 issue model used to plan the kernels: one instruction
+; per cycle per 16-lane fetch unit (4 per core), the FMA and CVT pipes at full
+; rate, the SFU at a quarter, and no dual issue. 8 dependency chains x UNROLL
+; (default 4) operations per iteration; MIX (assemble with -DMIX=...) picks the
+; unit of each chain n = 0..7:
+;
+;   MIX        chains                                 model: cycles per operation
+;                                                     (per fetch unit, many warps)
+;   fma        8 x FMA.f32                            1
+;   cvt        8 x IADD.u32                           1
+;   sfu        8 x LSHIFT_XOR.i32 (SFU on v10)        4   (SFU-bound)
+;   imul       8 x IMUL.i32 (SFU)                     4   (SFU-bound)
+;   fma_cvt    even n FMA, odd n IADD                 1   (0.5 if FMA and CVT dual-issued)
+;   fma_sfu4   n = 3, 7 LSHIFT_XOR, the rest FMA      1   (25 % SFU: right at the limit)
+;   fma_sfu2   even n FMA, odd n LSHIFT_XOR           2   (50 % SFU: SFU-bound)
+;
+; Launch:
+;   SPD   .regs 32 (word 0 = 0x80000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1; grid G x 1 x 1
+;   FAU   2 slots: u0 = out (48 bytes per invocation), u1.w0 = iterations (>= 1)
+; Check: the checksum is the 32-bit sum of the 8 chains, see scripts/valhall_test.py
+; (probe_mix_expected) for its formula.
+
+.regs 32
+.preload r60
+.wg_size 64
+.fau 0 out probe records, 48 bytes per invocation
+.fau 1 params w0 = iterations (>= 1)
+.ifndef UNROLL
+.set UNROLL 4
+.endif
+.ifndef MIX
+.set MIX "fma"
+.endif
+.include "common.vinc"
+.meta ops_per_iteration {8 * UNROLL} chain operations ({MIX}), 2 loop instructions
+.meta mix {MIX}
+
+; unit of chain n: 0 = FMA, 1 = CVT (IADD), 2 = SFU (LSHIFT_XOR), 3 = SFU (IMUL)
+.macro KIND n
+.set K (0 if MIX == "fma" else 1 if MIX == "cvt" else 2 if MIX == "sfu" else 3 if MIX == "imul" else (0 if \n % 2 == 0 else 1) if MIX == "fma_cvt" else (2 if \n % 4 == 3 else 0) if MIX == "fma_sfu4" else (0 if \n % 2 == 0 else 2) if MIX == "fma_sfu2" else -1)
+.if K < 0
+.error unknown MIX
+.endif
+.endm
+
+    MOV.i32 r8, 0x3F800000              ; 1.0f
+    IADD_IMM.i32 r9, 0x0, #1
+    IADD_IMM.i32 r10, 0x0, #0x5A5A5A5A
+    IADD_IMM.i32 r11, 0x0, #3
+    MOV.i32 r12, params.w0              ; iteration counter
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    KIND \n
+.if K == 0
+    MOV.i32 r\n, 0x0                    ; float chain starts at 0.0
+.else
+    IADD_IMM.i32 r\n, 0x0, #{\n + 1}    ; integer chains start at n + 1
+.endif
+.endr
+    CLOCKS_START
+    NOP.wait2                           ; the start clocks are in
+    NOP.reconverge                      ; the loop head is a join point
+loop:
+.rept UNROLL
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    KIND \n
+.if K == 0
+    FMA.f32 r\n, r\n, r8, r8            ; x = x * 1 + 1
+.endif
+.if K == 1
+    IADD.u32 r\n, r\n, r9               ; x = x + 1
+.endif
+.if K == 2
+    LSHIFT_XOR.i32 r\n, r\n, 0x0.b00, r10    ; x = x ^ 0x5A5A5A5A
+.endif
+.if K == 3
+    IMUL.i32 r\n, r\n, r11              ; x = x * 3
+.endif
+.endr
+.endr
+    IADD_IMM.i32 r12, r12, #0xFFFFFFFF
+    BRANCHZ.reconverge r12, offset:loop
+    CLOCKS_END
+    IADD.u32 r56, r0, r1
+.irp n, 2, 3, 4, 5, 6, 7
+    IADD.u32 r56, r56, r\n
+.endr
+    RECORD

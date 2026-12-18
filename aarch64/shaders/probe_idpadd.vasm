@@ -1,0 +1,53 @@
+; SPDX-License-Identifier: MIT
+; probe_idpadd: throughput of IDPADD.v4s8, the int8 dot product (4 MACs) with a
+; 32-bit accumulator. Expected on the G610 if it issues once per cycle per lane:
+; 64 per cycle per core (512 int8 ops per cycle per core, 2048 GOPS at 1 GHz).
+;
+; Each invocation runs `iterations` loops of 8 independent accumulator chains x
+; UNROLL (default 4): 32 IDPADD + 2 loop instructions per iteration, then writes
+; a probe record (common.vinc).
+;
+; Launch:
+;   SPD   .regs 32 (word 0 = 0x80000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1; grid G x 1 x 1 (G * 64 invocations)
+;   FAU   2 slots: u0 = out (48 bytes per invocation, 16-byte aligned),
+;         u1.w0 = iterations (>= 1), u1.w1 unused
+; Check: checksum == (8 * iterations * UNROLL * 38) mod 2^32 for every record.
+; Result: IDPADD per cycle per core = 8 * UNROLL * iterations * invocations
+;         / (cycles of the dispatch * cores); see README.md.
+
+.regs 32
+.preload r60
+.wg_size 64
+.fau 0 out probe records, 48 bytes per invocation
+.fau 1 params w0 = iterations (>= 1)
+.ifndef UNROLL
+.set UNROLL 4
+.endif
+.include "common.vinc"
+.meta ops_per_iteration {8 * UNROLL} IDPADD.v4s8, 2 loop instructions
+.meta checksum (8 * iterations * {UNROLL} * 38) mod 2^32
+
+    MOV.i32 r8, 0x03020100              ; a = (0, 1, 2, 3)
+    MOV.i32 r9, 0x07060504              ; b = (4, 5, 6, 7): a . b = 38
+    MOV.i32 r12, params.w0              ; iteration counter
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    MOV.i32 r\n, 0x0
+.endr
+    CLOCKS_START
+    NOP.wait2                           ; the start clocks are in
+    NOP.reconverge                      ; the loop head is a join point
+loop:
+.rept UNROLL
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    IDPADD.v4s8 r\n, r8, r9, r\n
+.endr
+.endr
+    IADD_IMM.i32 r12, r12, #0xFFFFFFFF
+    BRANCHZ.reconverge r12, offset:loop
+    CLOCKS_END
+    IADD.u32 r56, r0, r1
+.irp n, 2, 3, 4, 5, 6, 7
+    IADD.u32 r56, r56, r\n
+.endr
+    RECORD

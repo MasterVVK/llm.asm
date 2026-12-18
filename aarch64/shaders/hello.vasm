@@ -1,0 +1,21 @@
+; SPDX-License-Identifier: MIT
+; hello: every invocation stores its global id.
+;
+;   out[i] = i    for every invocation i (i = global id x)
+;
+; Launch (aarch64/shaders/README.md):
+;   SPD   .regs 32 (word 0 = 0x80000018), preload r60 = global id x (word 1 = 0x1000)
+;   WG    16 x 1 x 1 (any size works); grid N x 1 x 1 -> 16 * N invocations
+;   FAU   1 slot: u0 = GPU address of out, 4 bytes per invocation, 4-byte aligned
+;   TSD   no TLS, no WLS; no resource table
+; Check: prefill out with 0xFFFFFFFF; afterwards out[i] == i for every invocation
+; and the words after the last invocation are still 0xFFFFFFFF.
+
+.regs 32
+.preload r60
+.wg_size 16
+.fau 0 out u32 per invocation, out[gid] = gid
+.meta check out[i] == i for every invocation, prefill 0xFFFFFFFF
+
+    SHADDX.u64 [r0:r1], out, [r60:r61].w0, shift:0x2    ; r0:r1 = out + 4 * gid (only r60 is read)
+    STORE.i32.slot0.end @r60, [r0:r1], offset:0

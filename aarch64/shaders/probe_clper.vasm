@@ -1,0 +1,69 @@
+; SPDX-License-Identifier: MIT
+; probe_clper: cost of CLPER.i32 (cross-lane permute, on the SFU in v10). It is the
+; only way to look a value up by a per-lane index (an IQ4_NL codebook of 16
+; entries fits one warp, one entry per lane), so its rate decides whether IQ4_XS
+; weights are worth doing on the GPU.
+;
+; 8 chains x UNROLL (default 4) per iteration; every CLPER moves the values of a
+; warp by one lane: x(lane) = x((lane + 1) & 15). MIX (-DMIX=...):
+;   clper      8 x CLPER                    model: 4 cycles per op (SFU-bound)
+;   clper_fma  even n FMA.f32, odd n CLPER  model: 2 cycles per op (50 % SFU)
+;
+; Launch:
+;   SPD   .regs 32 (word 0 = 0x80000018), preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1 (a multiple of 16: CLPER needs complete warps); grid G x 1 x 1
+;   FAU   2 slots: u0 = out (48 bytes per invocation), u1.w0 = iterations (>= 1)
+; Check: checksum formula in scripts/valhall_test.py (probe_clper_expected).
+
+.regs 32
+.preload r60
+.wg_size 64
+.fau 0 out probe records, 48 bytes per invocation
+.fau 1 params w0 = iterations (>= 1)
+.ifndef UNROLL
+.set UNROLL 4
+.endif
+.ifndef MIX
+.set MIX "clper"
+.endif
+.if MIX != "clper" and MIX != "clper_fma"
+.error unknown MIX
+.endif
+.include "common.vinc"
+.meta ops_per_iteration {8 * UNROLL} chain operations ({MIX}), 2 loop instructions
+.meta mix {MIX}
+
+    MOV.i32 r15, lane_id.w0
+    IADD_IMM.i32 r13, r15, #1
+    IADD_IMM.i32 r14, 0x0, #15
+    LSHIFT_AND.i32 r13, r13, 0x0.b00, r14   ; source lane (lane + 1) & 15
+    MOV.i32 r8, 0x3F800000              ; 1.0f
+    MOV.i32 r12, params.w0              ; iteration counter
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+.if MIX == "clper_fma" and \n % 2 == 0
+    MOV.i32 r\n, 0x0                    ; float chain starts at 0.0
+.else
+    IADD_IMM.i32 r\n, r15, #{16 * \n}   ; lane + 16 n
+.endif
+.endr
+    CLOCKS_START
+    NOP.wait2                           ; the start clocks are in
+    NOP.reconverge                      ; the loop head is a join point
+loop:
+.rept UNROLL
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+.if MIX == "clper_fma" and \n % 2 == 0
+    FMA.f32 r\n, r\n, r8, r8            ; x = x * 1 + 1
+.else
+    CLPER.i32 r\n, r\n, r13.b00         ; x = x of lane (lane + 1) & 15
+.endif
+.endr
+.endr
+    IADD_IMM.i32 r12, r12, #0xFFFFFFFF
+    BRANCHZ.reconverge r12, offset:loop
+    CLOCKS_END
+    IADD.u32 r56, r0, r1
+.irp n, 2, 3, 4, 5, 6, 7
+    IADD.u32 r56, r56, r\n
+.endr
+    RECORD

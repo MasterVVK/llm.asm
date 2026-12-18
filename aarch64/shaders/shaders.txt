@@ -1,0 +1,16 @@
+# Shader variants built by build.sh and checked by scripts/valhall_test.py and
+# scripts/valhall_mesa_check.py: NAME SOURCE [-DNAME=VALUE ...]
+hello               hello.vasm
+probe_idpadd        probe_idpadd.vasm
+probe_mix_fma       probe_mix.vasm      -DMIX=fma
+probe_mix_cvt       probe_mix.vasm      -DMIX=cvt
+probe_mix_sfu       probe_mix.vasm      -DMIX=sfu
+probe_mix_imul      probe_mix.vasm      -DMIX=imul
+probe_mix_fma_cvt   probe_mix.vasm      -DMIX=fma_cvt
+probe_mix_fma_sfu4  probe_mix.vasm      -DMIX=fma_sfu4
+probe_mix_fma_sfu2  probe_mix.vasm      -DMIX=fma_sfu2
+probe_clper         probe_clper.vasm    -DMIX=clper
+probe_clper_fma     probe_clper.vasm    -DMIX=clper_fma
+probe_ls_coalesced  probe_ls.vasm       -DMODE=coalesced
+probe_ls_broadcast  probe_ls.vasm       -DMODE=broadcast
+probe_ls_strided    probe_ls.vasm       -DMODE=strided
