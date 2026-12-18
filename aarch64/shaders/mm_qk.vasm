@@ -70,6 +70,7 @@
 .meta type {TYPE}
 .meta row_stride {RS}
 .meta record {REC}
+.meta work warp
 
 ; registers
 ;   r0-r15  f32 accumulators: slot t, row r in r(4 t + r) (a slot's 4 rows are a STORE.i128)
