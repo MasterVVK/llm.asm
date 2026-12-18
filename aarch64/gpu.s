@@ -29,10 +29,21 @@
 // - gpu_wait: the sync object is checked, then ppoll on the device until the
 //   deadline (the firmware's SYNC_UPDATE interrupt wakes it); each
 //   notification is read and the errors of the queue group are printed.
+// - gpu_import*: existing user memory made visible to the GPU. MEM_IMPORT of a
+//   USER_BUFFER (read-only for the GPU) returns a cookie; its mmap reserves a
+//   CPU range whose address becomes the memory's GPU address (an alias; the
+//   GPU does not see it at the user's address). STICKY_RESOURCE_MAP pins the
+//   pages (pin_user_pages), cleans them out of the CPU caches and maps them on
+//   the GPU; STICKY_RESOURCE_UNMAP unmaps them from the GPU, but they stay
+//   pinned until the munmap of the alias frees the import (gpu_import_free).
+//   gpu_import (MEM_IMPORT), gpu_import_mmap, gpu_import_map,
+//   gpu_import_unmap and gpu_import_free are separate calls so that each
+//   phase can be timed; gpu_import_drop undoes whatever stage was reached.
 // - gpu_close: the canonical teardown, whatever stage was reached: unmap the
-//   I/O pages (unbinds the queue), QUEUE_TERMINATE, GROUP_TERMINATE, unmap
-//   and free the buffers, unmap the USER and tracking pages, close. A queue
-//   is never bound twice and its I/O pages are mapped once.
+//   I/O pages (unbinds the queue), QUEUE_TERMINATE, GROUP_TERMINATE, release
+//   an import (unmap, then munmap), unmap and free the buffers, unmap the USER
+//   and tracking pages, close. A queue is never bound twice and its I/O pages
+//   are mapped once.
 // Each ioctl and mmap is checked; a failure is printed as "gpu: <what>
 // failed: errno N (NAME)" on stderr.
 // Interface numbers and layouts: gpu_defs.s.
@@ -50,6 +61,8 @@
         .global gpu_cs_move48, gpu_cs_move64, gpu_cs_wait_all, gpu_cs_tail
         .global gpu_cs_dump, gpu_submit, gpu_wait, gpu_close, gpu_cache_clean
         .global gpu_cache_inval, gpu_write_hex, gpu_kv, gpu_err, gpu_st
+        .global gpu_import, gpu_import_mmap, gpu_import_map, gpu_import_unmap
+        .global gpu_import_free, gpu_import_drop
 
 // void gpu_set_dev(const char *path x0): the node gpu_open opens (default
 // /dev/mali0)
@@ -877,6 +890,194 @@ gpu_cache_inval:
 2:      dsb     sy
         ret
 
+// --- existing memory (import) ------------------------------------------------
+
+// int64 gpu_import(void *p x0, uint64 len x1) -> 0 or -errno (printed):
+// MEM_IMPORT of p .. p + len as a USER_BUFFER, read-only for the GPU. The
+// kernel touches the pages (they must exist) but pins nothing; it returns a
+// cookie and the size in whole pages (GS_IMP_BYTES). One import at a time.
+gpu_import:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, gpu_st
+        ADR_L   x20, gpu_ioc
+        ldr     x9, [x19, #GS_IMP_STATE]
+        cbnz    x9, 2f
+        stp     x0, x1, [x20, #64]      // struct base_mem_import_user_buffer
+        ldr     x9, =GMEM_IMPORT_RO
+        str     x9, [x20]               // flags
+        add     x9, x20, #64
+        str     x9, [x20, #8]           // phandle
+        mov     x9, #IMPORT_USER_BUFFER // type, padding 0
+        str     x9, [x20, #16]
+        ldr     x0, =KB_MEM_IMPORT
+        mov     x1, x20
+        ADR_L   x2, s_mem_import
+        bl      gpu_ioctl
+        tbnz    x0, #63, 3f
+        ldp     x9, x10, [x20]          // flags out, cookie
+        ldr     x11, [x20, #16]         // va_pages
+        lsl     x11, x11, #12
+        str     x11, [x19, #GS_IMP_BYTES]
+        str     x10, [x19, #GS_IMP_COOKIE]
+        mov     x12, #IMP_COOKIE
+        str     x12, [x19, #GS_IMP_STATE]
+        tst     x9, #BM_NEED_MMAP       // a 64-bit process always gets a cookie
+        mov     x0, #0
+        b.ne    3f
+        ADR_L   x0, s_import_nocookie
+        mov     x1, #-22
+        bl      gpu_err
+        str     x0, [sp, #-16]!
+        bl      gpu_import_drop
+        ldr     x0, [sp], #16
+        b       3f
+2:      ADR_L   x0, s_import_busy
+        mov     x1, #-16
+        bl      gpu_err
+3:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void *gpu_import_mmap(void) -> the alias (0 on failure, printed): mmap of
+// the import's cookie (PROT_READ, exactly its size). The CPU range it reserves
+// is the memory's GPU address.
+gpu_import_mmap:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_IMP_STATE]
+        cmp     x10, #IMP_COOKIE
+        b.ne    1f
+        ldr     x0, [x9, #GS_IMP_BYTES]
+        mov     x1, #PROT_READ
+        ldr     x2, [x9, #GS_IMP_COOKIE]
+        ADR_L   x3, s_mmap_import
+        bl      gpu_mmap
+        cmn     x0, #4095
+        b.hs    2f
+        ADR_L   x9, gpu_st
+        str     x0, [x9, #GS_IMP_ALIAS]
+        mov     x10, #IMP_ALIAS
+        str     x10, [x9, #GS_IMP_STATE]
+        b       3f
+1:      ADR_L   x0, s_import_state
+        mov     x1, #-22
+        bl      gpu_err
+2:      mov     x0, #0
+3:      ldp     x29, x30, [sp], #16
+        ret
+
+// int64 gpu_import_sticky(uint64 request x0, const char *what x1) -> 0 or
+// -errno: STICKY_RESOURCE_MAP or _UNMAP of the import's alias
+gpu_import_sticky:
+        stp     x29, x30, [sp, #-16]!
+        mov     x2, x1
+        ADR_L   x9, gpu_st
+        ADR_L   x10, gpu_ioc
+        ldr     x11, [x9, #GS_IMP_ALIAS]
+        str     x11, [x10, #64]         // the array of one GPU address
+        mov     x11, #1
+        str     x11, [x10]              // count
+        add     x11, x10, #64
+        str     x11, [x10, #8]          // address of the array
+        mov     x1, x10
+        bl      gpu_ioctl
+        ldp     x29, x30, [sp], #16
+        ret
+
+// int64 gpu_import_map(void) -> 0 or -errno: pin the import's pages, clean
+// them out of the CPU caches and map them on the GPU
+gpu_import_map:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_IMP_STATE]
+        cmp     x10, #IMP_ALIAS
+        b.ne    1f
+        ldr     x0, =KB_STICKY_MAP
+        ADR_L   x1, s_sticky_map
+        bl      gpu_import_sticky
+        tbnz    x0, #63, 2f
+        ADR_L   x9, gpu_st
+        mov     x10, #IMP_MAPPED
+        str     x10, [x9, #GS_IMP_STATE]
+        b       2f
+1:      ADR_L   x0, s_import_state
+        mov     x1, #-22
+        bl      gpu_err
+2:      ldp     x29, x30, [sp], #16
+        ret
+
+// int64 gpu_import_unmap(void) -> 0 or -errno: unmap the import from the GPU;
+// its pages stay pinned until gpu_import_free
+gpu_import_unmap:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_IMP_STATE]
+        cmp     x10, #IMP_MAPPED
+        b.ne    1f
+        ldr     x0, =KB_STICKY_UNMAP
+        ADR_L   x1, s_sticky_unmap
+        bl      gpu_import_sticky
+        tbnz    x0, #63, 2f
+        ADR_L   x9, gpu_st
+        mov     x10, #IMP_ALIAS
+        str     x10, [x9, #GS_IMP_STATE]
+        b       2f
+1:      ADR_L   x0, s_import_state
+        mov     x1, #-22
+        bl      gpu_err
+2:      ldp     x29, x30, [sp], #16
+        ret
+
+// int64 gpu_import_free(void) -> 0 or -errno: munmap of the alias, which
+// frees the import and unpins its pages (after gpu_import_unmap)
+gpu_import_free:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_IMP_STATE]
+        cmp     x10, #IMP_ALIAS
+        b.ne    1f
+        str     xzr, [x9, #GS_IMP_STATE]
+        ldr     x0, [x9, #GS_IMP_ALIAS]
+        ldr     x1, [x9, #GS_IMP_BYTES]
+        ADR_L   x2, s_munmap_import
+        bl      gpu_munmap
+        b       2f
+1:      ADR_L   x0, s_import_state
+        mov     x1, #-22
+        bl      gpu_err
+2:      ldp     x29, x30, [sp], #16
+        ret
+
+// void gpu_import_drop(void): whatever stage the import reached, undo it:
+// unmap from the GPU, munmap the alias, or MEM_FREE a cookie never mapped
+gpu_import_drop:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_IMP_STATE]
+        cmp     x10, #IMP_MAPPED
+        b.ne    1f
+        bl      gpu_import_unmap
+        ADR_L   x9, gpu_st              // even if that failed, the munmap frees it
+        mov     x10, #IMP_ALIAS
+        str     x10, [x9, #GS_IMP_STATE]
+1:      cmp     x10, #IMP_ALIAS
+        b.ne    2f
+        bl      gpu_import_free
+        b       3f
+2:      cmp     x10, #IMP_COOKIE
+        b.ne    3f
+        str     xzr, [x9, #GS_IMP_STATE]
+        ADR_L   x0, gpu_ioc
+        ldr     x10, [x9, #GS_IMP_COOKIE]
+        str     x10, [x0]
+        mov     x1, x0
+        ldr     x0, =KB_MEM_FREE
+        ADR_L   x2, s_mem_free
+        bl      gpu_ioctl
+3:      ldp     x29, x30, [sp], #16
+        ret
+
 // --- the queue --------------------------------------------------------------------
 
 // int64 gpu_queue_init(void) -> 0 or -errno: the sync object, the ring, a
@@ -1463,7 +1664,7 @@ gpu_close:
         bl      gpu_ioctl
         mov     x0, #GSF_QUEUE
         bl      gpu_clear_flag
-2:      tbz     x20, #3, 3f             // GSF_GROUP
+2:      tbz     x20, #3, 22f            // GSF_GROUP
         ADR_L   x9, gpu_ioc
         ldr     x10, [x19, #GS_GROUP]
         str     x10, [x9]               // handle, then zero padding
@@ -1473,6 +1674,7 @@ gpu_close:
         bl      gpu_ioctl
         mov     x0, #GSF_GROUP
         bl      gpu_clear_flag
+22:     bl      gpu_import_drop         // an import: unmap, munmap
 3:      ldr     x9, [x19, #GS_NALLOC]
         cbz     x9, 4f
         sub     x9, x9, #1
@@ -1600,6 +1802,14 @@ s_glb_compute:  .asciz "CS_GET_GLB_IFACE (CS 0 has no compute iterator)"
 s_ddk:          .asciz "GET_DDK_VERSION"
 s_mem_alloc:    .asciz "MEM_ALLOC"
 s_mem_free:     .asciz "MEM_FREE"
+s_mem_import:   .asciz "MEM_IMPORT (user buffer)"
+s_mmap_import:  .asciz "mmap of the import's cookie"
+s_munmap_import: .asciz "munmap of the import's alias"
+s_sticky_map:   .asciz "STICKY_RESOURCE_MAP (pin and map the import)"
+s_sticky_unmap: .asciz "STICKY_RESOURCE_UNMAP"
+s_import_busy:  .asciz "MEM_IMPORT (an import is still live)"
+s_import_nocookie: .asciz "MEM_IMPORT (no cookie to mmap)"
+s_import_state: .asciz "import call out of order"
 s_alloc_limit:  .asciz "MEM_ALLOC (over 64 MiB or 16 buffers in all)"
 s_free_unknown: .asciz "free (not one of our buffers)"
 s_group_create: .asciz "CS_QUEUE_GROUP_CREATE"

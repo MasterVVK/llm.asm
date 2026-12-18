@@ -23,6 +23,12 @@
                                                 //  extension, flags}, out {flags, gpu_va}
         .equ KB_MEM_FREE,       0x40088007      // nr 7,  {u64 gpu_addr}
         .equ KB_GET_DDK_VERSION, 0x4010800D     // nr 13, {u64 buffer, u32 size, u32 pad}
+        .equ KB_MEM_IMPORT,     0xC0188016      // nr 22, in {flags, phandle, u32 type,
+                                                //  u32 padding}, out {flags, gpu_va
+                                                //  (a cookie to mmap), va_pages}
+        .equ KB_STICKY_MAP,     0x4010801D      // nr 29, {u64 count, u64 address of an
+                                                //  array of count u64 GPU addresses}
+        .equ KB_STICKY_UNMAP,   0x4010801E      // nr 30, the same
         .equ KB_CS_QUEUE_REGISTER, 0x40108024   // nr 36, {u64 va, u32 size, u8 prio, pad}
         .equ KB_CS_QUEUE_KICK,  0x40088025      // nr 37, {u64 va}
         .equ KB_CS_QUEUE_BIND,  0xC0108027      // nr 39, in {u64 va, u8 group, u8 csi},
@@ -77,6 +83,7 @@
         .equ BM_GPU_EX,         0x10
         .equ BM_CACHED_CPU,     0x1000
         .equ BM_SAME_VA,        0x2000
+        .equ BM_NEED_MMAP,      0x4000          // returned: mmap the cookie
         .equ BM_CSF_EVENT,      0x80000
         .equ BM_UNCACHED_GPU,   0x200000
         // The GPU of the RK3588 is not coherent with the CPU caches. Without
@@ -90,6 +97,12 @@
         .equ GMEM_RING,         0x200007        // CPU writes, GPU reads uncached
         .equ GMEM_EVENT,        0x8000F         // sync objects: uncached on both sides
         .equ GMEM_EXEC,         0x00017         // shader code (EXEC_VA zone)
+        // Existing user memory (MEM_IMPORT of a USER_BUFFER): read by the CPU
+        // and the GPU only, so its pages are pinned without FOLL_WRITE and a
+        // read-only mapping works; the kernel requires CACHED_CPU. Address and
+        // length must be multiples of the cache line (64 bytes).
+        .equ GMEM_IMPORT_RO,    0x01005
+        .equ IMPORT_USER_BUFFER, 3
         .equ GPU_ALLOC_LIMIT,   (64 << 20)      // total of our allocations
         .equ GPU_MAX_ALLOCS,    16
 
@@ -116,8 +129,10 @@
         .equ CS_MOVE32,         2               // imm 31..0, dst 55..48
         .equ CS_WAIT,           3               // wait mask 31..16
         .equ CS_RUN_COMPUTE,    4               // incr 13..0, axis 15..14, selects 47..40
-        .equ CS_STORE_MULTIPLE, 21              // offset 15..0, mask 31..16, addr 47..40,
-                                                // base register 55..48
+        .equ CS_LOAD_MULTIPLE,  20              // offset 15..0, mask 31..16, addr 47..40,
+                                                // base register 55..48: mask bit i loads
+                                                // register base + i from addr + offset + 4 i
+        .equ CS_STORE_MULTIPLE, 21              // the same fields, the other way
         .equ CS_SET_SB_ENTRY,   23              // endpoint 3..0, other 7..4
         .equ CS_REQ_RESOURCE,   34              // compute = bit 0
         .equ CS_FLUSH_CACHE2,   36              // L2 3..0, LSC 7..4, other 11..8, wait
@@ -125,6 +140,10 @@
         .equ CS_SYNC_SET32,     38              // err propagate bit 0, scope 2..1 (0 =
                                                 // system), wait 31..16, data 39..32,
                                                 // addr 47..40, signal 51..48
+        .equ CS_STORE_STATE,    40              // offset 15..0, wait 31..16, state
+                                                // 39..32 (0 timestamp, 1 cycle count),
+                                                // addr 47..40, signal 51..48: stores
+                                                // the 64-bit state at addr + offset
         .equ CS_ERROR_BARRIER,  47
         .equ CS_FLUSH_CLEAN_INV_ALL, 0x233      // L2 and LSC clean+invalidate, other inv.
         .equ CS_FLUSH_CLEAN_INV, 0x033          // L2 and LSC clean+invalidate
@@ -203,7 +222,15 @@
         .equ GS_PRESENT,        192             // 2 x u64: properties seen
         .equ GS_PROPS,          208             // GP_MAX_ID x u64
         .equ GS_ALLOCS,         (GS_PROPS + 8 * GP_MAX_ID) // GPU_MAX_ALLOCS x 32
-        .equ GS_SIZE,           (GS_ALLOCS + 32 * GPU_MAX_ALLOCS)
+        .equ GS_IMP_ALIAS,      (GS_ALLOCS + 32 * GPU_MAX_ALLOCS) // the import:
+        .equ GS_IMP_BYTES,      (GS_IMP_ALIAS + 8)  // alias (its GPU address), bytes,
+        .equ GS_IMP_COOKIE,     (GS_IMP_ALIAS + 16) // cookie, state (IMP_*)
+        .equ GS_IMP_STATE,      (GS_IMP_ALIAS + 24)
+        .equ GS_SIZE,           (GS_IMP_ALIAS + 32)
+        .equ IMP_NONE,          0
+        .equ IMP_COOKIE,        1               // imported, cookie not mapped
+        .equ IMP_ALIAS,         2               // the alias mapped, pages not pinned
+        .equ IMP_MAPPED,        3               // pinned and mapped on the GPU
         .equ AL_CPU,            0
         .equ AL_GPU,            8
         .equ AL_SIZE,           16

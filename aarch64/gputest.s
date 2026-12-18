@@ -18,10 +18,28 @@
 //   gputest [--dev PATH] hello SHADER.bin [key=value ...]
 //       runs a raw Valhall shader (see "hello" below) over n threads and
 //       prints the output buffer.
+//   gputest [--dev PATH] import MB [REPS] [rdonly=0|1] [thp=0|1]
+//       the cost of making existing memory visible to the GPU. A source of MB
+//       MiB (at most 1024) of anonymous memory, 4 KiB pages unless thp=1
+//       (MADV_NOHUGEPAGE / MADV_HUGEPAGE), word i = i, made read-only with
+//       rdonly=1 (as weights mapped from a file would be). First the copy
+//       alternative: the source in 4 MiB pieces into a 64 MiB CPU-cached kbase
+//       buffer used as a ring, one thread, each piece then cleaned out of the
+//       CPU caches; GB/s of the copy, the clean and both. Then REPS (default 3,
+//       at most 20) times, each phase timed: MEM_IMPORT (USER_BUFFER,
+//       read-only for the GPU), mmap of its cookie, STICKY_RESOURCE_MAP (pins
+//       and maps on the GPU), a check job (LOAD_MULTIPLE of 16 bytes at 16
+//       points of the import, from its start to its end, copied by
+//       STORE_MULTIPLE next to the sync object and compared with the source),
+//       STICKY_RESOURCE_UNMAP (the pages stay pinned), the map, the check and
+//       the unmap again (no pinning now: what keeping weights pinned costs),
+//       munmap of the alias (unpins). Prints ms and ms per GiB per rep and
+//       their means. At most MB MiB pinned at a time, and 64 MiB of kbase
+//       memory besides.
 //   gputest dump
-//       no device: prints the command streams of "cs" and "hello" and the
-//       descriptors of "hello", built with fixed fake addresses, so that their
-//       encodings can be checked offline.
+//       no device: prints the command streams of "cs", "hello" and the
+//       import check and the descriptors of "hello", built with fixed fake
+//       addresses, so that their encodings can be checked offline.
 // Exit status: 0 success, 1 failure (each failed ioctl or mmap is printed as
 // "gpu: <what> failed: errno N (NAME)" on stderr), 2 usage.
 //
@@ -59,9 +77,27 @@
 //               descriptors, the output and the input buffers, each in whole
 //               pages) must stay within 64 MiB: checked before the device is
 //               opened
+// - task=K      workgroups per task of RUN_COMPUTE (its task increment, along
+//               x; default 1, at most 16383). 0 takes Mesa's rule (panvk):
+//               the threads a core holds at this register allocation,
+//               min(max threads, registers per core / regs), shared by the
+//               core's task slots, in whole workgroups; at least 1, at most
+//               ceil(jobs / cores)
+// - repeat=R    dispatches of the same job, one after the other (default 1,
+//               at most 10000), with the same descriptors and buffers; the
+//               output is poisoned once, before the first, and checked after
+//               the last
 // Uniforms (FAU, 4 entries of 64 bits): u0 = GPU address of the output
 // buffer; u1 = GPU address of the input buffer; u2.w0 = n; u3 = 0 — u1..u3
 // unless given. Thread storage: no TLS, no workgroup memory.
+// Timing, per dispatch: "submit to wake-up: N us" (the CPU's view), then the
+// GPU's: STORE_STATE of the system timestamp and of the GPU's cycle counter
+// right before RUN_COMPUTE and right after the WAIT for it, into the sync
+// object's page, printed as microseconds (timestamp ticks at CNTFRQ_EL0's
+// rate, which kbase also takes for the GPU's timestamp), ticks, cycles and
+// cycles per microsecond (MHz). With repeat above 1 the lines start with
+// "run N:". The GPU's devfreq cur_freq (RK3588: fb000000.gpu) is read,
+// read-only, before the first dispatch and after the last.
 // ============================================================================
         .include "constants.s"
         .include "gpu_defs.s"
@@ -75,6 +111,27 @@
         .equ CS_JOBS_MAX,       100000          // "cs": 64 bytes of ring a job, so
         .equ CS_JOBS_SHOWN,     4               // 1025 and up wrap the ring
         .equ HELLO_FIXED_BYTES, (4096 + CS_RING_SIZE + 4096) // sync, ring, descriptors
+        .equ HELLO_REPEAT_MAX,  10000
+        .equ TASK_INCR_MAX,     16383           // 14 bits of RUN_COMPUTE
+        .equ TS_AREA,           64              // the sync page: timestamp, cycles
+                                                // before the dispatch, the same after
+        .equ CS_STATE_TIMESTAMP, 0              // STORE_STATE: the system timestamp
+        .equ CS_STATE_CYCLES,   1               // and the GPU's cycle counter
+        .equ CSR_TS_ADDR,       44              // r44:r45 = the sync page + TS_AREA
+        // "import"
+        .equ IMPORT_MB_MAX,     1024
+        .equ IMPORT_REPS_MAX,   20
+        .equ IMP_PHASES,        9               // timed phases of a rep
+        .equ COPY_RING_BYTES,   (64 << 20)      // the CPU-cached kbase buffer
+        .equ COPY_CHUNK,        (4 << 20)
+        .equ CHECK_POINTS,      16              // 16 bytes read at each
+        .equ CHECK_RESULT,      256             // their copy: sync page + 256
+        .equ SYS_mprotect,      226
+        .equ MADV_NOHUGEPAGE,   15
+        .equ FAKE_ALIAS,        0x7f2000000000
+        .equ IC_DST,            40              // r40:r41 where the check copies to
+        .equ IC_SRC,            42              // r42:r43 the point it reads
+        .equ IC_DATA,           44              // r44..r47 its 16 bytes
         // descriptor area of "hello" (one page)
         .equ D_FAU,             0x00            // 4 x u64
         .equ D_TSD,             0x40            // 32 bytes, align 64
@@ -106,7 +163,9 @@
         .equ HP_UGIVEN,         104             // bit 1 << k: uk given
         .equ HP_SAVE,           112             // path or 0
         .equ HP_IN,             120             // in=BYTES, 0 = jobs * W * 4
-        .equ HP_SIZE,           128
+        .equ HP_TASK,           128             // task=K, 0 = Mesa's rule
+        .equ HP_REPEAT,         136             // repeat=R
+        .equ HP_SIZE,           144
         .equ HV_JOBS,           0
         .equ HV_THREADS,        8
         .equ HV_OUT_BYTES,      16
@@ -159,6 +218,10 @@ _start:
         ADR_L   x1, s_cmd_dump
         bl      str_eq
         cbnz    x0, cmd_dump
+        mov     x0, x21
+        ADR_L   x1, s_cmd_import
+        bl      str_eq
+        cbnz    x0, cmd_import
 usage:
         mov     x0, #2
         ADR_L   x1, s_usage
@@ -614,9 +677,22 @@ hello_build:
         mov     x0, #(CSR_JOB_SIZE + 2)
         mov     x1, #1
         bl      gpu_cs_move32
-        ldr     x0, =((CS_RUN_COMPUTE << 56) | 1) // task increment 1, axis x
+        mov     x0, #CSR_TS_ADDR        // the GPU's timestamp and cycle counter
+        ADR_L   x9, gpu_st              // before the dispatch and after it is
+        ldr     x1, [x9, #GS_EVT_GPU]   // done (synchronous STORE_STATEs: no
+        add     x1, x1, #TS_AREA        // wait mask, no signal)
+        bl      gpu_cs_move48
+        mov     x0, #0
+        bl      hello_ts_pair
+        ldr     x1, [x20, #HP_TASK]     // RUN_COMPUTE: task increment, axis x
+        cmp     x1, #0
+        csinc   x1, x1, xzr, ne
+        movz    x0, #(CS_RUN_COMPUTE << 8), lsl #48
+        orr     x0, x0, x1
         bl      gpu_cs_emit
         bl      gpu_cs_wait_all
+        mov     x0, #16
+        bl      hello_ts_pair
         mov     x0, #CSR_FLUSH_ID
         mov     x1, #0
         bl      gpu_cs_move32
@@ -627,6 +703,23 @@ hello_build:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// void hello_ts_pair(uint64 offset x0): STORE_STATE of the timestamp to
+// [r44:r45 + offset], of the cycle counter to [r44:r45 + offset + 8]
+hello_ts_pair:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        ldr     x0, =((CS_STORE_STATE << 56) | (CSR_TS_ADDR << 40) | (CS_STATE_TIMESTAMP << 32))
+        orr     x0, x0, x19
+        bl      gpu_cs_emit
+        ldr     x0, =((CS_STORE_STATE << 56) | (CSR_TS_ADDR << 40) | (CS_STATE_CYCLES << 32))
+        add     x0, x0, x19
+        add     x0, x0, #8
+        bl      gpu_cs_emit
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // void gpu_zero_g(void *p x0, uint64 len x1): len a multiple of 8. Leaf.
@@ -662,6 +755,9 @@ hello_defaults:
         str     xzr, [x9, #HP_CACHED]
         mov     x10, #16
         str     x10, [x9, #HP_SHOW]
+        mov     x10, #1
+        str     x10, [x9, #HP_TASK]
+        str     x10, [x9, #HP_REPEAT]
         ret
 
 // uint64 hello_args(char **argv x0, uint64 count x1) -> 1 if every key=value
@@ -891,30 +987,30 @@ cmd_hello:
         mov     x0, #1
         ADR_L   x1, s_nl
         bl      write_cstr
-        bl      hello_build
-        bl      gpu_cs_tail
-        mov     x24, x0
-        bl      sys_clock_ns
-        mov     x25, x0
-        bl      gpu_submit
-        tbnz    x0, #63, 8f
-        mov     x0, x24
-        ldr     x1, =WAIT_NS
-        bl      gpu_wait
-        mov     x26, x0
-        bl      sys_clock_ns
-        sub     x25, x0, x25
-        mov     x0, #1
-        ADR_L   x1, s_h_time
+        ldr     x9, [x20, #HP_TASK]     // task=0: Mesa's rule
+        cbnz    x9, 41f
+        bl      hello_task_rule
+41:     mov     x0, #1                  // what the timestamps count in
+        ADR_L   x1, s_h_cntfrq
         bl      write_cstr
         mov     x0, #1
-        mov     x9, #1000
-        udiv    x1, x25, x9
+        mrs     x1, cntfrq_el0
         bl      write_u64
         mov     x0, #1
-        ADR_L   x1, s_c_us
+        ADR_L   x1, s_h_hz
         bl      write_cstr
-        tbnz    x26, #63, 8f
+        ADR_L   x0, s_h_before
+        bl      hello_freq
+        mov     x28, #0                 // the runs: the same job each time
+42:     add     x28, x28, #1
+        mov     x0, x28
+        bl      hello_run
+        cbz     x0, 8f
+        ldr     x9, [x20, #HP_REPEAT]
+        cmp     x28, x9
+        b.lo    42b
+        ADR_L   x0, s_h_after
+        bl      hello_freq
         ldr     x9, [x20, #HP_CACHED]
         cbz     x9, 5f
         ldr     x0, [x19, #HV_OUT_CPU]
@@ -950,6 +1046,298 @@ cmd_hello:
         b       finish
 8:      mov     x0, #0
         b       finish
+
+// uint64 hello_run(uint64 run x0) -> 1 if the job completed: builds and
+// submits the job, waits, and prints the time from submission to the wake-up
+// and what the GPU's timestamp and cycle counter say about the dispatch
+hello_run:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        str     d8, [sp, #64]
+        mov     x19, x0
+        ADR_L   x9, gpu_st              // the four words: all ones until written
+        ldr     x20, [x9, #GS_EVT_CPU]
+        add     x20, x20, #TS_AREA
+        mov     x10, #-1
+        stp     x10, x10, [x20]
+        stp     x10, x10, [x20, #16]
+        dsb     sy
+        ldr     x10, [x9, #GS_EVT_CACHED]
+        cbz     x10, 1f
+        mov     x0, x20
+        mov     x1, #32
+        bl      gpu_cache_clean
+1:      bl      hello_build
+        bl      gpu_cs_tail
+        mov     x21, x0                 // seq
+        bl      sys_clock_ns
+        mov     x22, x0
+        bl      gpu_submit
+        tbnz    x0, #63, 8f
+        mov     x0, x21
+        ldr     x1, =WAIT_NS
+        bl      gpu_wait
+        mov     x23, x0
+        bl      sys_clock_ns
+        sub     x22, x0, x22
+        mov     x0, x19
+        bl      hello_run_prefix
+        mov     x0, #1
+        ADR_L   x1, s_h_time
+        bl      write_cstr
+        mov     x0, #1
+        mov     x9, #1000
+        udiv    x1, x22, x9
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_c_us
+        bl      write_cstr
+        tbnz    x23, #63, 8f
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_EVT_CACHED]
+        cbz     x10, 2f
+        mov     x0, x20
+        mov     x1, #32
+        bl      gpu_cache_inval
+2:      mov     x0, x19
+        bl      hello_run_prefix
+        mov     x0, #1
+        ADR_L   x1, s_h_gpu
+        bl      write_cstr
+        ldp     x21, x22, [x20]         // timestamp, cycles before
+        ldp     x23, x24, [x20, #16]    // and after
+        cmn     x21, #1                 // any still all ones: not written
+        ccmn    x22, #1, #4, ne
+        ccmn    x23, #1, #4, ne
+        ccmn    x24, #1, #4, ne
+        b.ne    3f
+        mov     x0, #1
+        ADR_L   x1, s_h_ts_none
+        bl      write_cstr
+        b       7f
+3:      sub     x21, x23, x21           // ticks
+        sub     x22, x24, x22           // cycles
+        mrs     x23, cntfrq_el0
+        ucvtf   d0, x21                 // us = ticks * 1e6 / CNTFRQ_EL0
+        ADR_L   x9, d_1e6
+        ldr     d1, [x9]
+        fmul    d0, d0, d1
+        ucvtf   d1, x23
+        fdiv    d0, d0, d1
+        fmov    d8, d0
+        mov     x0, #1
+        bl      write_f64_2dp
+        mov     x0, #1
+        ADR_L   x1, s_h_us_ticks
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x21
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_ticks_cyc
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x22
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_cycles
+        bl      write_cstr
+        cbz     x22, 4f                 // MHz = cycles / us
+        cbz     x21, 5f
+        ucvtf   d0, x22
+        fdiv    d0, d0, d8
+        mov     x0, #1
+        bl      write_f64_2dp
+        mov     x0, #1
+        ADR_L   x1, s_h_mhz
+        bl      write_cstr
+        b       7f
+4:      mov     x0, #1
+        ADR_L   x1, s_h_cc_off
+        bl      write_cstr
+        b       7f
+5:      mov     x0, #1
+        ADR_L   x1, s_h_mhz_na
+        bl      write_cstr
+7:      mov     x0, #1
+        b       9f
+8:      mov     x0, #0
+9:      ldr     d8, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+
+// void hello_run_prefix(uint64 run x0): "hello: ", then "run N: " when
+// repeat is above 1
+hello_run_prefix:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        mov     x0, #1
+        ADR_L   x1, s_h_pre
+        bl      write_cstr
+        ADR_L   x9, hp
+        ldr     x9, [x9, #HP_REPEAT]
+        cmp     x9, #1
+        b.ls    1f
+        mov     x0, #1
+        ADR_L   x1, s_h_run
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x19
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_colon_sp
+        bl      write_cstr
+1:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void hello_task_rule(void): hp task = Mesa's choice of workgroups per task
+// (panvk's calculate_task_axis_and_increment, axis x): the threads a core
+// holds at this register allocation, min(max threads, registers per core /
+// regs), shared by its task slots, in whole workgroups, at least 1 and at
+// most the workgroups each core gets, ceil(jobs / cores)
+hello_task_rule:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x0, #GP_MAX_THREADS
+        bl      gpu_prop
+        mov     x19, x0
+        mov     x0, #GP_MAX_REGISTERS
+        bl      gpu_prop
+        mov     x20, x0
+        mov     x0, #GP_MAX_TASK_QUEUE
+        bl      gpu_prop
+        mov     x21, x0
+        mov     x0, #GP_SHADER_PRESENT
+        bl      gpu_prop
+        fmov    d0, x0                  // cores
+        cnt     v0.8b, v0.8b
+        addv    b0, v0.8b
+        fmov    w22, s0
+        ADR_L   x9, hp
+        ldr     x10, [x9, #HP_REGS]
+        udiv    x11, x20, x10           // threads by registers
+        cmp     x19, #0                 // the smaller of the two that are known
+        csel    x12, x11, x19, eq
+        cmp     x11, #0
+        csel    x11, x12, x11, eq
+        cmp     x11, x12
+        csel    x11, x11, x12, lo
+        cmp     x21, #1                 // task slots, at least 1
+        csinc   x13, x21, xzr, hs
+        add     x11, x11, x13           // threads per task, rounded up
+        sub     x11, x11, #1
+        udiv    x11, x11, x13
+        ldr     x10, [x9, #HP_WG]
+        udiv    x23, x11, x10           // workgroups per task
+        cmp     x22, #1
+        csinc   x13, x22, xzr, hs
+        ADR_L   x10, hv
+        ldr     x10, [x10, #HV_JOBS]
+        add     x10, x10, x13           // at most the workgroups of a core
+        sub     x10, x10, #1
+        udiv    x10, x10, x13
+        cmp     x23, x10
+        csel    x23, x23, x10, ls
+        mov     x10, #TASK_INCR_MAX
+        cmp     x23, x10
+        csel    x23, x23, x10, ls
+        cmp     x23, #1
+        csinc   x23, x23, xzr, hs
+        str     x23, [x9, #HP_TASK]
+        mov     x0, #1                  // task increment K (max threads T,
+        ADR_L   x1, s_h_rule            // registers R, task slots Q, cores C)
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x23
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_rule_t
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x19
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_rule_r
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x20
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_rule_q
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x21
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_rule_c
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x22
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_rule_end
+        bl      write_cstr
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void hello_freq(const char *when x0): "hello: GPU clock (devfreq) WHEN: "
+// and the text of the GPU's devfreq cur_freq, read-only; a missing file is
+// only reported
+hello_freq:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x0, #1
+        ADR_L   x1, s_h_freq
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x19
+        bl      write_cstr
+        ADR_L   x0, s_freq_path
+        bl      sys_open_ro
+        tbnz    x0, #63, 3f
+        mov     x20, x0
+        ADR_L   x1, freq_buf
+        mov     x2, #31
+        bl      sys_read_all
+        mov     x19, x0                 // bytes, 0 on an error
+        mov     x0, x20
+        bl      sys_close
+        cbz     x19, 3f
+        ADR_L   x9, freq_buf
+2:      cbz     x19, 21f                // drop the trailing newline
+        sub     x10, x19, #1
+        ldrb    w11, [x9, x10]
+        cmp     w11, #10                // newline
+        b.ne    21f
+        mov     x19, x10
+        b       2b
+21:     strb    wzr, [x9, x19]
+        mov     x0, #1
+        ADR_L   x1, freq_buf
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x1, s_h_hz
+        bl      write_cstr
+        b       9f
+3:      mov     x0, #1
+        ADR_L   x1, s_h_freq_none
+        bl      write_cstr
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
 
 // uint64 hello_fits(void) -> 1 if the GPU memory of the run (sync object,
 // ring, code, descriptors, output and input buffers, each in whole pages)
@@ -1099,6 +1487,14 @@ hello_print_params:
         ldr     x1, [x20, #HV_IN_BYTES]
         mov     x2, #1
         bl      gpu_kv
+        ADR_L   x0, s_h_task
+        ldr     x1, [x19, #HP_TASK]
+        mov     x2, #1
+        bl      gpu_kv
+        ADR_L   x0, s_h_repeat
+        ldr     x1, [x19, #HP_REPEAT]
+        mov     x2, #1
+        bl      gpu_kv
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -1214,6 +1610,722 @@ hello_report:
         ldp     x29, x30, [sp], #80
         ret
 
+// --- import: making existing memory visible to the GPU -------------------------
+
+// void import_check_build(uint64 alias x0, uint64 bytes x1): stage a job
+// (without its completion) that reads 16 bytes at CHECK_POINTS points of the
+// import, from its first 16 bytes to its last 16, and copies them next to the
+// sync object (CHECK_RESULT). The command stream reads them itself with
+// LOAD_MULTIPLE, through the GPU's MMU and L2 like a shader would, and writes
+// them with STORE_MULTIPLE: no shader needed. Both are asynchronous (the
+// "other" scoreboard entry): a WAIT follows each before its registers are
+// used or reused. Only the scratch registers r40..r47.
+import_check_build:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        sub     x20, x1, #16            // the last point
+        bl      gpu_cs_begin
+        movz    x0, #(CS_SET_SB_ENTRY << 8), lsl #48 // endpoint 0, other 0
+        bl      gpu_cs_emit
+        mov     x0, #CSR_FLUSH_ID       // clean and invalidate the GPU caches
+        mov     x1, #0
+        bl      gpu_cs_move32
+        ldr     x0, =((CS_FLUSH_CACHE2 << 56) | (CSR_FLUSH_ID << 40) | CS_FLUSH_CLEAN_INV_ALL)
+        bl      gpu_cs_emit
+        ldr     x0, =((CS_WAIT << 56) | (1 << 16))
+        bl      gpu_cs_emit
+        ADR_L   x9, gpu_st
+        ldr     x1, [x9, #GS_EVT_GPU]
+        add     x1, x1, #CHECK_RESULT
+        mov     x0, #IC_DST
+        bl      gpu_cs_move48
+        mov     x21, #0
+1:      mul     x1, x20, x21            // point k: (bytes - 16) * k / 15, 16-aligned
+        mov     x9, #(CHECK_POINTS - 1)
+        udiv    x1, x1, x9
+        and     x1, x1, #~15
+        add     x1, x1, x19
+        mov     x0, #IC_SRC
+        bl      gpu_cs_move48
+        ldr     x0, =((CS_LOAD_MULTIPLE << 56) | (IC_DATA << 48) | (IC_SRC << 40) | (0xF << 16))
+        bl      gpu_cs_emit
+        bl      gpu_cs_wait_all
+        ldr     x0, =((CS_STORE_MULTIPLE << 56) | (IC_DATA << 48) | (IC_DST << 40) | (0xF << 16))
+        add     x0, x0, x21, lsl #4     // at the destination + 16 k
+        bl      gpu_cs_emit
+        bl      gpu_cs_wait_all
+        add     x21, x21, #1
+        cmp     x21, #CHECK_POINTS
+        b.lo    1b
+        mov     x0, #CSR_FLUSH_ID       // the copy out of the GPU caches
+        mov     x1, #0
+        bl      gpu_cs_move32
+        ldr     x0, =((CS_FLUSH_CACHE2 << 56) | (CSR_FLUSH_ID << 40) | CS_FLUSH_CLEAN_INV)
+        bl      gpu_cs_emit
+        ldr     x0, =((CS_WAIT << 56) | (1 << 16))
+        bl      gpu_cs_emit
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 import_check_words(uint64 bytes x0) -> words of the job's copy that
+// hold their index in the source (4 * CHECK_POINTS when all do). Leaf.
+import_check_words:
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_EVT_CPU]
+        add     x10, x10, #CHECK_RESULT
+        sub     x11, x0, #16
+        mov     x12, #0                 // k
+        mov     x0, #0
+1:      mul     x13, x11, x12
+        mov     x14, #(CHECK_POINTS - 1)
+        udiv    x13, x13, x14
+        and     x13, x13, #~15
+        lsr     x13, x13, #2            // the index of its first word
+        mov     x14, #0
+2:      ldr     w15, [x10], #4
+        add     x16, x13, x14
+        cmp     w15, w16
+        cinc    x0, x0, eq
+        add     x14, x14, #1
+        cmp     x14, #4
+        b.lo    2b
+        add     x12, x12, #1
+        cmp     x12, #CHECK_POINTS
+        b.lo    1b
+        ret
+
+// void fill_index(uint32 *p x0, uint64 bytes x1): p[i] = i; bytes a multiple
+// of 64. Leaf.
+fill_index:
+        ADR_L   x9, idx0123
+        ldr     q0, [x9]
+        movi    v4.4s, #4
+        add     v1.4s, v0.4s, v4.4s
+        add     v2.4s, v1.4s, v4.4s
+        add     v3.4s, v2.4s, v4.4s
+        movi    v4.4s, #16
+1:      stp     q0, q1, [x0], #32
+        stp     q2, q3, [x0], #32
+        add     v0.4s, v0.4s, v4.4s
+        add     v1.4s, v1.4s, v4.4s
+        add     v2.4s, v2.4s, v4.4s
+        add     v3.4s, v3.4s, v4.4s
+        subs    x1, x1, #64
+        b.hi    1b
+        ret
+
+// void copy64(void *dst x0, const void *src x1, uint64 bytes x2): bytes a
+// multiple of 64. Leaf.
+copy64:
+1:      ldp     q0, q1, [x1], #32
+        ldp     q2, q3, [x1], #32
+        stp     q0, q1, [x0], #32
+        stp     q2, q3, [x0], #32
+        subs    x2, x2, #64
+        b.hi    1b
+        ret
+
+// void put_ms(uint64 ns x0): ns / 1e6 with two decimals, on stdout
+put_ms:
+        scvtf   d0, x0
+        ADR_L   x9, d_1e6
+        ldr     d1, [x9]
+        fdiv    d0, d0, d1
+        mov     x0, #1
+        b       write_f64_2dp
+
+// void put_ms_gib(uint64 ns x0): the ms per GiB of the import's size
+put_ms_gib:
+        scvtf   d0, x0
+        ADR_L   x9, d_1e6
+        ldr     d1, [x9]
+        fdiv    d0, d0, d1
+        ADR_L   x9, imp_mb
+        ldr     x9, [x9]
+        scvtf   d1, x9
+        ADR_L   x9, d_1024
+        ldr     d2, [x9]
+        fdiv    d1, d2, d1
+        fmul    d0, d0, d1
+        mov     x0, #1
+        b       write_f64_2dp
+
+// void put_gbs(uint64 bytes x0, uint64 ns x1): bytes / ns, in GB/s
+put_gbs:
+        scvtf   d0, x0
+        scvtf   d1, x1
+        fdiv    d0, d0, d1
+        mov     x0, #1
+        b       write_f64_2dp
+
+// void put_phases(uint64 *ns x0, uint64 per_gib x1): "import A, mmap B, ...,
+// free (unpin) I ms", the IMP_PHASES times (per GiB of the import's size if
+// per_gib)
+put_phases:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, #0
+1:      mov     x0, #1
+        ADR_L   x1, phase_names
+        ldr     x1, [x1, x21, lsl #3]
+        bl      write_cstr
+        ldr     x0, [x19, x21, lsl #3]
+        cbz     x20, 2f
+        bl      put_ms_gib
+        b       3f
+2:      bl      put_ms
+3:      add     x21, x21, #1
+        cmp     x21, #IMP_PHASES
+        b.lo    1b
+        mov     x0, #1
+        ADR_L   x1, s_i_ms
+        bl      write_cstr
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 import_copy(void) -> 1 if the copy alternative ran: the source, in
+// COPY_CHUNK pieces, into a COPY_RING_BYTES CPU-cached kbase buffer used as a
+// ring (written once beforehand, so that its first-touch faults are not
+// timed), each piece then cleaned out of the CPU caches (gpu_cache_clean), as
+// the GPU would need it; the two timed apart
+import_copy:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ldr     x0, =COPY_RING_BYTES
+        ldr     x1, =GMEM_DATA_CACHED
+        bl      gpu_alloc
+        cbz     x0, 8f
+        mov     x19, x0                 // the ring
+        mov     x20, x2                 // its flags
+        ldr     x1, =COPY_RING_BYTES
+        bl      gpu_zero_g
+        mov     x0, #1
+        ADR_L   x1, s_i_ring
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x20
+        mov     x2, #0
+        bl      gpu_write_hex
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+        ADR_L   x9, imp_src
+        ldr     x20, [x9]               // source
+        ADR_L   x9, imp_bytes
+        ldr     x21, [x9]               // bytes
+        mov     x23, #0                 // offset
+        mov     x24, #0                 // copy ns
+        mov     x25, #0                 // clean ns
+1:      cmp     x23, x21
+        b.hs    2f
+        sub     x22, x21, x23           // this piece: min(COPY_CHUNK, what is left)
+        ldr     x9, =COPY_CHUNK
+        cmp     x22, x9
+        csel    x22, x22, x9, lo
+        ldr     x9, =(COPY_RING_BYTES - 1)
+        and     x26, x23, x9
+        add     x26, x26, x19           // where in the ring
+        mov     x27, x23                // the last piece's offset
+        bl      sys_clock_ns
+        mov     x28, x0
+        mov     x0, x26
+        add     x1, x20, x23
+        mov     x2, x22
+        bl      copy64
+        bl      sys_clock_ns
+        sub     x9, x0, x28
+        add     x24, x24, x9
+        mov     x28, x0
+        mov     x0, x26
+        mov     x1, x22
+        bl      gpu_cache_clean
+        bl      sys_clock_ns
+        sub     x9, x0, x28
+        add     x25, x25, x9
+        add     x23, x23, x22
+        b       1b
+2:      ldr     w9, [x26]               // the last piece starts with its index
+        lsr     x10, x27, #2
+        cmp     w9, w10
+        b.ne    7f
+        mov     x0, #1                  // copy: MB MiB in pieces: copy, clean, both
+        ADR_L   x1, s_i_copy
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x9, imp_mb
+        ldr     x1, [x9]
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_i_copy2
+        bl      write_cstr
+        mov     x0, x24
+        bl      put_ms
+        mov     x0, #1
+        ADR_L   x1, s_i_ms_eq
+        bl      write_cstr
+        mov     x0, x21
+        mov     x1, x24
+        bl      put_gbs
+        mov     x0, #1
+        ADR_L   x1, s_i_clean
+        bl      write_cstr
+        mov     x0, x25
+        bl      put_ms
+        mov     x0, #1
+        ADR_L   x1, s_i_ms_eq
+        bl      write_cstr
+        mov     x0, x21
+        mov     x1, x25
+        bl      put_gbs
+        mov     x0, #1
+        ADR_L   x1, s_i_both
+        bl      write_cstr
+        mov     x0, x21
+        add     x1, x24, x25
+        bl      put_gbs
+        mov     x0, #1
+        ADR_L   x1, s_i_gbs_nl
+        bl      write_cstr
+        mov     x0, x19
+        bl      gpu_free
+        cmp     x0, #0
+        cset    x0, eq
+        b       9f
+7:      mov     x0, #2
+        ADR_L   x1, s_i_copy_bad
+        bl      write_cstr
+        mov     x0, x19
+        bl      gpu_free
+8:      mov     x0, #0
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
+// int64 import_check_run(void) -> x0 the words of the check job that came
+// back right (0 to 4 * CHECK_POINTS), or -1 if the job failed; x1 its time
+// from submission to the wake-up (ns)
+import_check_run:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x9, gpu_st              // poison where its words go
+        ldr     x10, [x9, #GS_EVT_CPU]
+        add     x10, x10, #CHECK_RESULT
+        ldr     w11, =POISON
+        mov     x12, #(4 * CHECK_POINTS)
+1:      str     w11, [x10], #4
+        subs    x12, x12, #1
+        b.ne    1b
+        dsb     sy
+        ldr     x10, [x9, #GS_EVT_CACHED]
+        cbz     x10, 2f
+        ldr     x0, [x9, #GS_EVT_CPU]
+        add     x0, x0, #CHECK_RESULT
+        mov     x1, #(16 * CHECK_POINTS)
+        bl      gpu_cache_clean
+2:      ADR_L   x9, gpu_st
+        ldr     x0, [x9, #GS_IMP_ALIAS]
+        ldr     x1, [x9, #GS_IMP_BYTES]
+        bl      import_check_build
+        bl      gpu_cs_tail
+        mov     x19, x0                 // seq
+        bl      sys_clock_ns
+        mov     x20, x0
+        bl      gpu_submit
+        tbnz    x0, #63, 8f
+        mov     x0, x19
+        ldr     x1, =WAIT_NS
+        bl      gpu_wait
+        mov     x21, x0
+        bl      sys_clock_ns
+        sub     x20, x0, x20
+        tbnz    x21, #63, 8f
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_EVT_CACHED]
+        cbz     x10, 3f
+        ldr     x0, [x9, #GS_EVT_CPU]
+        add     x0, x0, #CHECK_RESULT
+        mov     x1, #(16 * CHECK_POINTS)
+        bl      gpu_cache_inval
+3:      ADR_L   x9, gpu_st
+        ldr     x0, [x9, #GS_IMP_BYTES]
+        bl      import_check_words
+        b       9f
+8:      mov     x0, #-1
+        mov     x20, #0
+9:      mov     x1, x20
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 import_rep(uint64 rep x0) -> 1 if every phase worked and both checks
+// read what the source holds. The phases, each timed into imp_t (and added to
+// imp_sum): MEM_IMPORT, mmap of the cookie, STICKY_RESOURCE_MAP (pins, maps),
+// the check job, STICKY_RESOURCE_UNMAP (the pages stay pinned), the map again
+// (no pinning now), the check again, the unmap again, munmap of the alias
+// (unpins). On a failure the import is left as it is: gpu_close releases it
+// after the queue and its group are gone, so that no job can still read it.
+import_rep:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        ADR_L   x20, imp_t
+        mov     x22, #0                 // words right: the first check
+        mov     x23, #0                 // and the second
+        bl      sys_clock_ns
+        mov     x21, x0
+        ADR_L   x9, imp_src
+        ldr     x0, [x9]
+        ADR_L   x9, imp_bytes
+        ldr     x1, [x9]
+        bl      gpu_import
+        tbnz    x0, #63, 8f
+        bl      sys_clock_ns
+        sub     x9, x0, x21
+        str     x9, [x20]               // 0 import
+        ADR_L   x9, gpu_st              // whole pages: as many bytes as the
+        ldr     x1, [x9, #GS_IMP_BYTES] // source, which is whole MiB
+        ADR_L   x9, imp_bytes
+        ldr     x9, [x9]
+        cmp     x1, x9
+        b.eq    1f
+        mov     x0, #2
+        ADR_L   x1, s_i_size
+        bl      write_cstr
+        b       8f
+1:      bl      sys_clock_ns
+        mov     x21, x0
+        bl      gpu_import_mmap
+        cbz     x0, 8f
+        bl      sys_clock_ns
+        sub     x9, x0, x21
+        str     x9, [x20, #8]           // 1 mmap
+        mov     x21, x0
+        bl      gpu_import_map
+        tbnz    x0, #63, 8f
+        bl      sys_clock_ns
+        sub     x9, x0, x21
+        str     x9, [x20, #16]          // 2 map (pin)
+        bl      import_check_run
+        tbnz    x0, #63, 8f
+        mov     x22, x0
+        str     x1, [x20, #24]          // 3 check
+        bl      sys_clock_ns
+        mov     x21, x0
+        bl      gpu_import_unmap
+        tbnz    x0, #63, 8f
+        bl      sys_clock_ns
+        sub     x9, x0, x21
+        str     x9, [x20, #32]          // 4 unmap
+        mov     x21, x0
+        bl      gpu_import_map
+        tbnz    x0, #63, 8f
+        bl      sys_clock_ns
+        sub     x9, x0, x21
+        str     x9, [x20, #40]          // 5 map again
+        bl      import_check_run
+        tbnz    x0, #63, 8f
+        mov     x23, x0
+        str     x1, [x20, #48]          // 6 check again
+        bl      sys_clock_ns
+        mov     x21, x0
+        bl      gpu_import_unmap
+        tbnz    x0, #63, 8f
+        bl      sys_clock_ns
+        sub     x9, x0, x21
+        str     x9, [x20, #56]          // 7 unmap again
+        mov     x21, x0
+        bl      gpu_import_free
+        tbnz    x0, #63, 8f
+        bl      sys_clock_ns
+        sub     x9, x0, x21
+        str     x9, [x20, #64]          // 8 free (unpin)
+        ADR_L   x9, imp_sum
+        mov     x10, #0
+4:      ldr     x11, [x20, x10, lsl #3]
+        ldr     x12, [x9, x10, lsl #3]
+        add     x12, x12, x11
+        str     x12, [x9, x10, lsl #3]
+        add     x10, x10, #1
+        cmp     x10, #IMP_PHASES
+        b.lo    4b
+        mov     x0, #1                  // import rep R: phases; words
+        ADR_L   x1, s_i_rep
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x19
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_colon_sp
+        bl      write_cstr
+        mov     x0, x20
+        mov     x1, #0
+        bl      put_phases
+        mov     x0, #1
+        ADR_L   x1, s_i_words
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x22
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_i_words2
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x23
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_i_words3
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x1, s_i_rep
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x19
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_i_per_gib
+        bl      write_cstr
+        mov     x0, x20
+        mov     x1, #1
+        bl      put_phases
+        mov     x9, #(4 * CHECK_POINTS)
+        cmp     x22, x9
+        ccmp    x23, x9, #0, eq
+        cset    x0, eq
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// import MB [REPS] [rdonly=0|1] [thp=0|1]
+cmd_import:
+        cmp     x19, #3
+        b.lo    usage
+        ldr     x0, [x20, #16]          // MB
+        bl      parse_num
+        cbz     x1, usage
+        cbz     x0, usage
+        cmp     x0, #IMPORT_MB_MAX
+        b.hi    usage
+        ADR_L   x9, imp_mb
+        str     x0, [x9]
+        lsl     x0, x0, #20
+        ADR_L   x9, imp_bytes
+        str     x0, [x9]
+        mov     x22, #3                 // reps
+        mov     x23, #0                 // rdonly
+        mov     x24, #0                 // thp
+        add     x25, x20, #24           // the other arguments
+        sub     x26, x19, #3
+1:      cbz     x26, 4f
+        ldr     x27, [x25], #8
+        sub     x26, x26, #1
+        mov     x0, x27
+        ADR_L   x1, s_key_rdonly
+        bl      kv_value
+        cbz     x0, 2f
+        bl      parse_num
+        cbz     x1, usage
+        cmp     x0, #1
+        b.hi    usage
+        mov     x23, x0
+        b       1b
+2:      mov     x0, x27
+        ADR_L   x1, s_key_thp
+        bl      kv_value
+        cbz     x0, 3f
+        bl      parse_num
+        cbz     x1, usage
+        cmp     x0, #1
+        b.hi    usage
+        mov     x24, x0
+        b       1b
+3:      mov     x0, x27                 // REPS
+        bl      parse_num
+        cbz     x1, usage
+        cbz     x0, usage
+        cmp     x0, #IMPORT_REPS_MAX
+        b.hi    usage
+        mov     x22, x0
+        b       1b
+4:      ADR_L   x9, imp_bytes           // the source: anonymous, touched
+        ldr     x0, [x9]
+        bl      sys_mmap_anon
+        cmn     x0, #4095
+        b.hs    .Limp_nomem
+        ADR_L   x9, imp_src
+        str     x0, [x9]
+        mov     x25, x0
+        ADR_L   x9, imp_bytes           // 4 KiB pages unless thp=1, as file-backed
+        ldr     x1, [x9]                // weights would have
+        mov     x2, #MADV_NOHUGEPAGE
+        mov     x3, #MADV_HUGEPAGE
+        cmp     x24, #0
+        csel    x2, x2, x3, eq
+        bl      sys_madvise
+        tbz     x0, #63, 5f
+        mov     x0, #2
+        ADR_L   x1, s_i_madvise
+        bl      write_cstr
+5:      bl      sys_clock_ns
+        mov     x26, x0
+        mov     x0, x25
+        ADR_L   x9, imp_bytes
+        ldr     x1, [x9]
+        bl      fill_index
+        bl      sys_clock_ns
+        sub     x26, x0, x26
+        cbz     x23, 6f                 // rdonly=1: the source read-only
+        mov     x0, x25
+        ADR_L   x9, imp_bytes
+        ldr     x1, [x9]
+        mov     x2, #PROT_READ
+        SYSCALL SYS_mprotect
+        tbz     x0, #63, 6f
+        mov     x1, x0
+        ADR_L   x0, s_i_mprotect
+        bl      gpu_err
+        b       .Limp_fail
+6:      mov     x0, #1                  // source: MB MiB, pages, filled in, rdonly
+        ADR_L   x1, s_i_src
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x9, imp_mb
+        ldr     x1, [x9]
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_i_src_4k
+        ADR_L   x2, s_i_src_thp
+        cmp     x24, #0
+        csel    x1, x1, x2, eq
+        bl      write_cstr
+        mov     x0, x26
+        bl      put_ms
+        mov     x0, #1
+        ADR_L   x1, s_i_src_ro
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x23
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+        bl      gpu_open
+        tbnz    x0, #63, .Limp_fail
+        bl      import_copy             // before the queue: 64 MiB of kbase memory
+        cbz     x0, .Limp_fail          // with nothing else
+        bl      gpu_queue_init
+        tbnz    x0, #63, .Limp_fail
+        mov     x23, #1
+7:      cmp     x23, x22
+        b.hi    8f
+        mov     x0, x23
+        bl      import_rep
+        cbz     x0, .Limp_fail
+        add     x23, x23, #1
+        b       7b
+8:      ADR_L   x19, imp_sum            // the means
+        mov     x10, #0
+81:     ldr     x11, [x19, x10, lsl #3]
+        udiv    x11, x11, x22
+        str     x11, [x19, x10, lsl #3]
+        add     x10, x10, #1
+        cmp     x10, #IMP_PHASES
+        b.lo    81b
+        mov     x0, #1
+        ADR_L   x1, s_i_mean
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x22
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_i_mean2
+        bl      write_cstr
+        mov     x0, x19
+        mov     x1, #0
+        bl      put_phases
+        mov     x0, #1
+        ADR_L   x1, s_i_mean_gib
+        bl      write_cstr
+        mov     x0, x19
+        mov     x1, #1
+        bl      put_phases
+        mov     x0, #1                  // from nothing to mapped and back: import,
+        ADR_L   x1, s_i_cycle           // mmap, map, unmap, free, per GiB
+        bl      write_cstr
+        ldp     x9, x10, [x19]
+        add     x0, x9, x10
+        ldr     x9, [x19, #16]
+        add     x0, x0, x9
+        ldr     x9, [x19, #32]
+        add     x0, x0, x9
+        ldr     x9, [x19, #64]
+        add     x0, x0, x9
+        bl      put_ms_gib
+        mov     x0, #1
+        ADR_L   x1, s_i_ms_gib
+        bl      write_cstr
+        mov     x0, #1                  // kept pinned: the map and unmap again
+        ADR_L   x1, s_i_pinned
+        bl      write_cstr
+        ldr     x9, [x19, #40]
+        ldr     x10, [x19, #56]
+        add     x0, x9, x10
+        bl      put_ms_gib
+        mov     x0, #1
+        ADR_L   x1, s_i_ms_gib
+        bl      write_cstr
+        bl      import_unmap_src
+        mov     x0, #1
+        b       finish
+.Limp_nomem:
+        mov     x1, x0
+        ADR_L   x0, s_i_src_mmap
+        bl      gpu_err
+        mov     x0, #0
+        b       finish
+.Limp_fail:
+        bl      gpu_close               // the import and the queue go first
+        bl      import_unmap_src
+        mov     x0, #0
+        b       finish
+
+// void import_unmap_src(void): munmap of the source
+import_unmap_src:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, imp_src
+        ldr     x0, [x9]
+        cbz     x0, 1f
+        str     xzr, [x9]
+        ADR_L   x9, imp_bytes
+        ldr     x1, [x9]
+        bl      sys_munmap
+1:      ldp     x29, x30, [sp], #16
+        ret
+
 // --- dump: the encodings, no device ------------------------------------------------
 
 cmd_dump:
@@ -1273,6 +2385,14 @@ cmd_dump:
         add     x22, x22, #8
         cmp     x22, #D_SIZE
         b.lo    1b
+        mov     x0, #1
+        ADR_L   x1, s_d_import
+        bl      write_cstr
+        ldr     x0, =FAKE_ALIAS
+        mov     x1, #(64 << 20)
+        bl      import_check_build
+        bl      gpu_cs_tail
+        bl      gpu_cs_dump
         mov     x0, #0
         bl      sys_exit_group
 
@@ -1359,6 +2479,8 @@ hello_keys:
         .quad s_key_u2, HP_U2, 0, -1, 4
         .quad s_key_u3, HP_U3, 0, -1, 8
         .quad s_key_in, HP_IN, 4, GPU_ALLOC_LIMIT, 0
+        .quad s_key_task, HP_TASK, 0, TASK_INCR_MAX, 0
+        .quad s_key_repeat, HP_REPEAT, 1, HELLO_REPEAT_MAX, 0
         .quad 0, 0, 0, 0, 0
 
 s_opt_dev:      .asciz "--dev"
@@ -1371,7 +2493,9 @@ s_usage:        .ascii "usage: gputest [--dev PATH] probe\n"
                 .ascii "       gputest [--dev PATH] hello SHADER.bin [n=N] [wg=W] [regs=32|64]\n"
                 .ascii "               [preload=MASK] [merge=0|1] [srt=0|1] [cached=0|1]\n"
                 .ascii "               [check=gid|none] [show=K] [stride=S] [u1=V] [u2=V]\n"
-                .ascii "               [u3=V] [in=BYTES] [save=PATH]\n"
+                .ascii "               [u3=V] [in=BYTES] [save=PATH] [task=K]\n"
+                .ascii "               [repeat=R]\n"
+                .ascii "       gputest [--dev PATH] import MB [REPS] [rdonly=0|1] [thp=0|1]\n"
                 .asciz "       gputest dump\n"
 s_ok:           .asciz ": OK\n"
 s_failed:       .asciz ": FAILED\n"
@@ -1416,6 +2540,8 @@ s_key_u2:       .asciz "u2"
 s_key_u3:       .asciz "u3"
 s_key_in:       .asciz "in"
 s_h_in:         .asciz "hello: input bytes "
+s_h_task:       .asciz "hello: task increment (0: Mesa's rule) "
+s_h_repeat:     .asciz "hello: dispatches "
 s_h_gpu_bytes:  .asciz "hello: GPU memory in all "
 s_h_big:        .asciz "gputest: hello needs "
 s_h_big2:       .asciz " bytes of GPU memory in all, over the limit of 67108864 (64 MiB)\n"
@@ -1439,7 +2565,32 @@ s_h_cached:     .asciz "hello: cached "
 s_h_where:      .asciz "hello: code at "
 s_h_desc:       .asciz ", descriptors at "
 s_h_out:        .asciz ", output at "
-s_h_time:       .asciz "hello: submit to wake-up: "
+s_h_time:       .asciz "submit to wake-up: "
+s_h_pre:        .asciz "hello: "
+s_h_run:        .asciz "run "
+s_h_gpu:        .asciz "GPU: "
+s_h_us_ticks:   .asciz " us ("
+s_h_ticks_cyc:  .asciz " ticks), "
+s_h_cycles:     .asciz " cycles, "
+s_h_mhz:        .asciz " MHz\n"
+s_h_mhz_na:     .asciz "MHz n/a\n"
+s_h_cc_off:     .asciz "the cycle counter is not running\n"
+s_h_ts_none:    .asciz "timestamps not written\n"
+s_h_cntfrq:     .asciz "hello: GPU timestamps counted at CNTFRQ_EL0 = "
+s_h_hz:         .asciz " Hz\n"
+s_h_freq:       .asciz "hello: GPU clock (devfreq) "
+s_h_before:     .asciz "before: "
+s_h_after:      .asciz "after: "
+s_h_freq_none:  .asciz "not readable\n"
+s_h_rule:       .asciz "hello: task increment by Mesa's rule: "
+s_h_rule_t:     .asciz " (max threads "
+s_h_rule_r:     .asciz ", registers per core "
+s_h_rule_q:     .asciz ", task slots "
+s_h_rule_c:     .asciz ", cores "
+s_h_rule_end:   .asciz ")\n"
+s_freq_path:    .asciz "/sys/class/devfreq/fb000000.gpu/cur_freq"
+s_key_task:     .asciz "task"
+s_key_repeat:   .asciz "repeat"
 s_h_out_row:    .asciz "out "
 s_h_match:      .asciz "hello: words equal to their index: "
 s_h_untouched:  .asciz "hello: words untouched (0xdeadbeef): "
@@ -1449,8 +2600,64 @@ s_h_guard_bad:  .asciz "hello: guard words after the threads: WRITTEN\n"
 s_d_cs:         .asciz "cs job 0:\n"
 s_d_hello:      .asciz "hello (defaults):\n"
 s_d_desc:       .asciz "hello descriptors:\n"
+s_d_import:     .asciz "import check (64 MiB at a fake alias):\n"
+s_cmd_import:   .asciz "import"
+s_key_rdonly:   .asciz "rdonly"
+s_key_thp:      .asciz "thp"
+s_colon_sp:     .asciz ": "
+s_i_ms:         .asciz " ms\n"
+s_i_ms_eq:      .asciz " ms = "
+s_i_gbs_nl:     .asciz " GB/s\n"
+s_i_ms_gib:     .asciz " ms per GiB\n"
+s_i_src:        .asciz "import: source "
+s_i_src_4k:     .asciz " MiB anonymous, 4 KiB pages (MADV_NOHUGEPAGE), filled in "
+s_i_src_thp:    .asciz " MiB anonymous, huge pages asked (MADV_HUGEPAGE), filled in "
+s_i_src_ro:     .asciz " ms, read-only "
+s_i_src_mmap:   .asciz "import: mmap of the source"
+s_i_madvise:    .asciz "import: madvise failed (no transparent huge pages?), going on\n"
+s_i_mprotect:   .asciz "import: mprotect of the source to read-only"
+s_i_ring:       .asciz "copy: 64 MiB CPU-cached kbase buffer, flags "
+s_i_copy:       .asciz "copy: "
+s_i_copy2:      .asciz " MiB into it in pieces of up to 4 MiB, one thread: copy "
+s_i_clean:      .asciz " GB/s, cache clean "
+s_i_both:       .asciz " GB/s, both "
+s_i_copy_bad:   .asciz "copy: the ring does not hold what was copied\n"
+s_i_size:       .asciz "import: the kernel's size of it is not the source's\n"
+s_i_rep:        .asciz "import rep "
+s_i_per_gib:    .asciz " per GiB: "
+s_i_words:      .asciz "  the check read "
+s_i_words2:     .asciz " of 64 words right, the check again "
+s_i_words3:     .asciz "\n"
+s_i_mean:       .asciz "import: mean of "
+s_i_mean2:      .asciz " reps: "
+s_i_mean_gib:   .asciz "import: mean per GiB: "
+s_i_cycle:      .asciz "import: visible and back (import, mmap, map, unmap, free): "
+s_i_pinned:     .asciz "import: kept pinned, map again and unmap again: "
+s_ph_import:    .asciz "import "
+s_ph_mmap:      .asciz ", mmap "
+s_ph_map:       .asciz ", map (pin) "
+s_ph_check:     .asciz ", check "
+s_ph_unmap:     .asciz ", unmap "
+s_ph_map2:      .asciz ", map again "
+s_ph_check2:    .asciz ", check again "
+s_ph_unmap2:    .asciz ", unmap again "
+s_ph_free:      .asciz ", free (unpin) "
+        .balign 8
+phase_names:    .quad s_ph_import, s_ph_mmap, s_ph_map, s_ph_check, s_ph_unmap
+                .quad s_ph_map2, s_ph_check2, s_ph_unmap2, s_ph_free
+d_1e6:          .double 1000000.0
+d_1024:         .double 1024.0
+        .balign 16
+idx0123:        .word 0, 1, 2, 3
 
         .bss
+        .balign 8
+imp_mb:         .skip 8
+imp_bytes:      .skip 8
+imp_src:        .skip 8
+imp_t:          .skip 8 * IMP_PHASES    // the phases of a rep (ns)
+imp_sum:        .skip 8 * IMP_PHASES    // their sums, then means
+freq_buf:       .skip 32
         .balign 64
 hp:             .skip HP_SIZE
         .balign 64
