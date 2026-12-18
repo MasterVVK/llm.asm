@@ -13,7 +13,8 @@
 //   memory sits in the EXEC_VA zone (2^47 and up) and is mapped by its GPU
 //   address as the mmap offset. The GPU is not coherent with the CPU caches:
 //   see GMEM_* in gpu_defs.s and gpu_cache_clean / gpu_cache_inval. All our
-//   allocations together stay under GPU_ALLOC_LIMIT.
+//   allocations together stay under gpu_alloc_limit (GPU_ALLOC_LIMIT unless
+//   the caller sets another before allocating).
 // - gpu_queue_init: the sync object (CSF event memory, uncached on both
 //   sides), the ring (GPU-uncached, as the upstream panthor driver maps its
 //   rings), a compute-only queue group, its queue: QUEUE_REGISTER,
@@ -62,7 +63,7 @@
         .global gpu_cs_dump, gpu_submit, gpu_wait, gpu_close, gpu_cache_clean
         .global gpu_cache_inval, gpu_write_hex, gpu_kv, gpu_err, gpu_st
         .global gpu_import, gpu_import_mmap, gpu_import_map, gpu_import_unmap
-        .global gpu_import_free, gpu_import_drop
+        .global gpu_import_free, gpu_import_drop, gpu_alloc_limit
 
 // void gpu_set_dev(const char *path x0): the node gpu_open opens (default
 // /dev/mali0)
@@ -729,7 +730,8 @@ gpu_alloc:
         lsl     x22, x20, #12           // bytes
         ldr     x9, [x19, #GS_TOTAL]
         add     x9, x9, x22
-        mov     x10, #GPU_ALLOC_LIMIT
+        ADR_L   x10, gpu_alloc_limit
+        ldr     x10, [x10]
         cmp     x9, x10
         b.hi    .Lga_limit
         ldr     x9, [x19, #GS_NALLOC]
@@ -1917,6 +1919,10 @@ s_p_thread_features: .asciz "  thread features: "
 s_p_tls:        .asciz "  TLS threads: "
 s_p_mmu:        .asciz "  MMU features: "
 s_p_coherency:  .asciz "  coherency mode (31 = none): "
+
+        .data
+        .balign 8
+gpu_alloc_limit: .quad GPU_ALLOC_LIMIT   // bytes of GPU memory at most
 
         .bss
         .balign 64

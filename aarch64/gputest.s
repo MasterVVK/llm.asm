@@ -36,6 +36,10 @@
 //       munmap of the alias (unpins). Prints ms and ms per GiB per rep and
 //       their means. At most MB MiB pinned at a time, and 64 MiB of kbase
 //       memory besides.
+//   gputest [--dev PATH] kq SHADER.bin wgs=N out=BYTES [key=value ...]
+//       a kernel test: the shader over wgs workgroups (see "kq" below), its
+//       buffers loaded from files, its output compared with a file word for
+//       word.
 //   gputest dump
 //       no device: prints the command streams of "cs", "hello" and the
 //       import check and the descriptors of "hello", built with fixed fake
@@ -90,6 +94,29 @@
 // Uniforms (FAU, 4 entries of 64 bits): u0 = GPU address of the output
 // buffer; u1 = GPU address of the input buffer; u2.w0 = n; u3 = 0 — u1..u3
 // unless given. Thread storage: no TLS, no workgroup memory.
+// kq: a kernel and its buffers as files
+// (the syntax of aarch64/shaders/KERNELS.md section 11)
+// - SHADER.bin as for hello; workgroups of wg threads along x (default 64),
+//   wgs of them (one dispatch, x only); regs (default 64), preload (default
+//   0x0280), merge, task (default 0: Mesa's rule), repeat, cached (the output
+//   CPU-cached, with explicit cache maintenance; default 0) and show (output
+//   words printed, default 0) as for hello. SRT 0, no TLS, no workgroup
+//   memory.
+// - inD=FILE (D = 0..7; section 11 uses in0..in3): a buffer holding the
+//   file at a page-aligned address, read-only for the GPU, written once and
+//   cleaned out of the CPU's caches.
+// - out=BYTES: the output buffer, a multiple of 4, filled with 0xDEADBEEF
+//   and followed by 64 guard words of 0xDEADBEEF that must stay untouched.
+// - fau=E,E,..: the FAU entries (at most 16, 64 bits each), in order. E is
+//   out or inD (that buffer's GPU address), either one +OFFSET, or a number
+//   (decimal, or 0x hex up to 64 bits). Without fau= the FAU is empty.
+// - expect=FILE: out bytes compared with the output 32-bit word for word:
+//   "kq: output matches FILE (N words)", or "kq: D of N words differ" and
+//   up to 8 lines "word I: got 0x.. expected 0x..", and the run fails. The
+//   guard words are checked either way. save=PATH writes the output.
+// - All the GPU memory (4 KiB sync page, 64 KiB ring, the code, a page of
+//   descriptors, the buffers) stays within 64 MiB: checked before the device
+//   is opened.
 // Timing, per dispatch: "submit to wake-up: N us" (the CPU's view), then the
 // GPU's: STORE_STATE of the system timestamp and of the GPU's cycle counter
 // right before RUN_COMPUTE and right after the WAIT for it, into the sync
@@ -165,7 +192,23 @@
         .equ HP_IN,             120             // in=BYTES, 0 = jobs * W * 4
         .equ HP_TASK,           128             // task=K, 0 = Mesa's rule
         .equ HP_REPEAT,         136             // repeat=R
-        .equ HP_SIZE,           144
+        .equ HP_KWGS,           144             // kq: workgroups
+        .equ HP_KOUT,           152             // the output's bytes
+        .equ HP_KEXP,           160             // expect=FILE or 0
+        .equ HP_KFAU,           168             // the text of fau= or 0
+        .equ HP_KIN,            176             // in0..in7: paths or 0
+        .equ KQ_INS,            8
+        .equ HP_SIZE,           (HP_KIN + 8 * KQ_INS)
+        .equ KQ_FAU_MAX,        16
+        .equ KQ_OUT,            KQ_INS          // kq_buf: in0..in7, then out
+        .equ KB_CPU,            0               // kq_buf: CPU, GPU address,
+        .equ KB_GPU,            8               // bytes, the file's descriptor
+        .equ KB_BYTES,          16
+        .equ KB_FD,             24
+        .equ KB_SZ,             32
+        .equ D_KFAU,            0x400           // kq: the FAU table
+        .equ GMEM_IN_CACHED,    0x01007         // kq's inputs: CPU-cached, GPU reads
+        .equ KQ_DIFF_SHOWN,     8
         .equ HV_JOBS,           0
         .equ HV_THREADS,        8
         .equ HV_OUT_BYTES,      16
@@ -202,6 +245,8 @@ _start:
 1:      cmp     x19, #2
         b.lo    usage
         ldr     x21, [x20, #8]          // the command
+        ADR_L   x9, g_cmd               // its name heads the lines of runs
+        str     x21, [x9]
         mov     x0, x21
         ADR_L   x1, s_cmd_probe
         bl      str_eq
@@ -222,6 +267,10 @@ _start:
         ADR_L   x1, s_cmd_import
         bl      str_eq
         cbnz    x0, cmd_import
+        mov     x0, x21
+        ADR_L   x1, s_cmd_kq
+        bl      str_eq
+        cbnz    x0, cmd_kq
 usage:
         mov     x0, #2
         ADR_L   x1, s_usage
@@ -620,7 +669,40 @@ hello_build:
         ldr     x10, [x19, #HV_IN_GPU]
         stp     x9, x10, [x21, #(D_BD + 32)]
         dsb     sy                      // the descriptors before the job
-        // the command stream
+        mov     x0, #0                  // SRT_0: table | 4 entries, or 0
+        ldr     x9, [x20, #HP_SRT]
+        cbz     x9, 1f
+        add     x0, x22, #(D_SRT + 4)
+1:      mov     x1, #FAU_COUNT          // FAU_0: pointer | count << 56
+        lsl     x1, x1, #56
+        add     x1, x1, x22
+        add     x2, x22, #D_SPD
+        add     x3, x22, #D_TSD
+        ldr     x4, [x20, #HP_WG]       // WG_SIZE: x - 1, y - 1 = 0, z - 1 = 0
+        sub     x4, x4, #1
+        ldr     x9, [x20, #HP_MERGE]
+        orr     x4, x4, x9, lsl #31
+        ldr     x5, [x19, #HV_JOBS]
+        ldr     x6, [x20, #HP_TASK]
+        bl      disp_emit
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void disp_emit(uint64 srt x0, uint64 fau x1, uint64 spd x2, uint64 tsd x3,
+// uint64 wg_size x4, uint64 jobs x5, uint64 task x6): the staged command
+// stream of one dispatch along x (without its completion): REQ_RESOURCE, the
+// GPU caches cleaned and invalidated, SRT_0, FAU_0 (pointer | count << 56),
+// SPD, TSD, GAO 0, WG_SIZE, the job offset 0 and size (jobs, 1, 1), the
+// timestamp and cycle counter, RUN_COMPUTE (task increment, 0 taken as 1),
+// the WAIT for it, the timestamp and cycle counter again, the caches cleaned
+disp_emit:
+        stp     x29, x30, [sp, #-80]!
+        stp     x0, x1, [sp, #16]
+        stp     x2, x3, [sp, #32]
+        stp     x4, x5, [sp, #48]
+        str     x6, [sp, #64]
         bl      gpu_cs_begin
         ldr     x0, =((CS_REQ_RESOURCE << 56) | 1)
         bl      gpu_cs_emit
@@ -633,31 +715,23 @@ hello_build:
         bl      gpu_cs_emit
         ldr     x0, =((CS_WAIT << 56) | (1 << 16))
         bl      gpu_cs_emit
-        mov     x1, #0                  // SRT_0: table | 4 entries, or 0
-        ldr     x9, [x20, #HP_SRT]
-        cbz     x9, 1f
-        add     x1, x22, #(D_SRT + 4)
-1:      mov     x0, #CSR_SRT
+        mov     x0, #CSR_SRT
+        ldr     x1, [sp, #16]
         bl      gpu_cs_move64
-        mov     x0, #CSR_FAU            // FAU_0: pointer | count << 56
-        mov     x1, #FAU_COUNT
-        lsl     x1, x1, #56
-        add     x1, x1, x22
+        mov     x0, #CSR_FAU
+        ldr     x1, [sp, #24]
         bl      gpu_cs_move64
         mov     x0, #CSR_SPD
-        add     x1, x22, #D_SPD
+        ldr     x1, [sp, #32]
         bl      gpu_cs_move64
         mov     x0, #CSR_TSD
-        add     x1, x22, #D_TSD
+        ldr     x1, [sp, #40]
         bl      gpu_cs_move64
         mov     x0, #CSR_GAO
         mov     x1, #0
         bl      gpu_cs_move32
-        ldr     x1, [x20, #HP_WG]       // WG_SIZE: x - 1, y - 1 = 0, z - 1 = 0
-        sub     x1, x1, #1
-        ldr     x9, [x20, #HP_MERGE]
-        orr     x1, x1, x9, lsl #31
         mov     x0, #CSR_WG_SIZE
+        ldr     x1, [sp, #48]
         bl      gpu_cs_move32
         mov     x0, #CSR_JOB_OFFSET
         mov     x1, #0
@@ -669,7 +743,7 @@ hello_build:
         mov     x1, #0
         bl      gpu_cs_move32
         mov     x0, #CSR_JOB_SIZE
-        ldr     x1, [x19, #HV_JOBS]
+        ldr     x1, [sp, #56]
         bl      gpu_cs_move32
         mov     x0, #(CSR_JOB_SIZE + 1)
         mov     x1, #1
@@ -684,7 +758,7 @@ hello_build:
         bl      gpu_cs_move48
         mov     x0, #0
         bl      hello_ts_pair
-        ldr     x1, [x20, #HP_TASK]     // RUN_COMPUTE: task increment, axis x
+        ldr     x1, [sp, #64]           // RUN_COMPUTE: task increment, axis x
         cmp     x1, #0
         csinc   x1, x1, xzr, ne
         movz    x0, #(CS_RUN_COMPUTE << 8), lsl #48
@@ -700,9 +774,7 @@ hello_build:
         bl      gpu_cs_emit
         ldr     x0, =((CS_WAIT << 56) | (1 << 16))
         bl      gpu_cs_emit
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #80
         ret
 
 // void hello_ts_pair(uint64 offset x0): STORE_STATE of the timestamp to
@@ -899,32 +971,8 @@ cmd_hello:
         tbnz    x0, #63, 8f
         ADR_L   x19, hv
         ADR_L   x20, hp
-        ldr     x22, [x19, #HV_CODE_BYTES] // executable memory: the code, zeros
-        add     x0, x22, #(16 + 127)
-        and     x0, x0, #~127
-        str     x0, [x19, #HV_EXEC_BYTES]
-        ldr     x1, =GMEM_EXEC
-        bl      gpu_alloc
+        bl      load_code
         cbz     x0, 8f
-        str     x0, [x19, #HV_EXEC_CPU]
-        str     x1, [x19, #HV_EXEC_GPU]
-        ldr     x1, [x19, #HV_EXEC_BYTES]
-        bl      gpu_zero_g
-        ldr     x0, [x19, #HV_EXEC_CPU]
-        ADR_L   x1, shader_buf
-        mov     x2, #0
-1:      ldr     x9, [x1, x2]
-        str     x9, [x0, x2]
-        add     x2, x2, #8
-        cmp     x2, x22
-        b.lo    1b
-        dsb     sy
-        mov     x0, #4096               // descriptors
-        ldr     x1, =GMEM_DATA
-        bl      gpu_alloc
-        cbz     x0, 8f
-        str     x0, [x19, #HV_DESC_CPU]
-        str     x1, [x19, #HV_DESC_GPU]
         ldr     x27, =GMEM_DATA         // the data buffers: uncached or cached
         ldr     x9, =GMEM_DATA_CACHED
         ldr     x10, [x20, #HP_CACHED]
@@ -963,7 +1011,8 @@ cmd_hello:
         ldr     x1, [x19, #HV_IN_BYTES]
         bl      gpu_cache_clean
 4:      dsb     sy
-        mov     x0, #1                  // where things are
+        bl      put_pre                 // where things are
+        mov     x0, #1
         ADR_L   x1, s_h_where
         bl      write_cstr
         mov     x0, #1
@@ -990,27 +1039,9 @@ cmd_hello:
         ldr     x9, [x20, #HP_TASK]     // task=0: Mesa's rule
         cbnz    x9, 41f
         bl      hello_task_rule
-41:     mov     x0, #1                  // what the timestamps count in
-        ADR_L   x1, s_h_cntfrq
-        bl      write_cstr
-        mov     x0, #1
-        mrs     x1, cntfrq_el0
-        bl      write_u64
-        mov     x0, #1
-        ADR_L   x1, s_h_hz
-        bl      write_cstr
-        ADR_L   x0, s_h_before
-        bl      hello_freq
-        mov     x28, #0                 // the runs: the same job each time
-42:     add     x28, x28, #1
-        mov     x0, x28
-        bl      hello_run
+41:     ADR_L   x0, hello_build
+        bl      run_series
         cbz     x0, 8f
-        ldr     x9, [x20, #HP_REPEAT]
-        cmp     x28, x9
-        b.lo    42b
-        ADR_L   x0, s_h_after
-        bl      hello_freq
         ldr     x9, [x20, #HP_CACHED]
         cbz     x9, 5f
         ldr     x0, [x19, #HV_OUT_CPU]
@@ -1047,9 +1078,58 @@ cmd_hello:
 8:      mov     x0, #0
         b       finish
 
-// uint64 hello_run(uint64 run x0) -> 1 if the job completed: builds and
-// submits the job, waits, and prints the time from submission to the wake-up
-// and what the GPU's timestamp and cycle counter say about the dispatch
+// uint64 run_series(void (*build)(void) x0) -> 1 if every run completed:
+// the timestamps' rate, the GPU's clock, hp's repeat runs of the job that
+// build stages (hello_run), the GPU's clock again
+run_series:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, g_build
+        str     x0, [x9]
+        bl      put_pre                 // what the timestamps count in
+        mov     x0, #1
+        ADR_L   x1, s_h_cntfrq
+        bl      write_cstr
+        mov     x0, #1
+        mrs     x1, cntfrq_el0
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_h_hz
+        bl      write_cstr
+        ADR_L   x0, s_h_before
+        bl      hello_freq
+        mov     x19, #0                 // the runs: the same job each time
+1:      add     x19, x19, #1
+        mov     x0, x19
+        bl      hello_run
+        cbz     x0, 9f
+        ADR_L   x9, hp
+        ldr     x9, [x9, #HP_REPEAT]
+        cmp     x19, x9
+        b.lo    1b
+        ADR_L   x0, s_h_after
+        bl      hello_freq
+        mov     x0, #1
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void put_pre(void): "<command>: " on stdout
+put_pre:
+        stp     x29, x30, [sp, #-16]!
+        mov     x0, #1
+        ADR_L   x1, g_cmd
+        ldr     x1, [x1]
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x1, s_colon_sp
+        bl      write_cstr
+        ldp     x29, x30, [sp], #16
+        ret
+
+// uint64 hello_run(uint64 run x0) -> 1 if the job completed: builds the job
+// (g_build), submits it, waits, and prints the time from submission to the
+// wake-up and what the GPU's timestamp and cycle counter say about it
 hello_run:
         stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
@@ -1069,7 +1149,9 @@ hello_run:
         mov     x0, x20
         mov     x1, #32
         bl      gpu_cache_clean
-1:      bl      hello_build
+1:      ADR_L   x9, g_build         // the command's job
+        ldr     x9, [x9]
+        blr     x9
         bl      gpu_cs_tail
         mov     x21, x0                 // seq
         bl      sys_clock_ns
@@ -1171,15 +1253,13 @@ hello_run:
         ldp     x29, x30, [sp], #80
         ret
 
-// void hello_run_prefix(uint64 run x0): "hello: ", then "run N: " when
+// void hello_run_prefix(uint64 run x0): "<command>: ", then "run N: " when
 // repeat is above 1
 hello_run_prefix:
         stp     x29, x30, [sp, #-32]!
         str     x19, [sp, #16]
         mov     x19, x0
-        mov     x0, #1
-        ADR_L   x1, s_h_pre
-        bl      write_cstr
+        bl      put_pre
         ADR_L   x9, hp
         ldr     x9, [x9, #HP_REPEAT]
         cmp     x9, #1
@@ -1253,8 +1333,9 @@ hello_task_rule:
         cmp     x23, #1
         csinc   x23, x23, xzr, hs
         str     x23, [x9, #HP_TASK]
-        mov     x0, #1                  // task increment K (max threads T,
-        ADR_L   x1, s_h_rule            // registers R, task slots Q, cores C)
+        bl      put_pre                 // task increment K (max threads T,
+        mov     x0, #1                  // registers R, task slots Q, cores C)
+        ADR_L   x1, s_h_rule
         bl      write_cstr
         mov     x0, #1
         mov     x1, x23
@@ -1292,13 +1373,14 @@ hello_task_rule:
         ldp     x29, x30, [sp], #64
         ret
 
-// void hello_freq(const char *when x0): "hello: GPU clock (devfreq) WHEN: "
+// void hello_freq(const char *when x0): "<command>: GPU clock (devfreq) WHEN: "
 // and the text of the GPU's devfreq cur_freq, read-only; a missing file is
 // only reported
 hello_freq:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         mov     x19, x0
+        bl      put_pre
         mov     x0, #1
         ADR_L   x1, s_h_freq
         bl      write_cstr
@@ -1337,6 +1419,46 @@ hello_freq:
         bl      write_cstr
 9:      ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 load_code(void) -> 1 when done (else 0, printed): the shader of
+// shader_buf into executable memory (ALIGN(size + 16, 128) bytes, zeros after
+// the code; hv's EXEC_*), and a page of descriptors (hv's DESC_*)
+load_code:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, hv
+        ldr     x20, [x19, #HV_CODE_BYTES]
+        add     x0, x20, #(16 + 127)
+        and     x0, x0, #~127
+        str     x0, [x19, #HV_EXEC_BYTES]
+        ldr     x1, =GMEM_EXEC
+        bl      gpu_alloc
+        cbz     x0, 8f
+        str     x0, [x19, #HV_EXEC_CPU]
+        str     x1, [x19, #HV_EXEC_GPU]
+        ldr     x1, [x19, #HV_EXEC_BYTES]
+        bl      gpu_zero_g
+        ldr     x0, [x19, #HV_EXEC_CPU]
+        ADR_L   x1, shader_buf
+        mov     x2, #0
+1:      ldr     x9, [x1, x2]
+        str     x9, [x0, x2]
+        add     x2, x2, #8
+        cmp     x2, x20
+        b.lo    1b
+        dsb     sy
+        mov     x0, #4096               // descriptors
+        ldr     x1, =GMEM_DATA
+        bl      gpu_alloc
+        cbz     x0, 8f
+        str     x0, [x19, #HV_DESC_CPU]
+        str     x1, [x19, #HV_DESC_GPU]
+        mov     x0, #1
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // uint64 hello_fits(void) -> 1 if the GPU memory of the run (sync object,
@@ -2326,6 +2448,848 @@ import_unmap_src:
 1:      ldp     x29, x30, [sp], #16
         ret
 
+// --- kq: a kernel test from files ----------------------------------------------
+
+// kq SHADER.bin key=value ...
+cmd_kq:
+        cmp     x19, #3
+        b.lo    usage
+        bl      kq_defaults
+        add     x0, x20, #24
+        sub     x1, x19, #3
+        bl      kq_args
+        cbz     x0, usage
+        bl      kq_fau_parse
+        cbz     x0, usage
+        ldr     x0, [x20, #16]          // the shader file
+        bl      read_shader
+        cbz     x0, 8f
+        bl      kq_open_inputs
+        cbz     x0, 8f
+        bl      kq_print_params
+        bl      kq_fits
+        cbz     x0, 8f
+        bl      gpu_open
+        tbnz    x0, #63, 8f
+        bl      gpu_queue_init
+        tbnz    x0, #63, 8f
+        bl      load_code
+        cbz     x0, 8f
+        bl      kq_load
+        cbz     x0, 8f
+        ADR_L   x19, hv
+        ADR_L   x20, hp
+        bl      put_pre                 // where things are
+        mov     x0, #1
+        ADR_L   x1, s_h_where
+        bl      write_cstr
+        mov     x0, #1
+        ldr     x1, [x19, #HV_EXEC_GPU]
+        mov     x2, #0
+        bl      gpu_write_hex
+        mov     x0, #1
+        ADR_L   x1, s_h_desc
+        bl      write_cstr
+        mov     x0, #1
+        ldr     x1, [x19, #HV_DESC_GPU]
+        mov     x2, #0
+        bl      gpu_write_hex
+        mov     x0, #1
+        ADR_L   x1, s_h_out
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x9, kq_buf
+        ldr     x1, [x9, #(KQ_OUT * KB_SZ + KB_GPU)]
+        mov     x2, #0
+        bl      gpu_write_hex
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+        ldr     x9, [x20, #HP_KWGS]     // task=0: Mesa's rule over wgs jobs
+        str     x9, [x19, #HV_JOBS]
+        ldr     x9, [x20, #HP_TASK]
+        cbnz    x9, 1f
+        bl      hello_task_rule
+1:      ADR_L   x0, kq_build
+        bl      run_series
+        cbz     x0, 8f
+        ADR_L   x22, kq_buf
+        add     x22, x22, #(KQ_OUT * KB_SZ)
+        ldr     x9, [x20, #HP_CACHED]
+        cbz     x9, 2f
+        ldr     x0, [x22, #KB_CPU]
+        ldr     x1, [x22, #KB_BYTES]
+        bl      gpu_cache_inval
+2:      bl      kq_check
+        mov     x23, x0
+        ldr     x0, [x20, #HP_SAVE]     // save=PATH: the output, raw
+        cbz     x0, 6f
+        bl      sys_open_wr
+        tbnz    x0, #63, 5f
+        mov     x24, x0
+        ldr     x1, [x22, #KB_CPU]
+        ldr     x2, [x20, #HP_KOUT]
+        bl      sys_write_all
+        mov     x0, x24
+        bl      sys_close
+        bl      put_pre
+        mov     x0, #1
+        ADR_L   x1, s_k_saved
+        bl      write_cstr
+        mov     x0, #1
+        ldr     x1, [x20, #HP_SAVE]
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+        b       6f
+5:      mov     x1, x0
+        ADR_L   x0, s_k_save_fail
+        bl      gpu_err
+        mov     x23, #0
+6:      mov     x0, x23
+        b       finish
+8:      mov     x0, #0
+        b       finish
+
+// void kq_defaults(void): wg 64, regs 64, preload 0x0280, task 0 (Mesa's
+// rule), merge by wg, repeat 1, uncached output, show 0; wgs 1, no output,
+// no files, no FAU (KERNELS.md section 11)
+kq_defaults:
+        stp     x29, x30, [sp, #-16]!
+        bl      hello_defaults
+        ADR_L   x9, hp
+        mov     x10, #1
+        str     x10, [x9, #HP_KWGS]
+        str     xzr, [x9, #HP_KOUT]
+        str     xzr, [x9, #HP_KEXP]
+        str     xzr, [x9, #HP_KFAU]
+        str     xzr, [x9, #HP_SHOW]
+        str     xzr, [x9, #HP_TASK]
+        mov     x10, #64
+        str     x10, [x9, #HP_WG]
+        str     x10, [x9, #HP_REGS]
+        mov     x10, #0x280
+        str     x10, [x9, #HP_PRELOAD]
+        mov     x10, #0
+1:      add     x11, x9, #HP_KIN
+        str     xzr, [x11, x10, lsl #3]
+        add     x10, x10, #1
+        cmp     x10, #KQ_INS
+        b.lo    1b
+        ldp     x29, x30, [sp], #16
+        ret
+
+// uint64 kq_args(char **argv x0, uint64 count x1) -> 1 if every key=value is
+// known and in range: inD=FILE, fau=, expect=, save=, and kq_keys' numbers
+kq_args:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        ADR_L   x21, hp
+1:      cbz     x20, 5f
+        ldr     x22, [x19], #8
+        sub     x20, x20, #1
+        ldrb    w9, [x22]               // inD=FILE
+        cmp     w9, #'i'
+        b.ne    2f
+        ldrb    w9, [x22, #1]
+        cmp     w9, #'n'
+        b.ne    2f
+        ldrb    w9, [x22, #2]
+        sub     w9, w9, #'0'
+        cmp     w9, #(KQ_INS - 1)
+        b.hi    2f
+        ldrb    w10, [x22, #3]
+        cmp     w10, #'='
+        b.ne    2f
+        ldrb    w10, [x22, #4]
+        cbz     w10, 9f
+        add     x10, x22, #4
+        add     x11, x21, #HP_KIN
+        str     x10, [x11, x9, lsl #3]
+        b       1b
+2:      mov     x0, x22                 // fau=, expect=, save=: text
+        ADR_L   x1, s_key_fau
+        bl      kv_value
+        cbz     x0, 3f
+        str     x0, [x21, #HP_KFAU]
+        b       1b
+3:      mov     x0, x22
+        ADR_L   x1, s_key_expect
+        bl      kv_value
+        cbz     x0, 31f
+        ldrb    w9, [x0]
+        cbz     w9, 9f
+        str     x0, [x21, #HP_KEXP]
+        b       1b
+31:     mov     x0, x22
+        ADR_L   x1, s_key_save
+        bl      kv_value
+        cbz     x0, 4f
+        ldrb    w9, [x0]
+        cbz     w9, 9f
+        str     x0, [x21, #HP_SAVE]
+        b       1b
+4:      mov     x0, x22                 // the numbers
+        ADR_L   x1, kq_keys
+        mov     x2, x21
+        bl      kv_num
+        cmp     x0, #1
+        b.eq    1b
+        b       9f                      // unknown or out of range
+5:      ldr     x9, [x21, #HP_REGS]     // regs: 32 or 64
+        cmp     x9, #32
+        b.eq    6f
+        cmp     x9, #64
+        b.ne    9f
+6:      ldr     x9, [x21, #HP_KOUT]     // out: given, a multiple of 4
+        cbz     x9, 9f
+        tst     x9, #3
+        b.ne    9f
+        ldr     x10, [x21, #HP_MERGE]   // merge: by wg unless given
+        tbz     x10, #63, 7f
+        ldr     x11, [x21, #HP_WG]
+        cmp     x11, #1
+        cset    x10, eq
+        str     x10, [x21, #HP_MERGE]
+7:      ldr     x10, [x21, #HP_SHOW]    // at most the output's words
+        lsr     x9, x9, #2
+        cmp     x10, x9
+        csel    x10, x10, x9, ls
+        str     x10, [x21, #HP_SHOW]
+        mov     x0, #1
+        b       10f
+9:      mov     x0, #0
+10:     ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 kv_num(const char *arg x0, const quad *table x1, void *base x2) ->
+// 1 if arg is key=N of an entry of table (name, offset, min, max, 0) and N
+// is in range (stored at base + offset), 2 if out of range, 0 for no key
+kv_num:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+1:      ldr     x1, [x20]
+        cbz     x1, 8f
+        mov     x0, x19
+        bl      kv_value
+        cbnz    x0, 2f
+        add     x20, x20, #40
+        b       1b
+2:      bl      parse_num
+        cbz     x1, 7f
+        ldp     x10, x11, [x20, #8]     // offset, min
+        ldr     x12, [x20, #24]         // max
+        cmp     x0, x11
+        b.lo    7f
+        cmp     x0, x12
+        b.hi    7f
+        str     x0, [x21, x10]
+        mov     x0, #1
+        b       9f
+7:      mov     x0, #2
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 kq_fau_parse(void) -> 1 if fau= (if any) is a list of at most
+// KQ_FAU_MAX entries, each out or inD (a given buffer) with an optional
+// +OFFSET, or a number: kq_fau_kind (0 a number, 1 + D for inD, 1 + KQ_OUT
+// for out) and kq_fau_val (the number or the offset), kq_nfau
+kq_fau_parse:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x9, kq_nfau
+        str     xzr, [x9]
+        ADR_L   x9, hp
+        ldr     x19, [x9, #HP_KFAU]     // the text
+        mov     x20, #0                 // entries
+        cbz     x19, 8f
+1:      ADR_L   x21, kq_tok             // one entry into kq_tok, terminated
+        mov     x22, #0
+        mov     x23, #0                 // the '+' in it, or 0
+2:      ldrb    w9, [x19], #1
+        cmp     w9, #','
+        b.eq    3f
+        cbz     w9, 3f
+        cmp     x22, #62
+        b.hs    9f
+        cmp     w9, #'+'
+        add     x10, x21, x22
+        csel    x23, x10, x23, eq
+        strb    w9, [x21, x22]
+        add     x22, x22, #1
+        b       2b
+3:      strb    wzr, [x21, x22]
+        mov     w24, w9                 // ',' or the end
+        cbz     x22, 9f
+        cmp     x20, #KQ_FAU_MAX
+        b.hs    9f
+        mov     x22, #0                 // the offset
+        cbz     x23, 4f
+        strb    wzr, [x23]
+        add     x0, x23, #1
+        bl      parse_num
+        cbz     x1, 9f
+        mov     x22, x0
+4:      mov     x0, x21                 // out
+        ADR_L   x1, s_k_out
+        bl      str_eq
+        mov     x9, #(1 + KQ_OUT)
+        cbnz    x0, 6f
+        ldrb    w9, [x21]               // inD
+        cmp     w9, #'i'
+        b.ne    5f
+        ldrb    w9, [x21, #1]
+        cmp     w9, #'n'
+        b.ne    5f
+        ldrb    w9, [x21, #3]
+        cbnz    w9, 5f
+        ldrb    w9, [x21, #2]
+        sub     w9, w9, #'0'
+        cmp     w9, #(KQ_INS - 1)
+        b.hi    5f
+        ADR_L   x10, hp                 // a buffer that is given
+        add     x10, x10, #HP_KIN
+        ldr     x10, [x10, x9, lsl #3]
+        cbz     x10, 9f
+        add     x9, x9, #1
+        b       6f
+5:      cbnz    x23, 9f                 // a number (no offset)
+        mov     x0, x21
+        bl      parse_num
+        cbz     x1, 9f
+        mov     x22, x0
+        mov     x9, #0
+6:      ADR_L   x10, kq_fau_kind
+        str     x9, [x10, x20, lsl #3]
+        ADR_L   x10, kq_fau_val
+        str     x22, [x10, x20, lsl #3]
+        add     x20, x20, #1
+        cbnz    w24, 1b
+8:      ADR_L   x9, kq_nfau
+        str     x20, [x9]
+        mov     x0, #1
+        b       10f
+9:      mov     x0, #2
+        ADR_L   x1, s_k_fau_bad
+        bl      write_cstr
+        mov     x0, #0
+10:     ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// uint64 kq_open_inputs(void) -> 1 if every inD=FILE opens and is not empty
+// (kq_buf: its descriptor and bytes), else 0 (printed)
+kq_open_inputs:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, #0
+1:      cmp     x19, #KQ_INS
+        b.hs    8f
+        ADR_L   x9, hp
+        add     x9, x9, #HP_KIN
+        ldr     x20, [x9, x19, lsl #3]
+        cbz     x20, 3f
+        mov     x0, x20
+        bl      sys_open_ro
+        tbnz    x0, #63, 7f
+        mov     x21, x0
+        bl      sys_fstat_size
+        tbnz    x0, #63, 6f
+        cbz     x0, 6f
+        ADR_L   x9, kq_buf
+        mov     x10, #KB_SZ
+        madd    x9, x19, x10, x9
+        str     x0, [x9, #KB_BYTES]
+        str     x21, [x9, #KB_FD]
+3:      add     x19, x19, #1
+        b       1b
+6:      mov     x0, x21
+        bl      sys_close
+7:      mov     x0, #2
+        ADR_L   x1, s_k_in_bad
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, s_nl
+        bl      write_cstr
+        mov     x0, #0
+        b       9f
+8:      mov     x0, #1
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 kq_fits(void) -> 1 if the run's GPU memory (sync page, ring, code,
+// descriptors, the buffers, whole pages) stays within GPU_ALLOC_LIMIT
+kq_fits:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, hv
+        ldr     x10, [x9, #HV_CODE_BYTES]
+        add     x10, x10, #(16 + 127)
+        and     x10, x10, #~127
+        add     x10, x10, #4095
+        and     x10, x10, #~4095
+        ldr     x11, =HELLO_FIXED_BYTES
+        add     x10, x10, x11
+        ADR_L   x9, hp
+        ldr     x11, [x9, #HP_KOUT]
+        add     x11, x11, #(GUARD_WORDS * 4)
+        add     x11, x11, #4095
+        and     x11, x11, #~4095
+        add     x10, x10, x11
+        ADR_L   x9, kq_buf
+        mov     x12, #0
+1:      ldr     x11, [x9, #KB_BYTES]
+        add     x11, x11, #4095
+        and     x11, x11, #~4095
+        add     x10, x10, x11
+        add     x9, x9, #KB_SZ
+        add     x12, x12, #1
+        cmp     x12, #KQ_INS
+        b.lo    1b
+        mov     x0, #1
+        ADR_L   x1, s_k_gpu_bytes
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x10
+        str     x10, [sp, #-16]!
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+        ldr     x10, [sp], #16
+        ldr     x9, =GPU_ALLOC_LIMIT
+        cmp     x10, x9
+        cset    x0, ls
+        b.ls    1f
+        mov     x0, #2
+        ADR_L   x1, s_k_toobig
+        bl      write_cstr
+        mov     x0, #0
+1:      ldp     x29, x30, [sp], #16
+        ret
+
+// void kq_print_params(void)
+kq_print_params:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, hp
+        ADR_L   x20, kq_params          // label, offset in hp, decimal
+1:      ldr     x0, [x20]
+        cbz     x0, 2f
+        ldp     x9, x2, [x20, #8]
+        ldr     x1, [x19, x9]
+        bl      gpu_kv
+        add     x20, x20, #24
+        b       1b
+2:      ADR_L   x9, kq_nfau             // the FAU entries as given
+        ldr     x9, [x9]
+        cbz     x9, 3f
+        mov     x0, #1
+        ADR_L   x1, s_k_fau
+        bl      write_cstr
+        mov     x0, #1
+        ldr     x1, [x19, #HP_KFAU]
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+3:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 kq_load(void) -> 1 when done: each input buffer (CPU-cached, read-
+// only for the GPU) filled from its file and cleaned out of the CPU's
+// caches; the output (CPU-cached with cached=1) and its GUARD_WORDS guard
+// words all 0xDEADBEEF; the FAU table at D_KFAU of the descriptor page
+kq_load:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ldr     x21, =GMEM_IN_CACHED    // the inputs' flags
+        mov     x19, #0
+1:      cmp     x19, #KQ_INS
+        b.hs    4f
+        ADR_L   x20, kq_buf
+        mov     x9, #KB_SZ
+        madd    x20, x19, x9, x20
+        ldr     x0, [x20, #KB_BYTES]
+        cbz     x0, 3f
+        mov     x1, x21
+        bl      gpu_alloc
+        cbz     x0, 8f
+        stp     x0, x1, [x20, #KB_CPU]
+        ldr     x0, [x20, #KB_FD]
+        ldr     x1, [x20, #KB_CPU]
+        ldr     x2, [x20, #KB_BYTES]
+        bl      sys_read_all
+        mov     x22, x0
+        ldr     x0, [x20, #KB_FD]
+        bl      sys_close
+        ldr     x9, [x20, #KB_BYTES]
+        cmp     x22, x9
+        b.ne    7f
+        ldr     x0, [x20, #KB_CPU]
+        ldr     x1, [x20, #KB_BYTES]
+        bl      gpu_cache_clean
+3:      add     x19, x19, #1
+        b       1b
+4:      ADR_L   x20, kq_buf             // the output and its guard words
+        add     x20, x20, #(KQ_OUT * KB_SZ)
+        ADR_L   x9, hp
+        ldr     x0, [x9, #HP_KOUT]
+        add     x0, x0, #(GUARD_WORDS * 4)
+        str     x0, [x20, #KB_BYTES]
+        ldr     x10, [x9, #HP_CACHED]
+        ldr     x1, =GMEM_DATA
+        ldr     x11, =GMEM_DATA_CACHED
+        cmp     x10, #0
+        csel    x1, x1, x11, eq
+        bl      gpu_alloc
+        cbz     x0, 8f
+        stp     x0, x1, [x20, #KB_CPU]
+        ldr     x1, [x20, #KB_BYTES]
+        ldr     w9, =POISON
+5:      subs    x1, x1, #4
+        str     w9, [x0, x1]
+        b.hi    5b
+        ADR_L   x9, hp
+        ldr     x9, [x9, #HP_CACHED]
+        cbz     x9, 51f
+        ldr     x0, [x20, #KB_CPU]
+        ldr     x1, [x20, #KB_BYTES]
+        bl      gpu_cache_clean
+51:     ADR_L   x9, hv                  // the FAU table
+        ldr     x19, [x9, #HV_DESC_CPU]
+        add     x19, x19, #D_KFAU
+        ADR_L   x9, kq_nfau
+        ldr     x20, [x9]
+        mov     x10, #0
+6:      cmp     x10, x20
+        b.hs    61f
+        ADR_L   x9, kq_fau_kind
+        ldr     x11, [x9, x10, lsl #3]
+        ADR_L   x9, kq_fau_val
+        ldr     x12, [x9, x10, lsl #3]
+        cbz     x11, 62f                // a number
+        sub     x11, x11, #1            // a buffer's GPU address + offset
+        ADR_L   x9, kq_buf
+        mov     x13, #KB_SZ
+        madd    x9, x11, x13, x9
+        ldr     x13, [x9, #KB_GPU]
+        add     x12, x12, x13
+62:     str     x12, [x19, x10, lsl #3]
+        add     x10, x10, #1
+        b       6b
+61:     dsb     sy
+        mov     x0, #1
+        b       9f
+7:      mov     x0, #2
+        ADR_L   x1, s_k_short
+        bl      write_cstr
+8:      mov     x0, #0
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void kq_build(void): kq's descriptors (TSD and SPD as hello's, the FAU
+// table written by kq_load) and the staged command stream of its dispatch
+kq_build:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, hv
+        ADR_L   x20, hp
+        ldr     x21, [x19, #HV_DESC_CPU]
+        ldr     x22, [x19, #HV_DESC_GPU]
+        add     x0, x21, #D_TSD
+        mov     x1, #(D_SPD + 32 - D_TSD)
+        bl      gpu_zero_g
+        mov     x9, #0x1F               // TSD: no TLS, no workgroup memory
+        lsl     x9, x9, #32
+        str     x9, [x21, #D_TSD]
+        mov     x9, #0x10000000
+        lsl     x9, x9, #32
+        str     x9, [x21, #(D_TSD + 8)]
+        mov     x9, #0x18               // SPD: compute, registers, preload, code
+        ldr     x10, [x20, #HP_REGS]
+        cmp     x10, #32
+        mov     x10, #0x80000000
+        csel    x10, x10, xzr, eq
+        orr     x9, x9, x10
+        ldr     x10, [x20, #HP_PRELOAD]
+        orr     x9, x9, x10, lsl #32
+        ldr     x10, [x19, #HV_EXEC_GPU]
+        stp     x9, x10, [x21, #D_SPD]
+        dsb     sy
+        mov     x0, #0                  // no SRT
+        ADR_L   x9, kq_nfau             // FAU_0: the table | entries << 56
+        ldr     x9, [x9]
+        mov     x1, #0
+        cbz     x9, 1f
+        add     x1, x22, #D_KFAU
+        orr     x1, x1, x9, lsl #56
+1:      add     x2, x22, #D_SPD
+        add     x3, x22, #D_TSD
+        ldr     x4, [x20, #HP_WG]
+        sub     x4, x4, #1
+        ldr     x9, [x20, #HP_MERGE]
+        orr     x4, x4, x9, lsl #31
+        ldr     x5, [x20, #HP_KWGS]
+        ldr     x6, [x20, #HP_TASK]
+        bl      disp_emit
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 kq_check(void) -> 1 if the guard words after the output are
+// untouched and the output matches expect=FILE (or there is none): the
+// first show words; "kq: output matches FILE (N words)", or "kq: D of N
+// words differ" and up to KQ_DIFF_SHOWN lines "word I: got 0x.. expected
+// 0x.."; then the guard words, as hello reports them
+kq_check:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        ADR_L   x19, kq_buf
+        ldr     x19, [x19, #(KQ_OUT * KB_SZ + KB_CPU)]
+        ADR_L   x20, hp
+        ldr     x0, [x20, #HP_SHOW]
+        mov     x1, x19
+        bl      kq_print_words
+        mov     x25, #1                 // all good so far
+        ldr     x21, [x20, #HP_KEXP]
+        cbz     x21, 5f
+        mov     x0, x21
+        bl      sys_open_ro
+        tbnz    x0, #63, 7f
+        mov     x22, x0
+        bl      sys_fstat_size
+        mov     x23, x0
+        ldr     x9, [x20, #HP_KOUT]
+        cmp     x23, x9
+        b.ne    6f
+        mov     x0, x23
+        mov     x1, x22
+        bl      sys_mmap_file
+        mov     x24, x0
+        mov     x0, x22
+        bl      sys_close
+        cmn     x24, #4095
+        b.hs    7f
+        mov     x22, #0                 // word
+        mov     x26, #0                 // the words that differ
+1:      cmp     x22, x23, lsr #2
+        b.hs    2f
+        ldr     w9, [x19, x22, lsl #2]
+        ldr     w10, [x24, x22, lsl #2]
+        cmp     w9, w10
+        b.eq    11f
+        add     x26, x26, #1
+11:     add     x22, x22, #1
+        b       1b
+2:      cbz     x26, 3f
+        bl      put_pre                 // kq: D of N words differ
+        mov     x0, #1
+        mov     x1, x26
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_k_of
+        bl      write_cstr
+        mov     x0, #1
+        lsr     x1, x23, #2
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_k_differ
+        bl      write_cstr
+        mov     x22, #0                 // the first ones
+        mov     x26, #0
+21:     cmp     x22, x23, lsr #2
+        b.hs    22f
+        cmp     x26, #KQ_DIFF_SHOWN
+        b.hs    22f
+        ldr     w1, [x19, x22, lsl #2]
+        ldr     w2, [x24, x22, lsl #2]
+        cmp     w1, w2
+        b.eq    23f
+        add     x26, x26, #1
+        mov     x0, x22
+        bl      kq_print_diff
+23:     add     x22, x22, #1
+        b       21b
+22:     mov     x25, #0
+        b       4f
+3:      bl      put_pre                 // kq: output matches FILE (N words)
+        mov     x0, #1
+        ADR_L   x1, s_k_match
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x21
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x1, s_k_match2
+        bl      write_cstr
+        mov     x0, #1
+        lsr     x1, x23, #2
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_k_match3
+        bl      write_cstr
+4:      mov     x0, x24
+        mov     x1, x23
+        bl      sys_munmap
+        b       5f
+6:      mov     x0, x22
+        bl      sys_close
+        mov     x0, #2
+        ADR_L   x1, s_k_expsize
+        bl      write_cstr
+        mov     x25, #0
+        b       5f
+7:      mov     x0, #2
+        ADR_L   x1, s_k_expbad
+        bl      write_cstr
+        mov     x25, #0
+5:      ldr     x9, [x20, #HP_KOUT]     // the guard words after the output
+        lsr     x9, x9, #2
+        add     x10, x9, #GUARD_WORDS
+        ldr     w12, =POISON
+        mov     x11, #1
+8:      cmp     x9, x10
+        b.hs    81f
+        ldr     w13, [x19, x9, lsl #2]
+        cmp     w13, w12
+        csel    x11, x11, xzr, eq
+        add     x9, x9, #1
+        b       8b
+81:     and     x25, x25, x11
+        mov     x22, x11
+        bl      put_pre
+        mov     x0, #1
+        ADR_L   x1, s_k_guard
+        bl      write_cstr
+        mov     x0, #1
+        ADR_L   x1, s_k_untouched
+        ADR_L   x2, s_k_touched
+        cmp     x22, #0
+        csel    x1, x1, x2, ne
+        bl      write_cstr
+        mov     x0, x25
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+
+// void kq_print_diff(uint64 word x0, uint32 got w1, uint32 expected w2):
+// "word I: got 0x.. expected 0x.."
+kq_print_diff:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        mov     w20, w1
+        mov     w21, w2
+        mov     x0, #1
+        ADR_L   x1, s_k_word
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x19
+        bl      write_u64
+        mov     x0, #1
+        ADR_L   x1, s_k_got
+        bl      write_cstr
+        mov     x0, #1
+        mov     w1, w20
+        mov     x2, #8
+        bl      gpu_write_hex
+        mov     x0, #1
+        ADR_L   x1, s_k_want
+        bl      write_cstr
+        mov     x0, #1
+        mov     w1, w21
+        mov     x2, #8
+        bl      gpu_write_hex
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+        ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void kq_print_words(uint64 n x0, const uint32 *p x1): "out 0xI: w w w w"
+// lines of the first n words
+kq_print_words:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, #0
+1:      cmp     x21, x19
+        b.hs    3f
+        tst     x21, #3
+        b.ne    2f
+        cbz     x21, 11f
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+11:     mov     x0, #1
+        ADR_L   x1, s_h_out_row
+        bl      write_cstr
+        mov     x0, #1
+        mov     x1, x21
+        mov     x2, #4
+        bl      gpu_write_hex
+        mov     x0, #1
+        ADR_L   x1, s_colon
+        bl      write_cstr
+2:      mov     x0, #1
+        ADR_L   x1, s_space
+        bl      write_cstr
+        mov     x0, #1
+        ldr     w1, [x20, x21, lsl #2]
+        mov     x2, #8
+        bl      gpu_write_hex
+        add     x21, x21, #1
+        b       1b
+3:      cbz     x19, 4f
+        mov     x0, #1
+        ADR_L   x1, s_nl
+        bl      write_cstr
+4:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
 // --- dump: the encodings, no device ------------------------------------------------
 
 cmd_dump:
@@ -2482,6 +3446,31 @@ hello_keys:
         .quad s_key_task, HP_TASK, 0, TASK_INCR_MAX, 0
         .quad s_key_repeat, HP_REPEAT, 1, HELLO_REPEAT_MAX, 0
         .quad 0, 0, 0, 0, 0
+// kq's numeric keys, the same way
+kq_keys:
+        .quad s_key_wgs, HP_KWGS, 1, 0xffff, 0
+        .quad s_key_out, HP_KOUT, 4, GPU_ALLOC_LIMIT, 0
+        .quad s_key_wg, HP_WG, 1, 1024, 0
+        .quad s_key_regs, HP_REGS, 32, 64, 0
+        .quad s_key_preload, HP_PRELOAD, 0, 0xffff, 0
+        .quad s_key_merge, HP_MERGE, 0, 1, 0
+        .quad s_key_cached, HP_CACHED, 0, 1, 0
+        .quad s_key_show, HP_SHOW, 0, 4096, 0
+        .quad s_key_task, HP_TASK, 0, TASK_INCR_MAX, 0
+        .quad s_key_repeat, HP_REPEAT, 1, HELLO_REPEAT_MAX, 0
+        .quad 0, 0, 0, 0, 0
+// kq_print_params: label, offset in hp, decimal
+kq_params:
+        .quad s_k_p_wgs, HP_KWGS, 1
+        .quad s_k_p_wg, HP_WG, 1
+        .quad s_k_p_regs, HP_REGS, 1
+        .quad s_k_p_preload, HP_PRELOAD, 0
+        .quad s_k_p_merge, HP_MERGE, 1
+        .quad s_k_p_task, HP_TASK, 1
+        .quad s_k_p_repeat, HP_REPEAT, 1
+        .quad s_k_p_cached, HP_CACHED, 1
+        .quad s_k_p_out, HP_KOUT, 1
+        .quad 0, 0, 0
 
 s_opt_dev:      .asciz "--dev"
 s_cmd_probe:    .asciz "probe"
@@ -2496,6 +3485,10 @@ s_usage:        .ascii "usage: gputest [--dev PATH] probe\n"
                 .ascii "               [u3=V] [in=BYTES] [save=PATH] [task=K]\n"
                 .ascii "               [repeat=R]\n"
                 .ascii "       gputest [--dev PATH] import MB [REPS] [rdonly=0|1] [thp=0|1]\n"
+                .ascii "       gputest [--dev PATH] kq SHADER.bin wgs=N out=BYTES [in0=FILE .. in7=FILE]\n"
+                .ascii "               [fau=E,E,..] [expect=FILE] [save=PATH] [regs=32|64] [wg=W]\n"
+                .ascii "               [preload=MASK] [merge=0|1] [task=K] [repeat=R] [cached=0|1]\n"
+                .ascii "               [show=K]\n"
                 .asciz "       gputest dump\n"
 s_ok:           .asciz ": OK\n"
 s_failed:       .asciz ": FAILED\n"
@@ -2562,11 +3555,10 @@ s_h_preload:    .asciz "hello: preload "
 s_h_merge:      .asciz "hello: merge "
 s_h_srt:        .asciz "hello: srt "
 s_h_cached:     .asciz "hello: cached "
-s_h_where:      .asciz "hello: code at "
+s_h_where:      .asciz "code at "
 s_h_desc:       .asciz ", descriptors at "
 s_h_out:        .asciz ", output at "
 s_h_time:       .asciz "submit to wake-up: "
-s_h_pre:        .asciz "hello: "
 s_h_run:        .asciz "run "
 s_h_gpu:        .asciz "GPU: "
 s_h_us_ticks:   .asciz " us ("
@@ -2576,13 +3568,13 @@ s_h_mhz:        .asciz " MHz\n"
 s_h_mhz_na:     .asciz "MHz n/a\n"
 s_h_cc_off:     .asciz "the cycle counter is not running\n"
 s_h_ts_none:    .asciz "timestamps not written\n"
-s_h_cntfrq:     .asciz "hello: GPU timestamps counted at CNTFRQ_EL0 = "
+s_h_cntfrq:     .asciz "GPU timestamps counted at CNTFRQ_EL0 = "
 s_h_hz:         .asciz " Hz\n"
-s_h_freq:       .asciz "hello: GPU clock (devfreq) "
+s_h_freq:       .asciz "GPU clock (devfreq) "
 s_h_before:     .asciz "before: "
 s_h_after:      .asciz "after: "
 s_h_freq_none:  .asciz "not readable\n"
-s_h_rule:       .asciz "hello: task increment by Mesa's rule: "
+s_h_rule:       .asciz "task increment by Mesa's rule: "
 s_h_rule_t:     .asciz " (max threads "
 s_h_rule_r:     .asciz ", registers per core "
 s_h_rule_q:     .asciz ", task slots "
@@ -2602,6 +3594,42 @@ s_d_hello:      .asciz "hello (defaults):\n"
 s_d_desc:       .asciz "hello descriptors:\n"
 s_d_import:     .asciz "import check (64 MiB at a fake alias):\n"
 s_cmd_import:   .asciz "import"
+s_cmd_kq:       .asciz "kq"
+s_key_wgs:      .asciz "wgs"
+s_key_out:      .asciz "out"
+s_key_fau:      .asciz "fau"
+s_key_expect:   .asciz "expect"
+s_k_out:        .asciz "out"
+s_k_fau_bad:    .asciz "gputest: kq: fau= takes up to 16 entries: out or in0..in7 (given) with +OFFSET, or numbers\n"
+s_k_in_bad:     .asciz "gputest: kq: cannot open, or empty: "
+s_k_toobig:     .asciz "gputest: kq: GPU memory in all above 64 MiB\n"
+s_k_short:      .asciz "gputest: kq: short read of an input file\n"
+s_k_p_wgs:      .asciz "kq: workgroups "
+s_k_p_out:      .asciz "kq: output bytes "
+s_k_p_wg:       .asciz "kq: wg "
+s_k_p_regs:     .asciz "kq: regs "
+s_k_p_preload:  .asciz "kq: preload "
+s_k_p_merge:    .asciz "kq: merge "
+s_k_p_task:     .asciz "kq: task increment (0: Mesa's rule) "
+s_k_p_repeat:   .asciz "kq: dispatches "
+s_k_p_cached:   .asciz "kq: cached "
+s_k_gpu_bytes:  .asciz "kq: GPU memory in all "
+s_k_fau:        .asciz "kq: fau "
+s_k_expbad:     .asciz "gputest: kq: expect file: cannot open or map it\n"
+s_k_expsize:    .asciz "gputest: kq: the expect file's size is not out's\n"
+s_k_match:      .asciz "output matches "
+s_k_match2:     .asciz " ("
+s_k_match3:     .asciz " words)\n"
+s_k_of:         .asciz " of "
+s_k_differ:     .asciz " words differ\n"
+s_k_guard:      .asciz "guard words after the output: "
+s_k_untouched:  .asciz "untouched\n"
+s_k_touched:    .asciz "TOUCHED\n"
+s_k_word:       .asciz "word "
+s_k_got:        .asciz ": got "
+s_k_want:       .asciz " expected "
+s_k_saved:      .asciz "output saved to "
+s_k_save_fail:  .asciz "kq: save=PATH (open)"
 s_key_rdonly:   .asciz "rdonly"
 s_key_thp:      .asciz "thp"
 s_colon_sp:     .asciz ": "
@@ -2652,6 +3680,13 @@ idx0123:        .word 0, 1, 2, 3
 
         .bss
         .balign 8
+g_cmd:          .skip 8                 // the command's name
+kq_buf:         .skip KB_SZ * (KQ_INS + 1)  // in0..in7, out
+kq_fau_kind:    .skip 8 * KQ_FAU_MAX
+kq_fau_val:     .skip 8 * KQ_FAU_MAX
+kq_nfau:        .skip 8
+kq_tok:         .skip 64
+g_build:        .skip 8                 // the job of hello_run (run_series)
 imp_mb:         .skip 8
 imp_bytes:      .skip 8
 imp_src:        .skip 8
