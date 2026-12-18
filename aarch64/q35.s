@@ -54,7 +54,7 @@
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, dn_keep0, q35_snap_slots
-        .global dn_sdelta, dn_rkeep, dn_rbuf, q35_replay, dnr_bytes
+        .global dn_sdelta, dn_rkeep, dn_rbuf, q35_replay, dnr_bytes, qp_g1
 
         .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
         ADR_L   x9, g_wt
@@ -1344,8 +1344,10 @@ q35_prefill:
         ldr     x0, [x28, #QP_DNB]              // from fb_t0), each over the union
         ldr     x1, [x28, #QP_ROW]              // of their rows with a mask of its
         stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache;
-                                                // a pass of at most SPEC_BMAX tokens
-                                                // (--mtp-spec) one token at a time:
+                                                // a pass of --mtp-spec (qp_g1, of
+                                                // any length: after refused passes
+                                                // its pending tokens grow past
+                                                // SPEC_BMAX) one token at a time:
                                                 // the union is then the token's own
                                                 // rows, in the lanes decode adds
                                                 // them, so the pass is decode's
@@ -1355,9 +1357,11 @@ q35_prefill:
         cmp     x23, x26
         b.hs    .Lqp_qsa_done
         sub     x2, x26, x23
+        ADR_L   x9, qp_g1                       // a pass of --mtp-spec: groups
+        ldr     x9, [x9]                        // of one token
+        cmp     x9, #0
         mov     x9, #QSA_G
-        cmp     x26, #SPEC_BMAX
-        csinc   x9, x9, xzr, hi
+        csinc   x9, x9, xzr, eq
         cmp     x2, x9
         csel    x2, x2, x9, ls
         mov     x0, x24
@@ -1368,9 +1372,11 @@ q35_prefill:
         ADR_L   x9, fb_t0
         str     x23, [x9]
         sub     x2, x26, x23
+        ADR_L   x9, qp_g1                       // a pass of --mtp-spec: groups
+        ldr     x9, [x9]                        // of one token
+        cmp     x9, #0
         mov     x9, #QSA_G
-        cmp     x26, #SPEC_BMAX
-        csinc   x9, x9, xzr, hi
+        csinc   x9, x9, xzr, eq
         cmp     x2, x9
         csel    x2, x2, x9, ls
         ADR_L   x9, tp_ab_b
@@ -1388,9 +1394,11 @@ q35_prefill:
         ADR_L   x0, attn_pair_item
         bl      tp_for
         MPROF   37                              // the attention of the group
+        ADR_L   x9, qp_g1                       // a pass of --mtp-spec: groups
+        ldr     x9, [x9]                        // of one token
+        cmp     x9, #0
         mov     x9, #QSA_G
-        cmp     x26, #SPEC_BMAX
-        csinc   x9, x9, xzr, hi
+        csinc   x9, x9, xzr, eq
         add     x23, x23, x9
         b       .Lqp_qsa_grp
 .Lqp_qsa_done:
@@ -2947,6 +2955,8 @@ g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (byt
 g_dn_bytes: .skip 8                             // the bytes of all slots
 dn_sdelta: .skip 8                              // --mtp-spec: S's set of slots
 dn_rkeep: .skip 8                               // 1: dnr_save after the heads
+qp_g1:    .skip 8                               // 1: a pass of --mtp-spec (QSA's
+                                                // groups of one token)
 dn_rbuf:  .skip 8                               // its records [layer][SPEC_BMAX]
 dnr_p:    .skip 40                              // q35_replay: n, delta, S, record bytes, records
 dn_dlt:   .skip 8 * SPEC_DMAX                   // --mtp-spec: the sets of slots of a

@@ -750,6 +750,9 @@ _start:
         str     x17, [x14]
         ADR_L   x14, dn_keep0
         str     x10, [x14]
+        mov     x17, #1                 // QSA past the budget one token at a
+        ADR_L   x14, qp_g1              // time, as decode (refused passes let
+        str     x17, [x14]              // k + nd grow past SPEC_BMAX)
         mov     x0, x12
         add     x1, x11, x13            // P + k + nd
         mov     x2, #0
@@ -759,6 +762,8 @@ _start:
         ADR_L   x9, dn_delta
         str     xzr, [x9]
         ADR_L   x9, dn_rkeep
+        str     xzr, [x9]
+        ADR_L   x9, qp_g1
         str     xzr, [x9]
         SPEC_T1 0
         SPEC_T0                         // the trunk's tokens after P + k - 1 ..
