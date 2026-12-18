@@ -592,3 +592,14 @@
 # the drafts, 5.67 without), after the 886-token one 18.79 s (21.99, 18.38); decode sky 9.19 and 9.53, code 12.40 and
 # 12.53, Russian 8.42 and 8.72, the 238-token prompt 7.78, the 886-token one 8.70 tok/s. The least MemAvailable 8001 MB
 # (the server) and 8187-8544 MB (the runs).
+#
+# 33. Window 56 (18 December, 08:01-08:18 UTC; the A76 at 2304 MHz throughout, the SoC at most 84.0 C, the A76 sensors
+# 88.5 C): llama.cpp b13171 as in window 54, but loading its weights with direct I/O (-lm dio: the repacked and the
+# other weights in its own memory, read past the page cache; no reclaims). The same three questions twice each, the
+# SoC at 66 C or below before each request. Decode in tokens per second (drafts taken of those made):
+#   no speculation:   sky 4.99, 4.99; code 5.08, 5.02; Russian 4.90, 4.99
+#   MTP, 3 drafts:    sky 4.24 (29/75), 4.34; code 7.09 (91/105), 7.03; Russian 4.45 (70/168), 4.49
+# The tokens those of window 54: without speculation this engine's on code (128 of 128), on sky up to the 5th and on
+# the Russian question up to the 11th; with 3 drafts its own without speculation up to the 21st token on sky and the
+# 36th on the Russian question, on code all 128. Only the cold first request of window 54 is gone; the speed is the
+# same. The least MemAvailable 8462 MB (no speculation) and 7695 MB (3 drafts).
