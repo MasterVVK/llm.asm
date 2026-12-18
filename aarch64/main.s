@@ -36,7 +36,8 @@
         .equ O_MTPXRMS, 232             // the drafts' head input RMS out (--mtp-xrms)
         .equ O_MTPDRAFT, 240            // --mtp-spec: drafts a pass at most (--mtp-draft)
         .equ O_MTPGATE, 248             // their threshold, f32 | 1 << 32 (--mtp-gate)
-        .equ O_SIZE,    256
+        .equ O_MTPFIRST, 256            // the first draft's at least, f32 (--mtp-first; 0: any)
+        .equ O_SIZE,    264
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
@@ -159,6 +160,7 @@ _start:
         FLAG    flg_mtpxrms, .Lopt_mtpxrms
         FLAG    flg_mtpdraft, .Lopt_mtpdraft
         FLAG    flg_mtpgate, .Lopt_mtpgate
+        FLAG    flg_mtpfirst, .Lopt_mtpfirst
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -253,6 +255,11 @@ _start:
         fmov    w0, s0
         orr     x0, x0, #(1 << 32)
         str     x0, [x24, #O_MTPGATE]
+        b       .Lnext
+.Lopt_mtpfirst: NEXT_ARG x0
+        bl      parse_dec
+        fmov    w0, s0
+        str     x0, [x24, #O_MTPFIRST]
         b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
@@ -702,7 +709,10 @@ _start:
         b.ls    801f
         sub     x14, x12, x11
         str     x14, [x13]
-801:    ADR_L   x9, spec_ok             // the state after P - 1 into the
+801:    ADR_L   x9, spec_nd             // no drafts (--mtp-first): the
+        ldr     x9, [x9]                // pending tokens on the trunk's own
+        cbz     x9, 88f                 // state, nothing to undo
+        ADR_L   x9, spec_ok             // the state after P - 1 into the
         ldr     x9, [x9]                // snapshot unless it holds it
         cbnz    x9, 81f
         SPEC_T0
@@ -940,6 +950,45 @@ _start:
         ADR_L   x9, spec_ok
         str     xzr, [x9]
         b       80b
+88:     SPEC_T0                         // a pass without drafts: the k pending
+        ADR_L   x10, spec_k             // tokens as decode runs them, on the
+        ldr     x10, [x10]              // trunk's state in place (no other
+        mov     x17, #1                 // slots: dn_delta 0), QSA past the
+        ADR_L   x14, qp_g1              // budget one token at a time
+        str     x17, [x14]
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        add     x1, x26, x10            // P + k
+        mov     x2, #0
+        mov     x3, x10                 // k
+        mov     x4, x26
+        bl      q35_prefill
+        ADR_L   x9, qp_g1
+        str     xzr, [x9]
+        SPEC_T1 0
+        SPEC_T0                         // the trunk's token after P + k - 1
+        ADR_L   x10, spec_k
+        ldr     x10, [x10]
+        add     x0, x26, x10
+        bl      mtp_trunk_next
+        ADR_L   x9, hn_tok
+        str     x0, [x9]
+        SPEC_T1 1
+        ADR_L   x9, spec_nodr
+        ldr     x10, [x9]
+        add     x10, x10, #1
+        str     x10, [x9]
+        ADR_L   x9, hn_tok
+        ldr     x27, [x9]
+        SPEC_EMIT
+        ADR_L   x9, spec_a              // kept up to c = P + k - 1 (the tail
+        str     xzr, [x9]               // of a pass that kept its drafts, with
+        ADR_L   x10, spec_k             // none: the MTP block's entries up to
+        ldr     x10, [x10]              // c, the next drafts, P = c + 1)
+        add     x17, x26, x10
+        sub     x17, x17, #1
+        ADR_L   x9, spec_c
+        str     x17, [x9]
+        b       872b
 89:     ADR_L   x9, hn_tok              // refused: the trunk's token at P + k
         ldr     x27, [x9]               // pending too, the state after P - 1
         SPEC_EMIT                       // back from the snapshot
@@ -1133,7 +1182,20 @@ _start:
         mov     x0, #2
         ADR_L   x1, msg_mtp3
         bl      write_cstr
-        ldr     x0, [x24, #O_MTPSPEC]   // --mtp-spec: where the time went
+        ADR_L   x9, spec_gate1          // --mtp-first: the passes without drafts
+        ldr     w9, [x9]
+        cbz     w9, 75f
+        mov     x0, #2
+        ADR_L   x1, msg_mtp1
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, spec_nodr
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_mtp6
+        bl      write_cstr
+75:     ldr     x0, [x24, #O_MTPSPEC]   // --mtp-spec: where the time went
         cbz     x0, 76f
         mov     x0, #2
         ADR_L   x1, msg_mtp4
@@ -1417,9 +1479,15 @@ spec_setup:
         str     w10, [x11]
         fmov    s0, w10
         cmp     x19, #1                         // the probabilities: with more
-        cset    x11, hi                         // drafts and a threshold
-        fcmp    s0, #0.0
+        cset    x11, hi                         // drafts and a threshold, or with
+        fcmp    s0, #0.0                        // --mtp-first
         csel    x11, x11, xzr, gt
+        ldr     w10, [x9, #O_MTPFIRST]
+        ADR_L   x12, spec_gate1
+        str     w10, [x12]
+        fmov    s0, w10
+        fcmp    s0, #0.0
+        csinc   x11, x11, xzr, le
         ADR_L   x12, mtp_wantp
         str     x11, [x12]
         mov     x20, #1                         // the sets 1 .. dmax - 1 (once)
@@ -1470,7 +1538,19 @@ spec_setup:
 // of them in mtp_dr)
 spec_chain_n:
         stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, spec_dmax
+        ADR_L   x9, spec_gate1                  // --mtp-first: a first draft below
+        ldr     s1, [x9]                        // it, no drafts (a pass of the
+        fcmp    s1, #0.0                        // pending tokens alone)
+        b.le    7f
+        ADR_L   x9, mtp_prob
+        ldr     s0, [x9]
+        fcmp    s0, s1
+        b.ge    7f
+        ADR_L   x9, mtp_csteps
+        str     xzr, [x9]
+        mov     x0, #0
+        b       8f
+7:      ADR_L   x9, spec_dmax
         ldr     x2, [x9]
         mov     x10, #SPEC_BMAX                 // a pass's tokens: SPEC_BMAX after
         cmp     x1, #1                          // a pass that kept a draft, one
@@ -1493,7 +1573,7 @@ spec_chain_n:
         ADR_L   x9, spec_gate
         ldr     s0, [x9]
         bl      mtp_chain
-        ADR_L   x9, spec_nd
+8:      ADR_L   x9, spec_nd
         str     x0, [x9]
         ldp     x29, x30, [sp], #16
         ret
@@ -1748,9 +1828,11 @@ flg_mtppq: .asciz "--mtp-pq"
 flg_mtpxrms: .asciz "--mtp-xrms"
 flg_mtpdraft: .asciz "--mtp-draft"
 flg_mtpgate: .asciz "--mtp-gate"
+flg_mtpfirst: .asciz "--mtp-first"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
+msg_mtp6: .asciz " passes without drafts (--mtp-first)\n"
 msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
         .balign 16
 msg_mtp5: .asciz " passes, \0\0\0\0\0\0"
@@ -1813,7 +1895,8 @@ msg_usage:
         .ascii "                       scores of all rows from 4-bit codes, exact logits for the best 256 (Q6_K heads)\n"
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
-        .asciz "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
+        .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
+        .asciz "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0: always drafts)\n"
 
         .bss
         .balign 8
@@ -1835,7 +1918,9 @@ spec_c:   .skip 8                       // the last position kept
 spec_i:   .skip 8                       // tokens out of a pass
 spec_dmax: .skip 8                      // --mtp-draft (1 .. SPEC_DMAX)
 spec_gate: .skip 8                      // --mtp-gate (f32)
+spec_gate1: .skip 8                     // --mtp-first (f32; 0: off)
 spec_h2:  .skip 8                       // 1: hn_tok holds the trunk's token after the last draft
+spec_nodr: .skip 8                      // passes without drafts (--mtp-first)
 spec_t0:  .skip 8                       // SPEC_T0's counter, the ticks of the
 spec_t:   .skip 40                      // parts (SPEC_T1)
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
