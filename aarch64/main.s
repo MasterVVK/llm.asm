@@ -161,6 +161,7 @@ _start:
         FLAG    flg_gpucpu, .Lopt_gpucpu
         FLAG    flg_gpukern, .Lopt_gpukern
         FLAG    flg_gpulayers, .Lopt_gpulayers
+        FLAG    flg_gpucheck, .Lopt_gpucheck
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
         FLAG    flg_mtp, .Lopt_mtp
@@ -255,6 +256,11 @@ _start:
 .Lopt_gpulayers:                        // gpux.s: a line per layer
         mov     x0, #1
         ADR_L   x1, gx_verbose
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpucheck:                         // gpux.s: the GPU's outputs against the CPU's
+        mov     x0, #1
+        ADR_L   x1, gx_check
         str     x0, [x1]
         b       .Lnext
 .Lopt_serve:
@@ -1875,6 +1881,7 @@ flg_gpushare: .asciz "--gpu-share"
 flg_gpucpu: .asciz "--gpu-cpu"
 flg_gpukern: .asciz "--gpu-kernels"
 flg_gpulayers: .asciz "--gpu-layers"
+flg_gpucheck: .asciz "--gpu-check"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
 flg_mtp: .asciz "--mtp"
@@ -1949,6 +1956,8 @@ msg_usage:
         .ascii "                       first CPU of the taskset mask that the threads leave)\n"
         .ascii "  --gpu-kernels <dir>  With --gpu: the kernels' .bin and .meta files (default build/shaders)\n"
         .ascii "  --gpu-layers         With --gpu: a line per layer (tiles, rows, GPU and CPU times, waits)\n"
+        .ascii "  --gpu-check          With --gpu: the GPU's experts again on the CPU, compared bit for bit per layer\n"
+        .ascii "                       (the first difference printed); the run goes on with the CPU's\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"

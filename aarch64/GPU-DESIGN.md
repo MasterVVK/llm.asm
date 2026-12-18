@@ -16,13 +16,13 @@ Decode (`moe_ffn`) and the passes of up to 5 tokens (`moe_few`) do not change.
 
 `gpux_init` opens one GPU context for the run (`gpu_open`), with one compute queue group and its queue (`gpu_queue_init`). The context lasts for the run, including every request of `--serve`.
 
-It allocates the GPU memory, about 80 MiB for Qwen3.6 or Qwen4 (`gpu_alloc_limit` set to exactly that):
+It allocates the GPU memory, about 160 MiB for Qwen3.6 or Qwen4 (`gpu_alloc_limit` set to exactly that):
 
 | Buffer | Contents |
 |---|---|
 | ring | 2 slots × 32 MiB of tiles |
-| rows | gate/up's and down's, sized for 1024 pair slots (padded) |
-| outputs | gate/up's and down's, 1024 slots |
+| gate/up rows, down outputs | a whole layer's: 8192 pair slots, 24 + 64 MiB |
+| gate/up outputs, down rows | a batch's: 1024 slots |
 | work lists | one per kind |
 | descriptors | one uncached page: TSD, an SPD per kernel, a FAU table per kind |
 
@@ -51,20 +51,25 @@ Its experts with the most pairs then go to the GPU until `--gpu-share` percent o
 - needs at least 8 tokens;
 - has its slots padded to a multiple of 4.
 
-They form batches of at most 1024 slots and 128 experts whose tiles fit a slot (Qwen3.6, Qwen4: 2.25–2.375 MiB an expert, so 13–14), at most 16 batches a layer.
+They form batches of at most 1024 slots and 128 experts whose tiles fit a slot (Qwen3.6, Qwen4: 2.25–2.375 MiB an expert, so 13–14), at most 16 batches and 8192 slots a layer.
 
-## Double buffering: batches, not layers
+## Who does what, and double buffering
 
 The next layer's experts are only known after its router, which needs this layer's output. So the two slots alternate between the batches of one layer.
 
-The GPU thread runs a layer's batches in turn:
+The GPU thread (on the A55 by default) does only what has to sit between the dispatches:
 1. It makes batch 0's tiles.
-2. For each batch b, it copies b's rows (with their tables and padding) and dispatches b's gate/up.
+2. For each batch b, it dispatches b's gate/up.
 3. While the GPU runs it, the thread makes batch b + 1's gate/up tiles in the other slot.
-4. Then SwiGLU, and b's down dispatch; meanwhile the thread makes b + 1's down tiles.
-5. Then b's outputs go into `buf_my`.
+4. Then SwiGLU and its quantization, and b's down dispatch; meanwhile the thread makes b + 1's down tiles.
 
 The other slot was batch b − 1's, whose dispatches are done.
+
+SwiGLU has a hook (`gx_kswiglu`) for a GPU kernel to take its place.
+
+The pool does the rest, on the main thread's call:
+- **The rows of every batch.** These are a job right after the choice (`gx_rows_item`, an item per expert), while the GPU thread makes batch 0's tiles; then `gx_rows_done` lets it dispatch.
+- **The outputs.** These go into `buf_my` as a job after the wait (`gx_merge_item`). A scatter-output kernel could write `buf_my` itself: the hook is `gx_scatter`, and `buf_my` would then have to be GPU memory.
 
 ## The GPU thread's work
 
@@ -76,7 +81,7 @@ The other slot was batch b − 1's, whose dispatches are done.
 
 A matrix's source is read once and in order, and the tiles are cleaned out of the CPU's caches.
 
-**Rows.** `moe_q8_item`'s quantized rows are copied in groups of 4 slots, each group followed by its scale table (xs, xf per sub-block). The padding slots repeat their expert's last row.
+**Rows** (the pool). `moe_q8_item`'s quantized rows are copied in groups of 4 slots, each group followed by its scale table (xs, xf per sub-block). The padding slots repeat their expert's last row. Each batch's dispatch takes its own part of the layer's rows.
 
 **SwiGLU.** It runs on the gate/up outputs: `silu_mul`, then `quantize_core` into the same grouped layout, then the tables.
 
@@ -91,7 +96,21 @@ A matrix's source is read once and in order, and the tiles are cleaned out of th
 6. WAIT, caches cleaned;
 7. SYNC_SET32 completion.
 
-**Merge.** The outputs of the real slots are copied into `buf_my[t][j]`. `moe_acc_item` adds them in each token's order of choice.
+**Merge** (the pool). The outputs of the real slots are copied into `buf_my[t][j]`. `moe_acc_item` adds them in each token's order of choice.
+
+## Coherence
+
+The GPU is not coherent with the CPUs' caches, and the rule has two halves.
+
+**Memory the GPU reads** (tiles, rows, work lists) is cleaned by the core that wrote it: DC CVAC over exactly what it wrote, then DSB, before the release that leads to the dispatch. The pool's rows job cleans before its done count; then come the main thread's `stlr` and the GPU thread's `ldar`.
+
+**Memory the GPU writes** (`gx_gu`, `gx_out`) is never written by a CPU. Its readers clean and invalidate it (DC CIVAC, the only invalidation EL0 has) after the GPU's completion and before any load. Since no line of it is ever dirty, that only drops stale lines, in every core's cache.
+
+The second half matters. SwiGLU once ran `silu_mul` in place on `gx_gu`, and the dirty lines it left in the caches were cleaned over the GPU's outputs for the next batch.
+- In window 64, the GPU thread's own streaming of rows and outputs had evicted those lines in time.
+- In window 65, rows and outputs had moved to the pool, and the logits differed.
+
+SwiGLU now works on a private copy of each gate row.
 
 ## Failures and teardown
 
@@ -104,12 +123,20 @@ A matrix's source is read once and in order, and the tiles are cleaned out of th
 `gpux_report` prints, after each prompt:
 - layers, experts, pairs and batches;
 - tile MiB and the time to make them;
-- the thread's rows and SwiGLU time;
-- its waits for the GPU;
+- the pool's rows job (MiB, ms);
+- SwiGLU and its quantization;
+- the GPU thread's waits for the GPU;
+- the pool's merge (MiB, ms);
 - the threads' expert time;
 - the main thread's wait.
 
 `--gpu-layers` prints the same per layer. The share is right when the main thread barely waits and the GPU thread waits on the GPU rather than on its tiles.
+
+`--gpu-check` keeps each layer's GPU outputs, lets the threads compute those experts again (the second pass), and compares the two bit for bit. It prints one line per layer:
+- either "N values equal";
+- or "D of N values differ", with the first difference: batch, expert, slot, token, choice, element and both words.
+
+The run then goes on with the threads' outputs, so a single window can find where a difference starts.
 
 ## Checked offline
 

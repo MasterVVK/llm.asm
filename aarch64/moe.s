@@ -1217,13 +1217,15 @@ moe_layer_batch:
         ldr     x9, [sp, #ML_GX]                // the GPU's experts: their rows of
         cbz     x9, .Lml_acc                    // buf_my written, or a second pass
         ldr     x9, [sp, #ML_PASS]              // runs them here
-        cbnz    x9, .Lml_acc
+        cbnz    x9, .Lml_chk
         bl      gpux_wait
         cbnz    x0, .Lml_acc
         mov     x9, #1
         str     x9, [sp, #ML_PASS]
         mov     x26, #0
         b       .Lml_exp
+.Lml_chk:
+        bl      gpux_check                      // --gpu-check: the GPU's outputs
 .Lml_acc:
         ADR_L   x0, moe_acc_item
         mov     x1, x21

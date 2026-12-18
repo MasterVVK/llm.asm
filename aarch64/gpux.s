@@ -23,6 +23,13 @@
 // (gpux_wait), and moe_acc_item adds every buf_my[t][j] in the order of
 // choice, as without the GPU.
 //
+// The GPU is not coherent with the CPUs' caches. Memory the GPU reads (tiles,
+// rows, work lists) is cleaned to the point of coherency by the core that
+// wrote it (DC CVAC, DSB) before the release that leads to the dispatch;
+// memory the GPU writes (gx_gu, gx_out) is never written by a CPU, and is
+// cleaned and invalidated (DC CIVAC: no line of it is dirty, so this only
+// drops stale ones) after the GPU's completion and before any load.
+//
 // Without the kernels (gx_kernel = 0) a dispatch is an empty job: the GPU
 // writes nothing, and moe_layer_batch runs the GPU's experts on the threads
 // after the others, so the logits are the CPU path's bit for bit while the
@@ -36,6 +43,9 @@
         .equ GX_SLOT_BYTES,   (32 << 20)        // a slot of the weight ring
         .ifndef GX_SLOTS_MAX                    // (tests: --defsym for small batches)
         .equ GX_SLOTS_MAX,    1024              // pair slots a batch (padded)
+        .endif
+        .ifndef GX_LAYER_SLOTS
+        .equ GX_LAYER_SLOTS,  8192              // pair slots a layer (its rows, outputs)
         .endif
         .equ GX_MAX_BATCH,    16                // batches a layer
         .equ GX_EXP_MAX,      128               // experts a batch (1024 / 8)
@@ -54,10 +64,11 @@
         .equ GX_FAIL,         2                 // a dispatch failed
         // gx_mem / gx_size: the GPU memory, in this order
         .equ GXM_RING,        0                 // 2 slots of tiles
-        .equ GXM_ACT,         1                 // gate/up's rows: groups of 4 slots, 6 dim
-        .equ GXM_GU,          2                 // [slots][2 exp_dim] f32, gate first
-        .equ GXM_DN,          3                 // down's rows: groups of 4, 6 exp_dim
-        .equ GXM_OUT,         4                 // [slots][dim] f32
+        .equ GXM_ACT,         1                 // gate/up's rows of the layer: groups of
+                                                // 4 slots, 6 dim
+        .equ GXM_GU,          2                 // a batch's [slots][2 exp_dim] f32
+        .equ GXM_DN,          3                 // a batch's down rows: groups of 4, 6 exp_dim
+        .equ GXM_OUT,         4                 // the layer's [slots][dim] f32
         .equ GXM_WGU,         5                 // the work lists, 16 bytes an entry
         .equ GXM_WDN,         6
         .equ GXM_DESC,        7                 // TSD, SPDs, FAU tables (uncached)
@@ -78,7 +89,7 @@
         .equ BX_NP,           8
         .equ BX_P0,           12
         .equ BX_SZ,           16
-        // gx_st: counts of the prompt (gpux_report), gx_ly: of the layer
+        // gx_st: counts of the prompt (gpux_report)
         .equ GXS_L,           0                 // layers with GPU experts
         .equ GXS_E,           8                 // experts
         .equ GXS_P,           16                // pairs
@@ -87,13 +98,26 @@
         .equ GXS_COPY,        40                // ns making tiles (the GPU thread)
         .equ GXS_GPU,         48                // ns waiting for the GPU (the GPU thread)
         .equ GXS_WAIT,        56                // ns the main thread waited for the thread
-        .equ GXS_ROWS,        64                // ns of rows, SwiGLU, outputs (the thread)
+        .equ GXS_ROWS,        64                // ns of the rows' job (the pool)
         .equ GXS_CPU,         72                // ns of the threads' experts (the main thread)
-        .equ GXS_N,           10
+        .equ GXS_RBYTES,      80                // bytes of the rows written
+        .equ GXS_SILU,        88                // ns of SwiGLU (the GPU thread)
+        .equ GXS_QUANT,       96                // ns of its quantization, tables, padding
+        .equ GXS_MERGE,       104               // ns of the outputs' job (the pool)
+        .equ GXS_MBYTES,      112               // bytes of outputs into buf_my
+        .equ GXS_N,           15
+        // gx_ly: the layer's counts of the GPU thread
+        .equ GXY_BYTES,       0                 // tile bytes
+        .equ GXY_COPY,        8                 // ns making tiles
+        .equ GXY_SILU,        16                // ticks of SwiGLU
+        .equ GXY_QUANT,       24                // ticks of its quantization
+        .equ GXY_GPU,         32                // ns waiting for the GPU
+        .equ GXY_N,           5
 
         .text
         .global gpux_init, gpux_select, gpux_wait, gpux_report, gpux_close
         .global gx_on, gx_share, gx_sel, gx_cpu_req, gx_kdir, gx_verbose
+        .global gpux_check, gx_check
 
 // void gpux_init(void): --gpu, after tp_init: the context, the GPU memory, the
 // kernels and the GPU thread, then gx_on = 1; on any failure a message and
@@ -132,22 +156,24 @@ gpux_init:
         ADR_L   x22, gx_size                    // the sizes, whole pages
         ldr     x9, =(2 * GX_SLOT_BYTES)
         str     x9, [x22, #(8 * GXM_RING)]
-        mov     x10, #(GX_SLOTS_MAX / 4)        // groups of 4 slots
-        add     x9, x20, x20, lsl #1            // 6 dim a group
+        mov     x10, #(GX_LAYER_SLOTS / 4)      // the layer's rows: groups of 4
+        add     x9, x20, x20, lsl #1            // slots, 6 dim a group
         lsl     x9, x9, #1
         mul     x9, x9, x10
         str     x9, [x22, #(8 * GXM_ACT)]
-        add     x9, x21, x21, lsl #1            // 6 exp_dim
+        mov     x10, #GX_LAYER_SLOTS            // its outputs: dim f32 a slot
+        lsl     x9, x20, #2
+        mul     x9, x9, x10
+        str     x9, [x22, #(8 * GXM_OUT)]
+        mov     x10, #(GX_SLOTS_MAX / 4)        // a batch's down rows: 6 exp_dim
+        add     x9, x21, x21, lsl #1            // a group
         lsl     x9, x9, #1
         mul     x9, x9, x10
         str     x9, [x22, #(8 * GXM_DN)]
         mov     x10, #GX_SLOTS_MAX
-        lsl     x9, x21, #3                     // 2 exp_dim f32 a slot
-        mul     x9, x9, x10
+        lsl     x9, x21, #3                     // its gate/up outputs: 2 exp_dim
+        mul     x9, x9, x10                     // f32 a slot
         str     x9, [x22, #(8 * GXM_GU)]
-        lsl     x9, x20, #2                     // dim f32 a slot
-        mul     x9, x9, x10
-        str     x9, [x22, #(8 * GXM_OUT)]
         mov     x10, #(GX_SLOTS_MAX / 4)        // an entry per warp: per tile and
         lsr     x9, x21, #5                     // group of 4 slots; gate/up has
         mul     x9, x9, x10                     // 2 exp_dim / 64 tiles
@@ -644,7 +670,7 @@ gx_word_is:
 // fit a slot, GX_MAX_BATCH at most; gx_sel[e] = 1 + its batch. The job then
 // goes to the GPU thread (gx_gen).
 gpux_select:
-        stp     x29, x30, [sp, #-96]!
+        stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -735,6 +761,7 @@ gpux_select:
         mov     x26, #0                         // x26 = its tile bytes
         mov     x19, #0                         // x19 = its slots
         mov     x20, #0                         // x20 = experts taken
+        str     xzr, [sp, #96]                  // the layer's slots
         ADR_L   x9, gx_bfirst
         str     wzr, [x9]
 .Lgs_pick:
@@ -763,6 +790,10 @@ gpux_select:
 5:      tbnz    x10, #63, .Lgs_end              // none left worth the GPU
         add     x15, x11, #3                    // its slots
         and     x15, x15, #~3
+        ldr     x9, [sp, #96]                   // the layer's rows and outputs
+        add     x9, x9, x15                     // hold GX_LAYER_SLOTS
+        cmp     x9, #GX_LAYER_SLOTS
+        b.hi    .Lgs_end
         add     x9, x26, x25                    // into this batch, or the next
         ldr     x12, =GX_SLOT_BYTES
         cmp     x9, x12
@@ -793,6 +824,9 @@ gpux_select:
         add     x26, x26, x25
         add     x19, x19, x15
         add     x23, x23, x11
+        ldr     x9, [sp, #96]
+        add     x9, x9, x15
+        str     x9, [sp, #96]
         b       .Lgs_pick
 .Lgs_end:
         cbz     x19, .Lgs_full                  // the last batch
@@ -818,12 +852,46 @@ gpux_select:
         stp     x10, x11, [x9, #GXS_P]
         ADR_L   x9, gx_lpairs                   // for --gpu-layers
         str     x23, [x9]
+        bl      gx_layout
+        ADR_L   x0, gx_gen                      // the job to the GPU thread: it
+        ldr     w9, [x0]                        // makes batch 0's tiles while
+        add     w9, w9, #1                      // the pool writes the rows
+        stlr    w9, [x0]
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #1
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
         bl      sys_clock_ns
-        ADR_L   x9, gx_t_sel
+        mov     x21, x0
+        ADR_L   x0, gx_rows_item                // the rows of every batch, a job
+        mov     x1, x20                         // of the pool (an item per expert)
+        bl      tp_for
+        bl      sys_clock_ns
+        ADR_L   x9, gx_t_sel                    // the threads' experts from now
         str     x0, [x9]
-        ADR_L   x0, gx_gen                      // the job to the GPU thread
+        sub     x0, x0, x21
+        ADR_L   x9, gx_st
+        ldr     x10, [x9, #GXS_ROWS]
+        add     x10, x10, x0
+        str     x10, [x9, #GXS_ROWS]
+        ADR_L   x10, gx_lv
+        str     x0, [x10, #(8 * 8)]             // the layer's rows ns
+        ADR_L   x11, gx_lslots                  // their bytes: 6 dim a group
+        ldr     x11, [x11]
+        lsr     x11, x11, #2
+        ADR_L   x12, g_ctx
+        ldr     x12, [x12, #CTX_DIM]
+        add     x12, x12, x12, lsl #1
+        lsl     x12, x12, #1
+        mul     x11, x11, x12
+        str     x11, [x10, #(8 * 7)]
+        ldr     x12, [x9, #GXS_RBYTES]
+        add     x12, x12, x11
+        str     x12, [x9, #GXS_RBYTES]
+        ADR_L   x0, gx_gen                      // the rows are there
         ldr     w9, [x0]
-        add     w9, w9, #1
+        ADR_L   x0, gx_rows_done
         stlr    w9, [x0]
         mov     x1, #FUTEX_WAKE_PRIVATE
         mov     x2, #1
@@ -840,14 +908,17 @@ gpux_select:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #112
         ret
 
 // uint64 gpux_wait(void) -> 1 when the GPU's outputs of the layer are in
 // buf_my, 0 when its experts are to run on the threads (no kernels, or a
 // failure: then the GPU is off for the rest of the run). Waits for the GPU
 // thread's job (gx_done = gx_gen): the GPU thread then reads nothing of the
-// layer any more. With --gpu-layers a line on the layer.
+// layer any more. Its outputs then go into buf_my as a job of the pool
+// (gx_merge_item), unless a kernel wrote them there itself (gx_scatter: the
+// hook of a scatter-output kernel, none yet; buf_my would have to be GPU
+// memory then). With --gpu-layers a line on the layer.
 gpux_wait:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -855,7 +926,7 @@ gpux_wait:
         bl      sys_clock_ns
         mov     x19, x0
         ADR_L   x9, gx_t_sel                    // the threads' experts since the
-        ldr     x9, [x9]                        // job went out
+        ldr     x9, [x9]                        // rows were made
         sub     x21, x0, x9
         ADR_L   x9, gx_gen
         ldr     w20, [x9]
@@ -878,9 +949,50 @@ gpux_wait:
         ldr     x10, [x9, #GXS_CPU]
         add     x10, x10, x21
         str     x10, [x9, #GXS_CPU]
-        ADR_L   x9, gx_verbose
+        ADR_L   x9, gx_lv
+        stp     x21, x22, [x9, #(8 * 14)]       // the threads' experts, waited
+        stp     xzr, xzr, [x9, #(8 * 12)]       // no merge yet
+        ADR_L   x9, gx_status
+        ldr     x19, [x9]
+        cmp     x19, #GX_OK                     // the outputs into buf_my
+        b.ne    3f
+        ADR_L   x9, gx_check                    // --gpu-check: they stay in gx_out
+        ldr     x9, [x9]                        // for gpux_check, the threads
+        cbz     x9, 21f                         // recompute those experts
+        mov     x9, #1
+        ADR_L   x10, gx_chk_pending
+        str     x9, [x10]
+        mov     x19, #GX_STUB
+        b       3f
+21:     ADR_L   x9, gx_scatter
         ldr     x9, [x9]
-        cbz     x9, 3f
+        cbnz    x9, 3f
+        bl      sys_clock_ns
+        mov     x20, x0
+        ADR_L   x0, gx_merge_item
+        ADR_L   x9, gx_nsel
+        ldr     x1, [x9]
+        bl      tp_for
+        bl      sys_clock_ns
+        sub     x0, x0, x20
+        ADR_L   x9, gx_lpairs                   // its bytes: dim f32 a pair
+        ldr     x10, [x9]
+        ADR_L   x9, g_ctx
+        ldr     x11, [x9, #CTX_DIM]
+        lsl     x11, x11, #2
+        mul     x10, x10, x11
+        ADR_L   x9, gx_lv
+        stp     x10, x0, [x9, #(8 * 12)]
+        ADR_L   x9, gx_st
+        ldr     x11, [x9, #GXS_MERGE]
+        add     x11, x11, x0
+        str     x11, [x9, #GXS_MERGE]
+        ldr     x11, [x9, #GXS_MBYTES]
+        add     x11, x11, x10
+        str     x11, [x9, #GXS_MBYTES]
+3:      ADR_L   x9, gx_verbose
+        ldr     x9, [x9]
+        cbz     x9, 4f
         ADR_L   x9, gx_lv                       // the layer's line
         ADR_L   x10, gx_layer
         ldr     x11, [x10]
@@ -891,32 +1003,175 @@ gpux_wait:
         ADR_L   x10, gx_lpairs
         ldr     x11, [x10]
         str     x11, [x9, #16]
-        ADR_L   x10, gx_ly
-        ldp     x11, x12, [x10]                 // slots, bytes
-        stp     x11, x12, [x9, #32]
-        ldp     x11, x12, [x10, #16]            // copy, rows ns
-        stp     x11, x12, [x9, #48]
-        ldr     x11, [x10, #32]                 // GPU ns
-        str     x11, [x9, #64]
         ADR_L   x10, gx_nb
         ldr     x11, [x10]
         str     x11, [x9, #24]
-        stp     x21, x22, [x9, #72]
+        ADR_L   x10, gx_lslots
+        ldr     x11, [x10]
+        str     x11, [x9, #32]
+        ADR_L   x10, gx_ly
+        ldp     x11, x12, [x10, #GXY_BYTES]     // tile bytes, ns
+        stp     x11, x12, [x9, #40]
+        ldp     x11, x12, [x10, #GXY_SILU]      // SwiGLU, quantization ns
+        stp     x11, x12, [x9, #72]
+        ldr     x11, [x10, #GXY_GPU]
+        str     x11, [x9, #88]
         ADR_L   x0, gxr_layer
         mov     x1, x9
         bl      gx_fields
-3:      ADR_L   x9, gx_status
-        ldr     x19, [x9]
-        cmp     x19, #GX_FAIL
-        b.ne    4f
+4:      cmp     x19, #GX_FAIL
+        b.ne    5f
         ADR_L   x0, gxm_fail
         bl      gx_msg
         bl      gx_stop
-4:      cmp     x19, #GX_OK
+5:      cmp     x19, #GX_OK
         cset    x0, eq
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// void gpux_check(void): --gpu-check, after moe_layer_batch's second pass
+// recomputed the GPU's experts on the threads into buf_my: the GPU's outputs
+// that gpux_wait kept in gx_out against them, bit for bit; "[asm-llm] gpu
+// check l=L: D of N values differ; the first: batch b, expert e, slot s
+// (token t, choice j), element i: GPU 0x.., CPU 0x..", or "N values
+// equal". The run goes on with the threads' outputs. Nothing pending: none.
+gpux_check:
+        ADR_L   x9, gx_chk_pending
+        ldr     x10, [x9]
+        cbnz    x10, 1f
+        ret
+1:      str     xzr, [x9]
+        stp     x29, x30, [sp, #-112]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, g_ctx
+        ldr     x20, [x19, #CTX_DIM]
+        lsl     x21, x20, #2                    // an output row
+        ADR_L   x9, gx_mem
+        ldr     x22, [x9, #(8 * GXM_OUT)]
+        mov     x0, x22                         // the GPU's, from memory
+        ADR_L   x9, gx_lslots
+        ldr     x1, [x9]
+        mul     x1, x1, x21
+        bl      gpu_cache_inval
+        bl      gx_list_base
+        mov     x23, x0
+        ADR_L   x9, gx_chk                      // the count, the values compared,
+        stp     xzr, xzr, [x9]                  // the first mismatch (8 words)
+        mov     x24, #0                         // b
+2:      ADR_L   x9, gx_nb
+        ldr     x9, [x9]
+        cmp     x24, x9
+        b.hs    8f
+        ADR_L   x9, gx_bfirst
+        ldr     w25, [x9, x24, lsl #2]          // its experts
+        add     x10, x24, #1
+        ldr     w26, [x9, x10, lsl #2]
+3:      cmp     x25, x26
+        b.hs    7f
+        ADR_L   x9, gx_bx
+        add     x27, x9, x25, lsl #4
+        mov     x28, #0                         // q
+4:      ldr     w9, [x27, #BX_N]
+        cmp     x28, x9
+        b.hs    6f
+        ldr     w9, [x27, #BX_P0]
+        add     x9, x9, x28
+        ldr     w9, [x23, x9, lsl #2]           // t << 4 | j
+        lsr     x10, x9, #4
+        and     x11, x9, #15
+        ldr     x12, [x19, #CTX_N_USED]
+        madd    x12, x10, x12, x11
+        ldr     x13, [x19, #CTX_BUF_MY]
+        madd    x13, x12, x21, x13              // the threads' buf_my[t][j]
+        ldr     w14, [x27, #BX_FIRST]
+        add     x14, x14, x28
+        madd    x14, x14, x21, x22              // the GPU's slot
+        mov     x15, #0                         // i
+5:      cmp     x15, x20
+        b.hs    51f
+        ldr     w16, [x14, x15, lsl #2]
+        ldr     w17, [x13, x15, lsl #2]
+        cmp     w16, w17
+        b.eq    52f
+        ADR_L   x6, gx_chk
+        ldr     x7, [x6]
+        add     x7, x7, #1
+        str     x7, [x6]
+        cmp     x7, #1                          // the first: where
+        b.ne    52f
+        ldr     w7, [x27, #BX_FIRST]
+        add     x7, x7, x28
+        stp     x24, x7, [x6, #16]              // batch, slot
+        ADR_L   x8, gx_list
+        ldr     w8, [x8, x25, lsl #2]
+        stp     x8, x10, [x6, #32]              // expert, token
+        stp     x11, x15, [x6, #48]             // choice, element
+        stp     x16, x17, [x6, #64]             // GPU, CPU
+52:     add     x15, x15, #1
+        b       5b
+51:     ADR_L   x6, gx_chk
+        ldr     x7, [x6, #8]
+        add     x7, x7, x20
+        str     x7, [x6, #8]
+        add     x28, x28, #1
+        b       4b
+6:      add     x25, x25, #1
+        b       3b
+7:      add     x24, x24, #1
+        b       2b
+8:      ADR_L   x9, gx_chk                      // the line
+        ldr     x10, [x9]
+        ADR_L   x11, gx_cv                      // gx_fields' values: layer, D, N,
+        ADR_L   x12, gx_layer                   // then the first mismatch's
+        ldr     x12, [x12]
+        stp     x12, x10, [x11]
+        ldr     x12, [x9, #8]
+        str     x12, [x11, #16]
+        ldp     x12, x13, [x9, #16]
+        stp     x12, x13, [x11, #24]
+        ldp     x12, x13, [x9, #32]
+        stp     x12, x13, [x11, #40]
+        ldp     x12, x13, [x9, #48]
+        stp     x12, x13, [x11, #56]
+        ADR_L   x0, gxr_chk_eq
+        cbz     x10, 9f
+        ADR_L   x0, gxr_chk_ne
+9:      mov     x1, x11
+        bl      gx_fields
+        ADR_L   x9, gx_chk                      // and the two words, in hex
+        ldr     x10, [x9]
+        cbz     x10, 10f
+        mov     x0, #2
+        ADR_L   x1, gxr_c_gpu
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x9, gx_chk
+        ldr     x1, [x9, #64]
+        mov     x2, #8
+        bl      gpu_write_hex
+        mov     x0, #2
+        ADR_L   x1, gxr_c_cpu
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x9, gx_chk
+        ldr     x1, [x9, #72]
+        mov     x2, #8
+        bl      gpu_write_hex
+        mov     x0, #2
+        ADR_L   x1, gxm_nl
+        bl      write_cstr
+10:     ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #112
         ret
 
 // void gpux_report(void): after a prompt with --gpu: its layers, experts,
@@ -1065,6 +1320,7 @@ gx_thread:
         ADR_L   x9, gx_quit
         ldr     x9, [x9]
         cbnz    x9, 3f
+        mov     w0, w19
         bl      gx_run_layer
         ADR_L   x9, gx_status
         str     x0, [x9]
@@ -1087,14 +1343,19 @@ gx_thread:
         mov     x8, #SYS_exit
         svc     #0
 
-// uint64 gx_run_layer(void) -> gx_status: the job's batches in turn. Batch
-// b's tiles are in slot b & 1: batch 0's are made first; batch b + 1's
-// gate/up tiles while the GPU runs batch b's gate/up, its down tiles while
-// the GPU runs b's down (into the slot of batch b - 1, whose dispatches are
-// done). Batch b: its rows, gate/up, SwiGLU, down, its outputs.
+// uint64 gx_run_layer(uint32 gen w0) -> gx_status: the job's batches in
+// turn. Batch b's tiles are in slot b & 1: batch 0's are made first, while
+// the pool writes every batch's rows (gpux_select: gx_rows_done = gen then);
+// batch b + 1's gate/up tiles while the GPU runs batch b's gate/up, its down
+// tiles while the GPU runs b's down (into the slot of batch b - 1, whose
+// dispatches are done). Batch b: gate/up, SwiGLU and its quantization (here,
+// or a GPU kernel's hook), down. The outputs stay in gx_out for the pool
+// (gpux_wait).
 gx_run_layer:
-        stp     x29, x30, [sp, #-32]!
+        stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     w21, w0
         ADR_L   x9, gx_ly                       // the layer's counts from zero
         stp     xzr, xzr, [x9]
         stp     xzr, xzr, [x9, #16]
@@ -1105,13 +1366,21 @@ gx_run_layer:
         mov     x0, #0
         mov     x1, #GXK_DN
         bl      gx_copy_weights
-        mov     x19, #0                         // b
-1:      ADR_L   x9, gx_nb
+1:      ADR_L   x0, gx_rows_done                // the rows of the layer's batches
+        ldar    w9, [x0]
+        cmp     w9, w21
+        b.eq    2f
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        mov     w2, w9
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+        b       1b
+2:      mov     x19, #0                         // b
+3:      ADR_L   x9, gx_nb
         ldr     x9, [x9]
         cmp     x19, x9
         b.hs    8f
-        mov     x0, x19
-        bl      gx_copy_act
         mov     x0, #GXK_GU
         mov     x1, x19
         bl      gx_dispatch
@@ -1121,18 +1390,20 @@ gx_run_layer:
         ADR_L   x9, gx_nb
         ldr     x9, [x9]
         cmp     x0, x9
-        b.hs    2f
+        b.hs    4f
         mov     x1, #GXK_GU
         bl      gx_copy_weights
-2:      mov     x0, x20
+4:      mov     x0, x20
         bl      gx_gpu_wait
         tbnz    x0, #63, 9f
         ADR_L   x9, gx_kernel
         ldr     x9, [x9]
-        cbz     x9, 3f
+        cbz     x9, 5f
+        // The hook of a GPU SwiGLU kernel (gx_kswiglu, none yet): its dispatch
+        // over batch b's gate/up outputs would replace gx_swiglu here.
         mov     x0, x19
         bl      gx_swiglu
-3:      mov     x0, #GXK_DN
+5:      mov     x0, #GXK_DN
         mov     x1, x19
         bl      gx_dispatch
         tbnz    x0, #63, 9f
@@ -1141,19 +1412,14 @@ gx_run_layer:
         ADR_L   x9, gx_nb
         ldr     x9, [x9]
         cmp     x0, x9
-        b.hs    4f
+        b.hs    6f
         mov     x1, #GXK_DN
         bl      gx_copy_weights
-4:      mov     x0, x20
+6:      mov     x0, x20
         bl      gx_gpu_wait
         tbnz    x0, #63, 9f
-        ADR_L   x9, gx_kernel
-        ldr     x9, [x9]
-        cbz     x9, 5f
-        mov     x0, x19
-        bl      gx_merge
-5:      add     x19, x19, #1
-        b       1b
+        add     x19, x19, #1
+        b       3b
 8:      ADR_L   x9, gx_kernel
         ldr     x9, [x9]
         cmp     x9, #0
@@ -1162,9 +1428,56 @@ gx_run_layer:
         csel    x0, x0, x1, eq
         b       10f
 9:      mov     x0, #GX_FAIL
-10:     ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #32
+10:     ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
+
+// void gx_layout(void): per expert of the layer's choice (gx_list order) its
+// slots in the layer's rows and outputs: gx_bx[i] = its first slot, pairs,
+// slots (a multiple of 4), its first pair in the list; gx_bbase[b] the first
+// slot of batch b; gx_lslots all of them. Leaf.
+gx_layout:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_BUF_MGRP]        // start[]
+        ADR_L   x11, gx_list
+        ADR_L   x12, gx_bx
+        ADR_L   x13, gx_nsel
+        ldr     x13, [x13]
+        mov     x14, #0                         // i
+        mov     x15, #0                         // slot
+1:      cmp     x14, x13
+        b.hs    2f
+        ldr     w16, [x11, x14, lsl #2]         // e
+        ldr     w17, [x10, x16, lsl #2]         // its first pair
+        add     x16, x16, #1
+        ldr     w16, [x10, x16, lsl #2]
+        sub     w16, w16, w17                   // its pairs
+        add     w8, w16, #3
+        and     w8, w8, #~3                     // its slots
+        stp     w15, w16, [x12]
+        stp     w8, w17, [x12, #8]
+        add     x12, x12, #BX_SZ
+        add     x15, x15, x8
+        add     x14, x14, #1
+        b       1b
+2:      ADR_L   x9, gx_lslots
+        str     x15, [x9]
+        ADR_L   x9, gx_nb
+        ldr     x9, [x9]
+        ADR_L   x10, gx_bfirst
+        ADR_L   x11, gx_bbase
+        ADR_L   x12, gx_bx
+        mov     x13, #0
+3:      cmp     x13, x9
+        b.hs    4f
+        ldr     w14, [x10, x13, lsl #2]         // the batch's first expert:
+        lsl     x14, x14, #4                    // its first slot
+        ldr     w14, [x12, x14]
+        str     w14, [x11, x13, lsl #2]
+        add     x13, x13, #1
+        b       3b
+4:      ret
 
 // uint64 gx_list_base(void) -> the list of pairs of buf_mgrp (after start
 // [experts + 1] and the cursors [experts], 16-byte aligned, as
@@ -1268,12 +1581,12 @@ gx_copy_weights:
         add     x10, x10, x0
         str     x10, [x9, #GXS_COPY]
         ADR_L   x9, gx_ly
-        ldr     x10, [x9, #8]
+        ldr     x10, [x9, #GXY_BYTES]
         add     x10, x10, x25
-        str     x10, [x9, #8]
-        ldr     x10, [x9, #16]
+        str     x10, [x9, #GXY_BYTES]
+        ldr     x10, [x9, #GXY_COPY]
         add     x10, x10, x0
-        str     x10, [x9, #16]
+        str     x10, [x9, #GXY_COPY]
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
@@ -1282,137 +1595,73 @@ gx_copy_weights:
         ldp     x29, x30, [sp], #96
         ret
 
-// void gx_copy_act(uint64 b x0): batch b's pair slots in gx_act, groups of 4
-// slots (6 dim bytes): their 4 quantized rows of buf_mq8 (moe_q8_item's: int8
-// [dim], f32 xs [dim / 32], xf [dim / 32]), then the group's scale table
-// (gx_table). Expert after expert in the batch's order, each expert's pairs
-// in their order in the list (by token), padded to a multiple of 4 with its
-// last row; gx_bx: per expert its first slot, pairs, slots and first pair;
-// gx_bslot_n: the slots in all.
-gx_copy_act:
-        stp     x29, x30, [sp, #-112]!
+// void gx_rows_item(uint64 k x0): a job of the pool (gpux_select): expert k
+// of the layer's choice, its slots of gx_act (gx_bx): the quantized rows of
+// its pairs' tokens (buf_mq8, moe_q8_item's: int8 [dim], f32 xs [dim / 32],
+// xf [dim / 32]) in groups of 4 slots of 6 dim bytes, each group then its
+// scale table (gx_table), the padding slots repeating its last row; then out
+// of the CPU's caches
+gx_rows_item:
+        stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
-        mov     x19, x0
-        bl      sys_clock_ns
-        str     x0, [sp, #96]
-        bl      gx_list_base
-        mov     x22, x0                         // the list
-        ADR_L   x20, g_ctx
-        ldr     x21, [x20, #CTX_BUF_MGRP]       // start[]
-        ldr     x23, [x20, #CTX_BUF_MQ8]
-        ADR_L   x9, gx_act_row
-        ldr     x24, [x9]                       // a row: dim * 5/4
-        ADR_L   x9, gx_mem
-        ldr     x25, [x9, #(8 * GXM_ACT)]
-        mov     x26, #0                         // the slot
-        ADR_L   x9, gx_bfirst
-        ldr     w27, [x9, x19, lsl #2]          // i
-        add     x10, x19, #1
-        ldr     w28, [x9, x10, lsl #2]          // the batch's end
         ADR_L   x9, gx_bx
-        str     x9, [sp, #104]                  // the next gx_bx entry
-1:      cmp     x27, x28
-        b.hs    5f
-        ADR_L   x9, gx_list
-        ldr     w10, [x9, x27, lsl #2]          // e
-        ldr     w11, [x21, x10, lsl #2]         // its first pair
-        add     x12, x10, #1
-        ldr     w12, [x21, x12, lsl #2]
-        sub     w12, w12, w11                   // its pairs
-        add     w13, w12, #3
-        and     w13, w13, #~3                   // its slots
-        ldr     x14, [sp, #104]
-        stp     w26, w12, [x14]                 // first slot, pairs
-        stp     w13, w11, [x14, #8]             // slots, first pair
-        add     x14, x14, #BX_SZ
-        str     x14, [sp, #104]
-        mov     x15, #0                         // q
-2:      ldr     x14, [sp, #104]
-        ldp     w12, w13, [x14, #(BX_NP - BX_SZ)] // slots, first pair
-        cmp     x15, x12
-        b.hs    4f
-        ldr     w12, [x14, #(BX_N - BX_SZ)]     // pairs: the last one again
-        sub     x12, x12, #1
-        cmp     x15, x12
-        csel    x12, x15, x12, ls
-        add     x12, x12, x13
-        ldr     w9, [x22, x12, lsl #2]          // t << 4 | j
+        add     x9, x9, x0, lsl #4
+        ldp     w19, w20, [x9]                  // first slot, pairs
+        ldp     w21, w22, [x9, #8]              // slots, first pair
+        bl      gx_list_base
+        mov     x23, x0
+        ADR_L   x9, g_ctx
+        ldr     x24, [x9, #CTX_BUF_MQ8]
+        ldr     x28, [x9, #CTX_DIM]
+        add     x28, x28, x28, lsl #1           // 6 dim: a group
+        lsl     x28, x28, #1
+        ADR_L   x9, gx_act_row
+        ldr     x25, [x9]                       // a row: dim * 5/4
+        ADR_L   x9, gx_mem
+        ldr     x26, [x9, #(8 * GXM_ACT)]
+        mov     x27, #0                         // q
+1:      cmp     x27, x21
+        b.hs    3f
+        sub     x9, x20, #1                     // past its pairs: the last again
+        cmp     x27, x9
+        csel    x9, x27, x9, ls
+        add     x9, x9, x22
+        ldr     w9, [x23, x9, lsl #2]           // t << 4 | j
         lsr     x9, x9, #4
-        madd    x1, x9, x24, x23                // the token's row
-        lsr     x9, x26, #2                     // its place: group, slot in it
-        add     x10, x24, x24, lsl #2           // (a group: 4 rows and dim =
-        sub     x10, x10, x24                   //  4 rows + 4/5 of a row)
-        ADR_L   x11, g_ctx
-        ldr     x11, [x11, #CTX_DIM]
-        add     x10, x10, x11                   // 6 dim
-        mul     x9, x9, x10
-        and     x10, x26, #3
-        madd    x9, x10, x24, x9
-        add     x0, x25, x9
-        mov     x2, x24
-        stp     x15, x26, [sp, #-16]!
+        madd    x1, x9, x25, x24                // the token's row
+        add     x10, x19, x27                   // the slot
+        lsr     x11, x10, #2
+        madd    x0, x11, x28, x26               // its group
+        and     x10, x10, #3
+        madd    x0, x10, x25, x0
+        mov     x2, x25
         bl      gx_copy64
-        ldp     x15, x26, [sp], #16
-        add     x26, x26, #1
-        tst     x26, #3                         // a group done: its table
-        b.ne    3f
-        sub     x9, x26, #1
-        lsr     x9, x9, #2
-        add     x10, x24, x24, lsl #2
-        sub     x10, x10, x24
-        ADR_L   x11, g_ctx
-        ldr     x1, [x11, #CTX_DIM]
-        add     x10, x10, x1
-        madd    x0, x9, x10, x25
-        stp     x15, x26, [sp, #-16]!
+        add     x10, x19, x27                   // a group done: its table
+        and     x11, x10, #3
+        cmp     x11, #3
+        b.ne    2f
+        lsr     x10, x10, #2
+        madd    x0, x10, x28, x26
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_DIM]
         bl      gx_table
-        ldp     x15, x26, [sp], #16
-3:      add     x15, x15, #1
-        b       2b
-4:      add     x27, x27, #1
+2:      add     x27, x27, #1
         b       1b
-5:      ADR_L   x9, gx_bslot_n
-        str     x26, [x9]
-        ADR_L   x9, gx_ly                       // the layer's slots
-        ldr     x10, [x9]
-        add     x10, x10, x26
-        str     x10, [x9]
-        lsr     x9, x26, #2                     // out of the CPU's caches
-        add     x10, x24, x24, lsl #2
-        sub     x10, x10, x24
-        ADR_L   x11, g_ctx
-        ldr     x11, [x11, #CTX_DIM]
-        add     x10, x10, x11
-        mul     x1, x9, x10
-        mov     x0, x25
+3:      lsr     x10, x19, #2                    // out of the CPU's caches
+        madd    x0, x10, x28, x26
+        lsr     x1, x21, #2
+        mul     x1, x1, x28
         bl      gpu_cache_clean
-        bl      sys_clock_ns
-        ldr     x9, [sp, #96]
-        sub     x0, x0, x9
-        bl      gx_add_rows
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #112
-        ret
-
-// void gx_add_rows(uint64 ns x0): the GPU thread's time of rows, SwiGLU and
-// outputs, in the prompt's and the layer's counts. Leaf.
-gx_add_rows:
-        ADR_L   x9, gx_st
-        ldr     x10, [x9, #GXS_ROWS]
-        add     x10, x10, x0
-        str     x10, [x9, #GXS_ROWS]
-        ADR_L   x9, gx_ly
-        ldr     x10, [x9, #24]
-        add     x10, x10, x0
-        str     x10, [x9, #24]
+        ldp     x29, x30, [sp], #96
         ret
 
 // void gx_table(void *group x0, uint64 K x1): the group's scale table at
@@ -1441,10 +1690,13 @@ gx_table:
 3:      ret
 
 // void gx_swiglu(uint64 b x0): SwiGLU of batch b's gate/up outputs (gx_gu,
-// per slot 2 exp_dim f32, the gate's first) and its quantization into gx_dn
-// as quantize_core writes it, in groups of 4 slots with their scale tables
-// like gx_act; the padding slots take each expert's last row. As
-// moe_silu_item does for the threads. Only with the kernels.
+// per slot of the batch 2 exp_dim f32, the gate's first; read only: silu_mul
+// works on a copy of the gate in gx_silu_buf) and its
+// quantization into gx_dn as quantize_core writes it, in groups of 4 slots
+// with their scale tables like gx_act; the padding slots take each expert's
+// last row. As moe_silu_item does for the threads. Only with the kernels.
+// Timed apart: silu_mul (GXS_SILU), the quantization, padding and tables
+// (GXS_QUANT), by the virtual counter.
 gx_swiglu:
         stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
@@ -1452,9 +1704,8 @@ gx_swiglu:
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
+        stp     xzr, xzr, [sp, #96]             // counter ticks: silu, quantization
         mov     x19, x0
-        bl      sys_clock_ns
-        str     x0, [sp, #96]
         ADR_L   x9, g_ctx
         ldr     x20, [x9, #CTX_EXP_DIM]
         ADR_L   x9, gx_mem
@@ -1464,50 +1715,82 @@ gx_swiglu:
         ldr     x23, [x9]                       // a row: exp_dim * 5/4
         add     x24, x20, x20, lsl #1           // a group: 6 exp_dim
         lsl     x24, x24, #1
-        ADR_L   x9, gx_bslot_n                  // the GPU's outputs
-        ldr     x1, [x9]
+        ADR_L   x9, gx_bbase
+        ldr     w25, [x9, x19, lsl #2]          // the batch's first slot
+        ADR_L   x9, gx_bslots                   // the GPU's outputs
+        ldr     w1, [x9, x19, lsl #2]
         lsl     x9, x20, #3
         mul     x1, x1, x9
         mov     x0, x21
         bl      gpu_cache_inval
         ADR_L   x9, gx_bfirst                   // the experts of the batch
-        ldr     w25, [x9, x19, lsl #2]
-        add     x10, x19, #1
-        ldr     w26, [x9, x10, lsl #2]
-        sub     x26, x26, x25
+        ldr     w10, [x9, x19, lsl #2]
+        add     x11, x19, #1
+        ldr     w26, [x9, x11, lsl #2]
+        sub     x26, x26, x10
         ADR_L   x27, gx_bx
+        add     x27, x27, x10, lsl #4
 1:      cbz     x26, 6f
-        ldp     w9, w10, [x27]                  // first slot, pairs
         mov     x28, #0                         // q
-2:      cmp     x28, x10
+2:      ldr     w10, [x27, #BX_N]
+        cmp     x28, x10
         b.hs    3f
-        add     x9, x9, x28                     // its slot
-        str     x9, [sp, #104]
+        mrs     x9, cntvct_el0
+        str     x9, [sp, #-16]!
+        ldr     w9, [x27, #BX_FIRST]            // its slot in the batch
+        sub     x9, x9, x25
+        add     x9, x9, x28
         lsl     x11, x20, #3
-        madd    x0, x9, x11, x21                // gate, then up
-        add     x1, x0, x20, lsl #2
+        madd    x1, x9, x11, x21                // its gate, copied: the GPU writes
+        ADR_L   x0, gx_silu_buf                 // gx_gu again for the next batch,
+        lsl     x2, x20, #2                     // so no line of it may be dirty in
+        bl      gx_copy64                       // a CPU's cache (non-coherent GPU)
+        ldr     w9, [x27, #BX_FIRST]
+        sub     x9, x9, x25
+        add     x9, x9, x28
+        lsl     x11, x20, #3
+        madd    x1, x9, x11, x21
+        add     x1, x1, x20, lsl #2             // its up
+        ADR_L   x0, gx_silu_buf
         mov     x2, x20
         bl      silu_mul
-        ldr     x9, [sp, #104]
-        lsl     x11, x20, #3
-        madd    x0, x9, x11, x21
+        mrs     x9, cntvct_el0
+        ldr     x10, [sp]
+        str     x9, [sp]
+        sub     x9, x9, x10
+        ldr     x10, [sp, #(16 + 96)]
+        add     x10, x10, x9
+        str     x10, [sp, #(16 + 96)]
+        ldr     w9, [x27, #BX_FIRST]
+        sub     x9, x9, x25
+        add     x9, x9, x28
+        ADR_L   x0, gx_silu_buf
         mov     x1, x20
         bl      gx_slot_row                     // x2: the slot's row in gx_dn
         add     x3, x2, x20
         add     x5, x3, x20, lsr #3
         bl      quantize_core
+        mrs     x9, cntvct_el0
+        ldr     x10, [sp], #16
+        sub     x9, x9, x10
+        ldr     x10, [sp, #104]
+        add     x10, x10, x9
+        str     x10, [sp, #104]
         add     x28, x28, #1
-        ldp     w9, w10, [x27]
         b       2b
-3:      ldr     w11, [x27, #BX_NP]              // the padding: the last row again
+3:      mrs     x9, cntvct_el0                  // the padding and the tables
+        str     x9, [sp, #-16]!
+        ldr     w11, [x27, #BX_NP]
 4:      cmp     x28, x11
         b.hs    5f
-        ldp     w9, w10, [x27]
+        ldp     w9, w10, [x27]                  // the last row again
+        sub     x9, x9, x25
         add     x9, x9, x10
         sub     x9, x9, #1
         bl      gx_slot_row
-        mov     x1, x2                          // the source
-        ldp     w9, w10, [x27]
+        mov     x1, x2
+        ldr     w9, [x27, #BX_FIRST]
+        sub     x9, x9, x25
         add     x9, x9, x28
         bl      gx_slot_row
         mov     x0, x2
@@ -1516,39 +1799,71 @@ gx_swiglu:
         add     x28, x28, #1
         ldr     w11, [x27, #BX_NP]
         b       4b
-5:      ldp     w9, w10, [x27]                  // the expert's groups' tables
+5:      ldr     w9, [x27, #BX_FIRST]            // the expert's groups' tables
+        sub     x9, x9, x25
         ldr     w11, [x27, #BX_NP]
-        lsr     x28, x9, #2                     // its first group
+        lsr     x28, x9, #2
         add     x11, x9, x11
         lsr     x11, x11, #2
-        str     x11, [sp, #104]                 // the end
-51:     ldr     x11, [sp, #104]
-        cmp     x28, x11
+51:     cmp     x28, x11
         b.hs    52f
         madd    x0, x28, x24, x22
         mov     x1, x20
+        stp     x11, xzr, [sp, #-16]!
         bl      gx_table
+        ldp     x11, xzr, [sp], #16
         add     x28, x28, #1
         b       51b
-52:     add     x27, x27, #BX_SZ
+52:     mrs     x9, cntvct_el0
+        ldr     x10, [sp], #16
+        sub     x9, x9, x10
+        ldr     x10, [sp, #104]
+        add     x10, x10, x9
+        str     x10, [sp, #104]
+        add     x27, x27, #BX_SZ
         sub     x26, x26, #1
         b       1b
-6:      ADR_L   x9, gx_bslot_n                  // out of the CPU's caches
-        ldr     x9, [x9]
+6:      ADR_L   x9, gx_bslots                   // out of the CPU's caches
+        ldr     w9, [x9, x19, lsl #2]
         lsr     x9, x9, #2
         mul     x1, x9, x24
         mov     x0, x22
         bl      gpu_cache_clean
-        bl      sys_clock_ns
-        ldr     x9, [sp, #96]
-        sub     x0, x0, x9
-        bl      gx_add_rows
+        ldr     x0, [sp, #96]                   // ticks to ns: the prompt's, the
+        bl      gx_ticks_ns                     // layer's counts
+        ADR_L   x9, gx_st
+        ldr     x10, [x9, #GXS_SILU]
+        add     x10, x10, x0
+        str     x10, [x9, #GXS_SILU]
+        ADR_L   x9, gx_ly
+        ldr     x10, [x9, #GXY_SILU]
+        add     x10, x10, x0
+        str     x10, [x9, #GXY_SILU]
+        ldr     x0, [sp, #104]
+        bl      gx_ticks_ns
+        ADR_L   x9, gx_st
+        ldr     x10, [x9, #GXS_QUANT]
+        add     x10, x10, x0
+        str     x10, [x9, #GXS_QUANT]
+        ADR_L   x9, gx_ly
+        ldr     x10, [x9, #GXY_QUANT]
+        add     x10, x10, x0
+        str     x10, [x9, #GXY_QUANT]
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #112
+        ret
+
+// uint64 gx_ticks_ns(uint64 ticks x0) -> ns: virtual counter ticks at
+// CNTFRQ_EL0. Leaf.
+gx_ticks_ns:
+        ldr     x9, =1000000000
+        mul     x0, x0, x9
+        mrs     x9, cntfrq_el0
+        udiv    x0, x0, x9
         ret
 
 // gx_slot_row: x2 = the row of slot x9 in gx_dn (x22), groups of x24 bytes,
@@ -1568,12 +1883,16 @@ gx_slot_row:
 // slots), the tile's first row; then entries of 0 slots up to a multiple of
 // 4 (the last workgroup); then out of the CPU's caches
 gx_build_work:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
         mov     x20, x1
+        ADR_L   x9, gx_bbase                    // the batch's first slot
+        ldr     w23, [x9, x0, lsl #2]
         ADR_L   x9, gx_bfirst
         ldr     w10, [x9, x0, lsl #2]
+        add     x24, x10, #0                    // its first expert
         add     x11, x0, #1
         ldr     w11, [x9, x11, lsl #2]
         sub     x10, x11, x10                   // experts
@@ -1604,10 +1923,12 @@ gx_build_work:
         ldr     x19, [x9, #(8 * GXM_WDN)]
 2:      mov     x21, x19                        // the next entry
         ADR_L   x9, gx_bx
+        add     x9, x9, x24, lsl #4
         mov     x22, #0                         // k
 3:      cmp     x22, x10
         b.hs    7f
-        ldr     w11, [x9, #BX_FIRST]
+        ldr     w11, [x9, #BX_FIRST]            // its first slot in the batch
+        sub     x11, x11, x23
         ldr     w12, [x9, #BX_NP]
         madd    x13, x22, x15, x7               // the expert's tiles
         mov     x14, #0                         // T
@@ -1639,9 +1960,10 @@ gx_build_work:
         mov     x1, x20
         bl      gpu_cache_clean
         lsr     x0, x20, #4
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
 // int64 gx_dispatch(uint64 kind x0, uint64 b x1) -> the job's seq, or -errno:
@@ -1675,16 +1997,24 @@ gx_dispatch:
         ADR_L   x10, g_ctx
         ldr     x11, [x10, #CTX_DIM]
         ldr     x12, [x10, #CTX_EXP_DIM]
+        ADR_L   x14, gx_bbase                   // the batch's first slot
+        ldr     w14, [x14, x20, lsl #2]
         cmp     x19, #GXK_DN
         b.eq    1f
-        ldr     x13, [x9, #(8 * GXM_GU)]        // gate/up
-        ldr     x15, [x9, #(8 * GXM_ACT)]
+        ldr     x13, [x9, #(8 * GXM_GU)]        // gate/up: the batch's rows in
+        ldr     x15, [x9, #(8 * GXM_ACT)]       // the layer's (6 dim a group of 4)
+        add     x7, x11, x11, lsl #1
+        lsl     x7, x7, #1
+        lsr     x14, x14, #2
+        madd    x15, x14, x7, x15
         ldr     x16, [x9, #(8 * GXM_WGU)]
         lsl     x17, x12, #1                    // M = 2 exp_dim
         mov     x6, #3072                       // G4K
         mov     x24, #GXN_GU
         b       2f
-1:      ldr     x13, [x9, #(8 * GXM_OUT)]       // down
+1:      ldr     x13, [x9, #(8 * GXM_OUT)]       // down: its outputs in the layer's
+        lsl     x7, x11, #2
+        madd    x13, x14, x7, x13
         ldr     x15, [x9, #(8 * GXM_DN)]
         ldr     x16, [x9, #(8 * GXM_WDN)]
         mov     x17, x11                        // M = dim
@@ -1799,79 +2129,60 @@ gx_gpu_wait:
         add     x10, x10, x0
         str     x10, [x9, #GXS_GPU]
         ADR_L   x9, gx_ly
-        ldr     x10, [x9, #32]
+        ldr     x10, [x9, #GXY_GPU]
         add     x10, x10, x0
-        str     x10, [x9, #32]
+        str     x10, [x9, #GXY_GPU]
         mov     x0, x19
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 
-// void gx_merge(uint64 b x0): batch b's down outputs (gx_out: per slot dim
-// f32) of the real slots into buf_my[t][j] of their pairs, for moe_acc_item.
-// Only with the kernels.
-gx_merge:
-        stp     x29, x30, [sp, #-112]!
+// void gx_merge_item(uint64 k x0): a job of the pool (gpux_wait): expert k
+// of the layer's choice, the down outputs of its real slots (gx_out: per
+// slot of the layer dim f32) into buf_my[t][j] of their pairs, for
+// moe_acc_item
+gx_merge_item:
+        stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
-        stp     x27, x28, [sp, #80]
-        mov     x19, x0
-        bl      sys_clock_ns
-        str     x0, [sp, #96]
+        ADR_L   x9, gx_bx
+        add     x9, x9, x0, lsl #4
+        ldp     w19, w20, [x9]                  // first slot, pairs
+        ldp     w21, w22, [x9, #8]              // slots, first pair
         bl      gx_list_base
-        mov     x22, x0
-        ADR_L   x20, g_ctx
-        ldr     x23, [x20, #CTX_DIM]
-        lsl     x23, x23, #2                    // an output row
+        mov     x23, x0
+        ADR_L   x25, g_ctx
+        ldr     x24, [x25, #CTX_DIM]
+        lsl     x24, x24, #2                    // an output row
         ADR_L   x9, gx_mem
-        ldr     x24, [x9, #(8 * GXM_OUT)]
-        mov     x0, x24
-        ADR_L   x9, gx_bslot_n
-        ldr     x1, [x9]
-        mul     x1, x1, x23
+        ldr     x26, [x9, #(8 * GXM_OUT)]
+        madd    x26, x19, x24, x26              // its first slot's
+        mov     x0, x26
+        mul     x1, x21, x24
         bl      gpu_cache_inval
-        ADR_L   x9, gx_bfirst
-        ldr     w25, [x9, x19, lsl #2]
-        add     x10, x19, #1
-        ldr     w26, [x9, x10, lsl #2]
-        sub     x26, x26, x25                   // experts
-        ADR_L   x27, gx_bx
-1:      cbz     x26, 9f
-        mov     x28, #0                         // q
-2:      ldr     w10, [x27, #BX_N]
-        cmp     x28, x10
-        b.hs    3f
-        ldr     w11, [x27, #BX_P0]
-        add     x11, x11, x28
-        ldr     w9, [x22, x11, lsl #2]          // t << 4 | j
+        mov     x19, #0                         // q
+1:      cmp     x19, x20
+        b.hs    9f
+        add     x9, x22, x19
+        ldr     w9, [x23, x9, lsl #2]           // t << 4 | j
         lsr     x10, x9, #4
         and     x11, x9, #15
-        ldr     x12, [x20, #CTX_N_USED]
+        ldr     x12, [x25, #CTX_N_USED]
         madd    x10, x10, x12, x11
-        ldr     x0, [x20, #CTX_BUF_MY]
-        madd    x0, x10, x23, x0                // buf_my[t][j]
-        ldr     w11, [x27, #BX_FIRST]
-        add     x11, x11, x28
-        madd    x1, x11, x23, x24               // its slot's output
-        mov     x2, x23
+        ldr     x0, [x25, #CTX_BUF_MY]
+        madd    x0, x10, x24, x0                // buf_my[t][j]
+        madd    x1, x19, x24, x26               // its slot's output
+        mov     x2, x24
         bl      gx_copy64
-        add     x28, x28, #1
-        b       2b
-3:      add     x27, x27, #BX_SZ
-        sub     x26, x26, #1
+        add     x19, x19, #1
         b       1b
-9:      bl      sys_clock_ns
-        ldr     x9, [sp, #96]
-        sub     x0, x0, x9
-        bl      gx_add_rows
-        ldp     x27, x28, [sp, #80]
-        ldp     x25, x26, [sp, #64]
+9:      ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #112
+        ldp     x29, x30, [sp], #80
         ret
 
 // void gx_copy64(void *dst x0, const void *src x1, uint64 bytes x2): bytes a
@@ -1926,13 +2237,28 @@ gxr_s0:         .asciz "[asm-llm] gpu    : "
 gxr_s1:         .asciz " layers, "
 gxr_s2:         .asciz " experts ("
 gxr_s3:         .asciz " pairs) in "
-gxr_s4:         .asciz " batches, tiles "
+gxr_s4:         .asciz " batches; tiles "
 gxr_s5:         .asciz " MiB in "
-gxr_s6:         .asciz " ms, rows and SwiGLU "
-gxr_s7:         .asciz " ms, the GPU "
-gxr_s8:         .asciz " ms; the threads' experts "
+gxr_r1:         .asciz " ms; rows "
+gxr_r2:         .asciz " ms (pool); SwiGLU "
+gxr_r3:         .asciz " ms, requantization "
+gxr_r4:         .asciz " ms; the GPU "
+gxr_r5:         .asciz " ms; merge "
+gxr_r6:         .asciz " ms (pool); the threads' experts "
 gxr_s9:         .asciz " ms, waited "
 gxr_s10:        .asciz " ms\n"
+gxr_c0:         .asciz "[asm-llm] gpu check l="
+gxr_c1:         .asciz ": "
+gxr_c2:         .asciz " of "
+gxr_c3:         .asciz " values differ; the first: batch "
+gxr_c4:         .asciz ", expert "
+gxr_c5:         .asciz ", slot "
+gxr_c6:         .asciz " (token "
+gxr_c7:         .asciz ", choice "
+gxr_c8:         .asciz "), element "
+gxr_c9:         .asciz " values equal\n"
+gxr_c_gpu:      .asciz ": GPU "
+gxr_c_cpu:      .asciz ", CPU "
 gxr_l0:         .asciz "[asm-llm] gpu l="
 gxr_l1:         .asciz ": "
 gxr_l2:         .asciz " experts, "
@@ -1949,24 +2275,48 @@ gxr_prompt:     .quad gxr_s0, 0, GXS_L / 8      // the prompt's counts (gx_st)
                 .quad gxr_s3, 0, GXS_B / 8
                 .quad gxr_s4, 2, GXS_BYTES / 8
                 .quad gxr_s5, 1, GXS_COPY / 8
-                .quad gxr_s6, 1, GXS_ROWS / 8
-                .quad gxr_s7, 1, GXS_GPU / 8
-                .quad gxr_s8, 1, GXS_CPU / 8
+                .quad gxr_r1, 2, GXS_RBYTES / 8
+                .quad gxr_s5, 1, GXS_ROWS / 8
+                .quad gxr_r2, 1, GXS_SILU / 8
+                .quad gxr_r3, 1, GXS_QUANT / 8
+                .quad gxr_r4, 1, GXS_GPU / 8
+                .quad gxr_r5, 2, GXS_MBYTES / 8
+                .quad gxr_s5, 1, GXS_MERGE / 8
+                .quad gxr_r6, 1, GXS_CPU / 8
                 .quad gxr_s9, 1, GXS_WAIT / 8
                 .quad gxr_s10, 3, 0
                 .quad 0, 0, 0
 gxr_layer:      .quad gxr_l0, 0, 0              // a layer's (gx_lv: layer,
                 .quad gxr_l1, 0, 1              // experts, pairs, batches, slots,
-                .quad gxr_l2, 0, 2              // bytes, copy, rows, GPU, the
-                .quad gxr_l3, 0, 4              // threads' experts, waited)
-                .quad gxr_l4, 0, 3
-                .quad gxr_l5, 2, 5
+                .quad gxr_l2, 0, 2              // tile bytes, ns, rows bytes, ns,
+                .quad gxr_l3, 0, 4              // SwiGLU, quantization, GPU ns,
+                .quad gxr_l4, 0, 3              // merge bytes, ns, the threads'
+                .quad gxr_l5, 2, 5              // experts, waited)
                 .quad gxr_s5, 1, 6
-                .quad gxr_s6, 1, 7
-                .quad gxr_s7, 1, 8
-                .quad gxr_s8, 1, 9
-                .quad gxr_s9, 1, 10
+                .quad gxr_r1, 2, 7
+                .quad gxr_s5, 1, 8
+                .quad gxr_r2, 1, 9
+                .quad gxr_r3, 1, 10
+                .quad gxr_r4, 1, 11
+                .quad gxr_r5, 2, 12
+                .quad gxr_s5, 1, 13
+                .quad gxr_r6, 1, 14
+                .quad gxr_s9, 1, 15
                 .quad gxr_s10, 3, 0
+                .quad 0, 0, 0
+gxr_chk_ne:     .quad gxr_c0, 0, 0              // gx_cv: layer, differing, values,
+                .quad gxr_c1, 0, 1              // batch, slot, expert, token,
+                .quad gxr_c2, 0, 2              // choice, element
+                .quad gxr_c3, 0, 3
+                .quad gxr_c4, 0, 5
+                .quad gxr_c5, 0, 4
+                .quad gxr_c6, 0, 6
+                .quad gxr_c7, 0, 7
+                .quad gxr_c8, 0, 8
+                .quad 0, 0, 0
+gxr_chk_eq:     .quad gxr_c0, 0, 0
+                .quad gxr_c1, 0, 2
+                .quad gxr_c9, 3, 0
                 .quad 0, 0, 0
 gx_1e6:         .double 1000000.0
 gx_mib:         .double 1048576.0
@@ -1999,23 +2349,32 @@ gx_act_row:     .skip 8                         // dim * 5/4
 gx_dn_row:      .skip 8                         // exp_dim * 5/4
 gx_nb:          .skip 8                         // batches of the job
 gx_nsel:        .skip 8                         // its experts
-gx_bslot_n:     .skip 8                         // the slots of the batch at hand
+gx_lslots:      .skip 8                         // the layer's slots (gx_layout)
+gx_scatter:     .skip 8                         // hook: 1 when a kernel writes buf_my
+gx_kswiglu:     .skip 8                         // hook: a GPU SwiGLU kernel (none yet)
+gx_check:       .skip 8                         // --gpu-check
+gx_chk_pending: .skip 8                         // 1: gx_out holds outputs to check
+gx_chk:         .skip 8 * 10                    // differing, compared, the first
+gx_cv:          .skip 8 * 9                     // gpux_check's line
 gx_lpairs:      .skip 8                         // the layer's pairs on the GPU
 gx_t_sel:       .skip 8                         // when the job went out
 gx_mem:         .skip 8 * GXM_N                 // the GPU memory (CPU = GPU address)
 gx_size:        .skip 8 * GXM_N
 gx_kgpu:        .skip 8 * GXN_N                 // the kernels' code (GPU), 0: none
 gx_st:          .skip 8 * GXS_N
-gx_ly:          .skip 40                        // the layer: slots, bytes, copy,
-                                                // rows, GPU ns (the GPU thread)
-gx_lv:          .skip 8 * 11                    // the layer's line
+gx_ly:          .skip 8 * GXY_N                 // the layer's (the GPU thread)
+gx_lv:          .skip 8 * 16                    // the layer's line
 gx_gen:         .skip 4                         // futex words: the job's generation,
-gx_done:        .skip 4                         // the last one done
+gx_done:        .skip 4                         // the last one done, the last one
+gx_rows_done:   .skip 4                         // whose rows are there
+        .balign 4
 gx_bfirst:      .skip 4 * (GX_MAX_BATCH + 1)    // each batch's first expert in gx_list
 gx_bslots:      .skip 4 * GX_MAX_BATCH          // its slots
+gx_bbase:       .skip 4 * GX_MAX_BATCH          // its first slot in the layer's
 gx_list:        .skip 4 * MOE_MAX_EXP           // the experts, batch after batch
 gx_sel:         .skip MOE_MAX_EXP               // u8 per expert: 0 the CPU's, 1 + batch
         .balign 16
-gx_bx:          .skip BX_SZ * GX_EXP_MAX        // the batch's experts
+gx_bx:          .skip BX_SZ * MOE_MAX_EXP       // the layer's experts (gx_layout)
 gx_pathbuf:     .skip 256
+gx_silu_buf:    .skip 4 * Q8_MAX_K              // SwiGLU's copy of a gate row
 gx_meta:        .skip GX_META_MAX
