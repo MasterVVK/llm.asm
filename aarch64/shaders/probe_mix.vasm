@@ -15,6 +15,12 @@
 ;   fma_sfu4   n = 3, 7 LSHIFT_XOR, the rest FMA      1   (25 % SFU: right at the limit)
 ;   fma_sfu2   even n FMA, odd n LSHIFT_XOR           2   (50 % SFU: SFU-bound)
 ;
+;
+; CHAINS (-DCHAINS=1|2|4|8, default 8; pure variants fma, cvt, sfu, imul only):
+; operation n of a group works on register r(n % CHAINS), so CHAINS=1 makes every
+; operation depend on the one before. Comparing CHAINS=1 and 8 at a low occupancy
+; tells whether a warp can issue independent instructions back to back.
+;
 ; Launch:
 ;   SPD   .regs 32 (word 0 = 0x80000018), preload r60 (word 1 = 0x1000)
 ;   WG    64 x 1 x 1; grid G x 1 x 1
@@ -33,9 +39,17 @@
 .ifndef MIX
 .set MIX "fma"
 .endif
+.ifndef CHAINS
+.set CHAINS 8
+.endif
+.if CHAINS not in (1, 2, 4, 8) or (CHAINS != 8 and MIX not in ("fma", "cvt", "sfu", "imul"))
+.error CHAINS must be 1, 2, 4 or 8, and below 8 only with MIX fma, cvt, sfu or imul
+.endif
 .include "common.vinc"
 .meta ops_per_iteration {8 * UNROLL} chain operations ({MIX}), 2 loop instructions
 .meta mix {MIX}
+.meta chains {CHAINS}
+.meta unroll {UNROLL}
 
 ; unit of chain n: 0 = FMA, 1 = CVT (IADD), 2 = SFU (LSHIFT_XOR), 3 = SFU (IMUL)
 .macro KIND n
@@ -65,17 +79,18 @@ loop:
 .rept UNROLL
 .irp n, 0, 1, 2, 3, 4, 5, 6, 7
     KIND \n
+.set C {\n % CHAINS}
 .if K == 0
-    FMA.f32 r\n, r\n, r8, r8            ; x = x * 1 + 1
+    FMA.f32 r{C}, r{C}, r8, r8          ; x = x * 1 + 1
 .endif
 .if K == 1
-    IADD.u32 r\n, r\n, r9               ; x = x + 1
+    IADD.u32 r{C}, r{C}, r9             ; x = x + 1
 .endif
 .if K == 2
-    LSHIFT_XOR.i32 r\n, r\n, 0x0.b00, r10    ; x = x ^ 0x5A5A5A5A
+    LSHIFT_XOR.i32 r{C}, r{C}, 0x0.b00, r10  ; x = x ^ 0x5A5A5A5A
 .endif
 .if K == 3
-    IMUL.i32 r\n, r\n, r11              ; x = x * 3
+    IMUL.i32 r{C}, r{C}, r11            ; x = x * 3
 .endif
 .endr
 .endr

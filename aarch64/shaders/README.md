@@ -12,6 +12,7 @@ here has run on the GPU yet.
 | `probe_mix.vasm` | the issue model: FMA, CVT and SFU pipes, single issue (7 variants) |
 | `probe_clper.vasm` | cost of CLPER (cross-lane permute) |
 | `probe_ls.vasm` | LOAD.i128 bandwidth, coalesced / broadcast / strided |
+| `probe_kmix.vasm` | the instruction and load mix of the planned Q4_K kernel, llama.cpp rows or 16-row interleaved codes |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
 | `build.sh` | builds every variant into `build/shaders/` |
@@ -61,12 +62,25 @@ table below and in `NAME.meta`.
 - **Workgroup size register**: `(x-1) | (y-1) << 10 | (z-1) << 20`. Merging
   workgroups (bit 31) is allowed, since none of these shaders uses barriers or
   workgroup memory. Job offset 0, job size = grid.
+- **Occupancy**:
+  - The G610 runs at most 4 tasks per core (`tasks per core` in the GPU
+    properties). A task of one 64-thread workgroup therefore leaves a core
+    with 16 warps.
+  - Each warp issues at most one instruction every ~8 cycles (FMA, CVT) or
+    ~10 (IDPADD). So a fetch unit needs about 10 resident warps, and a core
+    about 40, to issue every cycle.
+  - Use Mesa's task increment: threads per core / 4 / threads per workgroup,
+    i.e. 8 workgroups of 64 at `.regs 32` and 4 at `.regs 64`. With task
+    increment 1, use workgroups of 512 (`.regs 32`) or 256 (`.regs 64`).
+    `gputest hello` takes the increment as `task=K`; `task=0` applies Mesa's
+    rule and prints the K it chose.
 
 | Shader | regs | spd_word0 | preload | WG | FAU (64-bit slots) | Buffers |
 |---|---|---|---|---|---|---|
 | hello | 32 | 0x80000018 | 0x1000 (r60) | 16x1x1 (any size works) | u0 = out | out: 4 bytes per invocation, prefilled with a pattern (`gputest`: 0xDEADBEEF) |
 | probe_idpadd, probe_mix_*, probe_clper* | 32 | 0x80000018 | 0x1000 | 64x1x1 (a multiple of 16) | u0 = out, u1.w0 = iterations | out: 48 bytes per invocation |
 | probe_ls_* | 64 | 0x00000018 | 0x1000 | 64x1x1 (a multiple of 16) | u0 = out, u1 = src, u2 = iterations \| mask << 32, u3 = lane_stride \| warp_stride << 32 | out: 48 bytes per invocation; src: mask + 1 + 15 * lane_stride + 8 * STEP bytes, 16-byte aligned |
+| probe_kmix_* | 64 | 0x00000018 | 0x1000 | 256x1x1 (a multiple of 16) | u0 = out, u1 = base, u2 = iterations \| mask << 32, u3 = lane_stride \| activation offset << 32 | see the header of `probe_kmix.vasm` |
 
 For `probe_ls_*`:
 - STEP is 256 for coalesced and 16 for broadcast and strided.
@@ -118,9 +132,14 @@ formulas are in `scripts/valhall_test.py` (`probe_mix_expected`,
 `8 * iterations * 4 * 38 mod 2^32`.
 
 The clocks come from `LD_GCLK`:
-- If the cycle counter fields stay 0 or do not change, the GPU cycle counter
-  is not running. Then use the system timestamps, which run at the timestamp
-  frequency that the kernel driver reports in the GPU properties.
+- The cycle counter runs and counts GPU cycles, so per-cycle rates do not
+  depend on DVFS.
+- Under kbase CSF the system timestamp reads 0: kbase starts "the cycle
+  counter and system timestamp propagation" (`GPU_COMMAND_CYCLE_COUNT_START`)
+  only on its job-manager paths. For the time of a dispatch, `gputest hello`
+  prints the command stream's `STORE_STATE` timestamps around it ("GPU: X
+  us"). With `repeat=R` it runs the same job R times: the last run is the
+  measurement, the earlier ones warm the clock up.
 - Time of a dispatch = max(end) − min(start) over all records.
 - Group the records by `core_id` to see how the work was spread over the
   cores.
@@ -184,16 +203,18 @@ $G hello $S/probe_ls_strided.bin n=8192 wg=64 stride=48 check=none regs=64 \
 Then, on any machine with the repository:
 
 ```
-python3 -I scripts/valhall_probe_report.py idpadd.out probe_idpadd --iterations 100000
-python3 -I scripts/valhall_probe_report.py mix_sfu.out probe_mix_sfu --iterations 25000
-python3 -I scripts/valhall_probe_report.py ls_s.out probe_ls_strided --iterations 5000 \
-    --mask 0x1fff --lane-stride 1152 --warp-stride 128
+python3 -I scripts/valhall_probe_report.py idpadd.out build/shaders/probe_idpadd.meta --u1 100000
+python3 -I scripts/valhall_probe_report.py mix_sfu.out build/shaders/probe_mix_sfu.meta --u1 25000
+python3 -I scripts/valhall_probe_report.py ls_s.out build/shaders/probe_ls_strided.meta \
+    --u2 0x00001fff00001388 --u3 0x0000008000000480 --log window.log --step ls_s
 ```
 
 The report checks every checksum against the Python model and prints the
-cycle and timestamp totals per core, the clock in MHz, and the rate next to
-the model's prediction. Its `--ts-hz` default (24 MHz) must be replaced by the
-timestamp frequency the GPU properties report.
+cycle totals and resident warps per core, the effective clock and the rate
+next to the model's prediction. `--u1`/`--u2`/`--u3` are the uniforms as given
+to gputest. The time is `--wall-us`, or the step's last run in a window log
+(`--log`, `--step`): the GPU's `STORE_STATE` time when it was written, else
+"submit to wake-up".
 
 The results decide whether the planned Q4_K/Q5_K kernels go ahead (Gate 1).
 The L2 and DRAM footprints and the runs with the CPU loaded come once the

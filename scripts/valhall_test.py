@@ -283,13 +283,34 @@ def mix_kind(mix, n):
             'fma_sfu2': 0 if n % 2 == 0 else 2}[mix]
 
 
-def probe_mix_expected(mix, iterations, unroll=4):
-    s = iterations * unroll
+def probe_mix_expected(mix, iterations, unroll=4, chains=8):
     total = 0
     for n in range(8):
         k = mix_kind(mix, n)
+        s = iterations * unroll * (8 // chains) if n < chains else 0   # operations on r(n)
         total += [f32_bits(float(s)), n + 1 + s, (n + 1) ^ (0x5A5A5A5A if s % 2 else 0),
                   (n + 1) * pow(3, s, 1 << 32)][k]
+    return total & M32
+
+
+KMIX = {'native': (1152, 16, 32), 'interleaved': (512, 256, 1024)}     # ROWB, STEPB, WADV
+
+
+def probe_kmix_expected(data, layout, iterations, mask, lane_stride, act_offset, gid):
+    """data: uint8 array starting at u1 (base). Sum of the 8 IDPADD results of the last pass."""
+    import numpy as np
+    rowb, stepb, wadv = KMIX[layout]
+    lane, warp = gid % 16, gid >> 4
+    woff = (((warp * 36864) & mask) + (iterations - 1) * wadv) & mask
+    aoff = ((iterations - 1) * 64) & 2047
+    total = 0
+    for row in (0, rowb):
+        codes = [data[lane * lane_stride + woff + s * stepb + row:][:16] for s in (0, 1)]
+        hi = [(c >> 4).astype(np.int64) for c in codes]
+        for t in range(4):
+            acts = [data[act_offset + aoff + t * 2304 + 32 + 16 * s:][:16].view(np.int8).astype(np.int64)
+                    for s in (0, 1)]
+            total += int(sum((hi[s] * acts[s]).sum() for s in (0, 1)))
     return total & M32
 
 
@@ -332,7 +353,7 @@ def test_shaders(r):
     import numpy as np
     import valhall_emu as ve
     variants = shader_variants()
-    r.check(len(variants) >= 14, f'only {len(variants)} shader variants listed')
+    r.check(len(variants) >= 19, f'only {len(variants)} shader variants listed')
     for name, src, defines in variants:
         try:
             prog = va.assemble_file(src, defines, name)
@@ -355,7 +376,19 @@ def test_shaders(r):
             r.check((got[:n] == np.arange(n)).all() and (got[n:] == M32).all(), f'hello: {got[:8].tolist()}...')
             continue
         out = mem.alloc(48 * n)
-        if name.startswith('probe_ls'):
+        if name.startswith('probe_kmix'):
+            layout = defines['LAYOUT']
+            lane_stride = 2304 if layout == 'native' else 16
+            mask, act_offset = 0x7FFF, 0x11000
+            words = (act_offset + 9216) // 4
+            data = np.arange(words, dtype=np.uint32)          # like gputest's input: word i = i
+            base = mem.alloc(4 * words)
+            mem.fill_u32(base, data)
+            emu.run((groups, 1, 1), [out, base, iters | (mask << 32), lane_stride | (act_offset << 32)], mem)
+            raw = data.view(np.uint8)
+            exp = lambda g, lay=layout, ls=lane_stride: probe_kmix_expected(  # noqa: E731
+                raw, lay, iters, mask, ls, act_offset, g)
+        elif name.startswith('probe_ls'):
             mode = defines['MODE']
             step = 256 if mode == 'coalesced' else 16
             lane_stride = {'coalesced': 16, 'broadcast': 0, 'strided': 1152}[mode]
@@ -371,10 +404,11 @@ def test_shaders(r):
             exp = lambda g: probe_ls_expected(region, step, iters, mask, lane_stride, warp_stride, g)  # noqa: E731
         else:
             emu.run((groups, 1, 1), [out, iters], mem)
-            if name == 'probe_idpadd':
-                exp = lambda g: (8 * iters * 4 * 38) & M32  # noqa: E731
+            if name.startswith('probe_idpadd'):
+                exp = lambda g, u=defines.get('UNROLL', 4): (8 * iters * u * 38) & M32  # noqa: E731
             elif name.startswith('probe_mix'):
-                exp = lambda g, m=mix: probe_mix_expected(m, iters)  # noqa: E731
+                exp = lambda g, m=mix, u=defines.get('UNROLL', 4), c=defines.get('CHAINS', 8): \
+                    probe_mix_expected(m, iters, u, c)  # noqa: E731
             else:
                 exp = lambda g, m=mix: probe_clper_expected(m, iters, g % 16)  # noqa: E731
         rec = mem.u32(out, 12 * n).reshape(n, 12)

@@ -1,0 +1,192 @@
+; SPDX-License-Identifier: MIT
+; probe_kmix: the instruction and load mix of the planned Q4_K x int8 kernel
+; (valhall_plan.md 6.3: 2 rows x 4 tokens per thread), on real data, to measure
+; what such a kernel can sustain. One iteration is one 64-weight chunk of the
+; two rows (32 bytes of 4-bit codes each) against 4 tokens:
+;
+;   for pass in lo, hi:                  sub-block 2j (low nibbles), then 2j+1 (high)
+;     for step in 0, 1:                  16 bytes of codes per row
+;       LOAD.i128 x 2 (rows a, b), LOAD.i128 x 4 (16 activations of each token)
+;       per code word: unpack row a, row b (SFU: AND / per-byte >> 4), 8 IDPADD
+;     per row and token: S32_TO_F32 + 2 FMA (scale and min of the sub-block)
+;   10 ops standing in for the 6-bit scale unpacking, address updates, loop
+;
+; = 24 LOAD.i128 (384 bytes into each lane's registers), 32 + 4 SFU, 128 IDPADD,
+; 48 + 10 other per iteration: 3 bytes loaded per IDPADD of a lane.
+;
+; LAYOUT (-DLAYOUT=native|interleaved) is where the codes of a lane's rows lie:
+;   native       llama.cpp rows: lane L reads its own rows, L * lane_stride apart
+;                (2 rows of 1152 bytes: lane_stride 2304); a LOAD.i128 of a warp
+;                touches 16 cache lines
+;   interleaved  a lossless repack: 16 rows x 16 bytes interleaved, lane_stride 16;
+;                a LOAD.i128 of a warp reads 256 contiguous bytes
+; Activations are the same for all lanes (broadcast loads), 4 tokens 2304 bytes
+; apart, the chunk moving by 64 bytes per iteration and wrapping at 2048.
+;
+; Launch:
+;   SPD   .regs 64 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
+;   WG    a multiple of 16 (256 gives the 1024 threads per core of .regs 64)
+;   FAU   4 slots: u0 = out (48 bytes per invocation), u1 = base of the data,
+;         u2.w0 = iterations (>= 1), u2.w1 = mask of the code offset (footprint - 1, a
+;         power of two minus 1, multiple of WADV), u3.w0 = lane_stride, u3.w1 = byte
+;         offset of the activations from u1
+;   The codes of warp w start at u1 + ((w * 36864) & mask); a lane reads up to
+;   mask + 1 + 15 * lane_stride + 1184 bytes from u1 (native; 1040 interleaved),
+;   the activations act_offset .. act_offset + 9040.
+; Check: the checksum is the sum of the 8 IDPADD results of the last pass, see
+; probe_kmix_expected in scripts/valhall_test.py (data: gputest's word i = i).
+
+.regs 64
+.preload r60
+.wg_size 256
+.fau 0 out probe records, 48 bytes per invocation
+.fau 1 base codes and activations
+.fau 2 params w0 = iterations (>= 1), w1 = mask of the code offset
+.fau 3 layout w0 = lane stride, w1 = offset of the activations from base
+.ifndef LAYOUT
+.set LAYOUT "native"
+.endif
+.if LAYOUT == "native"
+.set ROWB 1152
+.set STEPB 16
+.set WADV 32
+.else
+.if LAYOUT == "interleaved"
+.set ROWB 512
+.set STEPB 256
+.set WADV 1024
+.else
+.error LAYOUT must be native or interleaved
+.endif
+.endif
+.set TOK 2304
+.meta layout {LAYOUT}
+.meta per_iteration 24 LOAD.i128, 36 SFU, 128 IDPADD, 64 other instructions
+.meta wadv {WADV}
+
+; registers
+;   r0:r1 code base of the lane   r2:r3 activation base   r4 code offset   r6 activation offset
+;   r8:r9 code address            r10:r11 activation address               r12 iterations left
+;   r13 0x0F0F0F0F   r14 2047   r15 temporary
+;   r16-r19 row a codes  r20-r23 row b codes  r24-r39 activations (token t: r24+4t..r27+4t)
+;   r40, r41 unpacked codes   r42-r45 dots of row a (tokens 0-3)   r46, r47, r56, r57 row b
+;   r48-r55 fp32 accumulators (the clocks are stored before the loop)   r58, r59, r61 temporaries
+
+.macro DOTS_B t
+.if \t < 2
+.set DB {46 + \t}
+.else
+.set DB {54 + \t}
+.endif
+.endm
+
+; one step: load 16 bytes of codes per row and 16 activations of each token, then
+; 4 words x (2 unpacks + 8 IDPADD); \pass 0 = low nibbles, 1 = high; \first: reset dots
+.macro STEP pass, step, first
+    LOAD.i128.unsigned.slot0 @r16:r17:r18:r19, [r8:r9], offset:{\step * STEPB}
+    LOAD.i128.unsigned.slot0 @r20:r21:r22:r23, [r8:r9], offset:{ROWB + \step * STEPB}
+.irp t, 0, 1, 2
+    LOAD.i128.unsigned.slot1 @r{24 + 4 * \t}:r{25 + 4 * \t}:r{26 + 4 * \t}:r{27 + 4 * \t}, [r10:r11], offset:{\t * TOK + 32 * \pass + 16 * \step}
+.endr
+    LOAD.i128.unsigned.slot1.wait01 @r36:r37:r38:r39, [r10:r11], offset:{3 * TOK + 32 * \pass + 16 * \step}
+.irp k, 0, 1, 2, 3
+.if \pass == 0
+    LSHIFT_AND.i32 r40, r{16 + \k}, 0x0.b00, r13
+    LSHIFT_AND.i32 r41, r{20 + \k}, 0x0.b00, r13
+.else
+    RSHIFT_AND.v4i8 r40, r{16 + \k}, 0x07060504.b00, 0xFFFFFFFF
+    RSHIFT_AND.v4i8 r41, r{20 + \k}, 0x07060504.b00, 0xFFFFFFFF
+.endif
+.irp t, 0, 1, 2, 3
+    DOTS_B \t
+.if \first and \k == 0
+    IDPADD.v4s8 r{42 + \t}, r40, r{24 + 4 * \t + \k}, 0x0
+    IDPADD.v4s8 r{DB}, r41, r{24 + 4 * \t + \k}, 0x0
+.else
+    IDPADD.v4s8 r{42 + \t}, r40, r{24 + 4 * \t + \k}, r{42 + \t}
+    IDPADD.v4s8 r{DB}, r41, r{24 + 4 * \t + \k}, r{DB}
+.endif
+.endr
+.endr
+.endm
+
+; end of a pass: scale and min of the sub-block into the fp32 accumulators
+.macro SCALES
+.irp t, 0, 1, 2, 3
+    DOTS_B \t
+    S32_TO_F32 r58, r{42 + \t}
+    FMA.f32 r{48 + \t}, r58, 0x3DCCCCCD, r{48 + \t}
+    FMA.f32 r{48 + \t}, r58, 0x3EA2F983, r{48 + \t}
+    S32_TO_F32 r59, r{DB}
+    FMA.f32 r{52 + \t}, r59, 0x3DCCCCCD, r{52 + \t}
+    FMA.f32 r{52 + \t}, r59, 0x3EA2F983, r{52 + \t}
+.endr
+.endm
+
+    ; record address and the start clocks, stored at once to free r48-r55
+    IADD_IMM.i32 r62, 0x0, #48
+    IMUL.i32 r62, r60, r62
+    SHADDX.u64 [r62:r63], u0, [r62:r63].w0, shift:0x0
+    LD_GCLK_U64.cycle_counter.slot2 @r48:r49
+    LD_GCLK_U64.system_timestamp.slot2.wait2 @r52:r53
+    STORE.i64.slot0.wait0 @r48:r49, [r62:r63], offset:0
+    STORE.i64.slot0.wait0 @r52:r53, [r62:r63], offset:16
+    ; lane bases, warp offset, constants
+    MOV.i32 r14, lane_id.w0
+    IMUL.i32 r14, r14, layout.w0
+    SHADDX.u64 [r0:r1], base, [r14:r15].w0, shift:0x0      ; base + lane * lane_stride (r14 only)
+    MOV.i32 r14, layout.w1
+    SHADDX.u64 [r2:r3], base, [r14:r15].w0, shift:0x0      ; base + activation offset
+    RSHIFT_AND.i32 r15, r60, 0x07060504.b00, 0xFFFFFFFF    ; warp = gid >> 4
+    IADD_IMM.i32 r4, 0x0, #36864
+    IMUL.i32 r4, r15, r4
+    LSHIFT_AND.i32 r4, r4, 0x0.b00, params.w1             ; code offset of the warp
+    MOV.i32 r6, 0x0
+    MOV.i32 r12, params.w0
+    IADD_IMM.i32 r13, 0x0, #0x0F0F0F0F
+    IADD_IMM.i32 r14, 0x0, #2047
+.irp a, 48, 49, 50, 51, 52, 53, 54, 55
+    MOV.i32 r\a, 0x0
+.endr
+    NOP.reconverge                      ; the loop head is a join point
+loop:
+    SHADDX.u64 [r8:r9], [r0:r1], [r4:r5].w0, shift:0x0
+    SHADDX.u64 [r10:r11], [r2:r3], [r6:r7].w0, shift:0x0
+    STEP 0, 0, 1
+    STEP 0, 1, 0
+    SCALES
+    STEP 1, 0, 1
+    STEP 1, 1, 0
+    SCALES
+    ; stand-in for unpacking the 6-bit scales and mins of the two rows
+    RSHIFT_AND.v4i8 r58, r16, 0x07060504.b00, 0xFFFFFFFF
+    RSHIFT_AND.v4i8 r59, r20, 0x07060504.b00, 0xFFFFFFFF
+    S32_TO_F32 r58, r58
+    S32_TO_F32 r59, r59
+    S32_TO_F32 r61, r17
+    S32_TO_F32 r15, r21
+    FMA.f32 r58, r58, r59, r61
+    FMA.f32 r15, r15, r58, r15
+    ; next chunk
+    IADD_IMM.i32 r4, r4, #{WADV}
+    LSHIFT_AND.i32 r4, r4, 0x0.b00, params.w1
+    IADD_IMM.i32 r6, r6, #64
+    LSHIFT_AND.i32 r6, r6, 0x0.b00, r14
+    IADD_IMM.i32 r12, r12, #0xFFFFFFFF
+    BRANCHZ.reconverge r12, offset:loop
+    ; checksum: the 8 dots of the last pass (the fp32 accumulators only keep the units busy)
+    IADD.u32 r58, r42, r43
+    IADD.u32 r58, r58, r44
+    IADD.u32 r58, r58, r45
+    IADD.u32 r58, r58, r46
+    IADD.u32 r58, r58, r47
+    IADD.u32 r58, r58, r56
+    IADD.u32 r56, r58, r57
+    LD_GCLK_U64.cycle_counter.slot2 @r50:r51
+    LD_GCLK_U64.system_timestamp.slot2 @r54:r55
+    MOV.i32 r57, core_id.w0
+    MOV.i32 r58, warp_id.w0
+    MOV.i32.wait2 r59, r60
+    STORE.i64.slot0.wait0 @r50:r51, [r62:r63], offset:8
+    STORE.i64.slot0.wait0 @r54:r55, [r62:r63], offset:24
+    STORE.i128.slot0.end @r56:r57:r58:r59, [r62:r63], offset:32

@@ -329,7 +329,8 @@ _BINOPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: l
            ast.RShift: lambda a, b: a >> b, ast.BitAnd: lambda a, b: a & b, ast.BitOr: lambda a, b: a | b,
            ast.BitXor: lambda a, b: a ^ b, ast.Pow: lambda a, b: a ** b}
 _CMP = {ast.Eq: lambda a, b: a == b, ast.NotEq: lambda a, b: a != b, ast.Lt: lambda a, b: a < b,
-        ast.LtE: lambda a, b: a <= b, ast.Gt: lambda a, b: a > b, ast.GtE: lambda a, b: a >= b}
+        ast.LtE: lambda a, b: a <= b, ast.Gt: lambda a, b: a > b, ast.GtE: lambda a, b: a >= b,
+        ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
 
 
 def evaluate(text, symbols):
@@ -366,6 +367,8 @@ def evaluate(text, symbols):
             return int(_CMP[type(n.ops[0])](ev(n.left), ev(n.comparators[0])))
         if isinstance(n, ast.IfExp):
             return ev(n.body) if ev(n.test) else ev(n.orelse)
+        if isinstance(n, ast.Tuple):
+            return tuple(ev(e) for e in n.elts)
         raise AsmError(f'unsupported expression {text!r}')
 
     return ev(tree)

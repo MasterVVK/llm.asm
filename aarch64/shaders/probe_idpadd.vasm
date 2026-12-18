@@ -7,6 +7,10 @@
 ; UNROLL (default 4): 32 IDPADD + 2 loop instructions per iteration, then writes
 ; a probe record (common.vinc).
 ;
+; CHAINS (-DCHAINS=1|2|4|8, default 8): IDPADD n of a group accumulates into
+; r(n % CHAINS); CHAINS=1 makes each IDPADD wait for the one before. The checksum
+; does not depend on CHAINS.
+;
 ; Launch:
 ;   SPD   .regs 32 (word 0 = 0x80000018), preload r60 (word 1 = 0x1000)
 ;   WG    64 x 1 x 1; grid G x 1 x 1 (G * 64 invocations)
@@ -24,9 +28,17 @@
 .ifndef UNROLL
 .set UNROLL 4
 .endif
+.ifndef CHAINS
+.set CHAINS 8
+.endif
+.if CHAINS not in (1, 2, 4, 8)
+.error CHAINS must be 1, 2, 4 or 8
+.endif
 .include "common.vinc"
 .meta ops_per_iteration {8 * UNROLL} IDPADD.v4s8, 2 loop instructions
 .meta checksum (8 * iterations * {UNROLL} * 38) mod 2^32
+.meta chains {CHAINS}
+.meta unroll {UNROLL}
 
     MOV.i32 r8, 0x03020100              ; a = (0, 1, 2, 3)
     MOV.i32 r9, 0x07060504              ; b = (4, 5, 6, 7): a . b = 38
@@ -40,7 +52,7 @@
 loop:
 .rept UNROLL
 .irp n, 0, 1, 2, 3, 4, 5, 6, 7
-    IDPADD.v4s8 r\n, r8, r9, r\n
+    IDPADD.v4s8 r{\n % CHAINS}, r8, r9, r{\n % CHAINS}
 .endr
 .endr
     IADD_IMM.i32 r12, r12, #0xFFFFFFFF
