@@ -656,3 +656,12 @@
 #       238 tokens 8.26 / 8.22; 886 tokens 8.84 / 8.83
 # The first token after the 238-token prompt 5.03-5.18 s, after the 886-token one 17.13-17.25 s alike (window 53: 6.16
 # and 21.99). All 32 requests' ids those of the first server. The least MemAvailable 7709 MB.
+#
+# 39. Window 62 (18 December, 13:28-13:41 UTC; the A76 sensors up to 90.3 C, the A76 at 2208 MHz for 3-6 s of the two
+# runs with drafts): the 4181-token prompt on HEAD (9c76436) with the prompt on the NPU (--npu-mem 0, -c 4352), 64
+# tokens, plain decode against 3 drafts (--mtp-first 0.4), no pause after the load:
+#   plain: the prompt 89.4 s (46.8 tok/s), decode 6.18 tok/s
+#   3 drafts: the prompt 92.9 s (6 s of it the guard's pause at 90 C), decode 8.49 tok/s (36 of 42 drafts taken, 2
+#             passes without drafts); the tokens plain decode's, all 64
+# A second run with drafts reached 90 C again during its prompt and was stopped there (the colleague's rule: the
+# second 90 C ends a window); the second plain run did not start. The least MemAvailable 7456 MB.
