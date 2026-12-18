@@ -1,21 +1,23 @@
 ; SPDX-License-Identifier: MIT
-; probe_ls: load bandwidth of LOAD.i128 for the three access patterns of the
-; planned matmul kernels; the footprint (L1, L2 or DRAM) is a run-time parameter.
+; probe_ls: load bandwidth of LOAD.i128 (or .i64, .i32) for the three access
+; patterns of the planned matmul kernels; the footprint (L1, L2 or DRAM) is a
+; run-time parameter.
 ;
-; MODE (-DMODE=...), STEP = bytes between the 8 loads of an iteration:
-;   coalesced  STEP 256: lane L reads 16 bytes at +16 L; a warp reads 256 contiguous
-;              bytes per instruction (4 cache lines)
-;   broadcast  STEP 16:  every lane reads the same 16 bytes (one line per instruction),
-;              as activations shared by all lanes would be
-;   strided    STEP 16:  lane L reads its own row at +L * lane_stride, 16 bytes per
-;              instruction, as weight rows of a Q4_K matmul (row = 1152 bytes)
-; Per iteration every lane issues 8 LOAD.i128 at
+; WIDTH (-DWIDTH=16|8|4, default 16) = bytes per lane and load (LOAD.i128, .i64,
+; .i32); MODE (-DMODE=...), STEP = bytes between the 8 loads of an iteration:
+;   coalesced  STEP 16 * WIDTH: lane L reads WIDTH bytes at +WIDTH L; a warp reads
+;              16 * WIDTH contiguous bytes per instruction (256: 4 cache lines)
+;   broadcast  STEP WIDTH: every lane reads the same WIDTH bytes (one line per
+;              instruction), as activations shared by all lanes would be
+;   strided    STEP WIDTH: lane L reads its own row at +L * lane_stride, WIDTH bytes
+;              per instruction, as weight rows of a Q4_K matmul (row = 1152 bytes)
+; Per iteration every lane issues 8 loads at
 ;   src + L * lane_stride + ((warp * warp_stride + i * 8 * STEP) & mask) + k * STEP
 ; (k = 0..7, i = iteration, warp = gid >> 4), waits for them and adds their first
 ; word to a checksum: 8 loads, 7 other instructions (the 64-bit add counts twice).
 ;
 ; Launch:
-;   SPD   .regs 64 (word 0 = 0x00000018: 32 registers hold the loads), preload r60
+;   SPD   .regs 64 (word 0 = 0x00000018: up to 32 registers hold the loads), preload r60
 ;         (word 1 = 0x1000)
 ;   WG    64 x 1 x 1; grid G x 1 x 1 (warp = gid >> 4 assumes WG % 16 == 0)
 ;   FAU   4 slots:
@@ -26,7 +28,7 @@
 ;         u3.w0 = lane_stride (16 coalesced, 0 broadcast, row bytes strided; multiple of 16)
 ;         u3.w1 = warp_stride (multiple of 8 * STEP; e.g. 8 * STEP spreads the warps)
 ; Check: checksum formula in scripts/valhall_test.py (probe_ls_expected).
-; Result: bytes = 16 * 8 * iterations * invocations, from cache lines or DRAM per mode.
+; Result: bytes = WIDTH * 8 * iterations * invocations, from cache lines or DRAM per mode.
 
 .regs 64
 .preload r60
@@ -38,11 +40,17 @@
 .ifndef MODE
 .set MODE "coalesced"
 .endif
+.ifndef WIDTH
+.set WIDTH 16
+.endif
+.if WIDTH not in (4, 8, 16)
+.error WIDTH must be 16, 8 or 4
+.endif
 .if MODE == "coalesced"
-.set STEP 256
+.set STEP {16 * WIDTH}
 .else
 .if MODE == "broadcast" or MODE == "strided"
-.set STEP 16
+.set STEP WIDTH
 .else
 .error MODE must be coalesced, broadcast or strided
 .endif
@@ -50,7 +58,8 @@
 .include "common.vinc"
 .meta mode {MODE}
 .meta step {STEP}
-.meta loads_per_iteration 8 LOAD.i128 per lane
+.meta width {WIDTH}
+.meta loads_per_iteration 8 loads of WIDTH bytes per lane
 
     MOV.i32 r6, lane_id.w0
     IMUL.i32 r2, r6, strides.w0         ; lane offset = lane * lane_stride
@@ -66,7 +75,15 @@
 loop:
     SHADDX.u64 [r14:r15], [r0:r1], [r4:r5].w0, shift:0x0  ; lane base + offset
 .irp k, 0, 1, 2, 3, 4, 5, 6, 7
+.if WIDTH == 16
     LOAD.i128.unsigned.slot0 @r{16 + 4 * \k}:r{17 + 4 * \k}:r{18 + 4 * \k}:r{19 + 4 * \k}, [r14:r15], offset:{\k * STEP}
+.else
+.if WIDTH == 8
+    LOAD.i64.unsigned.slot0 @r{16 + 4 * \k}:r{17 + 4 * \k}, [r14:r15], offset:{\k * STEP}
+.else
+    LOAD.i32.unsigned.slot0 @r{16 + 4 * \k}, [r14:r15], offset:{\k * STEP}
+.endif
+.endif
 .endr
     IADD_IMM.i32 r4, r4, #{8 * STEP}
     LSHIFT_AND.i32 r4, r4, 0x0.b00, params.w1             ; wrap at the footprint

@@ -15,12 +15,13 @@ hardware would silently compute garbage:
   - a load overlapping a pending store, or a store overlapping a pending load
     or store, raises (memory ordering needs a wait);
   - out-of-bounds and misaligned accesses raise; BARRIER and CLPER need a
-    converged warp.
+    converged warp, and CLPER a lane index that is the same in every lane.
 
-Not modelled: timing (LD_GCLK returns a counter of executed warp
-instructions; the system timestamp is that counter / 40), the FMA unit's
-exact rounding (FMA.f32 is computed in float64 then rounded, which can differ
-in the last bit in rare double-rounding cases), denormal flushing.
+FMA.f32 is rounded once, exactly (fma32: the float64 sum and its error term
+decide the float32 ties). Subnormals are kept, as the shader program
+descriptor's flush-to-zero mode 0 does. Not modelled: timing (LD_GCLK returns
+a counter of executed warp instructions; the system timestamp is that counter
+/ 40), the other flush-to-zero modes.
 
   python3 -I scripts/valhall_emu.py SHADER.bin --meta SHADER.meta --grid N [--fau V ...]
 runs a shader whose FAU slot 0 is an output buffer (hello and the probes; --fau
@@ -56,6 +57,27 @@ class PoisonError(EmuError):
 
 # ---------------------------------------------------------------------------
 # Memory: flat 64-bit address space made of allocated regions
+
+def fma32(a, b, c):
+    """a * b + c rounded once to float32 (round to nearest even), elementwise; the
+    inputs are float32 values (any float dtype). The product is exact in float64;
+    TwoSum gives the sum's rounding error, which settles the float32 ties."""
+    a, b, c = (np.asarray(x, dtype=np.float32).astype(np.float64) for x in (a, b, c))
+    with np.errstate(all='ignore'):
+        p = a * b
+        s = p + c
+        bp = s - p
+        e = (p - (s - bp)) + (c - bp)               # s + e == p + c exactly
+        r = s.astype(np.float32)
+        r64 = r.astype(np.float64)
+        d = s - r64
+        up = np.nextafter(r, np.float32(np.inf)).astype(np.float64)
+        dn = np.nextafter(r, np.float32(-np.inf)).astype(np.float64)
+        # s is a float32 tie that RNE resolved towards r: past it the true sum goes the other way
+        tie = np.where(d > 0, 2 * d == up - r64, 2 * -d == r64 - dn) & (d != 0)
+        flip = tie & (e != 0) & ((e > 0) == (d > 0))
+        return np.where(flip, np.where(d > 0, up, dn), r64).astype(np.float32)
+
 
 class Memory:
     def __init__(self, base=0x10_0000_0000):
@@ -509,8 +531,7 @@ class Emulator:
 
     def op_FMA(self, w, op, mask, var):
         a, b, c = (self._fsrc(w, op, i, mask) for i in range(3))
-        with np.errstate(all='ignore'):
-            self._fresult(w, op, a * b + c, mask)
+        self._fresult(w, op, fma32(a, b, c), mask)
 
     def op_FADD(self, w, op, mask, var):
         a, b = (self._fsrc(w, op, i, mask) for i in range(2))
@@ -599,19 +620,33 @@ class Emulator:
         a = self.src32(w, op, 'src0', w.valid)
         lane = op.e('lanes1')
         idx = (self.src32(w, op, 'src1', mask) >> np.uint32(8 * int(lane[1]))) & np.uint32(0xFF)
+        # The hardware takes one lane index for the whole warp (Mesa lowers to
+        # CLPER only when the index is warp-invariant); with a per-lane index
+        # the board gave every lane the same value.
+        if len(set(idx[mask].tolist())) > 1:
+            raise EmuError(f'pc {op.pc}: CLPER lane index differs between lanes: {idx[mask].tolist()}')
+        k = int(idx[mask][0]) if mask.any() else 0
         size = {'subgroup2': 2, 'subgroup4': 4, 'subgroup8': 8, 'subgroup16': 16}[op.e('subgroup')]
         lop = op.e('lane_op')
         me = np.arange(LANES)
-        if lop == 'none':
-            src = (me & ~(size - 1)) | (idx.astype(np.int64) & (size - 1))
+        base = me & ~(size - 1)
+        inside = np.ones(LANES, dtype=bool)
+        if lop == 'none':                   # broadcast lane k of the cluster
+            src = base | (k & (size - 1))
         elif lop == 'xor':
-            src = me ^ (idx.astype(np.int64) & (size - 1))
+            src = me ^ (k & (size - 1))
+        elif lop == 'rotate':               # SPIR-V rotate: lane (L + k) mod size
+            src = base | ((me + k) & (size - 1))
+        elif lop == 'shift':                # signed k, no wrap: outside is inactive
+            off = me - base + (k - 256 if k > 127 else k)
+            inside = (off >= 0) & (off < size)
+            src = base | (off & (size - 1))
         else:
             raise EmuError(f'pc {op.pc}: CLPER lane_op {lop} not emulated')
         inactive = {'zero': 0, 'umax': M32, 'i1': 1, 'f1': 0x3F800000}.get(op.e('inactive_result'))
         if inactive is None:
             raise EmuError(f'pc {op.pc}: CLPER inactive_result {op.e("inactive_result")} not emulated')
-        val = np.where(mask[src], a[src], np.uint32(inactive))
+        val = np.where(inside & mask[src], a[src], np.uint32(inactive))
         self._dest(w, op, val.astype(np.uint32), mask)
 
     def op_BRANCH(self, w, op, mask, var):

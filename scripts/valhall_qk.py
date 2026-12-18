@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""
+The GPU expert kernels of aarch64/shaders/KERNELS.md (aarch64/shaders/mm_qk.vasm),
+checked offline:
+
+  - make_rows: random asm Q4_K or Q5_K rows (scripts/export_weights.py's and
+    scripts/export_gguf_q4.py's layouts);
+  - cpu_repack: the CPU's 4-row repack of them (repack_q4k_4x4, repack_q5k_4x4);
+  - gpu_tiles: the G4K / G5K tiles made from that repack, as the copy thread
+    makes them;
+  - quantize_x: the CPU's int8 activations (quantize_core), bit for bit;
+  - reference: the CPU batch kernels' float steps, bit for bit;
+  - batch_buffers: the rows with their scale tables, the padding and the work
+    list of a batch of experts;
+  - the kernel run in the emulator on them, compared with the reference bit for
+    bit;
+  - with --write, the files of a case for gputest's kq mode on the board
+    (KERNELS.md section 11) and the expected time of its dispatch.
+
+  python3 -I scripts/valhall_qk.py [--type q4k|q5k] [--M 128] [--K 512] [--slots 5,12,1] [--seed 1]
+      [--write PREFIX [--emulate]]
+"""
+
+import argparse
+import os
+import sys
+
+import numpy as np
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import valhall_asm as va  # noqa: E402
+import valhall_emu as ve  # noqa: E402
+
+ROOT = os.path.dirname(HERE)
+KERNEL = os.path.join(ROOT, 'aarch64', 'shaders', 'mm_qk.vasm')
+REC = {'q4k': 1536, 'q5k': 1792}     # bytes of a sub-block record of a 64-row tile
+f32 = np.float32
+
+
+def fmul32(a, b):
+    """a * b rounded once to float32 (the product of two float32 is exact in float64)."""
+    return (np.asarray(a, f32).astype(np.float64) * np.asarray(b, f32).astype(np.float64)).astype(f32)
+
+
+# ---- weights -------------------------------------------------------------------
+
+def make_rows(kind, M, K, rng):
+    """Random asm rows [M][bytes]: Q4_K = packed codes (K/2), then a 16-byte header per
+    super-block (fp16 d, fp16 dmin, (sc & 15) | (m & 15) << 4 x 8, u32 of the high bits);
+    Q5_K = the Q4_K row of the low 4 bits, then 32 bytes of fifth bits per super-block."""
+    nsb = K // 256
+    q = rng.integers(0, 16, (M, K), dtype=np.uint8)
+    sc = rng.integers(0, 64, (M, nsb, 8), dtype=np.uint32)
+    mn = rng.integers(0, 64, (M, nsb, 8), dtype=np.uint32)
+    d = (rng.random((M, nsb)) * 3e-3 + 1e-5).astype(np.float16)
+    dm = (rng.random((M, nsb)) * 3e-3 + 1e-5).astype(np.float16)
+    qq = q.reshape(M, K // 64, 2, 32)
+    packed = (qq[:, :, 0, :] | (qq[:, :, 1, :] << 4)).astype(np.uint8).reshape(M, K // 2)
+    hdr = np.zeros((M, nsb, 16), dtype=np.uint8)
+    hdr[:, :, 0:2] = d.astype('<f2').view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 2:4] = dm.astype('<f2').view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 4:12] = ((sc & 15) | ((mn & 15) << 4)).astype(np.uint8)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    hi = np.sum(((sc >> 4) & 3) << sh, axis=-1) + np.sum(((mn >> 4) & 3) << (sh + 16), axis=-1)
+    hdr[:, :, 12:16] = hi.astype('<u4').view(np.uint8).reshape(M, nsb, 4)
+    rows = np.concatenate([packed, hdr.reshape(M, nsb * 16)], axis=1)
+    if kind == 'q4k':
+        return rows
+    # fifth bits: [row][sb][pair][first/second sub-block][j]; byte b of part P holds, for
+    # k-group kg = 4 P + k and j = 4 kg + b, the first's at bit 2k and the second's at 2k + 1
+    f = rng.integers(0, 2, (M, nsb, 4, 2, 32), dtype=np.uint32)
+    h = np.zeros((M, nsb, 4, 2, 4), dtype=np.uint32)
+    for part in range(2):
+        for k in range(4):
+            j = 4 * (4 * part + k) + np.arange(4)
+            h[:, :, :, part, :] |= (f[:, :, :, 0, j] << (2 * k)) | (f[:, :, :, 1, j] << (2 * k + 1))
+    return np.concatenate([rows, h.astype(np.uint8).reshape(M, K // 8)], axis=1)
+
+
+def decode_rows(kind, rows, M, K):
+    """-> codes q [M, K] (0..15 or 0..31), sc, m [M, K/32] (0..63), d, dmin [M, K/256] (f32)."""
+    nsb = K // 256
+    packed = rows[:, :K // 2].reshape(M, K // 64, 32)
+    q = np.stack([packed & 15, packed >> 4], axis=2).reshape(M, K).astype(np.uint8)
+    h = np.ascontiguousarray(rows[:, K // 2:K // 2 + K // 16]).reshape(M, nsb, 16)
+    d = h[:, :, 0:2].copy().view('<f2')[..., 0].astype(f32)
+    dm = h[:, :, 2:4].copy().view('<f2')[..., 0].astype(f32)
+    b = h[:, :, 4:12].astype(np.uint32)
+    hb = h[:, :, 12:16].copy().view('<u4').astype(np.uint32)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    sc = (b & 15) | (((hb >> sh) & 3) << 4)
+    mn = (b >> 4) | (((hb >> (sh + 16)) & 3) << 4)
+    if kind == 'q5k':
+        hh = rows[:, K // 2 + K // 16:].reshape(M, nsb, 4, 2, 4).astype(np.uint32)
+        f = np.zeros((M, nsb, 4, 2, 32), dtype=np.uint8)
+        for part in range(2):
+            for k in range(4):
+                j = 4 * (4 * part + k) + np.arange(4)
+                f[:, :, :, 0, j] = (hh[:, :, :, part, :] >> (2 * k)) & 1
+                f[:, :, :, 1, j] = (hh[:, :, :, part, :] >> (2 * k + 1)) & 1
+        q = q + (f.reshape(M, K) << 4)
+    return q, sc.reshape(M, K // 32), mn.reshape(M, K // 32), d, dm
+
+
+def cpu_repack(kind, rows, M, K):
+    """repack_q4k_4x4 / repack_q5k_4x4 (aarch64/matmulq4.s): per group of 4 rows and
+    super-block, [64: the headers rearranged][per block pair: 8 k-groups x (rows 0..3 x 4
+    bytes), and for Q5_K H0, H1: rows 0..3 x 4 bytes of the pair's fifth-bit parts 0, 1]."""
+    nsb = K // 256
+    _, sc, mn, _, _ = decode_rows('q4k', rows, M, K)
+    sc, mn = sc.reshape(M, nsb, 8), mn.reshape(M, nsb, 8)
+    h = np.ascontiguousarray(rows[:, K // 2:K // 2 + K // 16]).reshape(M, nsb, 16)
+    packed = rows[:, :K // 2].reshape(M, nsb, 4, 8, 4)          # [row][sb][pair][kg][byte]
+    pair_bytes = 160 if kind == 'q5k' else 128
+    out = np.zeros((M // 4, nsb, 64 + 4 * pair_bytes), dtype=np.uint8)
+    for g in range(M // 4):
+        r4 = slice(4 * g, 4 * g + 4)
+        s, m = sc[r4], mn[r4]                                    # [4 rows][nsb][8]
+        # byte p of a 16-byte vector: sub-block j = p // 4 (+ 4), row r = p % 4
+        v0 = (s[:, :, 0:4] | ((m[:, :, 0:4] >> 4) << 6)).transpose(1, 2, 0).reshape(nsb, 16)
+        v1 = (s[:, :, 4:8] | ((m[:, :, 4:8] >> 4) << 6)).transpose(1, 2, 0).reshape(nsb, 16)
+        v2 = ((m[:, :, 0:4] & 15) | ((m[:, :, 4:8] & 15) << 4)).transpose(1, 2, 0).reshape(nsb, 16)
+        v3 = np.concatenate([h[r4, :, 0:2].transpose(1, 0, 2).reshape(nsb, 8),
+                             h[r4, :, 2:4].transpose(1, 0, 2).reshape(nsb, 8)], axis=1)
+        out[g, :, 0:64] = np.concatenate([v0, v1, v2, v3], axis=1)
+        kg = packed[r4].transpose(1, 2, 3, 0, 4).reshape(nsb, 4, 128)  # [sb][pair][kg x rows x 4]
+        if kind == 'q4k':
+            out[g, :, 64:] = kg.reshape(nsb, 512)
+        else:
+            hb = rows[r4, K // 2 + K // 16:].reshape(4, nsb, 4, 2, 4)   # [row][sb][pair][part][b]
+            hp = hb.transpose(1, 2, 3, 0, 4).reshape(nsb, 4, 32)       # [sb][pair][H0: rows x 4, H1]
+            out[g, :, 64:] = np.concatenate([kg, hp], axis=2).reshape(nsb, 640)
+    return out.reshape(-1)
+
+
+def gpu_tiles(kind, cpu, M, K):
+    """The G4K / G5K tiles (KERNELS.md sections 2 and 3) made from the CPU repack: per 4-row
+    group (one lane) and super-block, the headers give Sj and Mj (Q4K_DECODE, Q4K_SM2), the
+    k-groups the codes of each sub-block, regrouped 8 consecutive weights per word, and for
+    Q5_K H0, H1 the fifth-bit words F."""
+    nsb, G, T, S = K // 256, M // 4, M // 64, K // 32
+    pair_bytes = 160 if kind == 'q5k' else 128
+    src = cpu.reshape(G, nsb, 64 + 4 * pair_bytes)
+    # Q4K_DECODE: sc and m bytes [j][r], d and dmin of rows 0..3
+    v0, v1, v2 = (src[:, :, 16 * i:16 * i + 16].astype(np.uint32) for i in range(3))
+    sc = np.concatenate([v0 & 0x3F, v1 & 0x3F], axis=2).reshape(G, nsb, 8, 4)
+    mn = np.concatenate([((v0 >> 6) << 4) | (v2 & 15), ((v1 >> 6) << 4) | (v2 >> 4)], axis=2).reshape(G, nsb, 8, 4)
+    dd = np.ascontiguousarray(src[:, :, 48:64]).view('<f2').astype(f32)        # [G][sb][d 0..3, dmin 0..3]
+    # Q4K_SM2: Sj = f32(sc) * d, Mj = f32(m) * dmin, per row
+    Sj = fmul32(sc.astype(f32), dd[:, :, None, 0:4]).reshape(T, 16, S, 4)
+    Mj = fmul32(mn.astype(f32), dd[:, :, None, 4:8]).reshape(T, 16, S, 4)
+    pairs = src[:, :, 64:].reshape(G, nsb, 4, pair_bytes)
+    # row r's packed group of a pair: byte 4 kg + b = k-group kg's byte 4 r + b
+    c = pairs[..., :128].reshape(G, nsb, 4, 8, 4, 4).transpose(0, 1, 2, 4, 3, 5).reshape(G, nsb, 4, 4, 32)
+    q = np.stack([c & 15, c >> 4], axis=3)                     # [G][sb][pair][sub-block of the pair][row][32]
+    w = q.reshape(G, S, 4, 4, 2, 4)                            # [G][s][row][n][low/high 4][b]
+    g16 = (w[..., 0, :] | (w[..., 1, :] << 4))                 # byte 4 n + b of the row's 16
+    codes = g16.reshape(T, 16, S, 2, 2, 2, 8).transpose(0, 2, 5, 3, 1, 4, 6).reshape(T, S, 1024)
+    parts = [codes] + [x.transpose(0, 2, 1, 3).copy().view(np.uint8).reshape(T, S, 256) for x in (Sj, Mj)]
+    if kind == 'q5k':
+        # value i = 16 P + 4 k + b of a pair's sub-block o: bit 2k + o of byte b of part P (H0, H1);
+        # F's bit 8 b + 2 n + l holds weight 8 n + 4 l + b
+        hp = pairs[..., 128:].reshape(G, nsb, 4, 2, 4, 4).astype(np.uint32)   # [G][sb][pair][P][row][b]
+        i = np.arange(32)
+        sel = hp.transpose(3, 5, 0, 1, 2, 4)[i // 16, i % 4]                 # [i][G][sb][pair][row]
+        pos = (8 * (i % 4) + 2 * (i // 8) + (i // 4) % 2).astype(np.uint32)
+        F = np.stack([(((sel >> (2 * ((i // 4) % 4) + o).astype(np.uint32)[:, None, None, None, None]) & 1)
+                       << pos[:, None, None, None, None]).sum(axis=0, dtype=np.uint32) for o in (0, 1)], axis=3)
+        parts.append(F.reshape(T, 16, S, 4).transpose(0, 2, 1, 3).copy().view(np.uint8).reshape(T, S, 256))
+    return np.concatenate(parts, axis=2).reshape(-1)
+
+
+# ---- activations ---------------------------------------------------------------
+
+def quantize_x(x):
+    """quantize_core: per block of 32, xs = max|x| * f32(1/127), int8 = round-half-even(
+    x * (127 / max|x|)) in [-127, 127], xf = f32(sum of the int8) * xs."""
+    P, K = x.shape
+    b = x.astype(f32).reshape(P, K // 32, 32)
+    amax = np.max(np.abs(b), axis=-1)
+    xs = fmul32(amax, f32(1 / 127))
+    with np.errstate(divide='ignore'):
+        inv = np.where(amax > 0, f32(127) / amax, f32(0)).astype(f32)
+    v = (b * inv[..., None]).astype(f32)
+    xq = np.clip(np.rint(v), -127, 127).astype(np.int8)
+    xf = fmul32(np.sum(xq.astype(np.int32), axis=-1).astype(f32), xs)
+    return xq.reshape(P, K), xs, xf
+
+
+def reference(q, sc, mn, d, dm, xq, xs, xf):
+    """The CPU batch kernels: out[p][i] = the sub-blocks' steps of KERNELS.md section 1."""
+    M, K = q.shape
+    S = fmul32(sc.astype(f32), np.repeat(d, 8, axis=1))
+    Mj = fmul32(mn.astype(f32), np.repeat(dm, 8, axis=1))
+    isum = np.einsum('isk,psk->pis', q.reshape(M, K // 32, 32).astype(np.int64),
+                     xq.reshape(-1, K // 32, 32).astype(np.int64))
+    acc = np.zeros((xq.shape[0], M), dtype=f32)
+    for s in range(K // 32):
+        t = fmul32(S[None, :, s], xs[:, s][:, None])
+        acc = ve.fma32(isum[:, :, s].astype(f32), t, acc)
+        acc = ve.fma32(-Mj[None, :, s], xf[:, s][:, None], acc)
+    return acc
+
+
+# ---- a batch -------------------------------------------------------------------
+
+def batch_buffers(kind, experts, K, M):
+    """experts: list of (tiles, xq, xs, xf) per expert. -> the rows buffer (per group of 4
+    slots: the 4 rows of moe_q8_item's layout, then the group's scale table), the work list,
+    the slot bytes, the first slot of each expert, the number of slots. An expert's slots are
+    padded to a multiple of 4 with its last row."""
+    tile = (K // 32) * REC[kind]
+    groups, work, slot, firsts = [], [], [], []
+    nslot = off = 0
+    for tiles, xq, xs, xf in experts:
+        n = xq.shape[0]
+        idx = list(range(n)) + [n - 1] * (-n % 4)
+        firsts.append(nslot)
+        for g in range(len(idx) // 4):
+            four = idx[4 * g:4 * g + 4]
+            rows = [np.concatenate([xq[p].view(np.uint8), xs[p].view(np.uint8), xf[p].view(np.uint8)]) for p in four]
+            tab = np.stack([np.stack([xs[p], xf[p]], axis=1) for p in four], axis=1).astype(f32)  # [s][slot][2]
+            groups.append(np.concatenate(rows + [tab.reshape(-1).view(np.uint8)]))
+        for T in range(M // 64):                 # by expert, then tile, then 16 slots
+            for g0 in range(0, len(idx), 16):
+                work.append((off + T * tile, nslot + g0, min(16, len(idx) - g0), 64 * T))
+        slot.append(tiles)
+        off += len(tiles)
+        nslot += len(idx)
+    return (np.concatenate(groups), np.array(work, dtype=np.uint32).reshape(-1), np.concatenate(slot),
+            firsts, nslot)
+
+
+def run_kernel(kind, experts, K, M):
+    """The kernel in the emulator on a batch -> out [slots][M] f32, the first slot of each
+    expert."""
+    prog = va.assemble_file(KERNEL, {'K': K, 'TYPE': kind}, 'mm_qk')
+    meta = {'regs': '64', 'preload_mask': hex(prog.preload_mask()), 'wg_size': '64 1 1'}
+    rows, work, slot, firsts, nslot = batch_buffers(kind, experts, K, M)
+    mem = ve.Memory()
+    out = mem.alloc(4 * nslot * M, fill=0xFF)
+    bufs = [mem.alloc(len(b)) for b in (slot, rows, work.view(np.uint8))]
+    for addr, b in zip(bufs, (slot, rows, work.view(np.uint8))):
+        mem.write(addr, b)
+    entries = len(work) // 4
+    fau = [out, bufs[0], bufs[1], bufs[2], M | (entries << 32), 0x0F0F0F0F | (0x10101010 << 32),
+           2 * REC[kind], 64]
+    ve.emulator_for(prog.code(), meta).run((entries, 1, 1), fau, mem)
+    return mem.u32(out, nslot * M).view(f32).reshape(nslot, M), firsts
+
+
+def tile_codes(kind, tiles, M, K):
+    """The codes [M, K] that G4K / G5K tiles hold (to check a repack)."""
+    t = tiles.reshape(M // 64, K // 32, REC[kind])
+    b8 = t[:, :, :1024].reshape(M // 64, K // 32, 2, 2, 16, 2, 8)            # [T][s][h][pair][L][row][8]
+    b8 = b8.transpose(0, 4, 3, 5, 1, 2, 6).reshape(M // 64, 16, 2, 2, K // 32, 2, 2, 4)
+    codes = np.stack([b8 & 15, b8 >> 4], axis=-2).reshape(M, K)           # [row][s][h][w][low/high][b]
+    if kind == 'q5k':
+        F = t[:, :, 1536:].copy().view('<u4').reshape(M // 64, K // 32, 16, 4).transpose(0, 2, 3, 1)
+        bits = (F[..., None] >> np.array([8 * b + 2 * n + l for n in range(4) for l in range(2)
+                                          for b in range(4)], dtype=np.uint32)) & 1
+        codes = codes + (bits.reshape(M, K) << 4)
+    return codes
+
+
+def make_batch(kind, M, K, slots, seed):
+    """Random experts with the given pair counts -> [(tiles, xq, xs, xf)], the reference
+    outputs of each expert's pairs, and whether every repack kept the codes."""
+    rng = np.random.default_rng(seed)
+    experts, refs, codes_ok = [], [], True
+    for n in slots:
+        rows = make_rows(kind, M, K, rng)
+        q, sc, mn, d, dm = decode_rows(kind, rows, M, K)
+        tiles = gpu_tiles(kind, cpu_repack(kind, rows, M, K), M, K)
+        codes_ok &= bool((tile_codes(kind, tiles, M, K) == q).all())
+        x = (rng.standard_normal((n, K)) * rng.random((n, 1)) * 4).astype(f32)
+        x[:, :32] = 0                                            # a block of zeros: xs = 0
+        xq, xs, xf = quantize_x(x)
+        experts.append((tiles, xq, xs, xf))
+        refs.append(reference(q, sc, mn, d, dm, xq, xs, xf))
+    return experts, refs, codes_ok
+
+
+def check(kind, M, K, slots, seed, verbose=True):
+    """Random experts of a batch through the repacks, the reference and the kernel -> failures."""
+    experts, refs, codes_ok = make_batch(kind, M, K, slots, seed)
+    fails = 0 if codes_ok else 1
+    if not codes_ok:
+        print(f'{kind} tiles: codes WRONG')
+    got, firsts = run_kernel(kind, experts, K, M)
+    for e, ref in enumerate(refs):
+        g = got[firsts[e]:firsts[e] + ref.shape[0]]
+        same = g.view(np.uint32) == ref.view(np.uint32)
+        if not same.all():
+            fails += 1
+            bad = np.argwhere(~same)[:4]
+            print(f'{kind} expert {e}: {int((~same).sum())} of {same.size} outputs differ, e.g. at '
+                  f'{bad.tolist()}: {g[tuple(bad[0])]!r} vs {ref[tuple(bad[0])]!r}')
+    if verbose:
+        print(f'{kind}: M {M}, K {K}, slots {",".join(map(str, slots))}: kernel vs reference '
+              f'{"bit-identical" if not fails else f"{fails} FAILURES"}')
+    return fails
+
+
+# cycles of a core per warp and sub-block: the larger of the issue and LS bounds of the
+# listing (q4k 61 and 64, q5k 77 and 68) over the 75 % that probe_kmix44 reached (window 4)
+CYCLES = {'q4k': 64 / 0.75, 'q5k': 77 / 0.75}
+
+
+def expected(kind, M, K, slots, work, slot_bytes, mhz=1006, cores=4, dram_gbs=15.7):
+    """The expected time of a dispatch: (seconds without and with the idle warps' slots held,
+    seconds of DRAM for the weights, useful operations)."""
+    w = work.reshape(-1, 4)
+    active = int(w[:, 2].sum()) // 4                 # warps with slots
+    t_busy = active * (K // 32) * CYCLES[kind] / cores / (mhz * 1e6)
+    held = active / (4 * len(w))
+    return t_busy, t_busy / held, slot_bytes / (dram_gbs * 1e9), 2 * sum(slots) * M * K
+
+
+def write_case(prefix, kind, M, K, slots, seed, emulate=False):
+    """Files for gputest's kq mode (KERNELS.md section 11): PREFIX.slot (in0, the tiles),
+    PREFIX.rows (in1, groups of 4 rows and their tables), PREFIX.work (in2), PREFIX.expect
+    (the outputs of every slot, the CPU kernels' bits) and PREFIX.txt (the parameters).
+    -> a dict of the parameters."""
+    experts, refs, codes_ok = make_batch(kind, M, K, slots, seed)
+    if not codes_ok:
+        sys.exit(f'{prefix}: a repack lost codes')
+    rows, work, slot, firsts, nslot = batch_buffers(kind, experts, K, M)
+    expect = np.zeros((nslot, M), dtype=f32)
+    for e, ref in enumerate(refs):
+        n = ref.shape[0]
+        idx = list(range(n)) + [n - 1] * (-n % 4)        # the padding slots repeat the last pair
+        expect[firsts[e]:firsts[e] + len(idx)] = ref[idx]
+    for ext, b in (('slot', slot), ('rows', rows), ('work', work.view(np.uint8)), ('expect', expect)):
+        b.tofile(f'{prefix}.{ext}')
+    entries = len(work) // 4
+    t_busy, t_held, t_dram, ops = expected(kind, M, K, slots, work, len(slot))
+    info = dict(kind=kind, M=M, K=K, slots=list(slots), padded=nslot, entries=entries,
+                out_bytes=4 * nslot * M, in_bytes=len(slot) + len(rows) + 4 * len(work),
+                u4=f'0x{(entries << 32) | M:016x}', u6=2 * REC[kind], ops=ops,
+                t_busy=t_busy, t_held=t_held, t_dram=t_dram)
+    with open(f'{prefix}.txt', 'w') as f:
+        for k, v in info.items():
+            f.write(f'{k} {v}\n')
+    if emulate:
+        got, _ = run_kernel(kind, experts, K, M)
+        info['emulated'] = bool((got.view(np.uint32) == expect.view(np.uint32)).all())
+    return info
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--type', choices=('q4k', 'q5k'), default='q4k')
+    ap.add_argument('--M', type=int, default=128)
+    ap.add_argument('--K', type=int, default=512)
+    ap.add_argument('--slots', default='5,12,1', help='pairs of each expert of the batch')
+    ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--write', metavar='PREFIX', help='write the files of a gputest kq case instead')
+    ap.add_argument('--emulate', action='store_true', help='with --write: also run the kernel in the emulator')
+    args = ap.parse_args()
+    slots = [int(s) for s in args.slots.split(',')]
+    if args.write:
+        info = write_case(args.write, args.type, args.M, args.K, slots, args.seed, args.emulate)
+        print(' '.join(f'{k}={v}' for k, v in info.items()))
+        return
+    sys.exit(1 if check(args.type, args.M, args.K, slots, args.seed) else 0)
+
+
+if __name__ == '__main__':
+    main()

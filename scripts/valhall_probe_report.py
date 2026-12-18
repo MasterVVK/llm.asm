@@ -149,6 +149,13 @@ def main():
 
         def exp(g):
             return vt.probe_ls_expected(region, step, it, mask, lane_stride, warp_stride, g)
+    elif name.startswith('probe_kmix44'):
+        act_wrap, act_offset = args.u3 & 0xFFFFFFFF, args.u3 >> 32
+        words = max(act_offset + 9216, mask + 1 + 1280) // 4
+        raw = np.arange(words, dtype=np.uint64).astype(np.uint32).view(np.uint8)
+
+        def exp(g):
+            return vt.probe_kmix44_expected(raw, it, mask, act_wrap, act_offset, g)
     elif name.startswith('probe_kmix'):
         layout = extra['layout']
         lane_stride, act_offset = args.u3 & 0xFFFFFFFF, args.u3 >> 32
@@ -218,18 +225,21 @@ def main():
                   f'{lane_ops * 8 / cycles:.0f} int8 ops per cycle = {lane_ops * 8 / cycles:.0f} GOPS at 1 GHz'
                   + (f', {lane_ops * 8 / wall / 1e3:.0f} GOPS in the measured time' if wall else ''))
     elif name.startswith('probe_ls'):
+        width = int(extra.get('width', 16))
         loads = 8 * it * warps
-        lane_bytes = 256 * loads
-        print(f'  {loads / cycles / args.cores:.3f} LOAD.i128 per cycle per core, '
+        lane_bytes = 16 * width * loads
+        print(f'  {loads / cycles / args.cores:.3f} LOAD.i{8 * width} per cycle per core, '
               f'{lane_bytes / cycles / args.cores:.1f} bytes into registers per cycle per core'
               + (f'; {lane_bytes / wall / 1e3:.2f} GB/s in the measured time' if wall else ''))
     else:
+        # per iteration and warp: 128 IDPADD either way; bytes loaded and issue cycles of the tile
+        loaded, issue = (13 * 256 + 4 * 128, 277) if name.startswith('probe_kmix44') else (24 * 256, 250)
         idp = 128 * 16 * it * warps
         print(f'  IDPADD: {idp / cycles / args.cores:.1f} lanes per cycle per core (peak 64) = '
               f'{idp * 8 / cycles:.0f} int8 ops per cycle = {idp * 8 / cycles:.0f} GOPS at 1 GHz'
               + (f', {idp * 8 / wall / 1e3:.0f} GOPS in the measured time' if wall else '')
-              + f'; {24 * 256 * it * warps / cycles / args.cores:.1f} bytes loaded per cycle per core; '
-              f'{cycles * 4 * args.cores / (it * warps):.0f} cycles per iteration per fetch unit (issue model 250)')
+              + f'; {loaded * it * warps / cycles / args.cores:.1f} bytes loaded per cycle per core; '
+              f'{cycles * 4 * args.cores / (it * warps):.0f} cycles per iteration per fetch unit (issue model {issue})')
 
 
 if __name__ == '__main__':

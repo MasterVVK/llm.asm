@@ -14,7 +14,10 @@ and our Mesa-syntax text). For every line:
       back to the same word.
 LD_GCLK_U64 is compared outside bits 0-2: Mesa's ISA.xml has no field for
 the clock source there, so asm.py leaves it 0, which Arm's description does
-not allow; ours must be 6 (cycle counter) or 7 (system timestamp).
+not allow; ours must be 6 (cycle counter) or 7 (system timestamp). CLPER.i32
+with lane_op rotate (4 in bits 32-35, Arm's v9-v13 enum; Mesa's compiler
+packs it too but its ISA.xml lists only none, xor, accumulate and shift) is
+compared outside bits 32-35, where ours must be 4.
 """
 
 import os
@@ -23,6 +26,16 @@ import subprocess
 import sys
 
 MASK_GCLK = ~0x7 & 0xFFFFFFFFFFFFFFFF
+MASK_LANE_OP = ~(0xF << 32) & 0xFFFFFFFFFFFFFFFF
+
+
+def compare_mask(word, text):
+    """Bits of WORD that Mesa's asm.py can express for TEXT (and the check on the rest)."""
+    if text.startswith('LD_GCLK_U64'):
+        return MASK_GCLK, (word & 7) in (6, 7)
+    if text.startswith('CLPER.i32') and (word >> 32) & 0xF == 4:
+        return MASK_LANE_OP, True
+    return ~0 & 0xFFFFFFFFFFFFFFFF, True
 
 
 def parse_case(line):
@@ -39,17 +52,14 @@ def main():
     cases = [parse_case(l) for l in open(cases_path) if l.strip()]
     fails = 0
     for word, text in cases:
-        gclk = text.startswith('LD_GCLK_U64')
         try:
             mesa_word = asm.parse_asm(text)
         except Exception as e:  # noqa: BLE001 - report any assembler failure
             print(f'L1 FAIL  {text}: Mesa asm.py rejects it: {getattr(e, "error", e)}')
             fails += 1
             continue
-        if gclk:
-            ok = (mesa_word & MASK_GCLK) == (word & MASK_GCLK) and (word & 7) in (6, 7)
-        else:
-            ok = mesa_word == word
+        mask, rest_ok = compare_mask(word, text)
+        ok = (mesa_word & mask) == (word & mask) and rest_ok
         if not ok:
             print(f'L1 FAIL  {text}: ours {word:016x} Mesa {mesa_word:016x}')
             fails += 1
@@ -76,7 +86,7 @@ def main():
                 print(f'L2 FAIL  {text}: disassembled as {g!r}, which asm.py rejects: {getattr(e, "error", e)}')
                 fails += 1
                 continue
-            mask = MASK_GCLK if text.startswith('LD_GCLK_U64') else ~0 & 0xFFFFFFFFFFFFFFFF
+            mask, _ = compare_mask(word, text)
             if back & mask != word & mask:
                 print(f'L2 FAIL  {text}: disassembled as {g!r} = {back:016x}, ours {word:016x}')
                 fails += 1

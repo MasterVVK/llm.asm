@@ -93,6 +93,7 @@ SHADDX.u64 [r0:r1], [r2:r3], [r4:r5].w0, shift:0x0
 CLPER.i32 r1, r2, r3.b00
 CLPER.i32.xor r1, r2, r3.b11
 CLPER.i32.subgroup4.umax r1, r2, r3.b00
+CLPER.i32.rotate r1, r2, 0x3020100.b11
 BRANCHZ.reconverge r1, offset:-8
 BRANCHZ.eq.reconverge r1.h0, offset:3
 BRANCHZ r1, offset:0
@@ -314,6 +315,26 @@ def probe_kmix_expected(data, layout, iterations, mask, lane_stride, act_offset,
     return total & M32
 
 
+def probe_kmix44_expected(data, iterations, mask, act_wrap, act_offset, gid):
+    """data: uint8 array starting at u1 (base). Sum of the 16 int32 dot products (4 rows x
+    4 tokens) of the last sub-block of probe_kmix44."""
+    import numpy as np
+    lane, warp = gid % 16, gid >> 4
+    i = iterations - 1
+    woff = ((warp * 40960) + i * 1280) & mask
+    aoff = (48 * i) & act_wrap
+    total = 0
+    for r in range(4):
+        for h in (0, 1):
+            # 16 codes of the half: 8 bytes, byte b of word w: weights 8 w + b (low nibble), 8 w + 4 + b
+            c = data[woff + 512 * h + 256 * (r // 2) + 16 * lane + 8 * (r % 2):][:8].astype(np.int64)
+            q = np.concatenate([c[0:4] & 15, c[0:4] >> 4, c[4:8] & 15, c[4:8] >> 4])
+            for t in range(4):
+                a = data[act_offset + 2304 * t + aoff + 16 * h:][:16].view(np.int8).astype(np.int64)
+                total += int((q * a).sum())
+    return total & M32
+
+
 def probe_clper_expected(mix, iterations, lane, unroll=4):
     s = iterations * unroll
     total = 0
@@ -376,7 +397,21 @@ def test_shaders(r):
             r.check((got[:n] == np.arange(n)).all() and (got[n:] == M32).all(), f'hello: {got[:8].tolist()}...')
             continue
         out = mem.alloc(48 * n)
-        if name.startswith('probe_kmix'):
+        if name.startswith('mm_'):
+            import valhall_qk as vq
+            fails = vq.check(defines['TYPE'], 64, defines['K'], [5, 1], seed=1, verbose=False)
+            r.check(fails == 0, f'{name}: kernel vs the reference of the CPU kernels')
+            continue
+        if name.startswith('probe_kmix44'):
+            mask, act_wrap, act_offset = 0x7FFF, 2047, 0x11000
+            words = (act_offset + 9216) // 4
+            data = np.arange(words, dtype=np.uint32)          # like gputest's input: word i = i
+            base = mem.alloc(4 * words)
+            mem.fill_u32(base, data)
+            emu.run((groups, 1, 1), [out, base, iters | (mask << 32), act_wrap | (act_offset << 32)], mem)
+            raw = data.view(np.uint8)
+            exp = lambda g: probe_kmix44_expected(raw, iters, mask, act_wrap, act_offset, g)  # noqa: E731
+        elif name.startswith('probe_kmix'):
             layout = defines['LAYOUT']
             lane_stride = 2304 if layout == 'native' else 16
             mask, act_offset = 0x7FFF, 0x11000
@@ -389,9 +424,9 @@ def test_shaders(r):
             exp = lambda g, lay=layout, ls=lane_stride: probe_kmix_expected(  # noqa: E731
                 raw, lay, iters, mask, ls, act_offset, g)
         elif name.startswith('probe_ls'):
-            mode = defines['MODE']
-            step = 256 if mode == 'coalesced' else 16
-            lane_stride = {'coalesced': 16, 'broadcast': 0, 'strided': 1152}[mode]
+            mode, width = defines['MODE'], defines.get('WIDTH', 16)
+            step = 16 * width if mode == 'coalesced' else width
+            lane_stride = {'coalesced': width, 'broadcast': 0, 'strided': 1152}[mode]
             mask = 4096 - 1
             warp_stride = 8 * step
             size = mask + 1 + 15 * lane_stride + 8 * step
@@ -467,6 +502,25 @@ def test_emulator(r):
         r.check(False, 'emulator ran r20 with 32 registers')
     except ve.EmuError as e:
         r.check('32 registers' in str(e), f'emulator 32-register message: {e}')
+    # CLPER: a warp-uniform index (broadcast, rotate, xor, shift); a per-lane index fails
+    lanes = np.arange(16)
+    for text, want in (('CLPER.i32 r3, r2, 0x3020100.b22', np.full(16, 102)),
+                       ('CLPER.i32.rotate r3, r2, 0x3020100.b33', 100 + (lanes + 3) % 16),
+                       ('CLPER.i32.xor r3, r2, 0x3020100.b11', 100 + (lanes ^ 1)),
+                       ('CLPER.i32.shift r3, r2, 0x3020100.b22', np.where(lanes < 14, 102 + lanes, 0)),
+                       ('CLPER.i32 r3, r2, r4.b00', None)):
+        words = [va.assemble_line(t)[0] for t in (
+            'MOV.i32 r4, lane_id.w0', 'IADD_IMM.i32 r2, r4, #100', text,
+            'SHADDX.u64 [r0:r1], u0, [r60:r61].w0, shift:0x2', 'STORE.i32.slot0.end @r3, [r0:r1], offset:0')]
+        code = struct.pack(f'<{len(words)}Q', *words) + bytes(128 - 8 * len(words))
+        mem = ve.Memory()
+        buf = mem.alloc(64)
+        try:
+            ve.Emulator(code, regs=64, preload_mask=0x1000, wg_size=(16, 1, 1)).run((1, 1, 1), [buf], mem)
+            got = mem.u32(buf, 16)
+            r.check(want is not None and (got == want).all(), f'{text}: {got.tolist()}')
+        except ve.EmuError as e:
+            r.check(want is None and 'differs between lanes' in str(e), f'{text}: {e}')
 
 
 def main():

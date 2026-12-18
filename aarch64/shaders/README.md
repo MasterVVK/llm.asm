@@ -2,17 +2,20 @@
 
 Hand-written shaders for the GPU of the RK3588 (Mali-G610 MP4, Valhall arch 10),
 for a driver that talks to the kernel directly (no libmali, no Mesa at run
-time). The sources are assembled offline by `scripts/valhall_asm.py`; nothing
-here has run on the GPU yet.
+time). The sources are assembled offline by `scripts/valhall_asm.py`. The
+probes have run on the board; the kernel `mm_qk` has been checked in the
+emulator only.
 
 | File | Purpose |
 |---|---|
 | `hello.vasm` | every invocation writes its global id: `out[i] = i` |
 | `probe_idpadd.vasm` | IDPADD (int8 dot product) throughput |
 | `probe_mix.vasm` | the issue model: FMA, CVT and SFU pipes, single issue (7 variants) |
-| `probe_clper.vasm` | cost of CLPER (cross-lane permute) |
-| `probe_ls.vasm` | LOAD.i128 bandwidth, coalesced / broadcast / strided |
-| `probe_kmix.vasm` | the instruction and load mix of the planned Q4_K kernel, llama.cpp rows or 16-row interleaved codes |
+| `probe_clper.vasm` | cost of CLPER (cross-lane permute), as a warp-uniform rotate |
+| `probe_ls.vasm` | load bandwidth of LOAD.i128, .i64 or .i32 (`WIDTH`), coalesced / broadcast / strided |
+| `probe_kmix.vasm` | the instruction and load mix of a Q4_K kernel with 2 rows x 4 tokens per thread, llama.cpp rows or 16-row interleaved codes |
+| `probe_kmix44.vasm` | the same with 4 rows x 4 tokens per thread, the codes loaded once, and the CPU kernels' float steps |
+| `mm_qk.vasm` | the prompt's expert matmul on G4K / G5K weights (`KERNELS.md`), bit-identical to the CPU's Q4_K / Q5_K batch kernels |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
 | `build.sh` | builds every variant into `build/shaders/` |
@@ -21,7 +24,8 @@ here has run on the GPU yet.
 
 ```
 aarch64/shaders/build.sh                       # build/shaders/NAME.{bin,meta,lst,mesa}
-python3 -I scripts/valhall_test.py             # offline tests, about 3 s
+python3 -I scripts/valhall_test.py             # offline tests, about 30 s
+python3 -I scripts/valhall_qk.py --type q5k    # one kernel check (KERNELS.md)
 python3 -I scripts/valhall_mesa_check.py --mesa MESA --wheels WHEELS
 ```
 
@@ -81,6 +85,7 @@ table below and in `NAME.meta`.
 | probe_idpadd, probe_mix_*, probe_clper* | 32 | 0x80000018 | 0x1000 | 64x1x1 (a multiple of 16) | u0 = out, u1.w0 = iterations | out: 48 bytes per invocation |
 | probe_ls_* | 64 | 0x00000018 | 0x1000 | 64x1x1 (a multiple of 16) | u0 = out, u1 = src, u2 = iterations \| mask << 32, u3 = lane_stride \| warp_stride << 32 | out: 48 bytes per invocation; src: mask + 1 + 15 * lane_stride + 8 * STEP bytes, 16-byte aligned |
 | probe_kmix_* | 64 | 0x00000018 | 0x1000 | 256x1x1 (a multiple of 16) | u0 = out, u1 = base, u2 = iterations \| mask << 32, u3 = lane_stride \| activation offset << 32 | see the header of `probe_kmix.vasm` |
+| probe_kmix44 | 64 | 0x00000018 | 0x1000 | 256x1x1 (a multiple of 16) | u0 = out, u1 = base, u2 = iterations \| mask << 32, u3 = 2047 \| activation offset << 32 | see the header of `probe_kmix44.vasm` |
 
 For `probe_ls_*`:
 - STEP is 256 for coalesced and 16 for broadcast and strided.
@@ -235,10 +240,17 @@ matter most:
 - **`.regs 32`** gives r0-r15 and r48-r63 only, and twice the threads of
   `.regs 64`.
 - **FAU limits.** One instruction reads at most one 64-bit uniform slot and at
-  most two 32-bit words of uniforms and hardware immediates.
+  most two 32-bit words of uniforms and hardware immediates. A 64-bit operand
+  from the upper word of a uniform (Arm's widen `w1`) is reserved in Mesa's
+  description: pass a full 64-bit uniform instead.
 - **SFU rate.** On v10 shifts, AND/OR/XOR, MUX, IMUL and CLPER run on the SFU
   at a quarter of the rate. IDPADD and FMA run on the FMA pipe; IADD and
   conversions on CVT. The listing's static model counts them per block.
+- **CLPER's lane index is warp-uniform.** The hardware takes one index for the
+  whole warp (Mesa lowers to CLPER only when the index is warp-invariant); with
+  a per-lane index the board gave every lane the same value. So CLPER does
+  broadcasts, rotations and xor/shift exchanges, not per-lane table lookups.
+  The emulator rejects an index that differs between lanes.
 
 ## Sources
 

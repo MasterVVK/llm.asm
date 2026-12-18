@@ -1,11 +1,14 @@
 ; SPDX-License-Identifier: MIT
-; probe_clper: cost of CLPER.i32 (cross-lane permute, on the SFU in v10). It is the
-; only way to look a value up by a per-lane index (an IQ4_NL codebook of 16
-; entries fits one warp, one entry per lane), so its rate decides whether IQ4_XS
-; weights are worth doing on the GPU.
+; probe_clper: cost of CLPER.i32 (cross-lane permute, on the SFU in v10), the
+; primitive of subgroup broadcasts, rotations and reductions. Its lane index must
+; be the same in every lane of the warp (Mesa lowers to CLPER only then): with a
+; per-lane index the board gave every lane the same value, so CLPER cannot look
+; values up by a per-lane index (no IQ4_NL codebook in a warp).
 ;
-; 8 chains x UNROLL (default 4) per iteration; every CLPER moves the values of a
-; warp by one lane: x(lane) = x((lane + 1) & 15). MIX (-DMIX=...):
+; 8 chains x UNROLL (default 4) per iteration; every CLPER rotates the values of
+; a warp by one lane (lane_op rotate, index 1 from a constant): x(lane) =
+; x((lane + 1) & 15). An iteration count with 4 * iterations % 16 != 0 also
+; checks the direction on the board. MIX (-DMIX=...):
 ;   clper      8 x CLPER                    model: 4 cycles per op (SFU-bound)
 ;   clper_fma  even n FMA.f32, odd n CLPER  model: 2 cycles per op (50 % SFU)
 ;
@@ -34,9 +37,6 @@
 .meta mix {MIX}
 
     MOV.i32 r15, lane_id.w0
-    IADD_IMM.i32 r13, r15, #1
-    IADD_IMM.i32 r14, 0x0, #15
-    LSHIFT_AND.i32 r13, r13, 0x0.b00, r14   ; source lane (lane + 1) & 15
     MOV.i32 r8, 0x3F800000              ; 1.0f
     MOV.i32 r12, params.w0              ; iteration counter
 .irp n, 0, 1, 2, 3, 4, 5, 6, 7
@@ -55,7 +55,7 @@ loop:
 .if MIX == "clper_fma" and \n % 2 == 0
     FMA.f32 r\n, r\n, r8, r8            ; x = x * 1 + 1
 .else
-    CLPER.i32 r\n, r\n, r13.b00         ; x = x of lane (lane + 1) & 15
+    CLPER.i32.rotate r\n, r\n, 0x3020100.b11   ; x = x of lane (lane + 1) & 15
 .endif
 .endr
 .endr

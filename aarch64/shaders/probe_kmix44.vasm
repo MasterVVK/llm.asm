@@ -1,0 +1,180 @@
+; SPDX-License-Identifier: MIT
+; probe_kmix44: the instruction and load mix of the planned GPU Q4_K x int8
+; kernel with a register tile of 4 rows x 4 tokens per thread (.regs 64), on
+; real data, to measure what that tile sustains. One iteration is one sub-block
+; (32 weights) of the 4 rows against 4 tokens, with the codes loaded once:
+;
+;   for half in 0, 1:                    16 weights each
+;     LOAD.i128 x 2 (codes of rows 0-1, rows 2-3: 8 bytes per row),
+;     LOAD.i128 x 4 (16 activations of each token)
+;     per code word: unpack (SFU: AND 0x0F0F0F0F, per-byte >> 4), 4 + 4 IDPADD
+;   LOAD.i128 (a header word per row), LOAD.i64 x 4 (scale and scale * sum of
+;   each token's block)
+;   per row: S, M from the header (2 SFU, 2 U32_TO_F32, 2 FMA standing in for the
+;   multiplications by d and dmin)
+;   per row and token: S32_TO_F32, t = S * x scale, acc += sum * t,
+;   acc -= M * (x scale * sum(x)): the float steps of the CPU's Q4_K kernels
+;
+; = 17 loads (13 x 16 bytes, 4 x 8 bytes per lane), 32 + 8 SFU, 128 IDPADD,
+; 64 + 16 other float operations and 10 for addresses and the loop per
+; iteration: 2 bytes loaded per IDPADD of a lane (the 2 x 4 tile of probe_kmix
+; loads 3).
+;
+; Layout (a stand-in for the repacked weights, interleaved by lane): the codes
+; of a sub-block are 8 consecutive weights per 32-bit word (low nibbles: weights
+; 4 b .. 4 b + 3 of byte b, high nibbles: the next 4), so a word's two unpacked
+; halves meet two words of activations as they lie.
+;   weights of warp w, iteration i: u1 + ((w * 40960 + i * 1280) & mask), lane L
+;   at + 16 L: +0 half 0 rows 0-1, +256 half 0 rows 2-3, +512 half 1 rows 0-1,
+;   +768 half 1 rows 2-3 (row a: bytes 0-7, row b: bytes 8-15), +1024 header
+;   activations of token t, iteration i: u1 + act_offset + 2304 t +
+;   ((48 i) & act_wrap): +0 half 0, +16 half 1 (16 int8 each), +32 two floats
+;
+; Launch:
+;   SPD   .regs 64 (word 0 = 0x00000018), preload r60 (word 1 = 0x1000)
+;   WG    a multiple of 16 (256 gives the 1024 threads per core of .regs 64)
+;   FAU   4 slots: u0 = out (48 bytes per invocation), u1 = base of the data,
+;         u2.w0 = iterations (>= 1), u2.w1 = mask of the weight offset (footprint
+;         - 1, a power of two minus 1, at least 2047), u3.w0 = act_wrap (2047),
+;         u3.w1 = byte offset of the activations from u1
+;   A lane reads up to mask + 1 + 1280 bytes of weights from u1 and act_offset ..
+;   act_offset + 9216 of activations.
+; Check: the checksum is the sum of the 16 int32 dot products of the last
+; sub-block, see probe_kmix44_expected in scripts/valhall_test.py (data: gputest's
+; word i = i). The fp32 accumulators only keep the float units busy.
+
+.regs 64
+.preload r60
+.wg_size 256
+.fau 0 out probe records, 48 bytes per invocation
+.fau 1 base weights and activations
+.fau 2 params w0 = iterations (>= 1), w1 = mask of the weight offset
+.fau 3 layout w0 = activation wrap mask, w1 = offset of the activations from base
+.set TOK 2304
+.set WSTEP 1280
+.set WWARP 40960
+.meta tile 4 rows x 4 tokens, one sub-block per iteration
+.meta per_iteration 13 LOAD.i128, 4 LOAD.i64, 40 SFU, 128 IDPADD, 90 other instructions
+.meta wstep {WSTEP}
+.meta wwarp {WWARP}
+
+; registers
+;   r0-r15  fp32 accumulators (row r, token t: r(4 r + t))
+;   r16-r31 int32 dot products of the sub-block (row r, token t: r(16 + 4 r + t))
+;   r32-r35 codes of a row pair (row a words 0, 1, row b words 0, 1)
+;   r36-r51 activations of a half (token t: r(36 + 4 t) .. r(39 + 4 t))
+;   r52 unpacked codes   r53 weight offset   r54 lane * 16   r55 activation offset
+;   r56:r57 weight address   r58:r59 activation address   r60 iterations left
+;   r61 0x0F0F0F0F   r62:r63 record address
+;   float step: r32-r35 S, r36-r39 M, r40-r47 x scale and scale * sum per token,
+;   r48-r51 header words, then r48, r49 temporaries
+
+; IDPADD of the codes of rows \ra, \ra + 1 (in r32-r35) against the half's activations
+.macro ROWS ra, first
+.irp q, 0, 1
+.irp w, 0, 1
+.set RR {\ra + \q}
+.set CW {32 + 2 * \q + \w}
+    LSHIFT_AND.i32 r52, r{CW}, 0x0.b00, r61               ; low nibbles: weights 8 w .. 8 w + 3
+.irp t, 0, 1, 2, 3
+.if \first and \w == 0
+    IDPADD.v4s8 r{16 + 4 * RR + \t}, r52, r{36 + 4 * \t + 2 * \w}, 0x0
+.else
+    IDPADD.v4s8 r{16 + 4 * RR + \t}, r52, r{36 + 4 * \t + 2 * \w}, r{16 + 4 * RR + \t}
+.endif
+.endr
+    RSHIFT_AND.v4i8 r52, r{CW}, 0x07060504.b00, 0xFFFFFFFF    ; high nibbles: the next 4
+.irp t, 0, 1, 2, 3
+    IDPADD.v4s8 r{16 + 4 * RR + \t}, r52, r{37 + 4 * \t + 2 * \w}, r{16 + 4 * RR + \t}
+.endr
+.endr
+.endr
+.endm
+
+; one half (16 weights): codes of rows 0-1, activations, IDPADD; codes of rows 2-3, IDPADD
+.macro HALF h, first
+    LOAD.i128.unsigned.slot0 @r32:r33:r34:r35, [r56:r57], offset:{512 * \h}
+.irp t, 0, 1, 2
+    LOAD.i128.unsigned.slot1 @r{36 + 4 * \t}:r{37 + 4 * \t}:r{38 + 4 * \t}:r{39 + 4 * \t}, [r58:r59], offset:{\t * TOK + 16 * \h}
+.endr
+    LOAD.i128.unsigned.slot1.wait01 @r48:r49:r50:r51, [r58:r59], offset:{3 * TOK + 16 * \h}
+    ROWS 0, \first
+    LOAD.i128.unsigned.slot0.wait0 @r32:r33:r34:r35, [r56:r57], offset:{512 * \h + 256}
+    ROWS 2, \first
+.endm
+
+; the sub-block's float steps (S, M stand-ins from the header words)
+.macro FLOATS
+    LOAD.i128.unsigned.slot2 @r48:r49:r50:r51, [r56:r57], offset:1024
+.irp t, 0, 1, 2
+    LOAD.i64.unsigned.slot2 @r{40 + 2 * \t}:r{41 + 2 * \t}, [r58:r59], offset:{\t * TOK + 32}
+.endr
+    LOAD.i64.unsigned.slot2.wait2 @r46:r47, [r58:r59], offset:{3 * TOK + 32}
+.irp r, 0, 1, 2, 3
+    RSHIFT_AND.v4i8 r{32 + \r}, r{48 + \r}, 0x07060504.b00, 0xFFFFFFFF
+    LSHIFT_AND.i32 r{36 + \r}, r{48 + \r}, 0x0.b00, r61
+    U32_TO_F32 r{32 + \r}, r{32 + \r}
+    U32_TO_F32 r{36 + \r}, r{36 + \r}
+    FMA.f32 r{32 + \r}, r{32 + \r}, r{32 + \r}, 0x0.neg
+    FMA.f32 r{36 + \r}, r{36 + \r}, r{36 + \r}, 0x0.neg
+.endr
+.irp r, 0, 1, 2, 3
+.irp t, 0, 1, 2, 3
+    S32_TO_F32 r48, r{16 + 4 * \r + \t}
+    FMA.f32 r49, r{32 + \r}, r{40 + 2 * \t}, 0x0.neg      ; t = S * x scale
+    FMA.f32 r{4 * \r + \t}, r48, r49, r{4 * \r + \t}      ; acc += sum * t
+    FMA.f32 r{4 * \r + \t}, r{36 + \r}.neg, r{41 + 2 * \t}, r{4 * \r + \t}   ; acc -= M * scale * sum(x)
+.endr
+.endr
+.endm
+
+    ; record address, start clocks and gid stored at once (no register to keep them)
+    IADD_IMM.i32 r62, 0x0, #48
+    IMUL.i32 r62, r60, r62
+    SHADDX.u64 [r62:r63], u0, [r62:r63].w0, shift:0x0
+    LD_GCLK_U64.cycle_counter.slot2 @r48:r49
+    LD_GCLK_U64.system_timestamp.slot2.wait2 @r52:r53
+    STORE.i64.slot0.wait0 @r48:r49, [r62:r63], offset:0
+    STORE.i64.slot0.wait0 @r52:r53, [r62:r63], offset:16
+    STORE.i32.slot0.wait0 @r60, [r62:r63], offset:44
+    ; lane and warp offsets, constants, accumulators
+    MOV.i32 r54, lane_id.w0
+    LSHIFT_AND.i32 r54, r54, 0x07060504.b00, 0xFFFFFFFF    ; lane * 16
+    RSHIFT_AND.i32 r53, r60, 0x07060504.b00, 0xFFFFFFFF    ; warp = gid >> 4
+    IADD_IMM.i32 r52, 0x0, #{WWARP}
+    IMUL.i32 r53, r53, r52
+    LSHIFT_AND.i32 r53, r53, 0x0.b00, params.w1             ; weight offset of the warp
+    MOV.i32 r55, 0x0
+    MOV.i32 r60, params.w0
+    IADD_IMM.i32 r61, 0x0, #0x0F0F0F0F
+.irp a, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    MOV.i32 r\a, 0x0
+.endr
+    NOP.reconverge                      ; the loop head is a join point
+loop:
+    IADD.u32 r56, r53, r54
+    SHADDX.u64 [r56:r57], base, [r56:r57].w0, shift:0x0
+    IADD.u32 r58, r55, layout.w1
+    SHADDX.u64 [r58:r59], base, [r58:r59].w0, shift:0x0
+    HALF 0, 1
+    HALF 1, 0
+    FLOATS
+    ; next sub-block
+    IADD_IMM.i32 r53, r53, #{WSTEP}
+    LSHIFT_AND.i32 r53, r53, 0x0.b00, params.w1
+    IADD_IMM.i32 r55, r55, #48
+    LSHIFT_AND.i32 r55, r55, 0x0.b00, layout.w0
+    IADD_IMM.i32 r60, r60, #0xFFFFFFFF
+    BRANCHZ.reconverge r60, offset:loop
+    ; checksum: the 16 dot products of the last sub-block
+    IADD.u32 r52, r16, r17
+.irp a, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    IADD.u32 r52, r52, r\a
+.endr
+    LD_GCLK_U64.cycle_counter.slot2 @r48:r49
+    LD_GCLK_U64.system_timestamp.slot2 @r50:r51
+    MOV.i32 r53, core_id.w0
+    MOV.i32.wait2 r54, warp_id.w0
+    STORE.i64.slot0.wait0 @r48:r49, [r62:r63], offset:8
+    STORE.i64.slot0.wait0 @r50:r51, [r62:r63], offset:24
+    STORE.i96.slot0.end @r52:r53:r54, [r62:r63], offset:32

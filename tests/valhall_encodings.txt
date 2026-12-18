@@ -58,6 +58,7 @@ c0 7b 00 00 00 c0 10 01    IADD_IMM.i32 r0, 0x0, #0x7B
 02 03 0f 10 30 c1 a0 00    CLPER.i32 r1, r2, r3.b00
 02 03 0f 14 31 c1 a0 00    CLPER.i32.xor r1, r2, r3.b11
 02 03 4f 10 10 c1 a0 00    CLPER.i32.subgroup4.umax r1, r2, r3.b00
+02 c8 0f 14 34 c1 a0 00    CLPER.i32.rotate r1, r2, 0x3020100.b11
 01 f8 ff ff 07 c0 1f 50    BRANCHZ.reconverge r1, offset:-8
 01 03 00 00 30 c0 1f 50    BRANCHZ.eq.reconverge r1.h0, offset:3
 01 00 00 00 00 c0 1f 00    BRANCHZ r1, offset:0

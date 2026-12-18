@@ -19,3 +19,11 @@ probe_mix_fma_c1    probe_mix.vasm      -DMIX=fma -DCHAINS=1
 probe_mix_fma_u16   probe_mix.vasm      -DMIX=fma -DUNROLL=16
 probe_kmix_native   probe_kmix.vasm     -DLAYOUT=native
 probe_kmix_interleaved probe_kmix.vasm  -DLAYOUT=interleaved
+probe_ls_coalesced_i64 probe_ls.vasm    -DMODE=coalesced -DWIDTH=8
+probe_ls_broadcast_i64 probe_ls.vasm    -DMODE=broadcast -DWIDTH=8
+probe_ls_coalesced_i32 probe_ls.vasm    -DMODE=coalesced -DWIDTH=4
+probe_ls_broadcast_i32 probe_ls.vasm    -DMODE=broadcast -DWIDTH=4
+probe_kmix44        probe_kmix44.vasm
+mm_q4k_gu           mm_qk.vasm          -DTYPE=q4k -DK=2048
+mm_q4k_dn           mm_qk.vasm          -DTYPE=q4k -DK=512
+mm_q5k_dn           mm_qk.vasm          -DTYPE=q5k -DK=512

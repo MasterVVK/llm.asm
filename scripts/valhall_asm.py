@@ -299,7 +299,7 @@ FORMS = {
                                                   ('imm', 'shift', 'shift')], mods={}),
     'CLPER.i32': dict(arm=('CLPER', ''), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {'lanes': 'lanes1'})],
                       mods={**{f'subgroup{n}': ('subgroup', f'subgroup{n}') for n in (2, 4, 8, 16)},
-                            **{k: ('lane_op', k) for k in ('none', 'xor', 'accumulate', 'shift')},
+                            **{k: ('lane_op', k) for k in ('none', 'xor', 'accumulate', 'shift', 'rotate')},
                             **{k: ('inactive_result', k) for k in ISA.ENUMS['clper_inactive_result_m']}},
                       defaults={'subgroup': 'subgroup16', 'lane_op': 'none'}),
     'BRANCHZ': dict(arm=('BRANCH', ''), ops=[('s32', 'src0', {'combine': 'combine'}), ('imm', 'offset', 'branch')],
@@ -935,7 +935,8 @@ def canonical(ins, mesa=False):
         elif fld in ('cmpf', 'result_type', 'muxf') or val != (f.default or 'none'):
             mods.append(m)
     if mn == 'CLPER.i32':
-        mods = [m for m in mods if m not in ('subgroup16', 'none')]
+        # rotate (lane_op 4, Arm's v9-v13 enum) is not in Mesa's ISA.xml
+        mods = [m for m in mods if m not in ('subgroup16', 'none') and not (mesa and m == 'rotate')]
     if ins.slot is not None:
         mods.append(f'slot{ins.slot}')
     if ins.flow != 'none':
