@@ -634,3 +634,14 @@
 #   code, 128 tokens: 10772 (90/99; the n-gram table cold), 10376 (90/99; 0), 10221 (90/99; 0), 10234 (90/99)
 #   sky, 46 tokens: 4804 (28/35), 4954 (26/33; 1) (+3.1%)
 # The least MemAvailable 8102 MB.
+#
+# 37. Window 60 (18 December, 12:13-12:42 UTC; the A76 at 2304 MHz throughout, at most 86 C): passes without drafts on
+# three more questions, given as text through the CLI's chat template (a Russian one on TCP and UDP, an English one on
+# hash tables, a Chinese one on machine learning), the build and settings of window 59, --mtp-first 0 against 0.4,
+# each in the order 0 4 4 0 (the Chinese one 0 4). Decode in ms (drafts taken of those made; passes without drafts);
+# the tokens those of the same build under QEMU in all 10 runs:
+#   Russian, 128 tokens: 14731 (63/93; the n-gram table cold), 14076 (64/90; 6), 13920 (64/90; 6), 14252 (63/93)
+#   English, 128 tokens: 13768 (69/90), 14061 (67/86; 4), 13568 (67/86; 4), 13392 (69/90) (+1.7%)
+#   Chinese, 100 tokens (the answer's end): 12523 (48/74), 11937 (47/69; 7) (-4.7%)
+# The least MemAvailable 8147 MB. Over windows 59 and 60, 0.4 against 0: Russian -7.7, -2.0...-3.4, Chinese -4.7,
+# code 0, English +1.7, sky +3.1%; -1.8% on average, and --mtp-first is 0.4 by default.
