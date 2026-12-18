@@ -27,3 +27,6 @@ probe_kmix44        probe_kmix44.vasm
 mm_q4k_gu           mm_qk.vasm          -DTYPE=q4k -DK=2048
 mm_q4k_dn           mm_qk.vasm          -DTYPE=q4k -DK=512
 mm_q5k_dn           mm_qk.vasm          -DTYPE=q5k -DK=512
+mm_q4k_dn_sc        mm_qk.vasm          -DTYPE=q4k -DK=512 -DOUT=scatter
+mm_q5k_dn_sc        mm_qk.vasm          -DTYPE=q5k -DK=512 -DOUT=scatter
+swq8                swq8.vasm           -DE=512

@@ -399,8 +399,13 @@ def test_shaders(r):
         out = mem.alloc(48 * n)
         if name.startswith('mm_'):
             import valhall_qk as vq
-            fails = vq.check(defines['TYPE'], 64, defines['K'], [5, 1], seed=1, verbose=False)
+            fails = vq.check(defines['TYPE'], 64, defines['K'], [5, 1], seed=1, verbose=False,
+                             scatter=defines.get('OUT') == 'scatter')
             r.check(fails == 0, f'{name}: kernel vs the reference of the CPU kernels')
+            continue
+        if name.startswith('swq8'):
+            import valhall_swq8 as vs
+            r.check(vs.check(defines['E'], 8, 1, verbose=False) == 0, f'{name}: kernel vs the CPU steps')
             continue
         if name.startswith('probe_kmix44'):
             mask, act_wrap, act_offset = 0x7FFF, 2047, 0x11000

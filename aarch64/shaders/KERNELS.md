@@ -5,7 +5,11 @@ matmuls (Q4_K gate/up, Q5_K down) and the engine code that feeds them
 (`aarch64/gpux.s`: weight ring, activation rows, dispatches). The kernels' aim
 is to give **the same bits as the CPU's batch kernels** (`matmul_q4k_4x4b_*`,
 `matmul_q5k_4x4b_*` in `aarch64/matmulq4.s`), so a layer's output does not
-depend on which experts ran on the GPU.
+depend on which experts ran on the GPU. Two more pieces keep a batch on the GPU
+from gate/up to the outputs: SwiGLU with its int8 quantization between the two
+matmuls (`swq8`, §12, the bytes of the CPU's `silu_mul` and `quantize_core`) and
+a form of the matmul that writes each slot's output row where a table says, such
+as `buf_my[t][j]` (§13).
 
 Terms: `K` is the input length of a matrix and `M` its number of rows. The
 gate/up matrix of an expert has `M = 2 * exp_dim` rows (the gate's first) of
@@ -37,7 +41,7 @@ out[p][i] = acc
   `d * sc * q - dmin * m`.
 - `x[p]` holds the int8 activations of the pair's row. They are quantized by
   the CPU, once per layer for gate/up (`moe_q8_item`) and after SwiGLU for down
-  (`gx_swiglu`).
+  (`gx_swiglu`, or `swq8` on the GPU: §12).
 - `xs[p][s]` is the block scale (`max|x| / 127`).
 - `xf[p][s]` is `fmul(f32(sum of the block's int8), xs)`, the "Q4_K sums" of
   `quantize_core`.
@@ -166,7 +170,7 @@ The rows are `moe_q8_item`'s as they are:
 - per pair slot `5K/4` bytes: int8 `x[K]`, then f32 `xs[K/32]`, then f32
   `xf[K/32]`;
 - `gx_act` for gate/up (`K = dim`), `gx_dn` for down (`K = exp_dim`, written by
-  `gx_swiglu`);
+  `gx_swiglu`, or by `swq8`: §12);
 - the kernel reads only their int8.
 
 The slots are grouped by 4, and each group's 4 rows are followed by its
@@ -175,7 +179,7 @@ group's slots `4g`, `4g+1`, `4g+2`, `4g+3` (f32 pairs).
 - A group is `4 * 5K/4 + K = 6 K` bytes.
 - Slot `p`'s row starts at `(p / 4) * 6K + (p % 4) * 5K/4`.
 - The table is written with the rows, from the same `xs`, `xf` bits: by
-  `gx_copy_act` for gate/up, by `gx_swiglu` for down.
+  `gx_copy_act` for gate/up, by `gx_swiglu` or `swq8` for down.
 
 **Why a table.** A load instruction costs the LS unit 4 cycles per core
 whatever its width (window 4: LOAD.i128, .i64 and .i32 all ran at 0.249 per
@@ -188,7 +192,8 @@ immediate offset, which saves the registers of a third pointer.
 - the padding slots get a copy of the expert's last row (and of its table
   entries);
 - the kernel computes and stores all 4 slots of a group;
-- `gx_swiglu` and `gx_merge` skip the padding slots;
+- `gx_swiglu` and `gx_merge` skip the padding slots; `swq8` does them too (their
+  gate/up outputs are copies, so their rows come out as copies);
 - `gx_tab`'s first pair and pairs, and every buffer indexed by pair, count
   padded slots: at most `GX_PAIRS_MAX` + 3 per expert of a batch.
 
@@ -199,7 +204,8 @@ f32, written (not added), for every slot including the padding:
 - down: `gx_out[p][i]`, `dim` per slot.
 
 `p` is the slot, `i` the row of the matrix. A warp writes 256 contiguous bytes
-per token (rows `64 T .. 64 T + 63`).
+per token (rows `64 T .. 64 T + 63`). The scatter form (§13) writes slot `p`'s
+row to row `rowtab[p]` of the output instead.
 
 ## 6. Dispatch
 
@@ -207,7 +213,8 @@ One dispatch per batch and matrix kind (gate/up, then down), launched as
 `gputest`'s `hello`:
 - the kernel `mm_qk.vasm`, assembled per matrix kind with `-DTYPE=q4k|q5k
   -DK=...`: `shaders.txt` builds `mm_q4k_gu` (K = 2048), `mm_q4k_dn` and
-  `mm_q5k_dn` (K = 512);
+  `mm_q5k_dn` (K = 512), and the scatter forms `mm_q4k_dn_sc`, `mm_q5k_dn_sc`
+  (`-DOUT=scatter`, §13);
 - `.regs 64`, flush-to-zero mode 0: SPD word 0 = `0x00000018`;
 - preloads r55 (local id; warp = id >> 4) and r57 (workgroup id): SPD word 1 =
   `0x0280`;
@@ -244,6 +251,8 @@ workgroup `g` taking entries `4g .. 4g + 3`:
 | u5 | `0x0F0F0F0F \| 0x10101010 << 32` (the unpacking masks) |
 | u6 | weight bytes per loop iteration: 3072 (G4K) or 3584 (G5K) |
 | u7 | 64 (the rows' bytes per loop iteration) |
+
+The scatter form adds u8, its row table (§13).
 
 u6 and u7 are read as 64-bit operands. Arm's encoding of the upper word of a
 64-bit uniform (widen `w1`) is reserved in Mesa's description, so the kernel
@@ -389,10 +398,15 @@ layer's attention) hides it.
 Bit-identical so far:
 - Q4_K: K = 256, 512, 2048; M = 64-192; 1-4 experts of 1-33 slots;
 - Q5_K: K = 256, 512, 1024; the same shapes;
-- `scripts/valhall_test.py` runs the three built variants this way;
+- the scatter forms (`--scatter`): each pair at its own row of a larger output,
+  the padding slots at their expert's last pair's row, the other rows untouched;
+- `scripts/valhall_test.py` runs the built variants this way;
 - the Mesa cross-check passes on all their instructions.
 
-On the board: the engine's logits with and without `--gpu`.
+`scripts/valhall_swq8.py` checks `swq8` the same way (§12).
+
+On the board: every kernel's output against the CPU's bits with `gputest kq`
+(windows 5-7), and the engine's logits with and without `--gpu`.
 
 ## 10. Alternatives not taken
 
@@ -422,7 +436,7 @@ On the board: the engine's logits with and without `--gpu`.
   - both sub-blocks of a pair are live at once, so 4 rows × 2 tokens at most;
   - about 0.45 TOPS.
 
-## 11. Test mode: `gputest kq` (proposal)
+## 11. Test mode: `gputest kq`
 
 A generic mode to run one kernel alone on files, before the engine
 integration:
@@ -439,7 +453,7 @@ gputest [--dev PATH] kq SHADER.bin wgs=N fau=E0,E1,... [key=value ...]
 | `regs=32\|64` | the SPD's register allocation (default 64); flush-to-zero mode 0, no NaN/Inf suppression: word 0 = `0x00000018` (64) or `0x80000018` (32) |
 | `preload=MASK` | SPD word 1 (default `0x0280`: r55, r57) |
 | `task=K` | task increment, 0 = Mesa's rule (default 0) |
-| `in0=FILE` .. `in3=FILE` | input buffers, each the file's bytes at a page-aligned GPU address; written once before the first dispatch and cleaned from the CPU's caches; read-only for the GPU |
+| `in0=FILE` .. `in7=FILE` | input buffers, each the file's bytes at a page-aligned GPU address; written once before the first dispatch and cleaned from the CPU's caches; read-only for the GPU |
 | `out=BYTES` | the output buffer, filled with 0xDEADBEEF before the first dispatch and followed by 64 guard words that must stay untouched |
 | `fau=E0,E1,...` | the FAU entries, 64 bits each, at most 16 |
 | `expect=FILE` | compared word by word with the output after the last dispatch |
@@ -461,10 +475,11 @@ expected 0x...`, and exit status 1. The guard words are checked as for
 for `hello`.
 
 For `mm_qk`, with the files of `scripts/valhall_qk.py --write CASE`
-(`CASE.txt` holds `entries`, `out_bytes`, `u4`, `u6`):
+(`CASE.txt` holds `wgs` (a quarter of the work list's entries), `out_bytes`,
+`u4`, `u6` and the whole `fau` list):
 
 ```
-gputest kq mm_q4k_gu.bin wgs=ENTRIES wg=64 regs=64 preload=0x0280 task=4 repeat=R \
+gputest kq mm_q4k_gu.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
     in0=CASE.slot in1=CASE.rows in2=CASE.work out=OUT_BYTES expect=CASE.expect \
     fau=out,in0,in1,in2,U4,0x101010100f0f0f0f,U6,64
 ```
@@ -472,3 +487,241 @@ gputest kq mm_q4k_gu.bin wgs=ENTRIES wg=64 regs=64 preload=0x0280 task=4 repeat=
 `CASE.expect` holds the CPU kernels' bits for every slot, the padding
 included.
 
+The scatter form (§13), with `valhall_qk.py --scatter --write CASE`: the row
+table is `CASE.rowtab` (in3, u8), and `CASE.expect` is the larger output, with
+0xDEADBEEF in the rows that no pair has:
+
+```
+gputest kq mm_q4k_dn_sc.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
+    in0=CASE.slot in1=CASE.rows in2=CASE.work in3=CASE.rowtab out=OUT_BYTES \
+    expect=CASE.expect fau=out,in0,in1,in2,U4,0x101010100f0f0f0f,U6,64,in3
+```
+
+`swq8` (§12), with `scripts/valhall_swq8.py --write CASE` (`CASE.in`: the
+gate/up outputs; `CASE.txt` holds `wgs`, `out_bytes` and the `fau` list):
+
+```
+gputest kq swq8.bin wgs=WGS wg=64 regs=64 preload=0x1000 task=0 repeat=R \
+    in0=CASE.in out=OUT_BYTES expect=CASE.expect fau=in0,out,SLOTS,U3,...,U15
+```
+
+
+## 12. SwiGLU and its quantization (`swq8.vasm`)
+
+Between gate/up and down, the CPU (`gx_swiglu`) takes each slot `p` and each of
+its `E = exp_dim` values, gate `g = gu[p][i]` and up `u = gu[p][E + i]`, through
+`silu_mul` (`aarch64/math.s`, with `EXP1` of `constants.s`):
+
+```
+a   = -|g|;  m = (a >= exp_lo)                       exp_lo = -87.33654
+a   = min(max(a, exp_lo), exp_hi)
+k   = frintn(fmul(a, log2e));  ki = fcvtzs(k)
+a   = fmls(a, k, ln2_hi);  a = fmls(a, k, ln2_lo)
+p   = c5 + c6 a;  q = c4 + p a;  p = c3 + q a          fmla, one rounding each
+q   = 0.5 + p a;  p = 1 + q a;  q = 1 + p a
+e   = fmul(q, 2^ki), or 0 where not m                  exp(-|g|)
+num = g < 0 ? e : 1
+v   = fmul(fdiv(fmul(num, g), e + 1), u)
+```
+
+and then `quantize_core` (`aarch64/matmul.s`) per block of 32 values:
+
+```
+amax = max |v|;  xs = fmul(amax, f32(1/127))
+inv  = amax > 0 ? fdiv(127, amax) : 0                  +inf when 127 / amax overflows
+q    = max(sat8(fcvtns(fmul(v, inv))), -127)           fcvtns: NaN -> 0
+xf   = fmul(scvtf(sum of q), xs)
+```
+
+into the slot's row of the grouped rows (§4 with `K = E`) and its table entries.
+
+**The GPU gives the same bits.** Step by step:
+
+| CPU | GPU |
+|---|---|
+| `fmul`, `fmla`, `fmls` | `FMA.f32` (a product: `-0.0` as the addend; `fmls`: a negated operand) |
+| the clamp of `a` | left out: below the limit it changes nothing, and past it the result is masked |
+| the mask `a >= exp_lo` | the bits of \|g\| above `0x42AEAC50` (87.33654), an unsigned compare, give `e = 0` |
+| `frintn`, `fcvtzs` | `F32_TO_S32` (round mode 0: to nearest even), and `S32_TO_F32` back (exact) |
+| `2^ki` | `(ki + 127) << 23` |
+| `cmlt`, `bsl` for `num` | `CSEL.s32.lt` on the bits of g: -0 selects e too, which is exp(0) = 1, the CPU's 1 |
+| `fadd e, 1` | `FADD.f32` |
+| `fdiv` | Valhall has no fp32 divide: the FMA recipe below, correctly rounded, so the same bits |
+| `fabs`, `fmaxv` | an unsigned max of the bits with the sign cleared |
+| `fdiv(127, amax)` | the same recipe on amax's mantissa `m` in [1, 2), the exponent by integer adds; +inf where the CPU's quotient overflows (amax below 3.73e-37, just under 2^-121, or subnormal), 0 for amax = 0 |
+| `fcvtns`, `sqxtn` twice, `smax -127` | `F32_TO_S32` (to nearest even), then a clamp to [-127, 127] |
+| `scvtf` of the sum | `IADD`, then `S32_TO_F32` (exact) |
+
+**Division.** `fdiv(a, b)` with `b = 1 + e` in [1, 2], or `b = m`:
+
+```
+y  = 24/17 - 8/17 b                                  relative error below 1/17
+y  = y + y (1 - b y)                                 4 times, in FMAs
+y  = 0x3F000001 if b = 0x3FFFFFFF (2 - 2^-23)        the one b Newton misses
+q0 = a y;  r = a - b q0 (exact);  q = q0 + r y       Markstein's correction
+```
+
+- Over all 2^23 + 1 values of b in [1, 2], 4 Newton steps give the correctly
+  rounded 1/b except at b = 2 - 2^-23. There 1/b lies 2^-49 above the midpoint
+  between 0.5 and the next float, so Newton stays at 0.5, and a numerator that
+  is a power of two came out one ulp low (in silu: g = 2^-23 and
+  -(2^-23 + 2^-46), whose 1 + e is that b). One `CSEL` sets that y.
+- With y = RN(1/b), Markstein's correction gives the correctly rounded
+  quotient for every numerator whose residual `a - b q0` is exact, which holds
+  for |a| >= 2^-102. Checked as well: every b with two random a (16.8 M pairs);
+  25 M pairs whose quotient lies next to a midpoint between two floats; every
+  significand of a for b = 2 - 2^-23; `127 / m` for every m in [1, 2).
+- Numerators below 2^-100 are scaled by 2^100 first and the quotient by
+  2^-100 after. That product does not round twice: such quotients need
+  |g| < 2^-125, where e = 1 and b = 2.
+- A zero numerator keeps its sign (the quotient is the numerator).
+
+`silu(g) * up` by these steps against the CPU's, bit-identical: 63 M pairs
+(normal, the tiny range -90..-60, any bits, subnormal, around ±87.3365) and
+every float g with 2^-27 <= |g| < 2^-21 (100 M, around the b above).
+
+**Assumed of the hardware, and checked on the board by window 7's small
+cases.**
+- `F32_TO_S32` rounds to nearest even (Mesa: round mode 0 is `rte`) and, like
+  `fcvtns`, saturates, with NaN giving 0. Only degenerate blocks (0 < amax <
+  3.73e-37, where inv = +inf: a nonzero value becomes ±127, a zero becomes NaN,
+  then 0) depend on the saturation and the NaN rule. If the board disagrees,
+  two `CSEL`s per value (on the bits of `v * inv`) remove the dependence.
+- Subnormals are kept (flush-to-zero mode 0), as on the CPU (`FPCR.FZ` clear).
+
+**Layout.** One thread per slot and block of 32 values.
+- Thread `t` does block `b = t & (B - 1)` of slot `p = t >> log2 B`, where `B`
+  is `E/32` rounded up to a power of two (16 at E = 512, 32 at E = 768).
+- A thread past the last block (when `E/32` is not a power of two) or past the
+  last slot does that last one again and stores the same bytes.
+- It reads its 128 bytes of gate and of up one 64-byte line at a time (4
+  `LOAD.i128` back to back), so each line is read once.
+- It writes the block's 32 int8 (two `STORE.i128`), xs and xf in the row, and the
+  block's (xs, xf) entry for its slot in the group's table.
+
+Every byte of the grouped rows is written, the padding slots' included.
+
+**Launch.** Assembled with `-DE=exp_dim` (a multiple of 256); `shaders.txt`
+builds `swq8` with E = 512.
+- `.regs 64`, flush-to-zero mode 0: SPD word 0 = `0x00000018`;
+- preload r60 (global id x): word 1 = `0x1000`;
+- workgroups of 64 threads, `ceil(slots * B / 64)` of them; task increment by
+  Mesa's rule.
+
+| Entry | Content |
+|---|---|
+| u0 | the gate/up outputs of the batch (`gx_gu`: f32 `[slots][2E]`, the gate's first) |
+| u1 | the grouped rows (`gx_dn`, §4 with K = E): `slots / 4 * 6E` bytes |
+| u2 | `slots` (a multiple of 4) |
+| u3 | 87.33654's bits \| log2e `<< 32`: `0x3fb8aa3b42aeac50` |
+| u4 | ln2_hi \| ln2_lo: `0xb95e80833f318000` |
+| u5 | c6 \| c5: `0x3c0888893ab60b61` |
+| u6 | c4 \| c3: `0x3e2aaaab3d2aaaab` |
+| u7 | 8/17 \| 24/17: `0x3fb4b4b53ef0f0f1` |
+| u8 | 0.5 \| f32(1/127): `0x3c0102043f000000` |
+| u9 | 127.0 \| 2^100: `0x7180000042fe0000` |
+| u10 | 2^-100 \| the same bits: `0x0d8000000d800000` |
+| u11 | 0xFF \| +inf: `0x7f800000000000ff` |
+| u12 | 0x007FFFFF: `0x00000000007fffff` |
+| u13 | 127 \| -127: `0xffffff810000007f` |
+| u14 | 0xFF00 \| 0xFF0000: `0x00ff00000000ff00` |
+| u15 | 0x3FFFFFFF \| 0x3F000001: `0x3f0000013fffffff` |
+
+The constants are the CPU's (`expf_consts`, `q8_consts`) and those of the
+division; `valhall_swq8.fau(slots)` gives u2-u15. With 16 entries the FAU is
+full (`gputest kq` takes at most 16).
+
+**In the engine.** One submission per batch: gate/up, then `swq8`, then down.
+- Between two of them: WAIT for the RUN_COMPUTE before, then the caches cleaned
+  and invalidated as in step 2 of the command stream (`GPU-DESIGN.md`).
+  `swq8` must not read an earlier batch's `gx_gu` lines from a shader core's
+  cache, and down must see `swq8`'s rows.
+- The GPU thread then waits once per batch, and SwiGLU leaves the CPU
+  (`gx_kswiglu`): no core touches `gx_gu` at all.
+
+**Cost.** At E = 512 a warp is one slot.
+- From the listing: 1,603 issue cycles per warp (910 FMA, 496 CVT, 176 SFU, 21
+  messages). That is 401 core cycles at the full rate, about 534 at the 75 %
+  the probes reached.
+- The 16 loads touch 16 lines each, about 256 LS cycles, under that bound.
+- DRAM: 8E bytes read and 1.5E written per slot (4 KiB and 768 B at E = 512).
+
+At 1 GHz and 15.7 GB/s:
+
+| Case | Slots | Compute | DRAM | Expected |
+|---|---|---|---|---|
+| window 6's gate/up outputs | 448 | 60 µs | 139 µs | 0.14 ms |
+| a batch | 1,024 | 137 µs | 317 µs | 0.32 ms |
+| a layer of the 886-token prompt, half of it on the GPU | about 3,600 | 0.48 ms | 1.1 ms | 1.1 ms |
+
+So the kernel is DRAM-bound, at about 0.3 µs per slot.
+
+**Not fused into `mm_q4k_gu`.** At its end a thread has 39 free registers,
+enough for the arithmetic, but it does not hold the data:
+- a warp holds 64 consecutive rows of one matrix (gate or up) for 4 slots, but
+  a SwiGLU value needs gate row i and up row E + i, which are in different
+  tiles, so in different warps;
+- the quantization needs the max and the sum over 32 consecutive rows, which
+  are 8 lanes.
+
+Fusing would need:
+- gate/up tiles that interleave 32 gate and 32 up rows (a change to the
+  engine's tile maker and work list);
+- a lane exchange (CLPER, at the SFU's quarter rate) and 8-lane reductions for
+  the max and the sum;
+- the kernel writing int8 rows instead of f32.
+
+It would save the f32 gate/up round trip: 4 KiB per slot written and read
+again, whose reading is most of the separate kernel's 1.1 ms per layer at
+that prompt. But the SwiGLU work moves into gate/up rather than going away:
+8 values per lane and tile plus the lane exchanges, about 3.5 % more work
+there, which is 1.5-2 ms per layer. So the separate kernel stays; fusing is
+worth another look only if DRAM becomes the limit.
+
+## 13. Scatter output (`-DOUT=scatter`)
+
+`mm_qk.vasm` with `-DOUT=scatter` (`mm_q4k_dn_sc`, `mm_q5k_dn_sc`) writes slot
+`p`'s output row to row `rowtab[p]` of the output: `out + (rowtab[p] * M + i) *
+4`. The contiguous form (the default, `-DOUT=slots`) is unchanged, and so are
+its builds.
+
+| Entry | Content |
+|---|---|
+| u0 | the output base, for the engine `buf_my` (rows of `dim` f32: M = dim) |
+| u1-u7 | as in §6 |
+| u8 | the row table: a u32 per slot of the dispatch, indexed as the slots of the work list, 16-byte aligned |
+
+- For the engine, `rowtab[p] = t * n_used + j` of the slot's pair `(t, j)`,
+  relative to the `buf_my` passed as u0 (`q35_shift` moves the base, not the
+  table).
+- A padding slot gets the row of its expert's last pair. Its output has that
+  pair's bits and the same warp writes both, so the row gets the same bytes
+  twice.
+- Rows that no slot names are not touched.
+
+The warp loads its 4 slots' entries with one `LOAD.i128` (slot0 is a multiple
+of 4). It stores each slot's 4 rows at `out + 16 * (rowtab[p] * M/4 + row0/4 +
+lane)`.
+- A 32-bit offset in 16-byte units reaches 64 GiB: rowtab below 8 Mi rows at
+  M = 2048.
+- r55 keeps `p0 << 16 | row0 / 64` through the loop: fewer than 65,536 slots
+  per dispatch, M below 4 Mi rows.
+
+Cost: 12 more instructions per warp and tile, outside the loop (the program
+grows from 532 to 544 instructions; a warp runs about 4,000 per tile at
+K = 512, so +0.3 %), and the same stores: the contiguous form's time.
+
+**Caches, with `buf_my` in CPU-cached GPU memory.** Unlike `gx_out`, `buf_my`
+is also written by CPUs: the rows of the CPU's pairs.
+- Before the dispatch, no CPU cache may hold a dirty line of a row that the GPU
+  writes. A row of this layer's GPU pairs may have been a CPU pair's row in an
+  earlier layer, written by a CPU and still dirty; evicted after the GPU's
+  store, it would bring the old bytes back. So either the cores clean the
+  `buf_my` rows they write (DC CVAC, as for memory the GPU reads), or the rows
+  of the GPU's pairs are cleaned before the dispatch.
+- After the wait, DC CIVAC over those rows before `moe_acc_item` reads them, as
+  for `gx_out` now; with no dirty line left, that only drops stale ones.
+- A row is `dim * 4` bytes (8 KiB), so rows of CPU and GPU pairs never share a
+  cache line.
+
+Then `gx_merge_item` and its copies go (`gx_scatter`).

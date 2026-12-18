@@ -12,14 +12,14 @@ checked offline:
   - quantize_x: the CPU's int8 activations (quantize_core), bit for bit;
   - reference: the CPU batch kernels' float steps, bit for bit;
   - batch_buffers: the rows with their scale tables, the padding and the work
-    list of a batch of experts;
+    list of a batch of experts (group_rows: the grouped rows of section 4);
   - the kernel run in the emulator on them, compared with the reference bit for
-    bit;
+    bit; with --scatter the -DOUT=scatter form into a row table (section 13);
   - with --write, the files of a case for gputest's kq mode on the board
     (KERNELS.md section 11) and the expected time of its dispatch.
 
   python3 -I scripts/valhall_qk.py [--type q4k|q5k] [--M 128] [--K 512] [--slots 5,12,1] [--seed 1]
-      [--write PREFIX [--emulate]]
+      [--scatter] [--write PREFIX [--emulate]]
 """
 
 import argparse
@@ -182,10 +182,10 @@ def quantize_x(x):
     b = x.astype(f32).reshape(P, K // 32, 32)
     amax = np.max(np.abs(b), axis=-1)
     xs = fmul32(amax, f32(1 / 127))
-    with np.errstate(divide='ignore'):
-        inv = np.where(amax > 0, f32(127) / amax, f32(0)).astype(f32)
-    v = (b * inv[..., None]).astype(f32)
-    xq = np.clip(np.rint(v), -127, 127).astype(np.int8)
+    with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
+        inv = np.where(amax > 0, f32(127) / amax, f32(0)).astype(f32)   # +inf for max |x| < 2^-121
+        v = (b * inv[..., None]).astype(f32)
+    xq = np.clip(np.where(np.isnan(v), f32(0), np.rint(v)), -127, 127).astype(np.int8)   # fcvtns: NaN -> 0
     xf = fmul32(np.sum(xq.astype(np.int32), axis=-1).astype(f32), xs)
     return xq.reshape(P, K), xs, xf
 
@@ -207,6 +207,17 @@ def reference(q, sc, mn, d, dm, xq, xs, xf):
 
 # ---- a batch -------------------------------------------------------------------
 
+def group_rows(xq, xs, xf):
+    """Slots' quantized rows [n][K] (n a multiple of 4) -> the grouped rows of KERNELS.md
+    section 4: per group of 4 slots their 4 rows of moe_q8_item's layout (int8, xs, xf), then
+    the group's scale table (per sub-block xs, xf of the 4 slots)."""
+    n, K = xq.shape
+    rows = np.concatenate([xq.view(np.uint8), xs.astype(f32).view(np.uint8), xf.astype(f32).view(np.uint8)],
+                          axis=1).reshape(n // 4, 4 * (K + K // 4))
+    tab = np.stack([xs, xf], axis=2).astype(f32).reshape(n // 4, 4, K // 32, 2).transpose(0, 2, 1, 3)
+    return np.concatenate([rows, tab.reshape(n // 4, -1).view(np.uint8)], axis=1).reshape(-1)
+
+
 def batch_buffers(kind, experts, K, M):
     """experts: list of (tiles, xq, xs, xf) per expert. -> the rows buffer (per group of 4
     slots: the 4 rows of moe_q8_item's layout, then the group's scale table), the work list,
@@ -221,11 +232,7 @@ def batch_buffers(kind, experts, K, M):
         n = xq.shape[0]
         idx = list(range(n)) + [n - 1] * (-n % 4)
         firsts.append(nslot)
-        for g in range(len(idx) // 4):
-            four = idx[4 * g:4 * g + 4]
-            rows = [np.concatenate([xq[p].view(np.uint8), xs[p].view(np.uint8), xf[p].view(np.uint8)]) for p in four]
-            tab = np.stack([np.stack([xs[p], xf[p]], axis=1) for p in four], axis=1).astype(f32)  # [s][slot][2]
-            groups.append(np.concatenate(rows + [tab.reshape(-1).view(np.uint8)]))
+        groups.append(group_rows(xq[idx], xs[idx], xf[idx]))
         for T in range(M // 64):
             for g0 in range(0, len(idx), 4):
                 work.append((off + T * tile, nslot + g0, 4, 64 * T))
@@ -238,22 +245,45 @@ def batch_buffers(kind, experts, K, M):
             firsts, nslot, wgs)
 
 
-def run_kernel(kind, experts, K, M):
+def run_kernel(kind, experts, K, M, rowtab=None, out_rows=0):
     """The kernel in the emulator on a batch -> out [slots][M] f32, the first slot of each
-    expert."""
-    prog = va.assemble_file(KERNEL, {'K': K, 'TYPE': kind}, 'mm_qk')
+    expert. With rowtab (u32 per slot: -DOUT=scatter) the output has out_rows rows of
+    0xDEADBEEF, slot p's going to row rowtab[p]."""
+    scatter = rowtab is not None
+    prog = va.assemble_file(KERNEL, {'K': K, 'TYPE': kind, 'OUT': 'scatter' if scatter else 'slots'}, 'mm_qk')
     meta = {'regs': '64', 'preload_mask': hex(prog.preload_mask()), 'wg_size': '64 1 1'}
     rows, work, slot, firsts, nslot, wgs = batch_buffers(kind, experts, K, M)
+    nout = out_rows if scatter else nslot
     mem = ve.Memory()
-    out = mem.alloc(4 * nslot * M, fill=0xFF)
-    bufs = [mem.alloc(len(b)) for b in (slot, rows, work.view(np.uint8))]
-    for addr, b in zip(bufs, (slot, rows, work.view(np.uint8))):
+    out = mem.alloc(4 * nout * M)
+    mem.fill_u32(out, np.full(nout * M, 0xDEADBEEF, dtype=np.uint32))
+    ins = (slot, rows, work.view(np.uint8)) + ((rowtab.astype('<u4').view(np.uint8),) if scatter else ())
+    bufs = [mem.alloc(len(b)) for b in ins]
+    for addr, b in zip(bufs, ins):
         mem.write(addr, b)
     entries = len(work) // 4
     fau = [out, bufs[0], bufs[1], bufs[2], M | (entries << 32), 0x0F0F0F0F | (0x10101010 << 32),
-           2 * REC[kind], 64]
+           2 * REC[kind], 64] + bufs[3:]
     ve.emulator_for(prog.code(), meta).run((wgs, 1, 1), fau, mem)
-    return mem.u32(out, nslot * M).view(f32).reshape(nslot, M), firsts
+    return mem.u32(out, nout * M).view(f32).reshape(nout, M), firsts
+
+
+def scatter_rows(slots, seed):
+    """A per-slot row table like the engine's into buf_my[t][j] (KERNELS.md section 13): each
+    pair of the batch at its own row of a larger output, in no order; an expert's padding
+    slots at its last pair's row. -> (the table, u32 per padded slot; the rows of the
+    output; each expert's pair rows)."""
+    rng = np.random.default_rng(seed + 1000)
+    pairs = sum(slots)
+    out_rows = pairs + pairs // 4 + 3                    # rows no pair has stay 0xDEADBEEF
+    rows = rng.permutation(out_rows)[:pairs]
+    table, per_expert, k = [], [], 0
+    for n in slots:
+        mine = rows[k:k + n]
+        k += n
+        per_expert.append(mine)
+        table += list(mine) + [mine[-1]] * (-n % 4)
+    return np.array(table, dtype=np.uint32), out_rows, per_expert
 
 
 def tile_codes(kind, tiles, M, K):
@@ -288,24 +318,37 @@ def make_batch(kind, M, K, slots, seed):
     return experts, refs, codes_ok
 
 
-def check(kind, M, K, slots, seed, verbose=True):
-    """Random experts of a batch through the repacks, the reference and the kernel -> failures."""
+def check(kind, M, K, slots, seed, verbose=True, scatter=False):
+    """Random experts of a batch through the repacks, the reference and the kernel -> failures.
+    scatter: the -DOUT=scatter kernel into the rows of scatter_rows, the others untouched."""
     experts, refs, codes_ok = make_batch(kind, M, K, slots, seed)
     fails = 0 if codes_ok else 1
     if not codes_ok:
         print(f'{kind} tiles: codes WRONG')
-    got, firsts = run_kernel(kind, experts, K, M)
-    for e, ref in enumerate(refs):
-        g = got[firsts[e]:firsts[e] + ref.shape[0]]
-        same = g.view(np.uint32) == ref.view(np.uint32)
+    if scatter:
+        table, out_rows, per_expert = scatter_rows(slots, seed)
+        got, _ = run_kernel(kind, experts, K, M, table, out_rows)
+        want = np.full((out_rows, M), 0xDEADBEEF, dtype=np.uint32)
+        for ref, mine in zip(refs, per_expert):
+            want[mine] = ref.view(np.uint32)
+        same = got.view(np.uint32) == want
+        fails += int(not same.all())
         if not same.all():
-            fails += 1
             bad = np.argwhere(~same)[:4]
-            print(f'{kind} expert {e}: {int((~same).sum())} of {same.size} outputs differ, e.g. at '
-                  f'{bad.tolist()}: {g[tuple(bad[0])]!r} vs {ref[tuple(bad[0])]!r}')
+            print(f'{kind} scatter: {int((~same).sum())} of {same.size} words differ, e.g. at {bad.tolist()}')
+    else:
+        got, firsts = run_kernel(kind, experts, K, M)
+        for e, ref in enumerate(refs):
+            g = got[firsts[e]:firsts[e] + ref.shape[0]]
+            same = g.view(np.uint32) == ref.view(np.uint32)
+            if not same.all():
+                fails += 1
+                bad = np.argwhere(~same)[:4]
+                print(f'{kind} expert {e}: {int((~same).sum())} of {same.size} outputs differ, e.g. at '
+                      f'{bad.tolist()}: {g[tuple(bad[0])]!r} vs {ref[tuple(bad[0])]!r}')
     if verbose:
-        print(f'{kind}: M {M}, K {K}, slots {",".join(map(str, slots))}: kernel vs reference '
-              f'{"bit-identical" if not fails else f"{fails} FAILURES"}')
+        print(f'{kind}{" scatter" if scatter else ""}: M {M}, K {K}, slots {",".join(map(str, slots))}: '
+              f'kernel vs reference {"bit-identical" if not fails else f"{fails} FAILURES"}')
     return fails
 
 
@@ -323,34 +366,45 @@ def expected(kind, M, K, slots, work, slot_bytes, wgs, mhz=1006, cores=4, dram_g
     return t_busy, t_busy / held, slot_bytes / (dram_gbs * 1e9), 2 * sum(slots) * M * K
 
 
-def write_case(prefix, kind, M, K, slots, seed, emulate=False):
+def write_case(prefix, kind, M, K, slots, seed, emulate=False, scatter=False):
     """Files for gputest's kq mode (KERNELS.md section 11): PREFIX.slot (in0, the tiles),
     PREFIX.rows (in1, groups of 4 rows and their tables), PREFIX.work (in2, an entry per
     warp), PREFIX.expect (the outputs of every slot, the CPU kernels' bits) and PREFIX.txt
-    (the parameters).
+    (the parameters, with the FAU entries). scatter: for -DOUT=scatter, also PREFIX.rowtab
+    (in3, the table of scatter_rows); the expected output is then the larger buffer, its
+    rows without a pair 0xDEADBEEF.
     -> a dict of the parameters."""
     experts, refs, codes_ok = make_batch(kind, M, K, slots, seed)
     if not codes_ok:
         sys.exit(f'{prefix}: a repack lost codes')
     rows, work, slot, firsts, nslot, wgs = batch_buffers(kind, experts, K, M)
-    expect = np.zeros((nslot, M), dtype=f32)
-    for e, ref in enumerate(refs):
-        n = ref.shape[0]
-        idx = list(range(n)) + [n - 1] * (-n % 4)        # the padding slots repeat the last pair
-        expect[firsts[e]:firsts[e] + len(idx)] = ref[idx]
-    for ext, b in (('slot', slot), ('rows', rows), ('work', work.view(np.uint8)), ('expect', expect)):
+    files = [('slot', slot), ('rows', rows), ('work', work.view(np.uint8))]
+    if scatter:
+        table, out_rows, per_expert = scatter_rows(slots, seed)
+        expect = np.full((out_rows, M), 0xDEADBEEF, dtype=np.uint32)
+        for ref, mine in zip(refs, per_expert):
+            expect[mine] = ref.view(np.uint32)
+        files.append(('rowtab', table))
+    else:
+        expect = np.zeros((nslot, M), dtype=np.uint32)
+        for e, ref in enumerate(refs):
+            n = ref.shape[0]
+            idx = list(range(n)) + [n - 1] * (-n % 4)        # the padding slots repeat the last pair
+            expect[firsts[e]:firsts[e] + len(idx)] = ref[idx].view(np.uint32)
+    for ext, b in files + [('expect', expect)]:
         b.tofile(f'{prefix}.{ext}')
     t_busy, t_held, t_dram, ops = expected(kind, M, K, slots, work, len(slot), wgs)
+    u4 = f'0x{((len(work) // 4) << 32) | M:016x}'
     info = dict(kind=kind, M=M, K=K, slots=list(slots), padded=nslot, wgs=wgs, entries=len(work) // 4,
-                out_bytes=4 * nslot * M, in_bytes=len(slot) + len(rows) + 4 * len(work),
-                u4=f'0x{((len(work) // 4) << 32) | M:016x}', u6=2 * REC[kind], ops=ops,
-                t_busy=t_busy, t_held=t_held, t_dram=t_dram)
+                out_bytes=expect.nbytes, in_bytes=sum(b.nbytes for _, b in files),
+                u4=u4, u6=2 * REC[kind], ops=ops, t_busy=t_busy, t_held=t_held, t_dram=t_dram,
+                fau=f'out,in0,in1,in2,{u4},0x101010100f0f0f0f,{2 * REC[kind]},64' + (',in3' if scatter else ''))
     with open(f'{prefix}.txt', 'w') as f:
         for k, v in info.items():
             f.write(f'{k} {v}\n')
     if emulate:
-        got, _ = run_kernel(kind, experts, K, M)
-        info['emulated'] = bool((got.view(np.uint32) == expect.view(np.uint32)).all())
+        got, _ = run_kernel(kind, experts, K, M, table, out_rows) if scatter else run_kernel(kind, experts, K, M)
+        info['emulated'] = bool((got.view(np.uint32) == expect).all())
     return info
 
 
@@ -363,13 +417,14 @@ def main():
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--write', metavar='PREFIX', help='write the files of a gputest kq case instead')
     ap.add_argument('--emulate', action='store_true', help='with --write: also run the kernel in the emulator')
+    ap.add_argument('--scatter', action='store_true', help='the -DOUT=scatter kernel (KERNELS.md section 13)')
     args = ap.parse_args()
     slots = [int(s) for s in args.slots.split(',')]
     if args.write:
-        info = write_case(args.write, args.type, args.M, args.K, slots, args.seed, args.emulate)
+        info = write_case(args.write, args.type, args.M, args.K, slots, args.seed, args.emulate, args.scatter)
         print(' '.join(f'{k}={v}' for k, v in info.items()))
         return
-    sys.exit(1 if check(args.type, args.M, args.K, slots, args.seed) else 0)
+    sys.exit(1 if check(args.type, args.M, args.K, slots, args.seed, scatter=args.scatter) else 0)
 
 
 if __name__ == '__main__':

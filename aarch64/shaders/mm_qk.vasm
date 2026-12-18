@@ -32,6 +32,8 @@
 ;         u4.w0 = M, u4.w1 = work-list entries,
 ;         u5 = 0x0F0F0F0F | 0x10101010 << 32, u6 = 2 * record (the weight bytes
 ;         of an iteration), u7 = 64 (its bytes of each group of rows)
+; -DOUT=scatter (KERNELS.md section 13): slot p's output row goes to row
+; rowtab[p] of u0 (f32 rows of M) instead of row p, u8 = rowtab (u32 per slot).
 ; Check: scripts/valhall_qk.py runs it in the emulator against a NumPy reference
 ; of the CPU kernels, bit for bit.
 
@@ -46,6 +48,16 @@
 .fau 5 masks w0 = 0x0F0F0F0F, w1 = 0x10101010
 .fau 6 wstep weight bytes per iteration (2 records), 64-bit
 .fau 7 astep 64, the bytes of a group of rows per iteration, 64-bit
+.ifndef OUT
+.set OUT "slots"
+.endif
+.if OUT == "scatter"
+.fau 8 rowtab the output row of each slot, u32
+.else
+.if OUT != "slots"
+.error OUT must be slots or scatter
+.endif
+.endif
 .ifndef K
 .set K 2048
 .endif
@@ -71,6 +83,7 @@
 .meta row_stride {RS}
 .meta record {REC}
 .meta work warp
+.meta out {OUT}
 
 ; registers
 ;   r0-r15  f32 accumulators: slot t, row r in r(4 t + r) (a slot's 4 rows are a STORE.i128)
@@ -78,7 +91,7 @@
 ;   r32-r35 codes of a row pair (row a words 0, 1, row b words 0, 1)
 ;   r36-r51 int8 of a half (slot t: r(36 + 4 t) .. r(39 + 4 t))
 ;   r52 unpacked codes   r53 fifth bits (q5k)   r54 iterations left
-;   r55 the output offset (p0 * M + row0), in floats
+;   r55 the output offset (p0 * M + row0), in floats; scatter: p0 << 16 | row0 / 64
 ;   r56:r57 weights   r58:r59 the group's rows   r60-r63 F of rows 0-3 (q5k)
 ;   float steps: r32-r35 Sj, r36-r39 Mj, r40-r47 xs, xf of slots 0-3, r48, r49 temporaries
 
@@ -168,8 +181,13 @@
     SHADDX.u64 [r56:r57], work, [r52:r53].w0, shift:0x4
     LOAD.i128.unsigned.slot0.wait0 @r60:r61:r62:r63, [r56:r57], offset:0
     BRANCHZ.eq.reconverge r62, offset:idle                 ; the padding of the last workgroup
+.if OUT == "scatter"
+    RSHIFT_AND.i32 r55, r63, 0x07060504.b22, 0xFFFFFFFF
+    LSHIFT_OR.i32 r55, r61, 0x13121110.b00, r55            ; p0 << 16 | row0 / 64
+.else
     IMUL.i32 r55, r61, dims.w0
     IADD.u32 r55, r55, r63                                 ; p0 * M + row0
+.endif
     ; weights: slot + tile + 16 lane
     MOV.i32 r52, lane_id.w0
     LSHIFT_AND.i32 r52, r52, 0x07060504.b00, 0xFFFFFFFF
@@ -195,6 +213,28 @@ loop:
     SHADDX.u64 [r58:r59], [r58:r59], astep, shift:0x0
     IADD_IMM.i32 r54, r54, #0xFFFFFFFF
     BRANCHZ.reconverge r54, offset:loop
+.if OUT == "scatter"
+    ; outputs: out + (rowtab[p0 + t] * M + row0 + 4 lane) * 4 for slot t, by 16 bytes
+    RSHIFT_AND.i32 r52, r55, 0x13121110.b00, 0xFFFFFFFF
+    LSHIFT_AND.i32 r52, r52, 0x3020100.b22, 0xFFFFFFFF    ; 4 p0
+    SHADDX.u64 [r56:r57], rowtab, [r52:r53].w0, shift:0x0
+    LOAD.i128.unsigned.slot0.wait0 @r16:r17:r18:r19, [r56:r57], offset:0   ; the 4 slots' rows
+    LSHIFT_AND.i32 r53, r55, 0x13121110.b00, 0xFFFFFFFF
+    RSHIFT_AND.i32 r53, r53, 0x0F0E0D0C.b00, 0xFFFFFFFF    ; row0 / 4
+    MOV.i32 r52, lane_id.w0
+    IADD.u32 r52, r52, r53                                 ; (row0 + 4 lane) / 4
+    MOV.i32 r54, dims.w0
+    RSHIFT_AND.i32 r54, r54, 0x3020100.b22, 0xFFFFFFFF    ; M / 4
+.irp t, 0, 1, 2, 3
+    IMUL.i32 r{20 + 2 * \t}, r{16 + \t}, r54
+    IADD.u32 r{20 + 2 * \t}, r{20 + 2 * \t}, r52
+    SHADDX.u64 [r{28 + 2 * \t}:r{29 + 2 * \t}], out, [r{20 + 2 * \t}:r{21 + 2 * \t}].w0, shift:0x4
+.endr
+    STORE.i128.slot0.wait0 @r0:r1:r2:r3, [r28:r29], offset:0
+    STORE.i128.slot0.wait0 @r4:r5:r6:r7, [r30:r31], offset:0
+    STORE.i128.slot0.wait0 @r8:r9:r10:r11, [r32:r33], offset:0
+    STORE.i128.slot0.end @r12:r13:r14:r15, [r34:r35], offset:0
+.else
     ; outputs: out + ((p0 + t) * M + row0 + 4 lane) * 4 for slot t
     MOV.i32 r52, lane_id.w0
     LSHIFT_AND.i32 r52, r52, 0x3020100.b22, 0xFFFFFFFF
@@ -210,5 +250,6 @@ loop:
     STORE.i128.slot0.wait0 @r8:r9:r10:r11, [r56:r57], offset:0
     SHADDX.u64 [r56:r57], [r56:r57], [r54:r55].w0, shift:0x0
     STORE.i128.slot0.end @r12:r13:r14:r15, [r56:r57], offset:0
+.endif
 idle:
     NOP.end
