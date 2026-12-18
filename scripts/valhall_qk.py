@@ -210,8 +210,10 @@ def reference(q, sc, mn, d, dm, xq, xs, xf):
 def batch_buffers(kind, experts, K, M):
     """experts: list of (tiles, xq, xs, xf) per expert. -> the rows buffer (per group of 4
     slots: the 4 rows of moe_q8_item's layout, then the group's scale table), the work list,
-    the slot bytes, the first slot of each expert, the number of slots. An expert's slots are
-    padded to a multiple of 4 with its last row."""
+    the slot bytes, the first slot of each expert, the number of slots, the workgroups. An
+    expert's slots are padded to a multiple of 4 with its last row. The work list has an
+    entry per warp (tile, 4 slots), by expert, then tile, then slots, and empty entries that
+    fill the last workgroup."""
     tile = (K // 32) * REC[kind]
     groups, work, slot, firsts = [], [], [], []
     nslot = off = 0
@@ -224,14 +226,16 @@ def batch_buffers(kind, experts, K, M):
             rows = [np.concatenate([xq[p].view(np.uint8), xs[p].view(np.uint8), xf[p].view(np.uint8)]) for p in four]
             tab = np.stack([np.stack([xs[p], xf[p]], axis=1) for p in four], axis=1).astype(f32)  # [s][slot][2]
             groups.append(np.concatenate(rows + [tab.reshape(-1).view(np.uint8)]))
-        for T in range(M // 64):                 # by expert, then tile, then 16 slots
-            for g0 in range(0, len(idx), 16):
-                work.append((off + T * tile, nslot + g0, min(16, len(idx) - g0), 64 * T))
+        for T in range(M // 64):
+            for g0 in range(0, len(idx), 4):
+                work.append((off + T * tile, nslot + g0, 4, 64 * T))
         slot.append(tiles)
         off += len(tiles)
         nslot += len(idx)
+    work += [(0, 0, 0, 0)] * (-len(work) % 4)
+    wgs = len(work) // 4
     return (np.concatenate(groups), np.array(work, dtype=np.uint32).reshape(-1), np.concatenate(slot),
-            firsts, nslot)
+            firsts, nslot, wgs)
 
 
 def run_kernel(kind, experts, K, M):
@@ -239,7 +243,7 @@ def run_kernel(kind, experts, K, M):
     expert."""
     prog = va.assemble_file(KERNEL, {'K': K, 'TYPE': kind}, 'mm_qk')
     meta = {'regs': '64', 'preload_mask': hex(prog.preload_mask()), 'wg_size': '64 1 1'}
-    rows, work, slot, firsts, nslot = batch_buffers(kind, experts, K, M)
+    rows, work, slot, firsts, nslot, wgs = batch_buffers(kind, experts, K, M)
     mem = ve.Memory()
     out = mem.alloc(4 * nslot * M, fill=0xFF)
     bufs = [mem.alloc(len(b)) for b in (slot, rows, work.view(np.uint8))]
@@ -248,7 +252,7 @@ def run_kernel(kind, experts, K, M):
     entries = len(work) // 4
     fau = [out, bufs[0], bufs[1], bufs[2], M | (entries << 32), 0x0F0F0F0F | (0x10101010 << 32),
            2 * REC[kind], 64]
-    ve.emulator_for(prog.code(), meta).run((entries, 1, 1), fau, mem)
+    ve.emulator_for(prog.code(), meta).run((wgs, 1, 1), fau, mem)
     return mem.u32(out, nslot * M).view(f32).reshape(nslot, M), firsts
 
 
@@ -310,25 +314,25 @@ def check(kind, M, K, slots, seed, verbose=True):
 CYCLES = {'q4k': 64 / 0.75, 'q5k': 77 / 0.75}
 
 
-def expected(kind, M, K, slots, work, slot_bytes, mhz=1006, cores=4, dram_gbs=15.7):
+def expected(kind, M, K, slots, work, slot_bytes, wgs, mhz=1006, cores=4, dram_gbs=15.7):
     """The expected time of a dispatch: (seconds without and with the idle warps' slots held,
     seconds of DRAM for the weights, useful operations)."""
-    w = work.reshape(-1, 4)
-    active = int(w[:, 2].sum()) // 4                 # warps with slots
+    active = int(work.reshape(-1, 4)[:, 2].sum()) // 4      # warps with slots
     t_busy = active * (K // 32) * CYCLES[kind] / cores / (mhz * 1e6)
-    held = active / (4 * len(w))
+    held = active / (4 * wgs)
     return t_busy, t_busy / held, slot_bytes / (dram_gbs * 1e9), 2 * sum(slots) * M * K
 
 
 def write_case(prefix, kind, M, K, slots, seed, emulate=False):
     """Files for gputest's kq mode (KERNELS.md section 11): PREFIX.slot (in0, the tiles),
-    PREFIX.rows (in1, groups of 4 rows and their tables), PREFIX.work (in2), PREFIX.expect
-    (the outputs of every slot, the CPU kernels' bits) and PREFIX.txt (the parameters).
+    PREFIX.rows (in1, groups of 4 rows and their tables), PREFIX.work (in2, an entry per
+    warp), PREFIX.expect (the outputs of every slot, the CPU kernels' bits) and PREFIX.txt
+    (the parameters).
     -> a dict of the parameters."""
     experts, refs, codes_ok = make_batch(kind, M, K, slots, seed)
     if not codes_ok:
         sys.exit(f'{prefix}: a repack lost codes')
-    rows, work, slot, firsts, nslot = batch_buffers(kind, experts, K, M)
+    rows, work, slot, firsts, nslot, wgs = batch_buffers(kind, experts, K, M)
     expect = np.zeros((nslot, M), dtype=f32)
     for e, ref in enumerate(refs):
         n = ref.shape[0]
@@ -336,11 +340,10 @@ def write_case(prefix, kind, M, K, slots, seed, emulate=False):
         expect[firsts[e]:firsts[e] + len(idx)] = ref[idx]
     for ext, b in (('slot', slot), ('rows', rows), ('work', work.view(np.uint8)), ('expect', expect)):
         b.tofile(f'{prefix}.{ext}')
-    entries = len(work) // 4
-    t_busy, t_held, t_dram, ops = expected(kind, M, K, slots, work, len(slot))
-    info = dict(kind=kind, M=M, K=K, slots=list(slots), padded=nslot, entries=entries,
+    t_busy, t_held, t_dram, ops = expected(kind, M, K, slots, work, len(slot), wgs)
+    info = dict(kind=kind, M=M, K=K, slots=list(slots), padded=nslot, wgs=wgs, entries=len(work) // 4,
                 out_bytes=4 * nslot * M, in_bytes=len(slot) + len(rows) + 4 * len(work),
-                u4=f'0x{(entries << 32) | M:016x}', u6=2 * REC[kind], ops=ops,
+                u4=f'0x{((len(work) // 4) << 32) | M:016x}', u6=2 * REC[kind], ops=ops,
                 t_busy=t_busy, t_held=t_held, t_dram=t_dram)
     with open(f'{prefix}.txt', 'w') as f:
         for k, v in info.items():

@@ -4,9 +4,10 @@
 ; row i of its expert's matrix, with the float steps of the CPU's batch kernels
 ; in their order, so the outputs have their bits.
 ;
-; A workgroup (4 warps) is one entry of the work list: a 64-row tile of one
-; expert's matrix and up to 16 of its pair slots. A thread does 4 rows (lane L:
-; rows 4 L .. 4 L + 3 of the tile) x 4 slots (warp w: slots pair0 + 4 w .. + 3).
+; A warp does a 64-row tile of one expert's matrix for 4 of its pair slots, one
+; entry of the work list; a workgroup (4 warps) takes 4 consecutive entries. A
+; thread does 4 rows (lane L: rows 4 L .. 4 L + 3 of the tile) x the warp's 4
+; slots.
 ; Per sub-block (32 weights), per half (16 weights): the codes of rows 0-1, the
 ; 16 int8 of each slot (broadcast), 2 x 4 code words x (2 unpacks + 8 IDPADD),
 ; the codes of rows 2-3, the same; then Sj, Mj of the 4 rows and xs, xf of the 4
@@ -21,13 +22,14 @@
 ; Launch:
 ;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r55 and
 ;         r57 (word 1 = 0x0280)
-;   WG    64 x 1 x 1, one workgroup per work-list entry; task increment 4
+;   WG    64 x 1 x 1, one workgroup per 4 work-list entries; task increment 4
 ;   FAU   u0 = out (f32 [slots][M]), u1 = the ring slot (G4K / G5K tiles),
 ;         u2 = the rows: per group of 4 slots, their 4 rows as moe_q8_item writes
 ;         them (int8 [K], f32 xs [K/32], f32 xf [K/32]), then the group's scale
 ;         table (per sub-block xs, xf of the 4 slots): 6 K bytes per group,
-;         u3 = the work list (16 bytes per workgroup: u32 tile offset, pair0,
-;         pairs, row0), u4.w0 = M, u4.w1 = work-list entries,
+;         u3 = the work list (16 bytes per warp: u32 tile offset, first slot,
+;         slots (4, or 0 for the padding of the last workgroup), first row),
+;         u4.w0 = M, u4.w1 = work-list entries,
 ;         u5 = 0x0F0F0F0F | 0x10101010 << 32, u6 = 2 * record (the weight bytes
 ;         of an iteration), u7 = 64 (its bytes of each group of rows)
 ; Check: scripts/valhall_qk.py runs it in the emulator against a NumPy reference
@@ -39,7 +41,7 @@
 .fau 0 out f32 outputs [slots][M]
 .fau 1 slot the batch's experts' tiles
 .fau 2 rows groups of 4 quantized rows and their scale table
-.fau 3 work the work list, 16 bytes per workgroup
+.fau 3 work the work list, 16 bytes per warp
 .fau 4 dims w0 = M, w1 = work-list entries
 .fau 5 masks w0 = 0x0F0F0F0F, w1 = 0x10101010
 .fau 6 wstep weight bytes per iteration (2 records), 64-bit
@@ -75,7 +77,7 @@
 ;   r32-r35 codes of a row pair (row a words 0, 1, row b words 0, 1)
 ;   r36-r51 int8 of a half (slot t: r(36 + 4 t) .. r(39 + 4 t))
 ;   r52 unpacked codes   r53 fifth bits (q5k)   r54 iterations left
-;   r55 the output offset ((pair0 + 4 w) * M + row0), in floats
+;   r55 the output offset (p0 * M + row0), in floats
 ;   r56:r57 weights   r58:r59 the group's rows   r60-r63 F of rows 0-3 (q5k)
 ;   float steps: r32-r35 Sj, r36-r39 Mj, r40-r47 xs, xf of slots 0-3, r48, r49 temporaries
 
@@ -158,15 +160,13 @@
 .endr
 .endm
 
-    ; the work-list entry: tile, pair0, pairs, row0 (the same for every lane)
-    MOV.i32 r52, r57
+    ; the warp's entry (4 workgroup + w): tile, first slot p0, slots (4, or 0), row0
+    RSHIFT_AND.i32 r54, r55, 0x07060504.b00, 0xFFFFFFFF    ; warp w = local id >> 4
+    LSHIFT_AND.i32 r52, r57, 0x3020100.b22, 0xFFFFFFFF
+    IADD.u32 r52, r52, r54
     SHADDX.u64 [r56:r57], work, [r52:r53].w0, shift:0x4
     LOAD.i128.unsigned.slot0.wait0 @r60:r61:r62:r63, [r56:r57], offset:0
-    RSHIFT_AND.i32 r54, r55, 0x07060504.b00, 0xFFFFFFFF    ; warp w = local id >> 4
-    LSHIFT_AND.i32 r54, r54, 0x3020100.b22, 0xFFFFFFFF     ; 4 w
-    ICMP_OR.u32.lt.m1 r52, r54, r62, 0x0                   ; 4 w < pairs: this warp has slots
-    BRANCHZ.eq.reconverge r52, offset:idle
-    IADD.u32 r61, r61, r54                                 ; p0 = pair0 + 4 w
+    BRANCHZ.eq.reconverge r62, offset:idle                 ; the padding of the last workgroup
     IMUL.i32 r55, r61, dims.w0
     IADD.u32 r55, r55, r63                                 ; p0 * M + row0
     ; weights: slot + tile + 16 lane

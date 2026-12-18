@@ -215,19 +215,22 @@ One dispatch per batch and matrix kind (gate/up, then down), launched as
 - task increment 4, Mesa's rule at `.regs 64` (1024 threads per core);
 - one workgroup per entry of the work list.
 
-**Work list** (built by the CPU with `gx_tab`, 16 bytes per workgroup):
+**Work list** (built by the CPU with `gx_tab`): 16 bytes per **warp**, the
+workgroup `g` taking entries `4g .. 4g + 3`:
 
 | Field | Content |
 |---|---|
 | u32 `tile` | byte offset of the 64-row tile in the ring slot |
-| u32 `pair0` | first slot, a multiple of 4 |
-| u32 `pairs` | slots of this workgroup, 4..16, a multiple of 4 |
+| u32 `slot0` | the warp's first slot, a multiple of 4 |
+| u32 `slots` | 4, or 0 for the padding that fills the last workgroup |
 | u32 `row0` | `64 T`, the tile's first row in the matrix |
 
-- Warp `w` takes slots `pair0 + 4 w .. + 3`; a warp with `4 w >= pairs` exits
-  at once.
-- Order: by expert, then by tile, then by group of 16 slots, so the workgroups
-  that share a tile are consecutive (§8).
+- A warp does 4 slots of one tile; an entry with 0 slots exits at once.
+- Order: by expert, then by tile, then by slot, so the warps that share a tile
+  are consecutive. With 4 workgroups per task, 16 consecutive warps run on one
+  core and share its L1 (§8).
+- Window 5 had an entry per workgroup with up to 16 slots: 20 % of its warps
+  sat idle in partly filled workgroups (§8).
 
 **Uniforms** (FAU, 8 entries of 64 bits):
 
@@ -275,11 +278,11 @@ Per sub-block, per half:
 3. per row and code word: the low nibbles (`& 0x0F0F0F0F`), 4 `IDPADD`, the
    high nibbles (per-byte `>> 4`), 4 `IDPADD` (Q5_K: each plus its fifth bits,
    `(F << s) & 0x10101010`);
-4. the same with the codes of rows 2-3.
+4. the same with the codes of rows 2-3, loaded now (a second wait).
 
 Then the loads of Sj, Mj (2) and of the table (2), and the float steps of §1
-per row and slot. The loop takes 2 sub-blocks per iteration (534
-instructions for Q4_K, 664 for Q5_K).
+per row and slot. The loop takes 2 sub-blocks per iteration (532
+instructions for Q4_K, 662 for Q5_K).
 
 Per sub-block, from the assembler's listing:
 
@@ -316,17 +319,39 @@ tile does: `48 K` = 96 KiB at K = 2048, and 24 KiB for down (K = 512).
 - In L2: max(61, 64) = 64 cycles per sub-block, which at the probe's 75 %
   becomes about 85 cycles. 128 × 16 lanes / 85 = 24 lanes/cycle/core: about
   0.77 TOPS at 1 GHz.
-- With t ≈ 28, a tile has 7 of its 8 warps busy, which brings it to about
-  0.7 TOPS for Q4_K.
 - Q5_K adds 32 SFU and 32 CVT operations and one load per sub-block (77 issue
-  cycles): about 0.64 TOPS, 0.56 with the idle warps.
+  cycles): about 0.64 TOPS.
 - DRAM is not the limit at t ≈ 28: `2 t / 0.75` = 75 operations per weight
   byte, times 15.7 GB/s, gives 1.17 TOPS.
+
+**Measured** (windows 5 and 6: 16 experts of Qwen4's shapes, 429 pairs in 448
+slots, at 1000 MHz; every output the CPU kernels' bits):
+
+| Case | Window 5: a workgroup per tile | Window 6: an entry per warp |
+|---|---|---|
+| gate/up Q4_K, 1024 × 2048 | 3.005 ms, 0.599 TOPS, 105 cycles | 2.391 ms, **0.753 TOPS**, 83 cycles |
+| down Q4_K, 2048 × 512 | 1.525 ms, 0.590 TOPS, 106 cycles | 1.230 ms, **0.731 TOPS**, 86 cycles |
+| down Q5_K, 2048 × 512 | 1.864 ms, 0.483 TOPS, 130 cycles | 1.505 ms, **0.598 TOPS**, 105 cycles |
+
+TOPS count the pairs; cycles are a core's per active warp and sub-block.
+
+- Window 5 sat at the model's low end. The workgroups held 4 warps for up to
+  16 slots, so with 20-36 pairs per expert only 80 % of the warps had work.
+  Per active warp the kernel ran at the probe's efficiency: 85 / 0.8 = 106
+  cycles (Q4_K), 103 / 0.8 = 129 (Q5_K).
+- One warp alone takes about 2,800 cycles per sub-block (the small cases): 243
+  instructions at a warp's issue interval of about 8.4 cycles, plus five waits
+  for loads. So a core needs more than 40 busy warps, and the per-tile
+  workgroups left it about 51 of its 64.
+- Entries per warp remove the idle warps: 1.24-1.26 times faster, at the
+  model's high end (85 and 103 cycles).
+- Loading the codes of rows 2-3 with those of rows 0-1 (Q4_K, one wait per
+  half instead of two) measured 2-3 % slower, so the kernel does not do it.
 
 **Feeding.** For an expert of Qwen3.6 at t ≈ 28:
 - source 1.69 MiB in Q4_K, 2.25 MiB in G4K;
 - the GPU needs `28 * 2 * (1024 * 2048 + 2048 * 512)` = 176 M operations,
-  0.25 ms at 0.7 TOPS;
+  0.24 ms at window 6's rates (0.75 TOPS for gate/up, 0.73 for Q4_K down);
 - the copy and repack thread needs about that long on an A76 (9-11 GB/s of
   source plus the repack), and 3 times as long on an A55.
 
@@ -335,7 +360,7 @@ So:
 - at t ≈ 28 the copy is about as slow as the GPU;
 - the GPU pays off from a few tens of slots per expert;
 - if the copy becomes the limit, the header-decoding variant of §10 writes
-  25 % fewer bytes for about 13 % more GPU time.
+  16-22 % fewer bytes for 8-10 % more GPU time.
 
 **Clock.** The governor takes about 0.27 s of continuous load to go from
 300 MHz to 1 GHz (window 3). A prompt that starts the GPU cold loses about
@@ -343,8 +368,9 @@ So:
 layer's attention) hides it.
 
 **Against the CPU.**
-- The GPU's rate, about 0.65 TOPS for gate/up and down together, is 1.8 times
-  the CPU kernels' 0.366.
+- The GPU's measured rate is 0.75 TOPS for Q4_K gate/up, 0.73 for Q4_K down
+  and 0.60 for Q5_K down (window 6). That is 1.6-2.1 times the CPU kernels'
+  0.366.
 - With the share balanced, CPU and GPU would do the expert matmuls of a long
   prompt about 2-2.5 times faster than the CPU alone.
 
@@ -370,11 +396,26 @@ On the board: the engine's logits with and without `--gpu`.
 
 ## 10. Alternatives not taken
 
-- **Decode the 16-byte headers on the GPU** instead of the Sj, Mj records:
-  - 4.6 bits per weight instead of 6, so 25 % fewer bytes to copy and read;
-  - about 32 more issue slots per sub-block, and the loads of `d`, `dmin` and
-    the scale bytes.
-  - It is the choice if feeding, not the GPU, is the limit.
+- **Decode the headers on the GPU** instead of storing the Sj, Mj records. Per
+  row and sub-block, the tile would hold sc and m as bytes; `d`, `dmin` would
+  come per iteration.
+  - The GPU forms Sj, Mj as the CPU does (2 byte extracts, 2 U32_TO_F32,
+    2 F16_TO_F32, 2 multiplications per row): bit-exact, about 32 more issue
+    slots per sub-block (Q4_K 243 → 275, Q5_K 308 → 340), and one load fewer
+    (2 per iteration instead of 4).
+  - At Qwen4's shapes that is about +8 % GPU time for Q4_K and +10 % for Q5_K.
+  - Written bytes per expert (gate/up Q4_K + down Q5_K) fall from 2.49 MB to
+    2.10 MB (`d`, `dmin` per iteration), or 1.95 MB if a loop iteration
+    covered a whole super-block. With the 1.90 MB read, the copy moves 9-12 %
+    fewer bytes.
+  - Estimate at t ≈ 28 (window 6): the GPU takes about 0.24 ms per expert, the copy about 0.22 ms on an A76 at memcpy speed plus
+    the repack's arithmetic.
+    - On an A76 the two balance, and the variant is a wash.
+    - With the copier about 3 times slower (an A55), it saves 10-13 % of the
+      time per expert.
+  - A second copy thread, or an A76, does more for feeding. So the variant
+    waits for the measured repack speed: build it if the copy takes more than
+    about 1.25 times the GPU's time per expert.
 - **Read the CPU repack as it is** (no repack, possibly a zero-copy import):
   - a lane's loads touch 16 cache lines (16 cycles each, as for the native
     layout of window 3);
