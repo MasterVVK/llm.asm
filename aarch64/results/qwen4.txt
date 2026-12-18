@@ -603,3 +603,15 @@
 # the Russian question up to the 11th; with 3 drafts its own without speculation up to the 21st token on sky and the
 # 36th on the Russian question, on code all 128. Only the cold first request of window 54 is gone; the speed is the
 # same. The least MemAvailable 8462 MB (no speculation) and 7695 MB (3 drafts).
+#
+# 34. Window 57 (18 December, 09:01-09:27 UTC; the A76 at 2304 MHz throughout, by the samples the SoC at most 85.0 C
+# and the A76 sensors 88.5 C; the guard saw 90 C once, in a run with the prompt on the CPU that is not compared): the
+# prompt's experts, k = 5d9e741 against p = a1072bd (IQ4_XS and Q5_K groups taken apart once per pass), the server
+# with the prompts on the NPU (--npu-mem 0), --mtp-spec --mtp-pq with 3 drafts, the builds in the order k p p k, each
+# with the 238- and the 886-token prompts twice (64 tokens), the SoC at 66 C or below before each request. The first
+# token in seconds (the prompt in tok/s):
+#   238 tokens: k 5.72 (42.70), 5.41 (44.87); p 4.93 (49.75), 5.08 (47.93); p 5.08 (48.13), 5.03 (48.34);
+#               k 5.44 (44.84), 5.40 (44.99): k 5.49, p 5.03 (-8.4%)
+#   886 tokens: k 18.64 (48.50), 18.81 (48.03); p 17.14 (52.84), 17.03 (53.17); p 17.21 (52.60), 17.07 (53.04);
+#               k 18.83 (48.02), 18.72 (48.28): k 18.75, p 17.11 (-8.7%)
+# Decode 8.19-8.98 tok/s alike; every request's ids those of the first run. The least MemAvailable 7790 MB.
