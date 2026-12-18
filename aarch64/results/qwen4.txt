@@ -645,3 +645,14 @@
 #   Chinese, 100 tokens (the answer's end): 12523 (48/74), 11937 (47/69; 7) (-4.7%)
 # The least MemAvailable 8147 MB. Over windows 59 and 60, 0.4 against 0: Russian -7.7, -2.0...-3.4, Chinese -4.7,
 # code 0, English +1.7, sky +3.1%; -1.8% on average, and --mtp-first is 0.4 by default.
+#
+# 38. Window 61 (18 December, 12:59-13:22 UTC; the A76 at 2304 MHz throughout, at most 87 C): the server of window 53
+# on HEAD (9c76436: the head sweep, the K/V-only and batched MTP entries, the prompt's U kernels, --mtp-first 0.4 by
+# default), the prompts on the NPU (--npu-mem 0), 3 drafts; --mtp-first 0.4 (s4) against 0 (s0) in the order s4 s0
+# s0 s4, each with sky, code and Russian twice and the 238- and 886-token prompts once. Decode in tok/s:
+#   s4: sky 9.33, 9.60 / 9.50, 9.58; code 12.32, 12.49 / 12.43, 12.48; Russian 9.16, 9.29 / 9.32, 9.33;
+#       238 tokens 8.35 / 8.59; 886 tokens 9.08 / 9.29
+#   s0: sky 9.88, 9.97 / 10.07, 9.94; code 12.40, 12.42 / 12.48, 12.45; Russian 9.02, 9.08 / 9.06, 9.09;
+#       238 tokens 8.26 / 8.22; 886 tokens 8.84 / 8.83
+# The first token after the 238-token prompt 5.03-5.18 s, after the 886-token one 17.13-17.25 s alike (window 53: 6.16
+# and 21.99). All 32 requests' ids those of the first server. The least MemAvailable 7709 MB.
