@@ -39,9 +39,14 @@
         .equ O_MTPFIRST, 256            // the first draft's at least, f32 (--mtp-first, 0.4; 0: any)
         .equ O_GPU,     264             // 1: the prompt's experts partly on the GPU (--gpu)
         .equ O_HOLD,    272             // the file the prompt waits for (--hold)
-        .equ O_SIZE,    280
+        .equ O_LOOKUP,  280             // v7: drafts a pass from the text so far (--lookup)
+        .equ O_LOOKMIN, 288             // their shortest match (--lookup-min)
+        .equ O_LOOKFIRST, 296           // 1: before the MTP block's (--lookup-first)
+        .equ O_SIZE,    304
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
+        .equ LK_NMAX,   16              // --lookup: the longest match it looks for
+        .equ LK_MIN_DEF, 2              // --lookup-min's default (without --lookup-first)
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
@@ -178,6 +183,9 @@ _start:
         FLAG    flg_mtpdraft, .Lopt_mtpdraft
         FLAG    flg_mtpgate, .Lopt_mtpgate
         FLAG    flg_mtpfirst, .Lopt_mtpfirst
+        FLAG    flg_lookup, .Lopt_lookup
+        FLAG    flg_lookmin, .Lopt_lookmin
+        FLAG    flg_lookfirst, .Lopt_lookfirst
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -325,6 +333,18 @@ _start:
         bl      parse_dec
         fmov    w0, s0
         str     x0, [x24, #O_MTPFIRST]
+        b       .Lnext
+.Lopt_lookup: NEXT_ARG x0
+        bl      parse_u64
+        str     x0, [x24, #O_LOOKUP]
+        b       .Lnext
+.Lopt_lookmin: NEXT_ARG x0
+        bl      parse_u64
+        str     x0, [x24, #O_LOOKMIN]
+        b       .Lnext
+.Lopt_lookfirst:
+        mov     x0, #1
+        str     x0, [x24, #O_LOOKFIRST]
         b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
@@ -661,6 +681,7 @@ _start:
         ldr     x1, [x25, #CTX_VOCAB_SIZE]
         bl      argmax_f32
         mov     x27, x0                 // next token
+        bl      lk_setup                // --lookup: its drafts a pass (lk_n)
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats, --mtp-spec: the MTP
         ldr     x9, [x24, #O_MTPSPEC]   // block's entries of the prompt, then its
         orr     x0, x0, x9              // first draft (the next token's next;
@@ -694,7 +715,55 @@ _start:
         sub     x0, x23, #1
         mov     x1, #1
         bl      spec_chain_n
-60:
+60:     ldr     x0, [x24, #O_MTPSPEC]   // spec_mtp: the MTP block drafts in
+        ADR_L   x9, mtp_on              // the spec loop. --lookup: lk_first,
+        ldr     x9, [x9]                // its drafts before the block's
+        cmp     x0, #0                  // (without the block, or with
+        csel    x9, x9, xzr, ne         // --lookup-first), else only where
+        ADR_L   x10, spec_mtp           // the block has none; lk_min; its
+        str     x9, [x10]               // first drafts, from the text up to
+        ADR_L   x10, lk_src             // the first token at n_prompt
+        str     xzr, [x10]              // (without the block the sets of
+        ADR_L   x10, lk_n               // slots first)
+        ldr     x10, [x10]
+        cbz     x10, 62f
+        ldr     x11, [x24, #O_LOOKFIRST]
+        cmp     x9, #0
+        csinc   x11, x11, xzr, ne
+        ADR_L   x10, lk_first
+        str     x11, [x10]
+        ldr     x10, [x24, #O_LOOKMIN]  // the shortest match: --lookup-min, else
+        cbnz    x10, 63f                // LK_MIN_DEF, and with --lookup-first
+        mov     x10, #LK_MIN_DEF        // before the MTP block one more than
+        cbz     x9, 63f                 // its drafts a pass (the lookup's then
+        cbz     x11, 63f                // as many as its, or more)
+        ADR_L   x11, spec_dmax
+        ldr     x10, [x11]
+        add     x10, x10, #1
+63:     cmp     x10, #1
+        csinc   x10, x10, xzr, hs       // 1 .. LK_NMAX
+        mov     x11, #LK_NMAX
+        cmp     x10, x11
+        csel    x10, x10, x11, ls
+        ADR_L   x11, lk_min
+        str     x10, [x11]
+        cbnz    x9, 61f
+        bl      spec_setup
+        ADR_L   x9, spec_nd
+        str     xzr, [x9]
+61:     ADR_L   x9, lk_first            // (after the block, where it has no
+        ldr     x9, [x9]                // drafts)
+        ADR_L   x10, spec_nd
+        ldr     x10, [x10]
+        cmp     x10, #0
+        ccmp    x9, #0, #0, ne
+        b.eq    62f
+        ldr     x9, [x25, #CTX_BUF_PROMPT]
+        str     w27, [x9, x23, lsl #2]
+        add     x0, x23, #1
+        mov     x1, #1
+        bl      lk_drafts
+62:
         // ---------------- decode ----------------
         ADR_L   x9, tp_mixed            // generation reads memory: on a pool of
         ldr     x9, [x9]                // A76 and A55 the A55 threads sit it out
@@ -736,11 +805,18 @@ _start:
         // set again (q4_ple_ctx). The MTP block's entries follow the kept
         // positions (spec_next: the first one not made; the chain's entries of
         // the drafts taken stay, mtp_csteps).
-        ldr     x0, [x24, #O_MTPSPEC]
-        cbz     x0, 7f
-        ADR_L   x9, mtp_on
+        // --lookup: drafts from the text so far (lk_drafts: the tokens after
+        // the latest earlier occurrence of its last LK_NMAX .. lk_min tokens).
+        // With the MTP block they fill the passes it leaves without drafts
+        // (its first draft below --mtp-first); with --lookup-first, or without
+        // the block, they come first (lk_first) and the block's entries wait
+        // until it drafts again (mtp_draft_from makes them from spec_next on).
+        ADR_L   x9, spec_mtp            // --mtp-spec with the MTP block, or
+        ldr     x0, [x9]                // --lookup
+        ADR_L   x9, lk_n
         ldr     x9, [x9]
-        cbz     x9, 7f
+        orr     x0, x0, x9
+        cbz     x0, 7f
         ADR_L   x9, spec_snap           // the snapshot's buffer, once (--serve
         ldr     x0, [x9]                // comes here for each request)
         cbnz    x0, 79f
@@ -895,14 +971,23 @@ _start:
         b       85b
 86:     ADR_L   x9, spec_a
         str     x16, [x9]
-        ADR_L   x11, mtp_drafts
+        ADR_L   x11, mtp_drafts         // the drafts and those taken (--lookup's
+        ADR_L   x12, mtp_hits           // apart, and its passes)
+        ADR_L   x9, lk_src
+        ldr     x9, [x9]
+        cbz     x9, 861f
+        ADR_L   x11, lk_np
         ldr     x12, [x11]
-        add     x12, x12, x13
+        add     x12, x12, #1
         str     x12, [x11]
-        ADR_L   x11, mtp_hits
-        ldr     x12, [x11]
-        add     x12, x12, x16
-        str     x12, [x11]
+        ADR_L   x11, lk_nd
+        ADR_L   x12, lk_na
+861:    ldr     x9, [x11]
+        add     x9, x9, x13
+        str     x9, [x11]
+        ldr     x9, [x12]
+        add     x9, x9, x16
+        str     x9, [x12]
         cbz     x16, 89f
         ADR_L   x9, spec_h2             // taken; with nd 1 and no Q6_K head the
         ldr     x9, [x9]                // trunk's token after the draft by its
@@ -998,7 +1083,6 @@ _start:
         add     x13, x17, #1
         str     w11, [x12, x13, lsl #2]
         SPEC_T0
-        ldr     x0, [x25, #CTX_BUF_PROMPT]
         ADR_L   x9, spec_next
         ldr     x1, [x9]
         ADR_L   x9, mtp_csteps          // (the entries the last chain made
@@ -1006,7 +1090,25 @@ _start:
         cmp     x9, x16                 // spec_next + min(a, its steps))
         csel    x9, x9, x16, ls
         add     x1, x1, x9
-        mov     x2, x17
+        ADR_L   x9, spec_next
+        str     x1, [x9]
+        ADR_L   x9, lk_first            // --lookup first: its drafts after
+        ldr     x9, [x9]                // c + 1 (the MTP block's entries
+        cbz     x9, 876f                // wait)
+        add     x0, x17, #2
+        mov     x1, #1
+        bl      lk_drafts
+        cbnz    x0, 874f
+876:    ADR_L   x9, lk_src              // else the MTP block's, or none
+        str     xzr, [x9]
+        ADR_L   x9, spec_mtp
+        ldr     x9, [x9]
+        cbz     x9, 875f
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        ADR_L   x9, spec_next
+        ldr     x1, [x9]
+        ADR_L   x9, spec_c
+        ldr     x2, [x9]
         bl      mtp_draft_from
         ADR_L   x9, mtp_draft
         str     x0, [x9]
@@ -1014,12 +1116,29 @@ _start:
         ldr     x0, [x9]
         mov     x1, #1
         bl      spec_chain_n
-        SPEC_T1 2
+        ADR_L   x9, spec_c              // its entries up to c made
+        ldr     x9, [x9]
+        add     x9, x9, #1
+        ADR_L   x10, spec_next
+        str     x9, [x10]
+        ADR_L   x9, spec_nd             // no drafts of the block (its first
+        ldr     x9, [x9]                // below --mtp-first): --lookup's
+        ADR_L   x10, lk_first           // after it, if not tried first
+        ldr     x10, [x10]
+        orr     x9, x9, x10
+        cbnz    x9, 874f
+        ADR_L   x9, spec_c
+        ldr     x0, [x9]
+        add     x0, x0, #2
+        mov     x1, #1
+        bl      lk_drafts
+        b       874f
+875:    ADR_L   x9, spec_nd
+        str     xzr, [x9]
+874:    SPEC_T1 2
         ADR_L   x9, spec_c              // P = c + 1, one token pending
         ldr     x26, [x9]
         add     x26, x26, #1
-        ADR_L   x9, spec_next
-        str     x26, [x9]
         mov     x10, #1
         ADR_L   x9, spec_k
         str     x10, [x9]
@@ -1029,8 +1148,13 @@ _start:
 88:     SPEC_T0                         // a pass without drafts: the k pending
         ADR_L   x10, spec_k             // tokens as decode runs them, on the
         ldr     x10, [x10]              // trunk's state in place (no other
-        mov     x17, #1                 // slots: dn_delta 0), QSA past the
-        ADR_L   x14, qp_g1              // budget one token at a time
+        ADR_L   x9, lk_n                // slots: dn_delta 0), QSA past the
+        ldr     x9, [x9]                // budget one token at a time; with
+        cmp     x10, #1                 // --lookup and one token pending
+        ccmp    x9, #0, #4, eq          // decode's own step
+        b.ne    881f
+        mov     x17, #1
+        ADR_L   x14, qp_g1
         str     x17, [x14]
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         add     x1, x26, x10            // P + k
@@ -1049,7 +1173,27 @@ _start:
         ADR_L   x9, hn_tok
         str     x0, [x9]
         SPEC_T1 1
-        ADR_L   x9, spec_nodr
+        b       882f
+881:    ldr     x9, [x25, #CTX_BUF_PROMPT]      // --lookup, the token at P alone:
+        ldr     w0, [x9, x26, lsl #2]           // transformer_forward (the state
+        mov     x1, x26                         // and logits of the pass bit for
+        mov     x2, #1                          // bit, at decode's speed), its
+        bl      transformer_forward             // streams into P's row of buf_mh
+        ldr     x0, [x25, #CTX_BUF_MH]          // (the MTP block's entries)
+        ldr     x2, [x25, #CTX_DIM]
+        lsl     x2, x2, #4
+        madd    x0, x26, x2, x0
+        ldr     x1, [x25, #CTX_BUF_H]
+        bl      mtp_copy
+        SPEC_T1 0
+        SPEC_T0
+        ldr     x0, [x25, #CTX_BUF_LOGITS]
+        ldr     x1, [x25, #CTX_VOCAB_SIZE]
+        bl      argmax_f32
+        ADR_L   x9, hn_tok
+        str     x0, [x9]
+        SPEC_T1 1
+882:    ADR_L   x9, spec_nodr
         ldr     x10, [x9]
         add     x10, x10, #1
         str     x10, [x9]
@@ -1078,7 +1222,25 @@ _start:
         bl      spec_snapshot
         SPEC_T1 4
         SPEC_T0
-        ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
+        ADR_L   x9, lk_first                    // --lookup first: its drafts
+        ldr     x9, [x9]                        // after P + k, k + 1 pending
+        cbz     x9, 893f                        // (the MTP block's entries
+        ADR_L   x10, spec_k                     // wait)
+        ldr     x10, [x10]
+        add     x0, x26, x10
+        add     x0, x0, #1
+        add     x1, x10, #1
+        bl      lk_drafts
+        cbnz    x0, 891f
+893:    ADR_L   x9, lk_src                      // else the MTP block's, or none
+        str     xzr, [x9]
+        ADR_L   x9, spec_mtp
+        ldr     x9, [x9]
+        cbnz    x9, 892f
+        ADR_L   x9, spec_nd
+        str     xzr, [x9]
+        b       891f
+892:    ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
         ADR_L   x9, spec_next                   // P + k - 1, the last one drafting,
         ldr     x1, [x9]                        // and the drafts after it
         ADR_L   x10, spec_k
@@ -1094,12 +1256,24 @@ _start:
         sub     x0, x0, #1
         add     x1, x10, #1
         bl      spec_chain_n
-        SPEC_T1 2
         ADR_L   x10, spec_k
         ldr     x10, [x10]
         add     x9, x26, x10
         ADR_L   x11, spec_next
         str     x9, [x11]
+        ADR_L   x9, spec_nd                     // none (its first below
+        ldr     x9, [x9]                        // --mtp-first): --lookup's
+        ADR_L   x11, lk_first                   // after it, if not tried
+        ldr     x11, [x11]                      // first
+        orr     x9, x9, x11
+        cbnz    x9, 891f
+        add     x0, x26, x10
+        add     x0, x0, #1
+        add     x1, x10, #1
+        bl      lk_drafts
+891:    SPEC_T1 2
+        ADR_L   x10, spec_k
+        ldr     x10, [x10]
         add     x10, x10, #1
         ADR_L   x9, spec_k
         str     x10, [x9]
@@ -1293,6 +1467,7 @@ _start:
         cmp     x22, #5
         b.lo    77b
 76:     bl      mtp_xrms_write          // --mtp-xrms
+        bl      lk_report               // --lookup: its passes and drafts
         ldr     x0, [x24, #O_GPU]       // --gpu: the thread ends, the context
         cbz     x0, .Lgpu_closed        // closes
         bl      gpux_close
@@ -1587,7 +1762,8 @@ spec_snapshot:
 // SPEC_DMAX; 1 without a Q6_K LM head, whose two-x GEMV mtp_trunk_nextn
 // needs) and their threshold (--mtp-gate, default 0.8), the drafts'
 // probabilities without --mtp-pq when they are compared with it (mtp_wantp),
-// the sets of DeltaNet slots of the states after the first drafts (once)
+// the sets of DeltaNet slots of the states after the first drafts (once;
+// as many as the MTP block's drafts or --lookup's, lk_n, need)
 spec_setup:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -1623,6 +1799,12 @@ spec_setup:
         csinc   x11, x11, xzr, le
         ADR_L   x12, mtp_wantp
         str     x11, [x12]
+        ADR_L   x9, spec_dmax                   // the MTP block's drafts (the
+        str     x19, [x9]                       // sets for them and --lookup's)
+        ADR_L   x9, lk_n
+        ldr     x9, [x9]
+        cmp     x19, x9
+        csel    x19, x19, x9, hs
         mov     x20, #1                         // the sets 1 .. dmax - 1 (once)
 1:      cmp     x20, x19
         b.hs    3f
@@ -1657,8 +1839,16 @@ spec_setup:
         str     x0, [x9]
         b       5f
 6:      mov     x19, #1                         // no memory: one draft
-5:      ADR_L   x9, spec_dmax
-        str     x19, [x9]
+5:      ADR_L   x9, spec_dmax                   // either at most the sets
+        ldr     x10, [x9]
+        cmp     x10, x19
+        csel    x10, x10, x19, ls
+        str     x10, [x9]
+        ADR_L   x9, lk_n
+        ldr     x10, [x9]
+        cmp     x10, x19
+        csel    x10, x10, x19, ls
+        str     x10, [x9]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -1709,6 +1899,192 @@ spec_chain_n:
 8:      ADR_L   x9, spec_nd
         str     x0, [x9]
         ldp     x29, x30, [sp], #16
+        ret
+
+// void lk_setup(void): --lookup's drafts a pass, lk_n: 1 .. SPEC_DMAX (1
+// without a Q6_K LM head, as --mtp-draft), 0 without --lookup or for a model
+// other than v7 (the spec loop's passes are q35_prefill's with Qwen4's
+// mixers and heads). Leaf.
+lk_setup:
+        ADR_L   x9, opts
+        ldr     x10, [x9, #O_LOOKUP]
+        ADR_L   x11, g_ctx
+        ldr     x11, [x11, #CTX_IS_Q4]
+        cmp     x11, #0
+        csel    x10, x10, xzr, ne
+        mov     x11, #SPEC_DMAX
+        cmp     x10, x11
+        csel    x10, x10, x11, ls
+        cbz     x10, 1f
+        ADR_L   x11, g_lmh_wt
+        ldr     w11, [x11]
+        cmp     w11, #5
+        mov     x11, #1
+        csel    x10, x10, x11, eq
+1:      ADR_L   x11, lk_n
+        str     x10, [x11]
+        ret
+
+// uint64 lk_drafts(uint64 L x0, uint64 k x1) -> x0: --lookup's drafts of
+// positions L .. from the tokens known (buf_prompt 0 .. L - 1, the last k of
+// them pending): the latest earlier occurrence of the longest n-gram that
+// ends at L - 1 (LK_NMAX down to lk_min tokens), and the tokens after it
+// there, as many as the match has tokens less one (at least one: a longer
+// match is a surer copy; offline, on the greedy text of three edits, a RAG
+// answer, a summary and six chats, that kept the edits' gain of lk_n drafts
+// from any match and took most refused passes off the summary and chats),
+// up to lk_n, all of them known; with k pending at most SPEC_BMAX - k
+// (SPEC_BMAX - 1 - k when k > 1), as spec_chain_n allows the MTP block's.
+// Found: they go into mtp_dr and spec_nd, lk_src 1, no chain entries
+// (mtp_csteps 0); x0 their count. None: 0, lk_src 0. Leaf.
+lk_drafts:
+        ADR_L   x9, lk_src
+        str     xzr, [x9]
+        mov     x10, #SPEC_BMAX                 // the pass's limit
+        cmp     x1, #1
+        b.ls    1f
+        sub     x10, x10, #1
+1:      cmp     x1, x10
+        b.hs    9f                              // k at the limit: none
+        sub     x10, x10, x1
+        ADR_L   x9, lk_n
+        ldr     x9, [x9]
+        cmp     x10, x9
+        csel    x10, x10, x9, ls                // drafts at most
+        cbz     x10, 9f
+        cmp     x0, #2
+        b.lo    9f
+        ADR_L   x9, g_ctx
+        ldr     x2, [x9, #CTX_BUF_PROMPT]
+        sub     x3, x0, #1                      // the n-gram's last position
+        ldr     w4, [x2, x3, lsl #2]            // and token
+        mov     x5, #0                          // the longest match so far and
+        mov     x6, #0                          // the end j of its occurrence
+        sub     x7, x0, #2                      // j: L - 2 down to 0
+2:      ldr     w8, [x2, x7, lsl #2]
+        cmp     w8, w4
+        b.ne    5f
+        mov     x11, #1                         // tokens matched, backwards
+3:      cmp     x11, #LK_NMAX
+        b.hs    4f
+        cmp     x11, x7                         // (position j - x11 >= 0)
+        b.hi    4f
+        sub     x12, x7, x11
+        ldr     w13, [x2, x12, lsl #2]
+        sub     x12, x3, x11
+        ldr     w14, [x2, x12, lsl #2]
+        cmp     w13, w14
+        b.ne    4f
+        add     x11, x11, #1
+        b       3b
+4:      cmp     x11, x5                         // longer: the latest of its
+        b.ls    5f                              // length (j goes down)
+        mov     x5, x11
+        mov     x6, x7
+        cmp     x5, #LK_NMAX
+        b.hs    6f
+5:      subs    x7, x7, #1
+        b.hs    2b
+6:      ADR_L   x9, lk_min
+        ldr     x9, [x9]
+        cmp     x5, x9
+        b.lo    9f
+        add     x6, x6, #1                      // the tokens after it, known
+        sub     x11, x0, x6                     // ones (L - j - 1 >= 1), as
+        cmp     x10, x11                        // many as the match has
+        csel    x10, x10, x11, ls               // tokens less one, at least 1
+        sub     x11, x5, #1
+        cmp     x11, #1
+        csinc   x11, x11, xzr, hs
+        cmp     x10, x11
+        csel    x10, x10, x11, ls
+        ADR_L   x12, mtp_dr
+        mov     x13, #0
+7:      ldr     w14, [x2, x6, lsl #2]
+        str     x14, [x12, x13, lsl #3]
+        add     x6, x6, #1
+        add     x13, x13, #1
+        cmp     x13, x10
+        b.lo    7b
+        ADR_L   x9, spec_nd
+        str     x10, [x9]
+        ADR_L   x9, mtp_csteps
+        str     xzr, [x9]
+        ADR_L   x9, lk_src
+        mov     x11, #1
+        str     x11, [x9]
+        mov     x0, x10
+        ret
+9:      mov     x0, #0
+        ret
+
+// void lk_report(void): with --lookup, its passes, drafts and the drafts
+// taken, the passes without drafts, and (unless --mtp-stats printed them
+// for --mtp-spec) the times of the spec loop's parts
+lk_report:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        ADR_L   x9, lk_n
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        mov     x0, #2
+        ADR_L   x1, msg_lk1
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, lk_np
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_lk2
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, lk_nd
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_mtp2
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, lk_na
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_lk3
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, spec_nodr
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_lk4
+        bl      write_cstr
+        ADR_L   x9, opts
+        ldr     x9, [x9, #O_MTPS]
+        ADR_L   x10, spec_mtp
+        ldr     x10, [x10]
+        and     x9, x9, x10
+        cbnz    x9, 9f
+        mov     x0, #2
+        ADR_L   x1, msg_lk5
+        bl      write_cstr
+        mov     x19, #0
+1:      ADR_L   x9, spec_t
+        ldr     x0, [x9, x19, lsl #3]
+        mov     x1, #1000
+        mul     x0, x0, x1
+        mrs     x1, cntfrq_el0
+        udiv    x1, x0, x1
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_mtp5
+        add     x1, x1, x19, lsl #4
+        bl      write_cstr
+        add     x19, x19, #1
+        cmp     x19, #5
+        b.lo    1b
+9:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // float parse_dec(const char *s x0) -> s0: a decimal such as 0.8, .75 or 1
@@ -2012,11 +2388,19 @@ flg_mtpxrms: .asciz "--mtp-xrms"
 flg_mtpdraft: .asciz "--mtp-draft"
 flg_mtpgate: .asciz "--mtp-gate"
 flg_mtpfirst: .asciz "--mtp-first"
+flg_lookup: .asciz "--lookup"
+flg_lookmin: .asciz "--lookup-min"
+flg_lookfirst: .asciz "--lookup-first"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
 msg_mtp6: .asciz " passes without drafts (--mtp-first)\n"
 msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
+msg_lk1:  .asciz "[asm-llm] lookup : "
+msg_lk2:  .asciz " passes with its drafts, "
+msg_lk3:  .asciz " of them the trunk's next token, "
+msg_lk4:  .asciz " passes without drafts\n"
+msg_lk5:  .asciz "[asm-llm] lookup : ms in "
         .balign 16
 msg_mtp5: .asciz " passes, \0\0\0\0\0\0"
         .asciz " heads, \0\0\0\0\0\0\0"
@@ -2100,7 +2484,13 @@ msg_usage:
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
-        .asciz "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0.4; 0: always drafts)\n"
+        .ascii "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0.4; 0: always drafts)\n"
+        .ascii "  --lookup <n>         Qwen4: greedy decode checking up to n drafts a pass (1-4) from the text so far: after the\n"
+        .ascii "                       latest earlier occurrence of its last 16 tokens (or fewer, down to --lookup-min), the tokens\n"
+        .ascii "                       that followed, one fewer than the match has; with --mtp-spec in the passes the MTP block\n"
+        .ascii "                       leaves without drafts (its first draft below --mtp-first)\n"
+        .ascii "  --lookup-first       With --lookup and --mtp-spec: its drafts first, the MTP block's where the text has no match\n"
+        .asciz "  --lookup-min <m>     With --lookup: the shortest match that drafts (1-16; default 2, with --lookup-first --mtp-draft + 1)\n"
 
         .bss
         .balign 8
@@ -2127,6 +2517,14 @@ spec_h2:  .skip 8                       // 1: hn_tok holds the trunk's token aft
 spec_nodr: .skip 8                      // passes without drafts (--mtp-first)
 spec_t0:  .skip 8                       // SPEC_T0's counter, the ticks of the
 spec_t:   .skip 40                      // parts (SPEC_T1)
+spec_mtp: .skip 8                       // 1: the MTP block drafts in the spec loop
+lk_n:     .skip 8                       // --lookup: drafts a pass (0: off), the
+lk_min:   .skip 8                       // shortest match, 1: before the MTP
+lk_first: .skip 8                       // block's, 1: the pass's drafts are
+lk_src:   .skip 8                       // its own; the passes with its drafts,
+lk_np:    .skip 8                       // the drafts and those taken
+lk_nd:    .skip 8
+lk_na:    .skip 8
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
 srv_hdr:  .skip 16                      // a request's header
 srv_gpu0: .skip 16                      // gx_share and gx_check given at start
