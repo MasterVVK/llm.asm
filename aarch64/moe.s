@@ -24,6 +24,7 @@
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
+        .global moe_dot4_a16
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -977,7 +978,10 @@ iq4xs_x_kernels:
 // most tokens before the loop (gx_sel[e] = 1 + its batch), whose rows of
 // buf_my its thread writes while the loop runs the others; gpux_wait then
 // says whether it did, else (no kernel yet, a failure) a second pass of the
-// loop runs those experts here, so the sums keep the same order.
+// loop runs those experts here, so the sums keep the same order. The router's
+// logits may come from the GPU too (q35_prefill posts a job per pass): when
+// gpux_rwait says they are there for every token, moe_rsel_item makes the
+// choices and weights from them, the same as moe_router_item's.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
 // At most MOE_SMALL tokens (the passes of --mtp-spec) run as decode's moe_ffn
 // each, on their rows copied into buf_xb and buf_x: the same choices, weights
@@ -1042,10 +1046,17 @@ moe_layer_batch:
         stp     x1, x21, [x9]
         R16     x10, x20, R16_ROUTER, x11       // or its BF16 rows (q4_rows_bf16)
         str     x10, [x9, #16]
-        ADR_L   x0, moe_router_item             // each token's choices and weights,
+        mov     x0, x20                         // the GPU's logits of the layer
+        mov     x1, x21                         // (gpux.s), else the CPU's
+        bl      gpux_rwait
+        ADR_L   x9, moe_router_item
+        ADR_L   x10, moe_rsel_item
+        cmp     x0, #0
+        csel    x0, x9, x10, eq                 // each token's choices and weights,
         add     x1, x21, #3                     // four tokens an item
         lsr     x1, x1, #2
         bl      tp_for
+        bl      gpux_rcheck                     // --gpu-check: the GPU's logits
         ADR_L   x0, moe_q8_item                 // each token's row quantized once
         mov     x1, x21
         bl      tp_for
@@ -1441,6 +1452,7 @@ moe_router_item:
 6:      add     x25, x25, #1
         cmp     x25, x21
         b.lo    1b
+.Lmr_sel:
         mov     x25, #0                         // token of the group
 2:      ldr     x26, [x19, #CTX_N_USED]
         add     x9, x20, x25                    // t
@@ -1478,6 +1490,50 @@ moe_router_item:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #MR_SZ
         ret
+
+// void moe_rsel_item(uint64 g x0): moe_router_item for tokens 4 g .. 4 g + 3
+// with the logits the GPU computed for them (gpux.s: gx_rlog, a row of the
+// experts' f32 per token from the prompt's start, the bits of moe_dot4_a16):
+// each row out of the CPU's caches first (DC CIVAC: only the GPU wrote it),
+// then copied onto the stack, where the same choices and weights are made
+// from it as moe_router_item makes them
+moe_rsel_item:
+        stp     x29, x30, [sp, #-MR_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x29, sp
+        ADR_L   x19, g_ctx
+        lsl     x20, x0, #2                     // t0
+        ADR_L   x9, mr_router
+        ldr     x27, [x9, #8]                   // n
+        sub     x27, x27, x20
+        cmp     x27, #4
+        mov     x9, #4
+        csel    x27, x27, x9, lo                // tokens of the group
+        ldr     x21, [x19, #CTX_N_EXP]
+        lsl     x28, x21, #2                    // bytes of a token's logits
+        lsl     x9, x28, #2
+        sub     sp, sp, x9
+        mov     x22, sp                         // logits [4][experts]
+        mov     x25, #0                         // token of the group
+1:      ADR_L   x9, gx_rlog
+        ldr     x9, [x9]
+        add     x10, x20, x25
+        madd    x23, x10, x28, x9               // its row of the GPU's
+        mov     x0, x23
+        mov     x1, x28
+        bl      gpu_cache_inval
+        madd    x0, x25, x28, x22
+        mov     x1, x23
+        mov     x2, x28                         // (experts a multiple of 32)
+        bl      moe_copy
+        add     x25, x25, #1
+        cmp     x25, x27
+        b.lo    1b
+        b       .Lmr_sel
 
 // void moe_acc_item(uint64 t x0): buf_mbx[t] += w_tj buf_my[t][j] for j = 0,
 // 1, .. n_used - 1 in turn (moe_ffn's order)

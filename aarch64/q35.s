@@ -992,7 +992,9 @@ dn_slot_bytes:
 // (q35_mixn), their norms, silu and means on the threads, the steps between
 // two matmuls in one item per four tokens: the means go into buf_bxb and the
 // inputs of the fused projection and of gate/up (q4_mean4), and the outputs
-// of O into the streams in the MLP mixer's first item.
+// of O into the streams in the MLP mixer's first item. With the router's
+// logits on the GPU (gpux.s: gpux_rbegin) each pass's go there as a job
+// after its MLP mixer (gpux_rpost), while the pass goes on.
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
@@ -1137,6 +1139,9 @@ q35_prefill:
         neg     x0, x0
         bl      q35_shift
 7:      MPROF   15
+        ldr     x0, [sp, #QF_START]             // the router's logits of the
+        mov     x1, x20                         // prompt on the GPU? (gpux.s)
+        bl      gpux_rbegin
         mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
@@ -1459,6 +1464,10 @@ q35_prefill:
         mov     x4, #1
         bl      q4_pf_mix
         MPROF   12
+        mov     x0, x24                         // the router's logits of the
+        mov     x1, x25                         // pass to the GPU (gpux.s)
+        mov     x2, x26
+        bl      gpux_rpost
         b       15f
 14:     ldr     x0, [x27, #D_POST]              // residual, post-attention norm
         add     x0, x0, x22
@@ -1529,6 +1538,7 @@ q35_prefill:
         add     x24, x24, #1
         b       .Lqp_layer
 .Lqp_done:
+        bl      gpux_rend
         ldr     x0, [sp, #QF_SAVE_BX]
         str     x0, [x19, #CTX_BUF_BX]
         ldr     x0, [sp, #QF_SAVE_BXB]
@@ -1755,6 +1765,10 @@ q35_prefill:
         bl      q35_mixn
         cbnz    x0, .Lqp_npu_err
         MPROF   12
+        mov     x0, x24                         // the router's logits of the
+        mov     x1, x25                         // pass to the GPU (gpux.s)
+        mov     x2, x26
+        bl      gpux_rpost
         b       .Lqp_npu_sh
 .Lqp_npu_err:
         mov     x0, #2

@@ -1812,7 +1812,9 @@ q4_lo_item:
 
 // void q4_mean_item(uint64 t x0): token t's input of the block (q4_mean)
 // into its row of buf_bxb and its q8b slot (none with PP_NOQ); with PP_ZBX
-// its row of buf_bx = 0
+// its row of buf_bx = 0, and when the GPU computes the router's logits from
+// that row (the MLP mixer's, gpux.s: gx_ract) the row out of the core's
+// caches (DC CVAC)
 q4_mean_item:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1847,6 +1849,13 @@ q4_mean_item:
 1:      stp     xzr, xzr, [x0], #16
         subs    x1, x1, #4
         b.ne    1b
+        ADR_L   x9, gx_ract                     // the GPU's router reads the row
+        ldr     x9, [x9]
+        cbz     x9, 2f
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        add     x0, x0, x22, lsl #2
+        lsl     x1, x21, #2
+        bl      gpu_cache_clean
 2:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
@@ -1901,8 +1910,9 @@ q4_hns_item:
 // void q4_means_item(uint64 i x0): q4_mean_item for the QM_VALS values from
 // v = c QM_VALS of token t (i = t (dim / QM_VALS) + c): their gated mean
 // into its row of buf_bxb and their part of its q8b slot (none with
-// PP_NOQ); with PP_ZBX those of its row of buf_bx = 0. The same operations on
-// each value: the same bits.
+// PP_NOQ); with PP_ZBX those of its row of buf_bx = 0, and those of buf_bxb
+// out of the caches for the GPU's router as q4_mean_item. The same
+// operations on each value: the same bits.
 q4_means_item:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1949,6 +1959,15 @@ q4_means_item:
 2:      stp     xzr, xzr, [x0], #16
         subs    x1, x1, #4
         b.ne    2b
+        ADR_L   x9, gx_ract                     // the GPU's router reads them
+        ldr     x9, [x9]
+        cbz     x9, 3f
+        mul     x9, x20, x21
+        add     x9, x9, x22
+        ldr     x0, [x19, #CTX_BUF_BXB]
+        add     x0, x0, x9, lsl #2
+        mov     x1, #(4 * QM_VALS)
+        bl      gpu_cache_clean
 3:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
@@ -1966,7 +1985,10 @@ q4_means_item:
 // to f32 is exact), so the same bits. The means go into the tokens' rows of
 // buf_bxb and in fp16 (fcvtn, as npu_scatter4 rounds them) into one line of
 // each plane of the next matmul's input, from in, ins bytes apart; with
-// PP_ZBX the tokens' rows of buf_bx = 0. Leaf, clobbers x0-x17, v0-v31.
+// PP_ZBX the tokens' rows of buf_bx = 0, and when the GPU computes the
+// router's logits from those means (the MLP mixer's, gpux.s: gx_ract) the
+// four rows of buf_bxb out of the core's caches (DC CVAC), as q4_mean_item
+// does for the last group's. Leaf, clobbers x0-x17, v0-v31.
         .macro  QM4 acc, raw, hi, hn, off, first // 4 values of a token, a stream
         .if \hi
         fcvtl2  v16.4s, \raw\().8h
@@ -2087,6 +2109,20 @@ q4_mean4:
 2:      stp     q0, q0, [x22], #32
         subs    x10, x10, #8
         b.ne    2b
+        ADR_L   x9, gx_ract                     // the GPU's router reads the
+        ldr     x9, [x9]                        // four rows of buf_bxb (x21 is
+        cbz     x9, 3f                          // past the first one now)
+        sub     x10, x21, x15
+        add     x11, x10, x19, lsl #4
+        mrs     x12, ctr_el0                    // DC CVAC, as gpu_cache_clean
+        ubfx    x12, x12, #16, #4
+        mov     x13, #4
+        lsl     x13, x13, x12                   // a line's bytes
+4:      dc      cvac, x10
+        add     x10, x10, x13
+        cmp     x10, x11
+        b.lo    4b
+        dsb     sy
 3:      ldp     x23, x24, [sp, #32]
         ldp     x21, x22, [sp, #16]
         ldp     x19, x20, [sp], #48
