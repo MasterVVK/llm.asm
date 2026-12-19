@@ -63,7 +63,7 @@
         .global gpu_cs_dump, gpu_submit, gpu_wait, gpu_close, gpu_cache_clean
         .global gpu_cache_inval, gpu_write_hex, gpu_kv, gpu_err, gpu_st
         .global gpu_import, gpu_import_mmap, gpu_import_map, gpu_import_unmap
-        .global gpu_import_free, gpu_import_drop, gpu_alloc_limit
+        .global gpu_import_free, gpu_import_drop, gpu_alloc_limit, gpu_import_rw
 
 // void gpu_set_dev(const char *path x0): the node gpu_open opens (default
 // /dev/mali0)
@@ -898,16 +898,20 @@ gpu_cache_inval:
 // MEM_IMPORT of p .. p + len as a USER_BUFFER, read-only for the GPU. The
 // kernel touches the pages (they must exist) but pins nothing; it returns a
 // cookie and the size in whole pages (GS_IMP_BYTES). One import at a time.
+// gpu_import_rw: the same, writable by the GPU too.
+gpu_import_rw:
+        ldr     x2, =GMEM_IMPORT_RW
+        b       1f
 gpu_import:
-        stp     x29, x30, [sp, #-32]!
+        ldr     x2, =GMEM_IMPORT_RO
+1:      stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
         ADR_L   x19, gpu_st
         ADR_L   x20, gpu_ioc
         ldr     x9, [x19, #GS_IMP_STATE]
         cbnz    x9, 2f
         stp     x0, x1, [x20, #64]      // struct base_mem_import_user_buffer
-        ldr     x9, =GMEM_IMPORT_RO
-        str     x9, [x20]               // flags
+        str     x2, [x20]               // flags
         add     x9, x20, #64
         str     x9, [x20, #8]           // phandle
         mov     x9, #IMPORT_USER_BUFFER // type, padding 0

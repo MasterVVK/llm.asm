@@ -159,6 +159,9 @@ _start:
         FLAG    flg_gpu, .Lopt_gpu
         FLAG    flg_gpushare, .Lopt_gpushare
         FLAG    flg_gpucpu, .Lopt_gpucpu
+        FLAG    flg_gpucpus, .Lopt_gpucpus
+        FLAG    flg_gpuswcpu, .Lopt_gpuswcpu
+        FLAG    flg_gpumerge, .Lopt_gpumerge
         FLAG    flg_gpukern, .Lopt_gpukern
         FLAG    flg_gpulayers, .Lopt_gpulayers
         FLAG    flg_gpucheck, .Lopt_gpucheck
@@ -244,9 +247,19 @@ _start:
         ADR_L   x1, gx_share
         str     x0, [x1]
         b       .Lnext
-.Lopt_gpucpu: NEXT_ARG x0                // gpux.s: the GPU thread's CPU
-        bl      parse_u64
-        ADR_L   x1, gx_cpu_req
+.Lopt_gpucpu:                           // gpux.s: the GPU thread's CPU, or
+.Lopt_gpucpus: NEXT_ARG x0              // its helpers' too (a list)
+        bl      gx_parse_cpus
+        cbz     x0, .Lusage
+        b       .Lnext
+.Lopt_gpuswcpu:                         // gpux.s: SwiGLU on the threads, not swq8
+        mov     x0, #1
+        ADR_L   x1, gx_nosw
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpumerge:                         // gpux.s: down into gx_out, then the merge
+        mov     x0, #1
+        ADR_L   x1, gx_nosc
         str     x0, [x1]
         b       .Lnext
 .Lopt_gpukern: NEXT_ARG x0               // gpux.s: the kernels' directory
@@ -1879,6 +1892,9 @@ flg_npumem: .asciz "--npu-mem"
 flg_gpu: .asciz "--gpu"
 flg_gpushare: .asciz "--gpu-share"
 flg_gpucpu: .asciz "--gpu-cpu"
+flg_gpucpus: .asciz "--gpu-cpus"
+flg_gpuswcpu: .asciz "--gpu-swiglu-cpu"
+flg_gpumerge: .asciz "--gpu-merge"
 flg_gpukern: .asciz "--gpu-kernels"
 flg_gpulayers: .asciz "--gpu-layers"
 flg_gpucheck: .asciz "--gpu-check"
@@ -1952,8 +1968,12 @@ msg_usage:
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K gate/up, Q4_K or Q5_K\n"
         .ascii "                       down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default 50)\n"
-        .ascii "  --gpu-cpu <n>        With --gpu: the CPU of the GPU thread, which makes the weight tiles (default: the\n"
-        .ascii "                       first CPU of the taskset mask that the threads leave)\n"
+        .ascii "  --gpu-cpus <list>    With --gpu: the CPUs of the GPU thread (the first) and of its helpers, which make the\n"
+        .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"
+        .ascii "                       that the threads leave, else the first CPU they leave); --gpu-cpu <n> is one CPU\n"
+        .ascii "  --gpu-swiglu-cpu     With --gpu: SwiGLU between gate/up and down on those CPUs, not by the swq8 kernel\n"
+        .ascii "  --gpu-merge          With --gpu: down's outputs into GPU memory and then into buf_my by the threads, not\n"
+        .ascii "                       written by the scatter kernels into buf_my\n"
         .ascii "  --gpu-kernels <dir>  With --gpu: the kernels' .bin and .meta files (default build/shaders)\n"
         .ascii "  --gpu-layers         With --gpu: a line per layer (tiles, rows, GPU and CPU times, waits)\n"
         .ascii "  --gpu-check          With --gpu: the GPU's experts again on the CPU, compared bit for bit per layer\n"

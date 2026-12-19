@@ -102,9 +102,12 @@
         // read-only mapping works; the kernel requires CACHED_CPU. Address and
         // length must be multiples of the cache line (64 bytes).
         .equ GMEM_IMPORT_RO,    0x01005
+        // The same, writable by the GPU too (pinned with FOLL_WRITE): a buffer
+        // the GPU writes and the CPU reads after it (gpux.s: buf_my).
+        .equ GMEM_IMPORT_RW,    0x0100D
         .equ IMPORT_USER_BUFFER, 3
         .equ GPU_ALLOC_LIMIT,   (64 << 20)      // total of our allocations
-        .equ GPU_MAX_ALLOCS,    16
+        .equ GPU_MAX_ALLOCS,    24
 
 // --- struct base_csf_notification (64 bytes, read() of the device) -----------
         .equ NOTE_TYPE,         0               // 0 event, 1 queue group error, 2 dump
