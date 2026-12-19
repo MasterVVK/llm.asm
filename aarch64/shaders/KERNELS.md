@@ -1038,13 +1038,17 @@ builds `mvb_k2048`.
   the token's x. Which order is faster is a question for the board: the `gputest`
   package has both work lists for the router's and PLE's cases.
 
-**In the engine** (as planned):
-- **router of a pass**: u1 = the layer's 8 tiles, u2 = the pass's `buf_mbxb` rows
-  (u3 = 4 dim), u0 = the logits (`M` = n_exp = 256), and an entry
-  `(64 K T, t, t, 32 T)` for each tile T = 0..7 and token t of the pass;
-- **PLE keys** (`M` = 8192) or **values** (`M` = 2048): u1 = their tiles, u2 = e of
-  the tokens. Or both in one dispatch: tiles of both in one buffer, `M` = 10240,
-  `row0` = 8192 + 32 T for the values.
+**In the engine** (`gpux.s`, GPU-DESIGN.md):
+- **router of a pass** (`gx_run_router`): u1 = the layer's 8 tiles, u2 = the pass's
+  `buf_mbxb` rows (u3 = 4 dim), u0 = the logits (`M` = n_exp = 256), and an entry
+  `(64 K T, t, r + t, 32 T)` for each tile T = 0..7 and token t of the pass (r: its
+  first row of the prompt), in the `group4` order;
+- **PLE's keys and values of a chunk** (`gx_pstep`), both in one dispatch: the
+  tiles of both in one buffer (the keys' 256, then the values' 64), `M` = 10240
+  (a token's 4 keys, then its value), u0 = the chunk's first token's outputs,
+  u2 = e of its tokens (u3 = 4 dim), and an entry `(64 K T, t, t, 32 T)` for each
+  tile T = 0..319 (`row0` = 8192 + 32 (T - 256) for the values) and token t of
+  the chunk, in the tile order.
 - **Caches**, as for the experts:
   - the tiles, x and the work list are cleaned from the CPU's caches (DC CVAC)
     before the dispatch;
