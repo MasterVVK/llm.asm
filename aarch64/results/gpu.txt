@@ -2,11 +2,13 @@
 # aarch64/shaders/, their interface in aarch64/shaders/KERNELS.md), December 2026. CM3588 Plus (RK3588, 32 GB),
 # Debian 12, kernel 6.1 with the vendor's kbase driver (CSF, interface UK 1.31), driven without the vendor's
 # user-space library. The board's governors as they are, read and never set: the GPU's devfreq simple_ondemand
-# (300-1000 MHz, polled every 100 ms), the DDR's dmc_ondemand; only in window 69 (section 11), with the owner's
-# permission, a script raised the GPU governor's lower bound for each prompt. A window is one session of tests on the
-# board; the GPU windows ran gputest alone and are numbered apart from the engine's windows.
+# (300-1000 MHz, polled every 100 ms), the DDR's dmc_ondemand; only in windows 69-72 (sections 11-14), with the
+# owner's permission, a script raised the GPU governor's lower bound for each prompt, and in window 72 the DDR's too.
+# A window is one session of tests on the board; the GPU windows ran gputest alone and are numbered apart from the
+# engine's windows.
 # Section 1: memory bandwidth; 2: the GPU through gputest; 3: the kernels alone (GPU windows 5-7); 4-9: the engine
-# (windows 63-68); 10: generation; 11: the GPU at 1000 MHz (window 69); 12: in one server process (window 70).
+# (windows 63-68); 10: generation; 11: the GPU at 1000 MHz (window 69); 12: in one server process (window 70);
+# 13: profiles (window 71); 14: the DDR at 2400 MHz (window 72).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -107,3 +109,28 @@
 # with --hold (the first request here, the check, took 18.17 s against 18.93 s there), while without the GPU both
 # took 16.65-16.72 s; the GPU's own times (busy, tiles, the threads' experts and waits) were the same in both, and
 # the cause is not known yet. The A76 at 2304 MHz throughout; at most SoC 83.1 C, A76 86.7 C, GPU 78.5 C.
+#
+# 13. Window 71 (19 December, 08:44-08:55 UTC): profiles (MOE_PROF, q4gx8p) of single runs and of a server's single
+# request, each after its own load, the GPU at 1000 MHz for the prompt as in section 11:
+#   75%: a single run 13.58 s, a request 12.19 s; without the GPU: a single run 16.64 s, a request 16.79 s
+# The logits of all four those of sections 11-12. In the single run with the GPU most parts of the prompt took longer
+# than in the request, not one of them: of the counters in ms the sums of the experts' outputs 441 against 257, the
+# steps before the fused projection 180 against 61, the fused projection 1129 against 964, DeltaNet's preparation 652
+# against 453, the attention mixer 1669 against 1468, the streams' routing 715 against 497, the mixers' down 1140
+# against 990; without the GPU the two ways differed by at most 105 ms a counter, either way. The single runs split
+# the prompt into 4 NPU passes of 222 tokens, the server into passes of 256 (--npu-any); not yet told apart. The
+# major page faults do not explain it (172-338 in the runs with the GPU, 322 in the request without it).
+#
+# 14. Window 72 (19 December, 09:01-09:27 UTC): the DDR's lower bound too. With the owner's permission the series
+# (section 12's way, one server process) also wrote /sys/class/devfreq/dmc/min_freq, 2400000000, for a request's
+# prompt alone and set it back to 534000000 at its first token (the governor dmc_ondemand and max_freq untouched);
+# without it the DDR's governor held less than 2400 MHz in 1-6 of the 11-15 seconds of each prompt, with it none.
+# The prompt in seconds, the runs and their median (the last request was past the window's last start):
+#   without the GPU                  16.90 16.79 16.66   16.79
+#   without the GPU, the DDR raised  15.33 15.40 15.36   15.36 (-8.6%)
+#   75%, 1000 MHz                    12.24 12.18 12.31   12.24 (-27.1%)
+#   75%, 1000 MHz, the DDR raised    11.68 11.74         11.71 (-30.3%)
+#   65%, 1000 MHz, the DDR raised    12.11 12.07 12.07   12.07 (-28.1%)
+#   85%, 1000 MHz, the DDR raised    12.09 12.01 12.05   12.05 (-28.2%)
+# The tokens and logits of all 17 requests those of sections 11-13. The A76 at 2304 MHz throughout; at most SoC 83.1
+# C, A76 87.6 C, GPU 78.5 C; the kernel's cooling states of the GPU and the DDR 0 throughout.
