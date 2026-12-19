@@ -14,7 +14,7 @@ Offline tests of the Valhall tool chain (no GPU, no network, no Docker):
 3. shaders: every variant of aarch64/shaders/shaders.txt assembles, and runs in
    scripts/valhall_emu.py with results checked against Python (the expert kernels
    against scripts/valhall_qk.py, swq8 against valhall_swq8.py, mvb against
-   valhall_mvb.py);
+   valhall_mvb.py, aqk against valhall_aqk.py);
 4. emulator: a missing wait is caught at run time ("poison").
 """
 
@@ -432,6 +432,15 @@ def test_shaders(r):
                 r.check(fails == 0, f'{name} (M {M}, K {K}, {T} tokens, seed {seed}{", edge" if edge else ""}, '
                                     f'{order}{", scattered rows" if scatter else ""}{f", x padded {xpad}" if xpad else ""}): '
                                     'kernel vs the CPU steps')
+            continue
+        if name.startswith('aqk'):
+            import valhall_aqk as vk
+            for T, pos0, H, KV, D, seed, edge, order, spad, scale in vk.TEST_CASES:
+                built = (code, meta) if D == defines['D'] else None
+                fails = vk.check(T, pos0, H, KV, D, seed, edge, order, spad, scale, code=built, verbose=False)
+                r.check(fails == 0, f'{name} (D {D}, {T} tokens at {pos0}, {H} heads over {KV}, seed {seed}'
+                                    f'{", edge" if edge else ""}, {order}{f", rows padded {spad}" if spad else ""}'
+                                    f'{f", scale {scale}" if scale else ""}): kernel vs the CPU steps')
             continue
         if name.startswith('swq8'):
             import valhall_swq8 as vs

@@ -12,7 +12,8 @@ matmuls (`swq8`, §12, the bytes of the CPU's `silu_mul` and `quantize_core`) an
 a form of the matmul that writes each slot's output row where a table says, such
 as `buf_my[t][j]` (§13). Outside the experts, `mvb` (§15) multiplies BF16 weight
 rows by f32 activation rows with the bits of `moe_dot4_a16` and `moe_dot4_bf16`:
-the router's logits and PLE's key and value projections.
+the router's logits and PLE's key and value projections. `aqk` (§16) computes the
+prompt attention's scores q · K with the bits of `ap_scores` and `ap_scores4`.
 
 Terms: `K` is the input length of a matrix and `M` its number of rows. The
 gate/up matrix of an expert has `M = 2 * exp_dim` rows (the gate's first) of
@@ -524,6 +525,15 @@ gputest kq swq8.bin wgs=WGS wg=64 regs=64 preload=0x1000 task=0 repeat=R \
 gputest kq mvb_k2048.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
     in0=CASE.tiles in1=CASE.x in2=CASE.work out=OUT_BYTES expect=CASE.expect \
     fau=out,in0,in1,XSTRIDE,in2,U5
+```
+
+`aqk` (§16), with `scripts/valhall_aqk.py --write CASE` (`CASE.qmix`, `CASE.krows`, `CASE.work`;
+`CASE.txt` holds `wgs`, `out_bytes`, `u4`, `u5` and the `fau` list):
+
+```
+gputest kq aqk_d256.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
+    in0=CASE.qmix in1=CASE.krows in2=CASE.work out=OUT_BYTES expect=CASE.expect \
+    fau=out,in0,in1,in2,U4,U5
 ```
 
 
@@ -1195,3 +1205,172 @@ gputest kq mvb_k2048.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
 `CASE.txt` gives `wgs`, `out_bytes`, `xstride` (`4 K`, or more with `--xpad`), `u5`
 and the whole `fau` list. `CASE.expect` holds the CPU's bits for every output
 (`[rows][M]`; with `--scatter`, 0xDEADBEEF in the rows that no token has).
+
+## 16. Attention scores (`aqk.vasm`): q · K of the prompt
+
+`aqk` computes the scores of the prompt's attention, `fmul(q_h · K[p], scale)` for every
+token of a pass, query head h and position p up to the token's own, with the bits of the CPU's
+`ap_scores` and `ap_scores4` (`aarch64/transformer.s`). It is meant for Qwen4's 10 attention
+layers (16 query heads over 2 kv heads of 256 values), where the scores are half of the
+attention's time on the threads (the softmax 6.5 %, the sum over V 44 %). The softmax and the
+sum over V stay on the CPU and take the scores as their input.
+
+### What the CPU computes
+
+`attn_pair_item` computes each score with `ap_scores4` (tiles of 2 tokens × 2 heads × 4
+positions) or `ap_scores` (2 heads × 2 positions); both take `dot_f32`'s steps:
+
+```
+acc[c] = +0.0                                                   c = 4 a + l = 0..15
+for i = 0, 1, ..., D/16 - 1:
+    acc[c] = fma(q[16 i + c], K[p][16 i + c], acc[c])           fmla: one rounding
+s[l]   = (acc[l] + acc[4 + l]) + (acc[8 + l] + acc[12 + l])     l = 0..3: fadd, fadd, fadd
+dot    = (s[0] + s[1]) + (s[2] + s[3])                          faddp, faddp
+score  = fmul(dot, scale)                                       tp_scale = fdiv(1, fsqrt(D))
+```
+
+`ap_scores4` keeps the four columns a of a 64-byte step apart and adds them as `(a0 + a1) +
+(a2 + a3)`: the same chains and the same adds (`scripts/valhall_aqk.py --cpu-check` runs both
+paths). q is the token's head after QK-norm and RoPE (the rows of `buf_dnb`), K the cache's
+f32 row (or the f16 row widened exactly, as `ap_cvt` does). At Qwen4's D = 256 the scale is
+1/16; with D = 128 it is `0x3DB504F3`, which rounds, so the kernel multiplies too.
+
+### The copies: K' and Qmix
+
+The kernel gives each lane one of the 16 chains: lane L keeps chain L of 32 scores (4 heads × 8
+positions), one register per score, so a load brings 4 steps of one chain and is used by 4 or 8
+FMAs. That needs q and K in the lanes' order. The CPU writes these copies (on NEON one `ST4` per
+64 bytes):
+
+- **K'**, per position, D floats: in block m (`d = 64 m .. 64 m + 63`), lane L's 16 bytes at
+  `+ 256 m + 16 L` hold `K[p][64 m + 16 w + L]` for w = 0..3, the steps `i = 4 m .. 4 m + 3` of
+  chain L.
+- **Qmix**, per token and head group g (heads `4 g .. 4 g + 3`), 4 D floats: 4 *mixes* s of D
+  floats; in mix s the same layout as K' with the values of head `4 g + ((L >> 2) ^ s)` in lane L.
+  A mix holds every head in 4 of the lanes, and every (head, lane) is in exactly one mix.
+
+So every load of the kernel is one `LOAD.i128` of 256 contiguous bytes, 4 cache lines.
+`scripts/valhall_aqk.py` makes them (`kprime`, `qmix`) and reads them back (`kprime_rows`,
+`qmix_rows`).
+
+### Why the lanes' sums are the CPU's
+
+Accumulator (s, j) of lane L is chain L of the score (head `4 g + ((L >> 2) ^ s)`, position
+`p0 + j`). Then lanes L and L ^ 4 hold the same score in mixes s and s ^ 1, and L, L ^ 8 in s
+and s ^ 2, so DOT4SUM's first two adds are exchanges with no select:
+
+1. xor 4: `R[s] = acc[s] + CLPER.xor(acc[s ^ 1], 4)` for s = 0, 2 is `c_L + c_(L^4)`: `c_l +
+   c_(4+l)` or `c_(8+l) + c_(12+l)`, in some order of the two operands, which an IEEE add does not
+   see.
+2. xor 8: `T = R[0] + CLPER.xor(R[2], 8)` is `s_l` (l = L & 3) of head `4 g + (L >> 2)`.
+3. xor 1: for positions 2i and 2i + 1, a lane keeps one and sends the other by its bit 0
+   (2 `CSEL`), and adds the partner's: `s0 + s1` or `s2 + s3`.
+4. xor 2: the same by bit 1 for positions 4v + (L & 1) and + 2: `(s0 + s1) + (s2 + s3)`.
+
+Each add takes exactly the two partial sums the CPU adds. Lane L then holds the score (head
+`4 g + (L >> 2)`, position `p0 + 4 v + (L & 3)`) in register v = 0 or 1; `FMA(x, scale, -0.0)`
+is the `fmul`. The chains start with `FMA(q, K, 0x0)`, the CPU's `movi 0` and `fmla`, so a
+score whose products are all -0 is +0 on both sides.
+
+### Interface
+
+**Launch.** `aqk.vasm` is assembled with `-DD=...` (a multiple of 64); `shaders.txt` builds
+`aqk_d256` and `aqk_d256_r16` (`-DXCH=rot16`, below).
+- `.regs 64`, flush-to-zero mode 0: SPD word 0 = `0x00000018`;
+- preloads r55 and r57: word 1 = `0x0280`;
+- workgroups of 64 threads, `ceil(entries / 4)` of them, task increment 4.
+
+| Entry | Content |
+|---|---|
+| u0 | output base: f32 scores, a row of S floats per (token, head) |
+| u1 | Qmix base |
+| u2 | K' base |
+| u3 | work list base |
+| u4 | S (the output's row stride in floats) `\|` entries `<< 32` |
+| u5 | the scale's f32 bits (w0) |
+
+**Work list**: 16 bytes per warp, four u32: the byte offset of the head group's Qmix from u1,
+the byte offset of K' row p0 from u2, the output index of (head `4 g`, position p0), and 0.
+- Warp w of workgroup g takes entry `4 g + w`; an entry past the list exits at once.
+- The warp writes `out[ooff + k S + j]` for k = 0..3, j = 0..7 (two 4-byte stores of 4 rows ×
+  16 bytes), nothing else.
+- Alignment: u1 + qoff and u2 + koff multiples of 16 (the copies are), u0 a multiple of 4.
+- `koff` names 8 consecutive K' rows: a block may read rows past the last position (the K'
+  buffer holds whole blocks), and the scores of those positions land in the row past the
+  token's own, where the softmax does not read.
+- Any order gives the same outputs. `scripts/valhall_aqk.py` makes `tok` (token after token),
+  `bandN` (per kv head, per band of N tokens, block after block, the band's tokens and groups in
+  each block, so the band's q stays in L2 while the K rows stream) and `rand`.
+
+### The kernel (`aqk.vasm`)
+
+| Registers | Use |
+|---|---|
+| r0-r31 | accumulator (s, j) in `r(4 j + s)` |
+| r32-r47 | the 4 mixes of q, 4 steps of the lane's chain each |
+| r48-r51, r52-r55 | K' rows, two buffers (slots 1 and 2), one row in flight while the other is used |
+| r56:r57, r58:r59 | Qmix + qoff + 16 lane, K' + koff + 16 lane |
+| r60, r62 | the lane; its output index `ooff + (lane >> 2) S + (lane & 3)` |
+
+Per block of 64 d: 4 loads of q (slot 0) and 8 of K' (slots 1, 2 in turn), 128 FMA. Then the
+30 CLPER, 30 FADD and 12 CSEL of the sums, 2 FMA and 2 stores. From the listing, per entry (32
+scores, 8192 FMA lanes):
+
+| | `aqk_d256` | `aqk_d256_r16` |
+|---|---|---|
+| instructions | 661 | 707 |
+| issue slots (fma / cvt / sfu / msg) | 659 (544 / 28 / 36 / 51) | 705 (544 / 51 / 59 / 51) |
+| cycles per core: issue, LS | 165, 204 | 176, 204 |
+
+**`-DXCH=rot16`.** The board has run CLPER only as a rotation of the whole warp (`probe_clper`).
+`aqk_d256_r16` makes each xor exchange from those: L ^ m is L + m where bit m of L is clear and
+L - m where it is set, so two rotations (by m and 16 - m) and a CSEL by the lane's bit (xor 8
+is the rotation by 8). Same bits, about 7 % more issue, the same LS bound.
+
+### Expected rate (estimates; the board has not run it)
+
+- The loads bound it: 51 messages of 4 cycles, 204 cycles per entry and core, while the issue
+  needs 165. That is 8192 / 204 = **40 FMA lanes per cycle per core** (`mvb`: 16), 161 G FMA/s on
+  4 cores at 1 GHz; at the 75-87 % of the bound that `mm_qk` and `mvb` reached, 120-140 G FMA/s.
+  The threads compute the scores at about 42 G FMA/s on the four A76 (window 75's profile).
+- Per dispatch at 1 GHz: Qwen4's last pass of 886 tokens in 4 passes of 222 (86,472 entries,
+  708 M FMA lanes) 4.4 ms at the bound, 5.1-5.9 ms expected; the last pass of 2048 tokens in
+  passes of 256 (246,272 entries) 12.6 ms, 14.4-16.7 ms.
+- DRAM: per kv head and band of N tokens the K' rows are read once. For the 886 pass, N = 8
+  makes about 46 MB of K' reads, 3.6 MB of Qmix and 12.6 MB of scores, close to the 15.7 GB/s
+  at 5 ms; N = 16 about 40 MB, if a band's 128 KiB of q stays in L2. Token after token reads K'
+  again for every token. The board's package has all three orders.
+- Blocks of 8 positions do 0.6 % more work than the causal rows need at 886 tokens.
+
+### Validation
+
+`scripts/valhall_aqk.py` checks it offline:
+- `scores` (the reference): the CPU's steps above with the emulator's exactly rounded `fma32`
+  and f32 adds;
+- `--cpu-check`: that reference against the real `ap_scores`, `ap_scores4`, `ap_scores_256` and
+  `ap_scores4_256` (their text from `aarch64/transformer.s` in a small static harness, run under
+  QEMU or natively), on both of `attn_pair_item`'s paths: bit-identical on 113,664 scores of D =
+  256 and 128, typical and edge values (thousands of subnormal scores, +0 and -0, up to 1e30),
+  scales 1/sqrt(D) and 0.3;
+- the kernel in the emulator against the reference, every owned word and every other word left
+  at 0xDEADBEEF: D = 64, 128, 256 (`aqk_d256` and `aqk_d256_r16` themselves), 4-16 heads over 1-2
+  kv heads, typical and edge values (subnormal q and K, zeros of both signs, scores of -0 and of
+  +0 from all -0 products, huge and tiny values, integer ties, cancellations), padded output
+  rows, all orders, idle warps; `scripts/valhall_test.py` runs six cases on each build;
+- **Mesa**: the cross-check passes on all instructions, the CLPER xor forms included.
+
+The checks catch mistakes; each of these gives other bits: the xor 8 stage before xor 4, the
+last adds as `(s0 + s2) + (s1 + s3)`, the steps of a block in the order 1, 0, 3, 2, keep and send
+swapped, two mixes swapped, the `fmul` as an FMA with +0, chains started from -0. Against the
+CPU's code, a model with unfused multiply-adds, with the pairs `(l, 8 + l)` first or with
+sequential last adds fails every comparison.
+
+**On the board**: `gputest kq` (§11) with the files of `valhall_aqk.py --write`
+(`CASE.qmix`, `CASE.krows`, `CASE.work`; `CASE.txt` holds `wgs`, `out_bytes`, `u4`, `u5` and the
+`fau` list):
+
+```
+gputest kq aqk_d256.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
+    in0=CASE.qmix in1=CASE.krows in2=CASE.work out=OUT_BYTES expect=CASE.expect \
+    fau=out,in0,in1,in2,U4,U5
+```

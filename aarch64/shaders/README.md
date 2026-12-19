@@ -20,6 +20,7 @@ on G8 tiles, `KERNELS.md` section 14), which has not run on the board yet.
 | `mm_qk.vasm` | the prompt's expert matmul on G4K / G5K / G8 weights (`KERNELS.md`), bit-identical to the CPU's Q4_K / Q5_K / IQ4_XS batch kernels (`-DTYPE=iq4`: IQ4_XS gate/up, `KERNELS.md` section 14); `-DOUT=scatter` writes each slot's row where a table says (`KERNELS.md` section 13) |
 | `swq8.vasm` | SwiGLU and its int8 quantization between gate/up and down, the bytes of the CPU's `silu_mul` and `quantize_core` (`KERNELS.md` section 12) |
 | `mvb.vasm` | BF16 weight rows x f32 activation rows with the bits of the CPU's `moe_dot4_a16` and `moe_dot4_bf16`: the router's logits, PLE's projections (`KERNELS.md` section 15); checked in the emulator and against the CPU's code, not yet run on the board |
+| `aqk.vasm` | the prompt attention's scores q · K with the bits of the CPU's `ap_scores` and `ap_scores4`: a lane per FMA chain, the DOT4SUM adds as lane exchanges (`KERNELS.md` section 16); `-DXCH=rot16` builds the exchanges from whole-warp rotations only; checked in the emulator and against the CPU's code, not yet run on the board |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
 | `build.sh` | builds every variant into `build/shaders/` |
@@ -35,6 +36,8 @@ python3 -I scripts/valhall_qk.py --scatter     # the scatter form
 python3 -I scripts/valhall_swq8.py             # swq8 against the CPU's steps
 python3 -I scripts/valhall_mvb.py --edge       # mvb against the CPU's steps, edge values
 python3 -I scripts/valhall_mvb.py --cpu-check --as AS --ld LD [--run qemu-aarch64]   # those steps against moe.s
+python3 -I scripts/valhall_aqk.py --edge       # aqk against the CPU's steps, edge values
+python3 -I scripts/valhall_aqk.py --cpu-check --as AS --ld LD [--run qemu-aarch64]   # those steps against transformer.s
 python3 -I scripts/valhall_mesa_check.py --mesa MESA --wheels WHEELS
 ```
 
@@ -98,6 +101,7 @@ table below and in `NAME.meta`.
 | mm_q4k_gu, mm_q4k_dn, mm_q5k_dn (and `_sc`), mm_iq4_gu | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0-u7 (`_sc`: u0-u8; mm_iq4_gu does not read u5, u6), `KERNELS.md` sections 6, 13 and 14 | `KERNELS.md` sections 2-5 and 14 |
 | swq8 | 64 | 0x00000018 | 0x1000 | 64x1x1, `ceil(slots * B / 64)` workgroups | u0 = gate/up outputs, u1 = grouped rows, u2 = slots, u3-u15 constants (`KERNELS.md` section 12) | in: `8E` bytes per slot; out: `6E` bytes per group of 4 slots |
 | mvb_k2048 | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0 = out, u1 = tiles, u2 = x, u3 = x row stride, u4 = work list, u5 = M \| entries << 32 (`KERNELS.md` section 15) | B16T tiles (`64 K` bytes per 32 rows), f32 x rows, 32 floats out per entry |
+| aqk_d256, aqk_d256_r16 | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0 = out, u1 = Qmix, u2 = K', u3 = work list, u4 = S \| entries << 32, u5 = scale (`KERNELS.md` section 16) | Qmix (4 D floats per token and head group), K' rows (D floats), 32 scores out per entry |
 
 For `probe_ls_*`:
 - STEP is 256 for coalesced and 16 for broadcast and strided.

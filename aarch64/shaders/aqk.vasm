@@ -1,0 +1,235 @@
+; SPDX-License-Identifier: MIT
+; aqk: the prompt attention's scores with the CPU's float steps (aarch64/shaders/KERNELS.md
+; section 16). Each entry (qoff, koff, ooff) of the work list gives, for the 4 query heads of a
+; head group of one token (h = 4 g + k, k = 0..3) and 8 positions p0 + j (j = 0..7),
+;   out[ooff + k S + j] = fmul(dot(q_h, K[p0 + j]), scale)
+; with the bits of the CPU's ap_scores / ap_scores4 (aarch64/transformer.s, as gqa_attn_head and
+; dot_f32): per score 16 FMA chains from +0, chain c = 4 a + l taking d = 16 i + c for
+; i = 0, 1, ..., D/16 - 1 in that order, then s_l = (chain l + chain 4 + l) + (chain 8 + l +
+; chain 12 + l) and (s_0 + s_1) + (s_2 + s_3) (fadd, fadd, fadd, faddp, faddp), then fmul by the
+; scale (tp_scale, 1/sqrt(D)).
+;
+; A warp does one entry. Lane L keeps chain L of the 32 scores: accumulator (s, j) of lane L is
+; chain L of head 4 g + ((L >> 2) ^ s), position p0 + j. Its operands come in that order from
+; the copies the CPU makes (KERNELS.md section 16):
+;   - Qmix: per (token, head group) 4 mixes of D floats; mix s, block m (64 floats), lane L,
+;     word w holds q[4 g + ((L >> 2) ^ s)][64 m + 16 w + L]: chain L's 4 steps i = 4 m .. 4 m + 3;
+;   - K': per position D floats; block m, lane L, word w holds K[p][64 m + 16 w + L].
+; So every load is one coalesced LOAD.i128 (256 contiguous bytes a warp) of 4 steps of a
+; lane's chain, and the 4 mixes of a head group make the first two adds of DOT4SUM lane
+; exchanges with no select: CLPER xor 4, then xor 8, pair each lane's chain with the same
+; score's chain in the partner lane (lanes L and L ^ 4 hold the same score in mixes s and s ^ 1).
+; The last two adds (xor 1, xor 2) pair the scores of positions j, j + 1, then j, j + 2, with
+; a CSEL by the lane's bit (keep one, send the other). Then lane L holds score (head 4 g +
+; (L >> 2), position p0 + 4 v + (L & 3)) in register v = 0 (r0) or 1 (r16): one FMA by the
+; scale with -0 (fmul) and one 4-byte store each.
+;
+; Per entry: 48 LOAD.i128 (4 of q and 8 of K per block of 64 d), 512 FMA, then 30 CLPER, 30
+; FADD, 12 CSEL. Every add pairs exactly the CPU's partial sums (KERNELS.md section 16).
+;
+; Assembled with -DD=... (the head size, a multiple of 64, at most 1024: the loads' immediate
+; offsets reach 7 rows of 4 D bytes). -DXCH=rot16 makes each xor exchange from whole-warp
+; rotations (two, and a CSEL; xor 8 is one rotation), the CLPER form the board's probe ran.
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r55 and r57
+;         (word 1 = 0x0280)
+;   WG    64 x 1 x 1, ceil(entries / 4) workgroups: warp w of workgroup g takes entry 4 g + w,
+;         an entry past u4.w1 exits at once; task increment 4
+;   FAU   u0 = out (f32), u1 = Qmix (4 D floats per token and head group), u2 = K' (D floats
+;         per position), u3 = the work list (16 bytes per entry: u32 byte offset of the head
+;         group's Qmix from u1, byte offset of K' row p0 from u2, float index of out[head 4 g][p0],
+;         0), u4.w0 = S (the output's row stride in floats: one row per head), u4.w1 = entries,
+;         u5.w0 = the scale's f32 bits
+; Check: scripts/valhall_aqk.py runs it in the emulator against a NumPy model of the CPU's
+; steps, bit for bit, and that model against the CPU's ap_scores and ap_scores4.
+
+.regs 64
+.preload r55 r57
+.wg_size 64
+.fau 0 out f32 scores: entry (qoff, koff, ooff) writes ooff + k S + j, head k = 0..3, position j = 0..7
+.fau 1 qmix the 4 mixes of a token's head group, 4 D floats (KERNELS.md section 16)
+.fau 2 krows K' rows, D floats each, in the lanes' order (KERNELS.md section 16)
+.fau 3 work the work list, 16 bytes per warp: u32 Qmix offset, K' offset (bytes), output index, 0
+.fau 4 dims w0 = S (the output's row stride in floats), w1 = work-list entries
+.fau 5 scale w0 = the scale (f32 bits), w1 = 0
+.ifndef D
+.set D 256
+.endif
+.if D % 64 != 0 or D < 64 or D > 1024
+.error D must be a multiple of 64, at most 1024
+.endif
+.ifndef XCH
+.set XCH "xor"
+.endif
+.if XCH != "xor" and XCH != "rot16"
+.error XCH must be xor or rot16
+.endif
+.set NB {D >> 6}
+.set QB {4 * D}
+.meta D {D}
+.meta qmix_bytes {16 * D}
+.meta krow_bytes {4 * D}
+.meta positions 8
+.meta heads 4
+.meta work warp
+.meta xch {XCH}
+
+; registers
+;   r0-r31  accumulators: (mix s, position j) in r(4 j + s), lane L = chain L
+;   r32-r47 the 4 mixes of q, 4 steps of the lane's chain each: mix s in r(32 + 4 s) .. + 3
+;   r48-r51, r52-r55  K' rows, two buffers (slots 1 and 2)
+;   r56:r57 Qmix + qoff + 16 lane    r58:r59 K' + koff + 16 lane
+;   r60 the lane    r62 the lane's output index: ooff + (lane >> 2) S + (lane & 3)
+
+; the 16 FMA of position \j with K' buffer \kb (4 steps of 4 mixes, step by step, so each
+; chain takes its steps in order); \first = 1: block 0, whose step 0 starts each chain at +0
+; (the CPU's movi 0, then fmla); \wt: a slot to wait for after the last FMA (0: none)
+.macro FMAK kb, j, first, wt
+.irp w, 0, 1, 2, 3
+.irp s, 0, 1, 2, 3
+.if \first == 1 and \w == 0
+    FMA.f32 r{4 * \j + \s}, r{32 + 4 * \s + \w}, r{\kb + \w}, 0x0
+.else
+.if \wt != 0 and \w == 3 and \s == 3
+    FMA.f32.wait{\wt} r{4 * \j + \s}, r{32 + 4 * \s + \w}, r{\kb + \w}, r{4 * \j + \s}
+.else
+    FMA.f32 r{4 * \j + \s}, r{32 + 4 * \s + \w}, r{\kb + \w}, r{4 * \j + \s}
+.endif
+.endif
+.endr
+.endr
+.endm
+
+; XOR \r, \m, \mask: register r\r takes the value of lane L ^ \m (\m = 1, 2, 4 or 8) in lane L.
+; XCH xor: one CLPER.xor. XCH rot16 uses only the CLPER form the board's probe ran (rotate, the
+; whole warp, a uniform index): L ^ m is lane L + m where bit m of L is clear and L - m where it
+; is set, so two rotations (by m and by 16 - m into r40, r41) and a CSEL by the lane's bit m (in
+; r\mask); xor 8 is the rotation by 8 alone.
+.macro XOR r, m, mask
+.if XCH == "xor"
+.if \m == 1
+    CLPER.i32.xor r\r, r\r, 0x3020100.b11
+.endif
+.if \m == 2
+    CLPER.i32.xor r\r, r\r, 0x3020100.b22
+.endif
+.if \m == 4
+    CLPER.i32.xor r\r, r\r, 0x07060504.b00
+.endif
+.if \m == 8
+    CLPER.i32.xor r\r, r\r, 0x0B0A0908.b00
+.endif
+.else
+.if \m == 8
+    CLPER.i32.rotate r\r, r\r, 0x0B0A0908.b00
+.else
+.if \m == 1
+    CLPER.i32.rotate r40, r\r, 0x3020100.b11
+    CLPER.i32.rotate r41, r\r, 0x0F0E0D0C.b33
+.endif
+.if \m == 2
+    CLPER.i32.rotate r40, r\r, 0x3020100.b22
+    CLPER.i32.rotate r41, r\r, 0x0F0E0D0C.b22
+.endif
+.if \m == 4
+    CLPER.i32.rotate r40, r\r, 0x07060504.b00
+    CLPER.i32.rotate r41, r\r, 0x0F0E0D0C.b00
+.endif
+    CSEL.u32.ne r\r, r\mask, 0x0, r41, r40
+.endif
+.endif
+.endm
+
+; block \m (d = 64 m .. 64 m + 63): the 4 mixes of q (slot 0), K' rows p0 .. p0 + 7 in turn,
+; two in flight (rows of even j in r48-r51 on slot 1, odd j in r52-r55 on slot 2)
+.macro BLOCK m
+.set F {1 if \m == 0 else 0}
+    LOAD.i128.unsigned.slot0 @r32:r33:r34:r35, [r56:r57], offset:{256 * \m}
+    LOAD.i128.unsigned.slot0 @r36:r37:r38:r39, [r56:r57], offset:{QB + 256 * \m}
+    LOAD.i128.unsigned.slot0 @r40:r41:r42:r43, [r56:r57], offset:{2 * QB + 256 * \m}
+    LOAD.i128.unsigned.slot0 @r44:r45:r46:r47, [r56:r57], offset:{3 * QB + 256 * \m}
+    LOAD.i128.unsigned.slot1 @r48:r49:r50:r51, [r58:r59], offset:{256 * \m}
+    LOAD.i128.unsigned.slot2.wait01 @r52:r53:r54:r55, [r58:r59], offset:{QB + 256 * \m}
+    FMAK 48, 0, {F}, 0
+    LOAD.i128.unsigned.slot1.wait2 @r48:r49:r50:r51, [r58:r59], offset:{2 * QB + 256 * \m}
+    FMAK 52, 1, {F}, 0
+    LOAD.i128.unsigned.slot2.wait1 @r52:r53:r54:r55, [r58:r59], offset:{3 * QB + 256 * \m}
+    FMAK 48, 2, {F}, 0
+    LOAD.i128.unsigned.slot1.wait2 @r48:r49:r50:r51, [r58:r59], offset:{4 * QB + 256 * \m}
+    FMAK 52, 3, {F}, 0
+    LOAD.i128.unsigned.slot2.wait1 @r52:r53:r54:r55, [r58:r59], offset:{5 * QB + 256 * \m}
+    FMAK 48, 4, {F}, 0
+    LOAD.i128.unsigned.slot1.wait2 @r48:r49:r50:r51, [r58:r59], offset:{6 * QB + 256 * \m}
+    FMAK 52, 5, {F}, 0
+    LOAD.i128.unsigned.slot2.wait1 @r52:r53:r54:r55, [r58:r59], offset:{7 * QB + 256 * \m}
+    FMAK 48, 6, {F}, 2
+    FMAK 52, 7, {F}, 0
+.endm
+
+    ; the warp's entry e = 4 workgroup + (local id >> 4); none past the list
+    RSHIFT_AND.i32 r62, r55, 0x07060504.b00, 0xFFFFFFFF
+    LSHIFT_AND.i32 r63, r57, 0x3020100.b22, 0xFFFFFFFF
+    IADD.u32 r62, r62, r63
+    ICMP_OR.u32.ge.i1 r63, r62, dims.w1, 0x0
+    BRANCHZ.reconverge r63, offset:idle
+    SHADDX.u64 [r60:r61], work, [r62:r63].w0, shift:0x4
+    LOAD.i128.unsigned.slot0.wait0 @r48:r49:r50:r51, [r60:r61], offset:0   ; qoff, koff, ooff, 0
+    MOV.i32 r60, lane_id.w0
+    LSHIFT_AND.i32 r53, r60, 0x07060504.b00, 0xFFFFFFFF    ; 16 lane
+    IADD.u32 r48, r48, r53                                 ; qoff + 16 lane
+    IADD.u32 r52, r49, r53                                 ; koff + 16 lane
+    SHADDX.u64 [r56:r57], qmix, [r48:r49].w0, shift:0x0
+    SHADDX.u64 [r58:r59], krows, [r52:r53].w0, shift:0x0
+    RSHIFT_AND.i32 r54, r60, 0x3020100.b22, 0xFFFFFFFF    ; lane >> 2: the head
+    IMUL.i32 r54, r54, dims.w0
+    IADD.u32 r62, r50, r54
+    IADD_IMM.i32 r55, 0x0, #3
+    LSHIFT_AND.i32 r54, r60, 0x0.b00, r55                  ; lane & 3: the position
+    IADD.u32 r62, r62, r54                                 ; ooff + (lane >> 2) S + (lane & 3)
+.set m 0
+.rept NB
+    BLOCK {m}
+.set m {m + 1}
+.endr
+    ; DOT4SUM across the lanes. xor 4: lanes L, L ^ 4 hold one score in mixes s, s ^ 1
+.if XCH == "rot16"
+    IADD_IMM.i32 r34, 0x0, #4
+    LSHIFT_AND.i32 r36, r60, 0x0.b00, r34                  ; lane & 4
+.endif
+.irp j, 0, 1, 2, 3, 4, 5, 6, 7
+    XOR {4 * \j + 1}, 4, 36
+    FADD.f32 r{4 * \j}, r{4 * \j}, r{4 * \j + 1}
+    XOR {4 * \j + 3}, 4, 36
+    FADD.f32 r{4 * \j + 2}, r{4 * \j + 2}, r{4 * \j + 3}
+.endr
+    ; xor 8: the two halves of a head's lanes; lane L now holds s_(L & 3) of head L >> 2
+.irp j, 0, 1, 2, 3, 4, 5, 6, 7
+    XOR {4 * \j + 2}, 8, 0
+    FADD.f32 r{4 * \j}, r{4 * \j}, r{4 * \j + 2}
+.endr
+    IADD_IMM.i32 r34, 0x0, #1
+    LSHIFT_AND.i32 r32, r60, 0x0.b00, r34                  ; lane & 1
+    IADD_IMM.i32 r34, 0x0, #2
+    LSHIFT_AND.i32 r33, r60, 0x0.b00, r34                  ; lane & 2
+    ; xor 1: positions 2 i (lanes of bit 0 clear) and 2 i + 1 (set): s0 + s1, s2 + s3
+.irp i, 0, 1, 2, 3
+    CSEL.u32.ne r{8 * \i + 1}, r32, 0x0, r{8 * \i + 4}, r{8 * \i}      ; keep
+    CSEL.u32.ne r{8 * \i + 2}, r32, 0x0, r{8 * \i}, r{8 * \i + 4}      ; send
+    XOR {8 * \i + 2}, 1, 32
+    FADD.f32 r{8 * \i}, r{8 * \i + 1}, r{8 * \i + 2}
+.endr
+    ; xor 2: positions 4 v + (bit 0) (bit 1 clear) and + 2 (set): (s0 + s1) + (s2 + s3)
+.irp v, 0, 1
+    CSEL.u32.ne r{16 * \v + 1}, r33, 0x0, r{16 * \v + 8}, r{16 * \v}
+    CSEL.u32.ne r{16 * \v + 2}, r33, 0x0, r{16 * \v}, r{16 * \v + 8}
+    XOR {16 * \v + 2}, 2, 33
+    FADD.f32 r{16 * \v}, r{16 * \v + 1}, r{16 * \v + 2}
+.endr
+    FMA.f32 r0, r0, scale.w0, 0x0.neg                      ; fmul by the scale
+    FMA.f32 r16, r16, scale.w0, 0x0.neg
+    SHADDX.u64 [r34:r35], out, [r62:r63].w0, shift:0x2
+    STORE.i32.slot0.wait0 @r0, [r34:r35], offset:0               ; positions p0 + (lane & 3)
+    STORE.i32.slot0.end @r16, [r34:r35], offset:16         ;           p0 + 4 + (lane & 3)
+idle:
+    NOP.end
