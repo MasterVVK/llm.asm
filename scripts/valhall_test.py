@@ -14,7 +14,7 @@ Offline tests of the Valhall tool chain (no GPU, no network, no Docker):
 3. shaders: every variant of aarch64/shaders/shaders.txt assembles, and runs in
    scripts/valhall_emu.py with results checked against Python (the expert kernels
    against scripts/valhall_qk.py, swq8 against valhall_swq8.py, mvb against
-   valhall_mvb.py);
+   valhall_mvb.py, dnh against valhall_dnh.py);
 4. emulator: a missing wait is caught at run time ("poison").
 """
 
@@ -432,6 +432,13 @@ def test_shaders(r):
                 r.check(fails == 0, f'{name} (M {M}, K {K}, {T} tokens, seed {seed}{", edge" if edge else ""}, '
                                     f'{order}{", scattered rows" if scatter else ""}{f", x padded {xpad}" if xpad else ""}): '
                                     'kernel vs the CPU steps')
+            continue
+        if name.startswith('dnh'):
+            import valhall_dnh as vd
+            for T, heads, seed, edge, j0, wgs in vd.TEST_CASES:
+                fails = vd.check(T, heads, seed, edge, j0, defines['VARIANT'], code=(code, meta), wgs=wgs, verbose=False)
+                r.check(fails == 0, f'{name} ({T} tokens, heads {j0}..{j0 + heads - 1}, workgroups {list(wgs)}'
+                                    f'{", edge" if edge else ""}): kernel vs the CPU steps')
             continue
         if name.startswith('swq8'):
             import valhall_swq8 as vs

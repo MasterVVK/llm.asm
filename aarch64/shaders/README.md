@@ -20,6 +20,7 @@ on G8 tiles, `KERNELS.md` section 14), which has not run on the board yet.
 | `mm_qk.vasm` | the prompt's expert matmul on G4K / G5K / G8 weights (`KERNELS.md`), bit-identical to the CPU's Q4_K / Q5_K / IQ4_XS batch kernels (`-DTYPE=iq4`: IQ4_XS gate/up, `KERNELS.md` section 14); `-DOUT=scatter` writes each slot's row where a table says (`KERNELS.md` section 13) |
 | `swq8.vasm` | SwiGLU and its int8 quantization between gate/up and down, the bytes of the CPU's `silu_mul` and `quantize_core` (`KERNELS.md` section 12) |
 | `mvb.vasm` | BF16 weight rows x f32 activation rows with the bits of the CPU's `moe_dot4_a16` and `moe_dot4_bf16`: the router's logits, PLE's projections (`KERNELS.md` section 15); checked in the emulator and against the CPU's code, not yet run on the board |
+| `dnh.vasm` | a probe: Gated DeltaNet's heads over a prompt pass, the state in registers, with the bits of the CPU's `dn_head_core` before its gated norm (`KERNELS.md` section 16); `-DVARIANT=csel` (`dnh`) or `reload` (`dnh_rl`); checked in the emulator and against the CPU's code, not yet run on the board |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
 | `build.sh` | builds every variant into `build/shaders/` |
@@ -28,13 +29,15 @@ on G8 tiles, `KERNELS.md` section 14), which has not run on the board yet.
 
 ```
 aarch64/shaders/build.sh                       # build/shaders/NAME.{bin,meta,lst,mesa}
-python3 -I scripts/valhall_test.py             # offline tests, about 90 s
+python3 -I scripts/valhall_test.py             # offline tests, about 2 minutes
 python3 -I scripts/valhall_qk.py --type q5k    # one kernel check (KERNELS.md)
 python3 -I scripts/valhall_qk.py --type iq4 --extreme   # IQ4_XS on G8, edge values
 python3 -I scripts/valhall_qk.py --scatter     # the scatter form
 python3 -I scripts/valhall_swq8.py             # swq8 against the CPU's steps
 python3 -I scripts/valhall_mvb.py --edge       # mvb against the CPU's steps, edge values
 python3 -I scripts/valhall_mvb.py --cpu-check --as AS --ld LD [--run qemu-aarch64]   # those steps against moe.s
+python3 -I scripts/valhall_dnh.py --tokens 13 --heads 1 --wgs 0 [--edge] [--variant reload]   # dnh against the CPU's steps
+python3 -I scripts/valhall_dnh.py --cpu-check --as AS --ld LD [--run qemu-aarch64]   # those steps against q35.s
 python3 -I scripts/valhall_mesa_check.py --mesa MESA --wheels WHEELS
 ```
 
@@ -98,6 +101,7 @@ table below and in `NAME.meta`.
 | mm_q4k_gu, mm_q4k_dn, mm_q5k_dn (and `_sc`), mm_iq4_gu | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0-u7 (`_sc`: u0-u8; mm_iq4_gu does not read u5, u6), `KERNELS.md` sections 6, 13 and 14 | `KERNELS.md` sections 2-5 and 14 |
 | swq8 | 64 | 0x00000018 | 0x1000 | 64x1x1, `ceil(slots * B / 64)` workgroups | u0 = gate/up outputs, u1 = grouped rows, u2 = slots, u3-u15 constants (`KERNELS.md` section 12) | in: `8E` bytes per slot; out: `6E` bytes per group of 4 slots |
 | mvb_k2048 | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0 = out, u1 = tiles, u2 = x, u3 = x row stride, u4 = work list, u5 = M \| entries << 32 (`KERNELS.md` section 15) | B16T tiles (`64 K` bytes per 32 rows), f32 x rows, 32 floats out per entry |
+| dnh, dnh_rl | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, 16 workgroups per value head | u0 = state out, u1 = state in, u2 = rows of buf_dnb, u3 = gates, u4 = o, u5 = T \| j0 << 32, u6 = 64 heads \| 8192 << 32, u7, u8 = lane thresholds (`KERNELS.md` section 16) | the state: 64 KiB per value head; rows 48 KiB per token; gates 16 bytes per token and head; o 16 KiB per token |
 
 For `probe_ls_*`:
 - STEP is 256 for coalesced and 16 for broadcast and strided.
