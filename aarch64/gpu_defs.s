@@ -100,10 +100,15 @@
         // Existing user memory (MEM_IMPORT of a USER_BUFFER): read by the CPU
         // and the GPU only, so its pages are pinned without FOLL_WRITE and a
         // read-only mapping works; the kernel requires CACHED_CPU. Address and
-        // length must be multiples of the cache line (64 bytes).
+        // length must be multiples of the cache line (64 bytes). Only for
+        // memory already written: a page of anonymous memory that the process
+        // has not written yet is pinned as the zero page, and the process's
+        // later writes go to a copy of its own that the GPU never sees.
         .equ GMEM_IMPORT_RO,    0x01005
-        // The same, writable by the GPU too (pinned with FOLL_WRITE): a buffer
-        // the GPU writes and the CPU reads after it (gpux.s: buf_my).
+        // The same, writable by the GPU too (pinned with FOLL_WRITE, so each
+        // page is the process's own): a buffer the GPU writes and the CPU
+        // reads after it (gpux.s: buf_my), or one the CPU writes after the
+        // import (gpux.s: buf_mbxb for the router).
         .equ GMEM_IMPORT_RW,    0x0100D
         .equ IMPORT_USER_BUFFER, 3
         .equ GPU_ALLOC_LIMIT,   (64 << 20)      // total of our allocations

@@ -152,7 +152,7 @@ They stay for the run (40 MiB for Qwen4). Otherwise the router stays on the thre
 
 **Per prompt** (`gpux_rbegin`, before the layers of `q35_prefill`). The GPU takes the prompt's router when:
 - the prompt runs at least 32 tokens (MAX_BATCH: fewer are faster on the threads, and `--mtp-spec`'s passes stay there) and at most the logits' 16384;
-- its rows of `buf_mbxb` are in the GPU's address space. That is a second import (slot 1 of `gpu.s`; `buf_my`'s is slot 0), read-only for the GPU and kept while it holds the prompt's rows, as `buf_my`'s. It is made once the GPU thread is idle (`gx_idle`, which also ends a warm-up).
+- its rows of `buf_mbxb` are in the GPU's address space. That is a second import (slot 1 of `gpu.s`; `buf_my`'s is slot 0), kept while it holds the prompt's rows, as `buf_my`'s. It is made once the GPU thread is idle (`gx_idle`, which also ends a warm-up). It is writable by the GPU, as `buf_my`'s, though `mvb` only reads it: see "Coherence" for why it must not be read-only.
 
 **Per pass.** After the MLP mixer (`q4_pf_mix` on the threads, `q35_mixn` with the NPU) the pass's rows of `buf_mbxb` hold the experts' input. `q35_prefill` posts a job to the GPU thread's queue (`gpux_rpost`: the layer, B tokens, the pass's first row; `gx_rq`, 256 jobs, in order) and goes on with the shared expert and the next pass.
 
@@ -170,7 +170,10 @@ They stay for the run (40 MiB for Qwen4). Otherwise the router stays on the thre
 - for prompts below 32 tokens or above 16384;
 - when the import fails (for that prompt);
 - with `--gpu-check`, which compares the two;
-- for the layer of a failed router dispatch; the GPU is then off for the rest of the run, as for the experts.
+- for the layer of a failed router dispatch; the GPU is then off for the rest of the run, as for the experts;
+- from a layer whose logits came back all zero (`gx_rzero`, below) to the end of the run.
+
+**A self-check.** After a layer's jobs `gpux_rwait` looks at the logits of each job's first token (out of the caches first). A router of real weights never gives exactly +0 for all 256 experts of a token, so a job whose row is all +0 means the GPU did not see the weights or the input. Then "ERROR: the router's logits of layer L came back all zero (row R)" is printed, that layer's router runs on the threads, and so do the rest of the run's (with `--gpu-check` the layer is still compared). It costs a few KiB a layer.
 
 ## The work
 
@@ -203,6 +206,8 @@ The STORE_STATEs are synchronous (no wait mask) and go into the event page after
 The GPU is not coherent with the CPUs' caches, and the rule has two halves.
 
 **Memory the GPU reads** (tiles, rows, work lists, the row table) is cleaned by the core that wrote it: DC CVAC over exactly what it wrote, then DSB, before the release that leads to the dispatch. The router's input rows of `buf_mbxb` too: the MLP mixer's means (`q4_mean_item`, `q4_means_item`) clean the row (or the item's 2 KiB of it) while the prompt's router is on the GPU, and nothing writes those rows again in the layer. The GPU's own caches may still hold an earlier layer's lines of them; each dispatch begins with the GPU's caches cleaned and invalidated.
+
+**Imported memory must be pinned for writing when the CPU writes it after the import.** kbase pins a user buffer's pages at STICKY_RESOURCE_MAP, with FOLL_WRITE only for a writable import. A page of the engine's anonymous memory that nothing has written yet is then, for a read-only import, the shared zero page. The CPU's later writes go to a page of the process's own that the GPU never sees, and DC CVAC cannot help. That is what GPU window 76 showed: `buf_mbxb`'s rows of the first prompt were imported read-only before its passes wrote them, `mvb` ran its full work and every logit came back +0 (`--gpu-check`: GPU 0x00000000 in all 40 layers; without it every token chose the same experts). The import is now writable (`gpu_import_rw`), which makes each page the process's own at the pin, as for `buf_my`.
 
 **Memory the GPU writes** has no dirty line in a CPU's cache while it does, and its readers clean and invalidate it (DC CIVAC, the only invalidation EL0 has) after the GPU's completion and before any load:
 - `gx_gu`, `gx_out` and the router's logits are never written by a CPU (`moe_rsel_item` and the check DC CIVAC the logits first, and choose on a copy);
@@ -277,7 +282,8 @@ The IQ4_XS path (G8), under QEMU and with test-only tools:
 - The full Qwen4 model gives the tokens of the commit before, with and without `--gpu` (no GPU device: those experts stay on the threads).
 
 The router's logits (`mvb`), under QEMU and with test-only tools:
-- A copy of the fake kbase runs `mvb` too: KERNELS.md section 15 on the engine's tiles, work list and FAU table, the x rows only through a mapped import's alias, the outputs only into GPU memory. It also keeps two imports live, and takes each expert kernel's K or E from its test binary, so that the experts' kernels run at Qwen4's shapes as well.
+- A copy of the fake kbase runs `mvb` too: KERNELS.md section 15 on the engine's tiles, work list and FAU table, the x rows only through a mapped import's alias, the outputs only into GPU memory. It also keeps two imports live, and takes each expert kernel's K or E from its test binary, so that the experts' kernels run at Qwen4's shapes as well. Since window 76 it pins a read-only import as kbase does: a page not resident at MEM_IMPORT (`mincore`) reads as zeros through the alias, whatever the CPU writes there later.
+- With it the build of window 76 (a read-only import) gives what the board gave: `--gpu-check` "8704 of 8704 values differ; the first: token 0, expert 0: GPU 0x00000000" in all 4 layers; without it every token chooses the same experts, and the logits and tokens differ. The fixed build gives the logits of the commit before. The self-check fires in a test build with the read-only import put back, and when the fake reads x as zeros: the message once (layer 0), the router on the threads from there, the logits of the commit before.
 - A 4-layer copy of Qwen4 (IQ4_XS gate/up, Q5_K down; BF16 routers; PLE), prompts of 34 and 215 tokens in passes of 32 (2 and 7 jobs a layer; a last pass of 2 tokens goes through `q4_means_item`):
   - the logits and tokens of the commit before: with the router alone on the GPU (the experts' dispatches empty) and with the experts too (G8 gate/up, `swq8`, the scatter into `buf_my`: both imports live); with each job run only at its wait; with `--batch 1`; without `mvb_k2048`; without a device;
   - `--gpu-check`: the router's logits equal in every layer (8,704 values a layer at 34 tokens, 55,040 at 215), and the experts' outputs too;

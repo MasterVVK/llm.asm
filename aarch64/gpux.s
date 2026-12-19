@@ -55,14 +55,17 @@
 // The router's logits (mvb_k2048, with or without the experts' kernels; the
 // layers' routers in BF16 rows, q4_rows_bf16): gpux_init makes the B16T tiles
 // of every layer's router once (gx_rinit). In a prompt (gpux_rbegin) its
-// rows of buf_mbxb are imported read-only for the GPU (a second import), and
-// after the MLP mixer of each pass q35_prefill posts a job of the GPU thread
-// (gpux_rpost): mvb writes the pass's logits [token][expert] into gx_rlog
-// while the CPUs and the NPU go on with the shared expert and the next pass.
+// rows of buf_mbxb are imported for the GPU (a second import, pinned for
+// writing as buf_my's: a read-only pin of rows not written yet would pin the
+// zero page), and after the MLP mixer of each pass q35_prefill posts a job of
+// the GPU thread (gpux_rpost): mvb writes the pass's logits [token][expert]
+// into gx_rlog while the CPUs and the NPU go on with the shared expert and
+// the next pass.
 // moe_layer_batch then waits for the layer's jobs (gpux_rwait) and makes the
 // same choices and weights from those logits (moe_rsel_item), which have the
 // bits of moe_dot4_a16; else (no kernel, few tokens, a failure) the CPU's
-// router as before. q4_mean_item cleans the rows the GPU reads.
+// router as before. q4_mean_item cleans the rows the GPU reads. A layer whose
+// logits come back all zero turns the router back to the CPU for the run.
 // ============================================================================
         .include "constants.s"
         .include "gpu_defs.s"
@@ -4245,13 +4248,17 @@ gx_idle:
 9:      ret
 
 // uint64 gx_rimport(void *lo x0, uint64 bytes x1) -> 1 when lo .. lo + bytes
-// (buf_mbxb's rows of the prompt: gpux_rbegin) are in the GPU's address space,
-// read-only for it (import slot 1; buf_my's is slot 0): gx_rx_gpu = the
-// GPU's address of lo. As gx_import does for buf_my: the import that holds
-// them is kept, else they are imported in its place from lo's page, after the
-// old one is dropped (gx_rimp_drop); a range that failed is not tried again,
-// nor one above GX_IMPORT_MAX bytes. The main thread, with the GPU's threads
-// idle; slot 0 chosen again after.
+// (buf_mbxb's rows of the prompt: gpux_rbegin) are in the GPU's address space
+// (import slot 1; buf_my's is slot 0): gx_rx_gpu = the GPU's address of lo.
+// As gx_import does for buf_my: the import that holds them is kept, else they
+// are imported in its place from lo's page, after the old one is dropped
+// (gx_rimp_drop); a range that failed is not tried again, nor one above
+// GX_IMPORT_MAX bytes. Writable by the GPU, as buf_my's, though it only reads
+// them: kbase pins such pages with FOLL_WRITE, which gives each page the
+// process has not written yet a page of its own. A read-only import pins the
+// zero page for them, and the CPU's writes in the prompt's passes then go to
+// copies the GPU never sees (GPU window 76: every logit +0). The main thread,
+// with the GPU's threads idle; slot 0 chosen again after.
 gx_rimport:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -4281,7 +4288,7 @@ gx_rimport:
         bl      gpu_import_slot
         and     x0, x19, #~4095                 // from lo's page on
         sub     x1, x21, x0
-        bl      gpu_import                      // read-only for the GPU
+        bl      gpu_import_rw                   // pinned for writing (above)
         tbnz    x0, #63, 6f
         bl      gpu_import_mmap
         cbz     x0, 6f
@@ -4388,11 +4395,15 @@ gpux_rpost:
         b.hi    9f
         mov     x15, x0                         // l
         mov     x17, x2                         // B
-        ADR_L   x9, gx_rl_layer                 // the layer's tokens so far
-        ldp     x10, x11, [x9]
-        cmp     x10, x15
-        csel    x11, x11, xzr, eq
-        add     x11, x11, x17
+        ADR_L   x9, gx_rl_layer                 // the layer's tokens so far; at
+        ldp     x10, x11, [x9]                  // its first job, where its jobs
+        cmp     x10, x15                        // start in the queue
+        b.eq    0f
+        mov     x11, #0
+        ADR_L   x12, gx_rq_post
+        ldr     w12, [x12]
+        str     x12, [x9, #16]                  // gx_rl_first
+0:      add     x11, x11, x17
         stp     x15, x11, [x9]
         ADR_L   x9, gx_rstart
         ldr     x9, [x9]
@@ -4435,7 +4446,12 @@ gpux_rpost:
 // compares after moe_router_item). Waits for every job of the queue; the
 // layer's counts (the GPU's busy time and submissions from gx_rly, the
 // wait) into gx_lv 30-32 for --gpu-layers and into the prompt's. A failed job
-// turns the GPU off for the rest of the run (gx_stop).
+// turns the GPU off for the rest of the run (gx_stop). A self-check: when the
+// logits of a job's first token are all +0 (gx_rzero), which no router of
+// real weights and input gives, the GPU did not see the weights or the input
+// (GPU window 76: a read-only import), and the router stays on the CPU for
+// the rest of the run (a message; with --gpu-check the layer is still
+// compared).
 gpux_rwait:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -4501,7 +4517,20 @@ gpux_rwait:
         b.ne    .Lrw_no
         cmp     x11, x20
         b.ne    .Lrw_no
-        ADR_L   x9, gx_check                    // --gpu-check: the CPU chooses,
+        bl      gx_rzero                        // a job's logits all +0?
+        mov     x21, x0
+        cbz     x21, 31f
+        ADR_L   x9, gx_rk                       // then the router on the CPU
+        str     xzr, [x9]                       // from now
+        ADR_L   x9, gx_ract
+        str     xzr, [x9]
+        ADR_L   x9, gx_cv
+        sub     x10, x21, #1
+        stp     x19, x10, [x9]
+        ADR_L   x0, gxr_rzero
+        mov     x1, x9
+        bl      gx_fields
+31:     ADR_L   x9, gx_check                    // --gpu-check: the CPU chooses,
         ldr     x9, [x9]                        // gpux_rcheck compares
         cbz     x9, 3f
         ADR_L   x9, gx_rchk
@@ -4509,7 +4538,8 @@ gpux_rwait:
         mov     x10, #1
         str     x10, [x9, #16]
         b       .Lrw_no
-3:      mov     x0, #1
+3:      cbnz    x21, .Lrw_no
+        mov     x0, #1
         b       .Lrw_ret
 .Lrw_fail:
         ADR_L   x0, gxm_rfail
@@ -4519,6 +4549,55 @@ gpux_rwait:
         mov     x0, #0
 .Lrw_ret:
         ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 gx_rzero(void) -> 0, or 1 + the first row of the layer's first job
+// (gx_rl_first .. gx_rq_post) whose first token's logits (out of the CPUs'
+// caches first) are all +0: gpux_rwait's self-check, after every job is done.
+gx_rzero:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x9, gx_rl_first
+        ldr     w19, [x9]                       // the layer's first job
+        ADR_L   x9, gx_rq_post
+        ldr     w20, [x9]
+        ADR_L   x9, g_ctx
+        ldr     x21, [x9, #CTX_N_EXP]
+        lsl     x21, x21, #2                    // a row's bytes
+1:      cmp     w19, w20
+        b.eq    8f
+        ADR_L   x9, gx_rq
+        and     w10, w19, #(GX_RQ_MAX - 1)
+        add     x9, x9, x10, lsl #4
+        ldr     w22, [x9, #8]                   // its first row
+        ADR_L   x9, gx_rlog
+        ldr     x9, [x9]
+        madd    x0, x22, x21, x9
+        mov     x1, x21
+        bl      gpu_cache_inval
+        ADR_L   x9, gx_rlog
+        ldr     x9, [x9]
+        madd    x0, x22, x21, x9
+        mov     x1, x21
+        movi    v0.16b, #0
+2:      ldp     q1, q2, [x0], #32
+        orr     v0.16b, v0.16b, v1.16b
+        orr     v0.16b, v0.16b, v2.16b
+        subs    x1, x1, #32
+        b.ne    2b
+        fmov    x9, d0
+        mov     x10, v0.d[1]
+        orr     x9, x9, x10
+        cbz     x9, 7f
+        add     w19, w19, #1
+        b       1b
+7:      add     x0, x22, #1
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -4724,13 +4803,13 @@ gx_rq_drain:
 // of 4 tiles token after token, so that the 4 warps of a workgroup share the
 // token's x, which in GPU window 9 took 2.56 ms a pass of 256 tokens against
 // 7.04 ms tile after tile, with each tile's tokens in turn (GX_RORDER = 0,
-// which re-reads x), then out of the caches; its FAU table (GXD_FAUR: u0 the logits, u1 the layer's
-// tiles, u2 the pass's first row of buf_mbxb at the import's GPU address, u3
-// a row's bytes, u4 the work list, u5 M = experts | entries << 32); one
-// submission (REQ_RESOURCE, the router's timestamps cleared, the dispatch by
-// gx_emit, the caches cleaned so the logits are in memory, the completion)
-// and its wait. Its times into gx_rly (busy and the thread's ticks, cycles,
-// submissions).
+// which re-reads x), then out of the caches; its FAU table (GXD_FAUR: u0 the
+// logits, u1 the layer's tiles, u2 the pass's first row of buf_mbxb at the
+// import's GPU address, u3 a row's bytes, u4 the work list, u5 M = experts |
+// entries << 32); one submission (REQ_RESOURCE, the router's timestamps
+// cleared, the dispatch by gx_emit, the caches cleaned so the logits are in
+// memory, the completion) and its wait. Its times into gx_rly (busy and the
+// thread's ticks, cycles, submissions).
 gx_run_router:
         stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
@@ -4932,6 +5011,9 @@ gxm_rkmem:      .asciz "[asm-llm] gpu    : no GPU memory for the router's tiles:
 gxm_rnoimp:     .asciz "[asm-llm] gpu    : buf_mbxb could not be mapped on the GPU: the router on the CPU for this prompt\n"
 gxm_rimp:       .asciz "[asm-llm] gpu    : buf_mbxb mapped on the GPU, "
 gxm_rfail:      .asciz "[asm-llm] gpu    : a router dispatch failed: its layer's router and the rest of the run on the CPU\n"
+gxr_rz0:        .asciz "[asm-llm] gpu    : ERROR: the router's logits of layer "
+gxr_rz1:        .asciz " came back all zero (row "
+gxr_rz2:        .asciz "): the GPU did not see its input; the router on the CPU for the rest of the run\n"
 gxs_kdir_def:   .asciz "build/shaders"
 gxs_kgu:        .asciz "mm_q4k_gu"
 gxs_kdn4:       .asciz "mm_q4k_dn"
@@ -5157,6 +5239,10 @@ gxr_rchk_eq:    .quad gxr_rc0, 0, 0
                 .quad gxr_c1, 0, 2
                 .quad gxr_c9, 3, 0
                 .quad 0, 0, 0
+gxr_rzero:      .quad gxr_rz0, 0, 0             // gx_cv: layer, row
+                .quad gxr_rz1, 0, 1
+                .quad gxr_rz2, 3, 0
+                .quad 0, 0, 0
 gx_1e6:         .double 1000000.0
 gx_mib:         .double 1048576.0
 
@@ -5250,7 +5336,8 @@ gx_rx_gpu:      .skip 8                         // the GPU's address of its firs
 gx_rimp:        .skip 8 * 3                     // buf_mbxb imported (slot 1): lo, hi, GPU address
 gx_rimp_bad:    .skip 8 * 2                     // the range that failed
 gx_rl_layer:    .skip 8                         // the layer posted (-1: none yet), its
-gx_rl_tokens:   .skip 8                         // tokens so far
+gx_rl_tokens:   .skip 8                         // tokens so far, its first job
+gx_rl_first:    .skip 8                         // (a count of gx_rq_post)
 gx_rchk:        .skip 8 * 3                     // --gpu-check: layer, n, pending
 gx_rq_fail:     .skip 8                         // 1: a job of the queue failed
 gx_rly:         .skip 8 * 4                     // the layer's jobs: busy and wall ticks,
