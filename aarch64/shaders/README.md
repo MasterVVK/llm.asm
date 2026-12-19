@@ -20,7 +20,7 @@ on G8 tiles, `KERNELS.md` section 14), which has not run on the board yet.
 | `mm_qk.vasm` | the prompt's expert matmul on G4K / G5K / G8 weights (`KERNELS.md`), bit-identical to the CPU's Q4_K / Q5_K / IQ4_XS batch kernels (`-DTYPE=iq4`: IQ4_XS gate/up, `KERNELS.md` section 14); `-DOUT=scatter` writes each slot's row where a table says (`KERNELS.md` section 13) |
 | `swq8.vasm` | SwiGLU and its int8 quantization between gate/up and down, the bytes of the CPU's `silu_mul` and `quantize_core` (`KERNELS.md` section 12) |
 | `mvb.vasm` | BF16 weight rows x f32 activation rows with the bits of the CPU's `moe_dot4_a16` and `moe_dot4_bf16`: the router's logits, PLE's projections (`KERNELS.md` section 15); checked in the emulator and against the CPU's code, not yet run on the board |
-| `aqk.vasm` | the prompt attention's scores q · K with the bits of the CPU's `ap_scores` and `ap_scores4`: a lane per FMA chain, the DOT4SUM adds as lane exchanges (`KERNELS.md` section 16); `-DXCH=rot16` builds the exchanges from whole-warp rotations only; checked in the emulator and against the CPU's code, not yet run on the board |
+| `aqk.vasm` | the prompt attention's scores q · K with the bits of the CPU's `ap_scores` and `ap_scores4`: a lane per FMA chain, the DOT4SUM adds as lane exchanges (`KERNELS.md` section 16); `-DXCH=rot16` builds the exchanges from whole-warp rotations only; on the board (GPU window 10) `aqk_d256` gave the CPU's bits at about 121 G FMA/s; `gpux.s` runs it for the prompt's attention |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
 | `build.sh` | builds every variant into `build/shaders/` |

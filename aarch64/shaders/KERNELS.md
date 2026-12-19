@@ -1327,7 +1327,15 @@ scores, 8192 FMA lanes):
 L - m where it is set, so two rotations (by m and 16 - m) and a CSEL by the lane's bit (xor 8
 is the rotation by 8). Same bits, about 7 % more issue, the same LS bound.
 
-### Expected rate (estimates; the board has not run it)
+### Rate
+
+**On the board** (GPU window 10, `gputest kq` with the cases of `valhall_aqk.py --write`): `aqk_d256`,
+the CLPER xor form, gave the CPU's bits in every case, so `aqk_d256_r16` was not needed. Qwen4's
+last pass of 886 tokens took 5.79 ms in the order `band8`, 5.87-6.00 ms in `band16` and 23.9 ms
+token after token; the last pass of 2048 tokens 16.7 ms in `band8` and in `band16`, 140 ms token
+after token: about 121 G FMA/s, against about 42 G FMA/s of the threads on the four A76.
+
+**Estimates** before the window:
 
 - The loads bound it: 51 messages of 4 cycles, 204 cycles per entry and core, while the issue
   needs 165. That is 8192 / 204 = **40 FMA lanes per cycle per core** (`mvb`: 16), 161 G FMA/s on
@@ -1341,6 +1349,15 @@ is the rotation by 8). Same bits, about 7 % more issue, the same LS bound.
   at 5 ms; N = 16 about 40 MB, if a band's 128 KiB of q stays in L2. Token after token reads K'
   again for every token. The board's package has all three orders.
 - Blocks of 8 positions do 0.6 % more work than the causal rows need at 886 tokens.
+
+### In the engine
+
+`gpux.s` runs `aqk_d256` for the prompt's attention layers (`aarch64/GPU-DESIGN.md`, "The
+attention's scores"): `qa_item` writes each token's K' rows and Qmix on NEON (`aqk_kput`,
+`aqk_qput`: per 64 values 4 times 4 loads and an `ST4`), and the GPU thread runs a dispatch per
+head group of a pass. A dispatch is one group, so its list takes bands of 16 tokens: per block
+the same 16 entries, the same 64 KiB of q and the same K' rows as `band8` over both groups of a kv
+head. The pool's items copy the scores into their own rows before the softmax.
 
 ### Validation
 

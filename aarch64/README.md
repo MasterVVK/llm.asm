@@ -761,11 +761,12 @@ Options, all with `--gpu`:
 - `--gpu-share <pct>`: the GPU's percent of each layer's (token, expert) pairs (default 50);
 - `--gpu-cpus <list>`: the CPUs of the GPU thread (the first) and of its helpers (default: those of cpu0–2 that the mask has and the pool leaves); `--gpu-cpu <n>` is one CPU;
 - `--gpu-kernels <dir>`: the kernels' `.bin` and `.meta` files, which `aarch64/shaders/build.sh` makes (default `build/shaders`); without them the dispatches run empty and those experts stay on the threads;
-- `--gpu-check`: the GPU's experts again on the threads, compared bit for bit in each layer (the first difference printed); the run goes on with the threads' values;
+- `--gpu-check`: the GPU's experts again on the threads, compared bit for bit in each layer (the first difference printed), and so the router's logits and the attention's scores; the run goes on with the threads' values;
 - `--gpu-layers`: a line per layer: the tiles, the rows, the GPU's busy time per kernel and its clock by its own cycle counter, its idle time between submissions, the waits;
+- `--gpu-attn-cpu`: the prompt attention's scores on the threads, not by `aqk_d256` (`shaders/KERNELS.md` §16, `GPU-DESIGN.md`);
 - `--gpu-swiglu-cpu` and `--gpu-merge` keep earlier paths (SwiGLU on the CPUs; down's outputs copied into `buf_my` by the pool), and `--gpu-warm <ms>` keeps the GPU busy before a prompt's first GPU layer.
 
-With or without `--gpu`, `--hold <file>` makes the engine wait after the load and its setup until the file exists (at most 10 minutes), and the prompt's time starts after the wait: a test script can let the board cool down, or set it up, between the load and the prompt. In the server (`--serve`) a request can carry its own GPU share and `--gpu-check`, and its prompt as token IDs (the request frame's flags, `aarch64/main.s`; `scripts/serve.py` passes them), so that one load serves a whole series of settings.
+With or without `--gpu`, `--hold <file>` makes the engine wait after the load and its setup until the file exists (at most 10 minutes), and the prompt's time starts after the wait: a test script can let the board cool down, or set it up, between the load and the prompt. In the server (`--serve`) a request can carry its own GPU share, `--gpu-check` and `--gpu-attn-cpu`, and its prompt as token IDs (the request frame's flags, `aarch64/main.s`; `scripts/serve.py` passes them), so that one load serves a whole series of settings.
 
 Qwen4-35B-A3B, the 886-token prompt with its matmuls on the NPU (`--npu`); the prompt in seconds, without the GPU and with each share of the pairs on it, the builds in the order they were made (`results/gpu.txt`):
 

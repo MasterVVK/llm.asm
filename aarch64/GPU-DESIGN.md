@@ -2,9 +2,9 @@
 
 `gpux.s` runs part of each layer's experts on the GPU, while the threads run the rest. The kernels are in `shaders/KERNELS.md`: `mm_qk` (Q4_K gate/up, Q4_K or Q5_K down; its scatter form writes each output row where a table says; as `mm_iq4_gu`, IQ4_XS gate/up on G8 tiles) and `swq8` (SwiGLU and its int8 quantization). They give the CPU's bits, so the logits do not depend on which experts ran on the GPU.
 
-With Qwen4 the GPU also computes the router's logits, pass by pass during the prompt (`mvb_k2048`, KERNELS.md section 15: the layers' BF16 router rows times the experts' input rows, with the bits of `moe_dot4_a16`). See "The router's logits" below.
+With Qwen4 the GPU also computes the router's logits, pass by pass during the prompt (`mvb_k2048`, KERNELS.md section 15: the layers' BF16 router rows times the experts' input rows, with the bits of `moe_dot4_a16`). See "The router's logits" below. And it computes the scores of the prompt's attention, pass by pass (`aqk_d256`, KERNELS.md section 16: q · K with the bits of `ap_scores`); the softmax and the sum over V stay on the threads. See "The attention's scores" below.
 
-Without `--gpu` nothing runs differently. Without the kernels, the dispatches are empty jobs and those experts run on the threads; without `mvb_k2048` the router runs on the threads, as before.
+Without `--gpu` nothing runs differently. Without the kernels, the dispatches are empty jobs and those experts run on the threads; without `mvb_k2048` the router runs on the threads, as before, and without `aqk_d256` (or with `--gpu-attn-cpu`) the attention's scores.
 
 ## Where it plugs in
 
@@ -13,6 +13,8 @@ Without `--gpu` nothing runs differently. Without the kernels, the dispatches ar
 After the router and the counting sort, `gpux_select` picks the GPU's experts. The loop over experts then skips them, and after the loop `gpux_wait` reports whether the GPU's outputs are in `buf_my`. If they are not (no kernels, a failure, `--gpu-check`), a second pass of the loop runs those experts on the threads. Then `moe_acc_item` adds every token's outputs in its order of choice, as before.
 
 Before the router's items, `gpux_rwait` says whether the GPU's logits of the layer are there (`q35_prefill` posted them after each pass's MLP mixer). If so, `moe_rsel_item` makes the choices and weights from them; else `moe_router_item` computes them on the threads, as before.
+
+In an attention layer's pass of `q35_prefill`, `qa_item` also writes each token's K rows and q in the kernel's order, `gpux_apost` posts a job per head group after it, and the items of `attn_pair_item` wait for their group's job and take its scores for the softmax (`ap_gsc`); else they compute them, as before.
 
 Decode (`moe_ffn`) and the passes of up to 5 tokens (`moe_few`) do not change.
 
@@ -30,7 +32,7 @@ It allocates the GPU memory, about 175 MiB for Qwen3.6 or Qwen4 (`gpu_alloc_limi
 | gate/up outputs, down rows | a batch's: 4096 slots |
 | work lists | one per kind, in two sets (by the batch's parity) |
 | warm-up work list | `--gpu-warm` |
-| descriptors | one uncached page: TSD, an SPD per kernel, a FAU table of 16 entries per kind and set, the warm-up's and the router's |
+| descriptors | one uncached page: TSD, an SPD per kernel, a FAU table of 16 entries per kind and set, the warm-up's, the router's and the attention's |
 
 With `mvb_k2048`, two more (`gx_rinit`, `gpu_alloc_limit` raised by them), outside that table:
 
@@ -39,15 +41,25 @@ With `mvb_k2048`, two more (`gx_rinit`, `gpu_alloc_limit` raised by them), outsi
 | router tiles | every layer's router in B16T tiles: 40 MiB for Qwen4 (256 × 2048 BF16 a layer) |
 | router logits | [token][expert] f32 of up to min(max_seq, 16384) tokens (1 KiB a token), then the work list of a pass (8 tiles × 256 tokens × 16 bytes) |
 
+With `aqk_d256`, one more allocation in four parts (`gx_ainit`, after `gx_rinit`, `gpu_alloc_limit` raised by it; one, as `gpu.s` keeps at most 24 allocations and with every kernel the queue's, the experts' and the router's take 23; S is max_seq in whole blocks of 8 positions, at most 4096 (GX_ASMAX) and the budget of QSA's indexer, 2048 for Qwen4; B the tokens of a pass, 256 with `--npu`, else 32):
+
+| Buffer | Contents |
+|---|---|
+| K' | every attention layer's K rows in the kernel's order, S a kv head: 40 MiB for Qwen4 at S = 2048 (20 MiB at `-c 1024`) |
+| Qmix | a pass's q in the kernel's order, B × n_heads rows of D floats: 4 MiB with `--npu` |
+| scores | [token][head][S] f32 of a pass: 32 MiB at S = 2048 with `--npu` (4 MiB without) |
+| work list | a job's, up to B · S / 8 entries of 16 bytes |
+
 It loads the kernels from `--gpu-kernels` (default `build/shaders`), each only if its `.meta` fits the model:
 - `mm_q4k_gu` (K = dim), `mm_q4k_dn`, `mm_q5k_dn` (K = exp_dim): the type, K and `meta work warp`;
 - `mm_q4k_dn_sc`, `mm_q5k_dn_sc`: the same and `meta out scatter`;
 - `mm_iq4_gu` (K = dim): `type iq4`, K and `meta work warp`;
 - `swq8`: `meta E` = exp_dim and its `meta threads_per_slot`;
 - `mvb_k2048`: `meta work warp`, `meta K` = dim and `meta tile_bytes` = 64 dim;
+- `aqk_d256`: `meta work warp`, `meta D` = head_dim, `meta heads 4` and `meta positions 8`;
 - each SPD takes `spd_word0` and `preload_mask` from the meta.
 
-If `mm_q4k_gu` is missing, none of the experts' kernels is used. A missing down kernel keeps its layers on the threads, a missing scatter form leaves the merge, a missing `swq8` SwiGLU on the threads, a missing `mm_iq4_gu` the layers with IQ4_XS gate/up on the threads. `mvb_k2048` is loaded with or without the experts' kernels; missing, the router stays on the threads.
+If `mm_q4k_gu` is missing, none of the experts' kernels is used. A missing down kernel keeps its layers on the threads, a missing scatter form leaves the merge, a missing `swq8` SwiGLU on the threads, a missing `mm_iq4_gu` the layers with IQ4_XS gate/up on the threads. `mvb_k2048` and `aqk_d256` are loaded with or without the experts' kernels; missing, the router or the attention's scores stay on the threads.
 
 Last, it starts the GPU thread and its helpers, each pinned to a CPU of its own:
 - `--gpu-cpus LIST` (`0-2` or `0,1,2`): the GPU thread on the first, a helper on each other one; `--gpu-cpu N` is a list of one;
@@ -173,7 +185,43 @@ They stay for the run (40 MiB for Qwen4). Otherwise the router stays on the thre
 - for the layer of a failed router dispatch; the GPU is then off for the rest of the run, as for the experts;
 - from a layer whose logits came back all zero (`gx_rzero`, below) to the end of the run.
 
-**A self-check.** After a layer's jobs `gpux_rwait` looks at the logits of each job's first token (out of the caches first). A router of real weights never gives exactly +0 for all 256 experts of a token, so a job whose row is all +0 means the GPU did not see the weights or the input. Then "ERROR: the router's logits of layer L came back all zero (row R)" is printed, that layer's router runs on the threads, and so do the rest of the run's (with `--gpu-check` the layer is still compared). It costs a few KiB a layer.
+**A self-check.** After a layer's jobs `gpux_rwait` looks at the logits of each job's first token (out of the caches first; the attention's jobs in the queue between them are skipped). A router of real weights never gives exactly +0 for all 256 experts of a token, so a job whose row is all +0 means the GPU did not see the weights or the input. Then "ERROR: the router's logits of layer L came back all zero (row R)" is printed, that layer's router runs on the threads, and so do the rest of the run's (with `--gpu-check` the layer is still compared). It costs a few KiB a layer.
+
+## The attention's scores (`aqk`)
+
+In Qwen4's 10 attention layers the scores, q · K of every token, query head and position up to its own, take about half of the prompt attention's time on the threads (KERNELS.md section 16). The GPU computes them pass by pass, a head group of 4 query heads at a time; the pool's items take them for the softmax and the sum over V, which stay on the threads.
+
+**Buffers**, once (`gx_ainit`, at the end of `gpux_init`, the table above): when `aqk_d256` is loaded and the model is a q35 hybrid whose query heads make groups of 4 within a kv head (Qwen4: 16 heads over 2 kv heads, 4 groups). They are kbase's own memory, CPU-cached, not imports.
+
+**Per prompt** (`gpux_abegin`, after `gpux_rbegin`). The GPU takes the prompt's attention when it runs at least 16 tokens (GX_AMIN) from a start below S, and not with `--gpu-attn-cpu`. A prompt that extends the last one (`--serve`'s snapshots) starts past position 0: the K' rows of the positions before it come from the KV cache first (`gx_akfill_item`, a pool job per layer, kv head and 64 positions).
+
+**Per pass** (`gpux_apre`, before `qa_item`). After a token's K and V went into the cache, `qa_item` writes:
+- its K' rows (`aqk_kput`), from the cache rows that `kv_store` just wrote, so with `--kv f16` the f16 values widened exactly, as `ap_cvt` gives them to the CPU's kernels; every pass of the prompt writes them, the passes left to the CPU too, for the later passes;
+- when the pass's scores go to the GPU, its Qmix (`aqk_qput`), from its q rows after QK-norm and RoPE, where `attn_pair_item` reads them;
+- each cleaned (DC CVAC).
+
+A pass's scores go to the GPU when it has at least 16 tokens, all of them below S. Then `gpux_apost` posts a job per head group to the GPU thread's queue (`gx_rq`, behind the router's jobs; GX_RQ_ATT, bit 31, in the layer's word): 4 jobs a pass for Qwen4.
+
+**A job** (`gx_run_attn`, the GPU thread):
+- the work list, an entry per warp (16 bytes): per band of 16 tokens, per block j of 8 positions up to the band's last token's, per token of the band whose own positions reach the block: the token's Qmix offset, the block's K' offset, the output index, 0. A job is one head group, so a band of 16 tokens reads the same q (64 KiB) and K' rows as a band of 8 tokens over both groups of a kv head, GPU window 10's fastest order (`band8`; below). The list is group 0's: the FAU's bases take the other groups' offsets (Qmix + 16 D g floats, K' of the group's kv head, the scores + 4 S g floats), so one list serves every group and layer of a pass at the same first position and length, made by the first job (`gx_awl_key`) and cleaned;
+- the FAU table: u0 the scores, u1 Qmix, u2 the layer's K', u3 the work list, u4 S | entries << 32, u5 `tp_scale`'s bits;
+- one submission as the router's (REQ_RESOURCE, a set of timestamps of its own, the caches cleaned and invalidated, the dispatch of a workgroup per 4 entries, the caches cleaned, the completion), and its wait;
+- the self-check (below); then the job counts as done (`gx_rq_done`), and every waiter is woken.
+
+**The items.** While the GPU computes, `attn_pair_item`'s items go head group by head group (each group's last tokens first, as before), so the pool starts on group 0's while the GPU computes the others. An item waits for its group's job (`gx_await_group`: count `gx_aq_base + g + 1` of `gx_rq_done`, a futex). If the scores came, it skips its scores phase: before each token's softmax `ap_gsc` cleans and invalidates the token's rows of its two heads in the GPU's buffer (DC CIVAC) and copies them into its own score rows; the softmax and the sum over V run as before. `gpux_apass_end` ends the pass once every job of it is done: the next pass writes Qmix again.
+
+**Bits.** `aqk` takes the steps of `ap_scores4` and `ap_scores`: 16 FMA chains from +0, DOT4SUM's adds in its order, the `fmul` by the scale. The softmax gets the words the threads would have computed, so everything after it is the threads' run.
+
+**Rates.** In GPU window 10 `aqk_d256` gave the CPU's bits in every case. Qwen4's last pass of 886 tokens (222 tokens over up to 886 positions, 708 M FMA lanes) took 5.79 ms in the order `band8`, 5.87-6.00 ms in `band16` (both groups of a kv head in each) and 23.9 ms token after token; the last pass of 2048 tokens 16.7 ms in both band orders and 140 ms token after token: about 121 G FMA/s. The threads compute the scores at about 42 G FMA/s on the four A76. So the GPU computes all 4 groups of a pass, and the pool should wait only for a pass's first job: each later group comes well before the pool is done with the softmax and the sums of the group before. The board has not run the engine's path yet.
+
+**The threads' scores** (the CPU's path) run instead:
+- without `aqk_d256`, without `--gpu` or a device, with `--gpu-attn-cpu` (a `--serve` request: bit 9 of its flags with bit 15);
+- for prompts of fewer than 16 tokens (`--mtp-spec`'s passes among them), for passes of fewer than 16 tokens (a prompt's last tokens), and past S (QSA's sparse attention, or past 4096 positions);
+- with `--gpu-check`, which compares the two;
+- for the pass of a failed dispatch; the GPU is then off for the rest of the run, as for the experts;
+- from a head group whose scores came back all zero (`gx_azero`, below) to the end of the run.
+
+**A self-check.** After a job the GPU thread looks at the pass's first token's scores of the group's 4 heads (out of the caches first). Real q and K never give exactly +0 for all of them, so all +0 means the GPU did not see its input: that group's items take the threads' scores, and at the pass's end "ERROR: the attention's scores of layer L came back all zero (head group g): ..." is printed and the attention stays on the threads for the rest of the run.
 
 ## The work
 
@@ -205,12 +253,13 @@ The STORE_STATEs are synchronous (no wait mask) and go into the event page after
 
 The GPU is not coherent with the CPUs' caches, and the rule has two halves.
 
-**Memory the GPU reads** (tiles, rows, work lists, the row table) is cleaned by the core that wrote it: DC CVAC over exactly what it wrote, then DSB, before the release that leads to the dispatch. The router's input rows of `buf_mbxb` too: while the prompt's router is on the GPU, the MLP mixer's means clean what they wrote. On the threads' path that is `q4_mean_item` (a row) and `q4_means_item` (its 2 KiB of one); on the NPU's path, `q4_mean4` (the four rows of a group, in one item with their fp16 input of gate/up) and `q4_mean_item` for the last group of fewer than four tokens. Nothing writes those rows again in the layer: the shared expert after the mixer only reads them. The GPU's own caches may still hold an earlier layer's lines of them; each dispatch begins with the GPU's caches cleaned and invalidated.
+**Memory the GPU reads** (tiles, rows, work lists, the row table) is cleaned by the core that wrote it: DC CVAC over exactly what it wrote, then DSB, before the release that leads to the dispatch. The router's input rows of `buf_mbxb` too: while the prompt's router is on the GPU, the MLP mixer's means clean what they wrote. On the threads' path that is `q4_mean_item` (a row) and `q4_means_item` (its 2 KiB of one); on the NPU's path, `q4_mean4` (the four rows of a group, in one item with their fp16 input of gate/up) and `q4_mean_item` for the last group of fewer than four tokens. Nothing writes those rows again in the layer: the shared expert after the mixer only reads them. The GPU's own caches may still hold an earlier layer's lines of them; each dispatch begins with the GPU's caches cleaned and invalidated. The attention's K' rows and Qmix too: `qa_item` cleans each token's after writing them, `gx_akfill_item` the rows it fills, the GPU thread the work list.
 
-**Imported memory must be pinned for writing when the CPU writes it after the import.** kbase pins a user buffer's pages at STICKY_RESOURCE_MAP, with FOLL_WRITE only for a writable import. A page of the engine's anonymous memory that nothing has written yet is then, for a read-only import, the shared zero page. The CPU's later writes go to a page of the process's own that the GPU never sees, and DC CVAC cannot help. That is what GPU window 76 showed: `buf_mbxb`'s rows of the first prompt were imported read-only before its passes wrote them, `mvb` ran its full work and every logit came back +0 (`--gpu-check`: GPU 0x00000000 in all 40 layers; without it every token chose the same experts). The import is now writable (`gpu_import_rw`), which makes each page the process's own at the pin, as for `buf_my`.
+**Imported memory must be pinned for writing when the CPU writes it after the import.** kbase pins a user buffer's pages at STICKY_RESOURCE_MAP, with FOLL_WRITE only for a writable import. A page of the engine's anonymous memory that nothing has written yet is then, for a read-only import, the shared zero page. The CPU's later writes go to a page of the process's own that the GPU never sees, and DC CVAC cannot help. That is what GPU window 76 showed: `buf_mbxb`'s rows of the first prompt were imported read-only before its passes wrote them, `mvb` ran its full work and every logit came back +0 (`--gpu-check`: GPU 0x00000000 in all 40 layers; without it every token chose the same experts). The import is now writable (`gpu_import_rw`), which makes each page the process's own at the pin, as for `buf_my`. The attention's buffers are no imports but kbase's own memory, so this does not concern them.
 
 **Memory the GPU writes** has no dirty line in a CPU's cache while it does, and its readers clean and invalidate it (DC CIVAC, the only invalidation EL0 has) after the GPU's completion and before any load:
 - `gx_gu`, `gx_out` and the router's logits are never written by a CPU (`moe_rsel_item` and the check DC CIVAC the logits first, and choose on a copy);
+- nor are the attention's scores: `ap_gsc` and the self-check DC CIVAC a row first, and the softmax runs on a copy in the item's own score rows;
 - `buf_my` is: the threads write the rows of the CPU's pairs, and the second pass those of the GPU's. Rows are 8 KiB, so they share no line. The rows job cleans the rows of the GPU's pairs before the dispatch (CPUs wrote them in earlier layers), and after it the helpers clean and invalidate them before `moe_acc_item` reads them.
 
 The second half matters. SwiGLU once ran `silu_mul` in place on `gx_gu`, and the dirty lines it left in the caches were cleaned over the GPU's outputs for the next batch.
@@ -221,6 +270,8 @@ The second half matters. SwiGLU once ran `silu_mul` in place on `gx_gu`, and the
 
 - **Failed dispatch or wait.** Any failure (a fault, or no completion within 2 s): that layer's GPU experts run on the threads, the threads end, and the context closes. `gpu_close` terminates the queue and the group before it releases the imports, so the GPU writes nothing into `buf_my` after; the imports' pages are cleaned before (`buf_mbxb`'s too: the release invalidates them in the CPUs' caches). The GPU stays off for the rest of the run.
 - **Failed router dispatch.** The same: the queue's later jobs only count as done, that layer's router runs on the threads, and the GPU is off for the rest of the run.
+- **Failed attention dispatch.** The same: "an attention dispatch failed", the pass's items take the threads' scores, and the GPU is off for the rest of the run. When a router job fails ahead of a pass's attention jobs in the queue, those only count as done too: the pass's items take the threads' scores, and the message is the router's.
+- **After any of them** `gx_stop` also turns the attention's scores off (`gx_ak`, `gx_aact`), so no later pass posts a job to the stopped thread.
 - **Failed start.** If `gpux_init` fails, the run is the CPU's alone.
 - **End of the run.** `gpux_close` runs at the end of the run and of `--serve`.
 
@@ -245,7 +296,9 @@ The second one has the GPU's own times, from its timestamps and cycle counter:
 - the warm-up, if any: submissions, time, devfreq before and after;
 - with the router on the GPU: `mvb`'s busy time and submissions, the GPU thread's time for those jobs, the main thread's waits for them (`gpux_rwait`).
 
-`--gpu-layers` prints both per layer (devfreq: the job's first sample, least, greatest; the router's busy time, submissions and wait at the end of the second line), and each import's size and time. The share is right when the main thread barely waits and the GPU thread waits on the GPU rather than on its jobs. A layer whose GPU busy time is far below the GPU thread's waits had the GPU idle; a clock well below devfreq's greatest means it ran slowly.
+With the attention on the GPU a third line follows: `aqk`'s busy time and submissions, the GPU thread's time for those jobs, and the pool's items' waits for them (a sum over the items, so up to the threads' count times the wall time).
+
+`--gpu-layers` prints both per layer (devfreq: the job's first sample, least, greatest; the router's busy time, submissions and wait at the end of the second line), before them the attention's line of an attention layer ("gpu l=L: attention: the GPU busy ... ms in N submissions (the GPU thread ... ms), the pool waited ... ms"), and each import's size and time. The share is right when the main thread barely waits and the GPU thread waits on the GPU rather than on its jobs. A layer whose GPU busy time is far below the GPU thread's waits had the GPU idle; a clock well below devfreq's greatest means it ran slowly.
 
 `--gpu-warm MS` (off by default) is for a slow first layer: in the layer before a prompt's first GPU layer, the GPU thread keeps the GPU busy with gate/up's kernel over a work list of its own until that layer's job comes, or MS ms. Neither clocks nor governors are touched.
 
@@ -258,6 +311,12 @@ With the router on the GPU it also computes each layer's router logits on the th
 - or "D of N values differ; the first: token t, expert e: GPU 0x.., CPU 0x..".
 
 The choices then come from the threads' logits.
+
+With the attention on the GPU the pool's items compute the scores as well and compare them word for word with the GPU's, a line per attention layer:
+- "gpu check attn l=L: N values equal";
+- or "D of N values differ; the first seen: token t, head h, key p: GPU 0x.., CPU 0x.." (t and p positions; the first difference an item found, the items running in parallel).
+
+The softmax then takes the threads' scores.
 
 The run then goes on with the threads' outputs, so a single window can find where a difference starts.
 
@@ -295,3 +354,16 @@ The router's logits (`mvb`), under QEMU and with test-only tools:
 - The tiny models of the IQ4_XS tests (F32 routers, so the router stays on the threads) behind that fake: the logits and tokens of the commit before in the experts' variants (shares 50-100, merge, SwiGLU on the threads, `--batch 1`, `--gpu-warm`, a failing dispatch or import), and the flipped outputs found.
 - The full Qwen4 model gives the tokens of the commit before (2, 36480, 518, 5534), with and without `--gpu` (no device: the router and the experts on the threads).
 - With npu-overlap's mixers (the means of four tokens in one item, `q4_mean4`) and that fake: on the threads' path the checks above again (the logits of ba4d3e4, `--gpu-check` equal, the flip found). With the software NPU of npu-overlap's tests (each matmul on the threads from the fp16 planes; also its variant that runs a matmul only at its wait) on another 4-layer copy (`q4-4l-q5-q6`: IQ4_XS gate/up, Q5_K down), 300 tokens in two NPU passes of 150 (37 groups of four tokens through `q4_mean4`, the last two tokens through `q4_mean_item`): `--gpu-check` "76800 values equal" in all 4 layers, and with the GPU's logits the logits of ba4d3e4 with the same software NPU. The fake has no caches, so the cleaning of those rows rests on reading the code: every writer of the router's input listed under "Coherence" cleans what it wrote.
+
+The attention's scores (`aqk`), under QEMU and with test-only tools:
+- A copy of the fake kbase runs `aqk` too: KERNELS.md section 16 on the engine's Qmix, K' rows, work list and FAU table with the CPU's own instructions (16 `fmla` chains from +0, the adds, the `fmul`), the outputs only into GPU memory; a test binary names the kernel, beside the real `aqk_d256.meta`. It can flip a bit of a job's last entry's first score, fail a job, return all +0, or run each job only at its wait.
+- A 4-layer copy of Qwen4 (its attention layer 3, the last), prompts of 34 and 215 tokens in passes of 32 (a pass of 32 on the GPU and 2 tokens on the threads; 7 passes on the GPU, the last of 23 tokens, 28 jobs):
+  - the logits and tokens of the commit before: with `aqk` alone on the GPU, with the router too, and with every kernel (the experts' G8 gate/up, `swq8`, the scatter, `mvb`, `aqk`); with each job run only at its wait; with `--kv f16`; with `--batch 1` (no pass of 16 tokens); with `--gpu-attn-cpu`;
+  - `--gpu-check`: the scores equal (8,448 values at 34 tokens, 371,520 at 215, with `--kv f16` too), beside the router's and the experts' checks;
+  - a flipped bit found by `--gpu-check` with its token, head and key (bit 0 of token 31, head 0, key 24; bit 30 of token 31, head 4, key 24). Only the last token's scores reach this model's logits, and without the check bit 30 of one of them (token 214, head 12, key 208) changes the logits: the GPU's scores are the ones used (bit 0 of one did not);
+  - scores all +0: the ERROR line once, the threads' scores, the logits of the commit before;
+  - a failing attention job (the second): "an attention dispatch failed", the GPU off (the router's later jobs on the threads), the logits of the commit before; a failing router job ahead of a pass's attention jobs (layer 3's second, of the long prompt): those only counted, "a router dispatch failed", the logits of the commit before; every submission failing (the router's first): "a router dispatch failed", no attention job, the logits of the commit before (the build before `gx_stop` turned the attention off wrote K' rows into the closed context's memory and crashed);
+  - `--serve`: the long prompt's first 100 tokens, then all 215 from the snapshot at 100: the logits of the commit before after each request, with f32 and f16 caches, `--gpu-check` equal (74,496 and 290,720 values); with the first request's scores on the threads (flags bit 9), so that the second's K' rows 0-99 come only from the cache (`gx_akfill_item`), the same.
+- With the software NPU of npu-overlap's tests on `q4-4l-q5-q6`, 300 tokens in two NPU passes of 150 (B > 32: 8 jobs; the real `aqk_d256.meta`): `--gpu-check` "722400 values equal", and with the GPU's scores the logits of ba4d3e4 with the same software NPU, also in its variant that runs each matmul only at its wait.
+- The full Qwen4 model gives the tokens of the commit before (2, 36480, 518, 5534) without `--gpu`, with it (no device), and behind the fake with `aqk` and `mvb`: 40 jobs, `--gpu-check` equal in all 10 attention layers, and the logits with the GPU's scores those with the threads' bit for bit.
+- With every kernel the four buffers once were four allocations, and the fourth failed at `gpu.s`'s limit of 24 ("no GPU memory for the attention's scores"): the attention stayed on the threads, as it would have on the board. In `--serve` the router's self-check read an attention job's first position as a router job's row and fired ("came back all zero (row 132)") though `--gpu-check` found the logits equal; it skips them now.
