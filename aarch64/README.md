@@ -761,6 +761,7 @@ Options, all with `--gpu`:
 - `--gpu-kernels <dir>`: the kernels' `.bin` and `.meta` files, which `aarch64/shaders/build.sh` makes (default `build/shaders`); without them the dispatches run empty and those experts stay on the threads;
 - `--gpu-check`: the GPU's experts again on the threads, compared bit for bit in each layer (the first difference printed); the run goes on with the threads' values;
 - `--gpu-layers`: a line per layer: the tiles, the rows, the GPU's busy time per kernel and its clock by its own cycle counter, its idle time between submissions, the waits;
+- `--gpu-dnh <n>`: DeltaNet's last `<n>` value heads of each pass of the prompt on the GPU (the `dnh` kernel, `GPU-DESIGN.md`), the others on the threads meanwhile (default 16; 0: none);
 - `--gpu-swiglu-cpu` and `--gpu-merge` keep earlier paths (SwiGLU on the CPUs; down's outputs copied into `buf_my` by the pool), and `--gpu-warm <ms>` keeps the GPU busy before a prompt's first GPU layer.
 
 With or without `--gpu`, `--hold <file>` makes the engine wait after the load and its setup until the file exists (at most 10 minutes), and the prompt's time starts after the wait: a test script can let the board cool down, or set it up, between the load and the prompt. In the server (`--serve`) a request can carry its own GPU share and `--gpu-check`, and its prompt as token IDs (the request frame's flags, `aarch64/main.s`; `scripts/serve.py` passes them), so that one load serves a whole series of settings.

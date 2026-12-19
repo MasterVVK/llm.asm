@@ -9,7 +9,7 @@
 # Section 1: memory bandwidth; 2: the GPU through gputest; 3: the kernels alone (GPU windows 5-7); 4-9: the engine
 # (windows 63-68); 10: generation; 11: the GPU at 1000 MHz (window 69); 12: in one server process (window 70);
 # 13: profiles (window 71); 14: the DDR at 2400 MHz (window 72); 15: single runs again (window 73); 16: the IQ4_XS
-# layers on the GPU (GPU window 8, window 74).
+# layers on the GPU (GPU window 8, window 74); 17: DeltaNet's heads (GPU window 11).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -157,3 +157,16 @@
 #   B, 75%                      11.71 11.64 11.69   11.69
 # The tokens and logits of all 16 requests those of sections 11-15. The A76 at 2304 MHz throughout; at most SoC 81.3
 # C, A76 85.8 C, GPU 77.6 C.
+#
+# 17. DeltaNet's heads (dnh, KERNELS.md section 16; 19 December). GPU window 11 (gputest kq, about 1000 MHz): both
+# builds of the kernel (dnh: the update's k by a select per row; dnh_rl: k loaded again after the k chains) gave the
+# CPU's bits (dn_head_core's o before its gated norm and the state after the pass) in every case: 2 value heads x 13
+# tokens; 8 heads x 21 tokens of edge values (subnormal and huge states, zeros of both signs, decay 1 to 0, beta 0,
+# v = decay S^T k exactly); Qwen4's pass of 32 heads x 256 tokens; the 886-token prompt's last pass of 118 tokens;
+# 16 heads x 256 tokens. Per dispatch, in ms:
+#                       dnh    dnh_rl
+#   32 heads x 256      11.8   16.1     (dnh 11.8 again at the end of the window)
+#   32 heads x 118       5.7    7.3
+#   16 heads x 256       5.9    8.1
+# dnh: 5.76 us per head-token and core on a whole pass, against the A76's 6.24 (window 75's dnhead, kq and the gated
+# norm included), linear in the heads; 67 % of its static issue bound. dnh_rl's loads bound it too.

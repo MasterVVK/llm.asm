@@ -58,6 +58,7 @@
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, dn_keep0, q35_snap_slots
         .global dn_sdelta, dn_rkeep, dn_rbuf, q35_replay, dnr_bytes, qp_g1
+        .global dnb_head_item, qp_gates, dn_gnorm
 
         .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
         ADR_L   x9, g_wt
@@ -770,7 +771,10 @@ dn_head_core:
         add     x7, x7, #128
         cmp     x7, #512
         b.lo    2b
-        // gated RMSNorm: o * w / sqrt(mean o^2 + eps) * silu(z)
+        // gated RMSNorm: o * w / sqrt(mean o^2 + eps) * silu(z); also on its
+        // own (gxdnh.s, the GPU's heads): dn_gnorm(o x6, z x12, w x13), o in
+        // place, x7-x11 and v0-v31 clobbered
+dn_gnorm:
         movi    v0.4s, #0
         movi    v1.4s, #0
         mov     x10, #0
@@ -1142,6 +1146,9 @@ q35_prefill:
         ldr     x0, [sp, #QF_START]             // the router's logits of the
         mov     x1, x20                         // prompt on the GPU? (gpux.s)
         bl      gpux_rbegin
+        ldr     x0, [sp, #QF_START]             // DeltaNet's heads too? (gxdnh.s)
+        mov     x1, x20
+        bl      gx_dbegin
         mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
@@ -1273,9 +1280,9 @@ q35_prefill:
         mov     x1, x26
         bl      tp_for
         MPROF   17
-        ADR_L   x0, dnb_head_item
-        ldr     x1, [x19, #CTX_NVH]
-        bl      tp_for
+        mov     x0, x24                         // the heads: the pool's alone, or
+        mov     x1, x26                         // with the GPU's (gxdnh.s)
+        bl      gx_dheads
         ADR_L   x9, dn_rkeep                    // --mtp-spec with more drafts:
         ldr     x9, [x9]                        // the tokens' inputs of the
         cbz     x9, 3f                          // heads kept (q35_replay)
@@ -1519,6 +1526,8 @@ q35_prefill:
         add     x25, x25, x26
         b       .Lqp_pass
 .Lqp_experts:
+        mov     x0, x24                         // the GPU's heads' state back into
+        bl      gx_dlend                        // the slots (gxdnh.s)
         ldr     x0, [sp, #QF_START]             // the experts of every token
         bl      q35_shift                       // from start (their rows' buffers
         mov     x0, x24                         // from start's rows)
@@ -1539,6 +1548,7 @@ q35_prefill:
         b       .Lqp_layer
 .Lqp_done:
         bl      gpux_rend
+        bl      gx_dend
         ldr     x0, [sp, #QF_SAVE_BX]
         str     x0, [x19, #CTX_BUF_BX]
         ldr     x0, [sp, #QF_SAVE_BXB]

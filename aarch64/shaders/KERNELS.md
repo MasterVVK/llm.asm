@@ -12,8 +12,8 @@ matmuls (`swq8`, §12, the bytes of the CPU's `silu_mul` and `quantize_core`) an
 a form of the matmul that writes each slot's output row where a table says, such
 as `buf_my[t][j]` (§13). Outside the experts, `mvb` (§15) multiplies BF16 weight
 rows by f32 activation rows with the bits of `moe_dot4_a16` and `moe_dot4_bf16`:
-the router's logits and PLE's key and value projections. `dnh` (§16), a probe,
-runs Gated DeltaNet's heads of a prompt pass with the bits of `dn_head_core`.
+the router's logits and PLE's key and value projections. `dnh` (§16) runs Gated
+DeltaNet's heads of a prompt pass with the bits of `dn_head_core`.
 
 Terms: `K` is the input length of a matrix and `M` its number of rows. The
 gate/up matrix of an expert has `M = 2 * exp_dim` rows (the gate's first) of
@@ -1197,14 +1197,15 @@ gputest kq mvb_k2048.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
 and the whole `fau` list. `CASE.expect` holds the CPU's bits for every output
 (`[rows][M]`; with `--scatter`, 0xDEADBEEF in the rows that no token has).
 
-## 16. Gated DeltaNet's heads (`dnh.vasm`): a probe
+## 16. Gated DeltaNet's heads (`dnh.vasm`)
 
 `dnh` runs the recurrent part of Gated DeltaNet for the prompt: per value head, the
 tokens of a pass in turn, the state S (128 × 128 f32) updated by each, with the bits of
 the CPU's `dn_head_core` (`aarch64/q35.s`) before its gated norm. On the CPU these heads
 take 1.33 s of the 886-token prompt (window 75's dnhead: 32 heads × 886 tokens × 30
-DeltaNet layers on four A76, 6.24 µs per head-token and core). It is a probe: the board
-decides whether the GPU beats that; the engine does not call it.
+DeltaNet layers on four A76, 6.24 µs per head-token and core). GPU window 11 measured it
+at about the four A76's rate, so the engine splits each pass's heads between the GPU and
+the threads (`gxdnh.s`, GPU-DESIGN.md "DeltaNet's heads").
 
 ### What the CPU computes
 
@@ -1298,12 +1299,12 @@ order gives the same bits.
   KiB and T × 16 KiB must stay below 2^31.
 - T may be any number, 0 included (the state is copied).
 
-**In the engine** (not done): the GPU would take heads j0..31 of each pass while the
-pool runs the others; the pool would add kq per key head and the 16-byte gate records
-(`dnb_norm_item`, `dnb_gates_item`), clean the pass's q, k and v rows from its caches
-before the dispatch, keep the GPU heads' slots out of its caches (they live in GPU memory
-for the whole prompt and are invalidated before decode), and run the gated norm of the
-GPU's heads on their o.
+**In the engine** (`gxdnh.s`): heads 16-31 of each pass on the GPU, 0-15 on the threads
+meanwhile. The threads write the GPU's rows (q, k and those heads' v, in buf_dnb's
+layout), the gate records with kq per key head, clean them, and after the job run the gated
+norm of the GPU's heads on their o. The GPU's state lives in GPU memory for a layer's
+passes only (u0 and u1 alternate between two buffers; the first pass reads a zero one or
+the slots' copy) and goes back into the slots after the layer's last pass.
 
 ### Expected rate (estimates)
 
@@ -1325,9 +1326,22 @@ GPU's heads on their o.
   norm of the GPU's heads), dnhead would take about 0.55-0.65 s instead of 1.33 s, before
   the integration's own costs.
 
-The first window measures us per head-token on Qwen4's pass (`dnh_pass`: 32 heads × 256
-tokens; 7.9 ms at 1 GHz and 100 %), the prompt's last pass (118 tokens) and half of the
-heads, both variants.
+### Measured on the board
+
+GPU window 11 (`gputest kq`, about 1000 MHz): both builds gave the CPU's bits in every case
+(small, edge, pass, tail, half), so LOAD.i96, ICMP_OR.s32, LSHIFT_XOR and CSEL.ge work as
+emulated. Per dispatch:
+
+| Case | dnh | dnh_rl |
+|---|---|---|
+| a pass: 32 heads × 256 tokens | 11.8 ms (11.8 again at the end) | 16.1 ms |
+| the prompt's last pass: 32 heads × 118 tokens | 5.7 ms | 7.3 ms |
+| half of the heads: 16 × 256 tokens | 5.9 ms | 8.1 ms |
+
+- dnh: 5.76 µs per head-token and core on a whole pass (the A76: 6.24 with kq and the norm),
+  67 % of the issue bound (7.89 ms); linear in the heads (half: 5.9 ms).
+- dnh_rl, its loads at 96 % of the issue time, is bound by both: 48 % of its bound. The
+  engine takes dnh.
 
 ### Validation
 

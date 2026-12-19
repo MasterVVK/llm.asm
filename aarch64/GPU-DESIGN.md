@@ -4,7 +4,9 @@
 
 With Qwen4 the GPU also computes the router's logits, pass by pass during the prompt (`mvb_k2048`, KERNELS.md section 15: the layers' BF16 router rows times the experts' input rows, with the bits of `moe_dot4_a16`). See "The router's logits" below.
 
-Without `--gpu` nothing runs differently. Without the kernels, the dispatches are empty jobs and those experts run on the threads; without `mvb_k2048` the router runs on the threads, as before.
+With Qwen3.6 and Qwen4 it also runs half of DeltaNet's value heads in each pass of the prompt (`dnh`, KERNELS.md section 16, `gxdnh.s`), while the threads run the other half. See "DeltaNet's heads" below.
+
+Without `--gpu` nothing runs differently. Without the kernels, the dispatches are empty jobs and those experts run on the threads; without `mvb_k2048` the router runs on the threads, as before; without `dnh` (or with `--gpu-dnh 0`) so do DeltaNet's heads.
 
 ## Where it plugs in
 
@@ -13,6 +15,8 @@ Without `--gpu` nothing runs differently. Without the kernels, the dispatches ar
 After the router and the counting sort, `gpux_select` picks the GPU's experts. The loop over experts then skips them, and after the loop `gpux_wait` reports whether the GPU's outputs are in `buf_my`. If they are not (no kernels, a failure, `--gpu-check`), a second pass of the loop runs those experts on the threads. Then `moe_acc_item` adds every token's outputs in its order of choice, as before.
 
 Before the router's items, `gpux_rwait` says whether the GPU's logits of the layer are there (`q35_prefill` posted them after each pass's MLP mixer). If so, `moe_rsel_item` makes the choices and weights from them; else `moe_router_item` computes them on the threads, as before.
+
+In each pass of a DeltaNet layer, `q35_prefill` calls `gx_dheads` where the heads' job of the pool was: the pool's heads alone, as before, or with the GPU's; after the layer's passes `gx_dlend` puts the GPU heads' state back into the slots (see "DeltaNet's heads").
 
 Decode (`moe_ffn`) and the passes of up to 5 tokens (`moe_few`) do not change.
 
@@ -175,6 +179,44 @@ They stay for the run (40 MiB for Qwen4). Otherwise the router stays on the thre
 
 **A self-check.** After a layer's jobs `gpux_rwait` looks at the logits of each job's first token (out of the caches first). A router of real weights never gives exactly +0 for all 256 experts of a token, so a job whose row is all +0 means the GPU did not see the weights or the input. Then "ERROR: the router's logits of layer L came back all zero (row R)" is printed, that layer's router runs on the threads, and so do the rest of the run's (with `--gpu-check` the layer is still compared). It costs a few KiB a layer.
 
+## DeltaNet's heads (`dnh`, `gxdnh.s`)
+
+DeltaNet's heads (`dnb_head_item`: each of the 32 value heads over a pass's tokens in turn, its state in its slot) took 1.33 s of window 75's prompt on the four A76, 6.24 µs a head-token and core. `dnh` (KERNELS.md section 16) runs a head's pass with the bits of `dn_head_core` before its gated norm. GPU window 11 (`gputest kq`, about 1000 MHz, every output the CPU's bits) gave 11.8 ms for the 32 heads of a pass of 256 tokens, 5.76 µs a head-token and core: about the four A76's rate, and linear in the heads (16 heads: 5.9 ms). The GPU idles in that phase, so each pass splits the heads: 16-31 on the GPU, 0-15 on the threads meanwhile (`--gpu-dnh N`: the last N heads, default 16; with four threads a head is an item of 1.6 ms on an A76, so 16 each way balances).
+
+**Start** (`gx_dinit`, the end of `gpux_init`). When the model is v6 or v7 with 16 key heads and 32 value heads of 128 (`dnh.bin`'s shapes: rows of buf_dnb of 48 KiB, `meta nkh/nvh/row/qrow`), `--gpu-dnh` is 1-32 and `dnh` loads from `--gpu-kernels`: its code (executable memory), and one buffer of GPU memory of its own, CPU-cached (19.1 MiB at 16 heads, `gpu_alloc_limit` raised by it):
+
+| Part | Contents |
+|---|---|
+| descriptors | its SPD, a TSD, its FAU table (9 entries), its timestamps |
+| gates | per token and value head 16 bytes: decay, beta, kq of its key head, 0 |
+| rows | per token buf_dnb's row layout (48 KiB): q and k of the 16 key heads, v of the GPU's heads |
+| o | per token 16 KiB (buf_batt's layout): o of the GPU's heads before the gated norm |
+| states | X0, X1 and Z, G heads each: Z stays zero |
+
+Nothing else of `gpux.s` changes: the job is posted to a mailbox of its own, which the GPU thread drains after the router's queue (`gx_dq_drain`).
+
+**Per prompt** (`gx_dbegin`, before the layers of `q35_prefill`): the GPU takes the heads of a prompt of at least 32 tokens (MAX_BATCH), never in `--mtp-spec`'s or `--lookup`'s passes (`dn_delta`, `dn_rkeep`, `qp_g1`: their heads keep sets of slots of their own).
+
+**Per pass** (`gx_dheads`, in place of the heads' `tp_for`):
+1. the prep, a job of the pool (`gx_dprep_item`, per token): kq of each key head in `dn_head_core`'s order (`dn_kq`), the gate records of heads 16-31 (decay and beta from `qp_gates`), the token's q, k and those heads' v copied into its row of the buffer; then cleaned;
+2. the job to the GPU thread: one submission, one dispatch of 16 workgroups a head; the first pass of a layer reads Z (a prompt from position 0, whose slots `q35_prefill` zeroed) or X0 (`--serve`'s prompt that extends the last one: the threads copy the slots into X0 first, `gx_din_item`); each pass writes the other one of X0 and X1, so a failed pass leaves its input whole;
+3. the threads' heads 0-15 meanwhile (`dnb_head_item`);
+4. the wait; then per token, a job of the pool (`gx_dgn_item`): o of heads 16-31 out of the caches into buf_batt, and the gated norm there (`dn_gnorm`: the end of `dn_head_core`, now with a label of its own; the instructions of the CPU's path are unchanged).
+
+**Per layer** (`gx_dlend`, after the layer's passes, before its experts): the threads copy the final state of heads 16-31 back into the layer's slots (`gx_dback_item`, out of the caches first), where decode, the snapshots of `--serve` and the next prompt find it. So the GPU's state lives for one layer's passes: 3 × G × 64 KiB of GPU memory, not 30 layers' worth.
+
+**Bits.** `dnh` gives `dn_head_core`'s o and state bit for bit (KERNELS.md section 16: the emulator, the CPU's code under QEMU, the board); kq, the gates and the gated norm are the threads' own code. So the logits do not depend on which heads ran on the GPU.
+
+**Coherence.** What the GPU reads (descriptors, gate records, rows, the states copied in) is cleaned by the core that wrote it before the job is posted. What it writes (o, X0, X1, its timestamps) no CPU writes, and its readers clean and invalidate it (DC CIVAC) after the job and before any load: the norm items (o), the copies back (the state), the checks.
+
+**`--gpu-check`**: the threads run all 32 heads, as without the GPU, the GPU its 16 from its own state; after each pass the GPU's o, gated by the threads into memory of its own (so what the run would use: a last-bit difference before the norm that its rounding absorbs is not seen), and its state are compared with the threads', word for word, a line per layer: "gpu check dnh l=L: N values equal", or "D of N values differ; the first: pass P, o of token t, head j, value c (or the state of head j, word w): GPU 0x.., CPU 0x..". The run goes on with the threads'.
+
+**A self-check**, as the router's: after each job the GPU's o of the pass's first token is read (out of the caches); all +0 for the GPU's heads means it saw no rows or gates (no DeltaNet head of real weights gives that). Then "ERROR: DeltaNet's o of layer L came back all zero (pass P): its heads on the CPU from here", the pass's GPU heads on the threads from their state before it, and DeltaNet's heads on the threads for the rest of the run.
+
+**Failures.** A failed submission or wait: the state before the pass back into the slots, the pass's GPU heads on the threads, then the GPU off for the rest of the run (`gx_stop`), as for the experts. When anything else turns the GPU off between two passes of a layer, `gx_stop` first copies the GPU heads' state of the passes so far back into the slots (`gx_dsave`, before `gpu_close` frees the memory), and the layer's next passes run all heads on the threads from there.
+
+**Calibration.** After each prompt a line: "DeltaNet's heads 16-31 on the GPU in L layers, P passes, T tokens: the GPU busy X ms at Y MHz, its thread Z ms; waited W ms; the pool's heads V ms, prep U ms, norm S ms, state copies R ms"; with `--gpu-layers` the same per layer. MOE_PROF's dnprep slot (17) takes the prep too, dnhead (18) the rest.
+
 ## The work
 
 **Tiles** (`gxtile.s`, NEON). G4K/G5K come straight from the repacked copy that the CPU kernels read: the file's offsets plus `g_mm_delta`. Per 4-row group and super-block:
@@ -295,3 +337,16 @@ The router's logits (`mvb`), under QEMU and with test-only tools:
 - The tiny models of the IQ4_XS tests (F32 routers, so the router stays on the threads) behind that fake: the logits and tokens of the commit before in the experts' variants (shares 50-100, merge, SwiGLU on the threads, `--batch 1`, `--gpu-warm`, a failing dispatch or import), and the flipped outputs found.
 - The full Qwen4 model gives the tokens of the commit before (2, 36480, 518, 5534), with and without `--gpu` (no device: the router and the experts on the threads).
 - With npu-overlap's mixers (the means of four tokens in one item, `q4_mean4`) and that fake: on the threads' path the checks above again (the logits of ba4d3e4, `--gpu-check` equal, the flip found). With the software NPU of npu-overlap's tests (each matmul on the threads from the fp16 planes; also its variant that runs a matmul only at its wait) on another 4-layer copy (`q4-4l-q5-q6`: IQ4_XS gate/up, Q5_K down), 300 tokens in two NPU passes of 150 (37 groups of four tokens through `q4_mean4`, the last two tokens through `q4_mean_item`): `--gpu-check` "76800 values equal" in all 4 layers, and with the GPU's logits the logits of ba4d3e4 with the same software NPU. The fake has no caches, so the cleaning of those rows rests on reading the code: every writer of the router's input listed under "Coherence" cleans what it wrote.
+
+DeltaNet's heads (`dnh`), under QEMU and with test-only tools:
+- The fake kbase runs `dnh` too: on the engine's FAU table, rows, gate records and state, the instructions of `dn_head_core` before its gated norm (passes 1 and 2, copied from `q35.s`), writing o and the state only into the GPU memory the table names. It also flips a bit of a job's o or state, writes a job's o as +0, or saves a job's buffers.
+- A 4-layer copy of Qwen4 (3 DeltaNet layers), prompts of 34 and 215 tokens in passes of 32 (2 and 7 jobs a layer, the last of 2 and 23 tokens): the logits and tokens of the commit before, with heads 16-31 on the GPU, 0-31 (`--gpu-dnh 32`) and 25-31 (`--gpu-dnh 7`); with each job run only at its wait; with the router and the experts on the GPU too; `--gpu-dnh 0`, `--batch 1` (no `q35_prefill`, no job), without a device, without `--gpu`.
+- `--gpu-check`: equal in every layer (593,920 values a layer at 34 tokens, 2,275,328 at 215), beside the router's and the experts' checks.
+- A flipped bit found by `--gpu-check`, with its pass, token, head and value: the sign of o (layer 1's first job, token 0, head 16, value 0), bit 22 of that value in layer 0's first job (128 values: the head's gated o of the token), the last bit, bit 22 and bit 30 of the state (layer 0's first job, head 16's first word). Without `--gpu-check` bit 22 of o and bit 30 of the state change the logits, so the GPU's o and state are the ones the run uses. The last bit of that o value disappears in the gated norm's rounding (neither the check nor the logits see it); the last bit and bit 22 of that state word disappear in its head's decay by the next pass (the check finds the word after the first pass, the logits do not change).
+- A failing kick and a hanging job: "a dnh dispatch failed", the pass's GPU heads on the threads from the state before it, the logits of the commit before; o all +0 from layer 0's second job: the self-check's message once, the logits of the commit before.
+- The GPU turned off after the first pass of a layer (a test build calls `gx_stop` there, as another job's failure would): the logits of the commit before; without `gx_dsave` they differ.
+- `--serve`: a prompt of 34 tokens, then one of 74 that extends it (from position 34, the slots copied into X0): the tokens of the commit before; `--gpu-check` on the second request equal (606,208 values a layer).
+- The prompt's NPU path with the software NPU of npu-overlap's tests (and its variant that runs a matmul only at its wait) on `q4-4l-q5-q6`, 42 tokens in passes of 21: the logits of the same software NPU without the GPU; `--gpu-check` "610304 values equal" in all 3 DeltaNet layers.
+- The real `dnh` (GPU window 11's `dnh.bin`) in `scripts/valhall_emu.py` on two jobs the fake saved from the engine (layer 0's passes: 32 tokens from Z, then 2 tokens from the state the first wrote): the fake's o and state bit for bit, so the threads'; it writes nothing else.
+- The full Qwen4 model: the tokens of the commit before (2, 36480, 518, 5534) and its logits bit for bit, without a device and with the fake's `dnh` (60 jobs in 30 layers); `--gpu-check` equal in all 30 DeltaNet layers.
+- The fake has no caches, so the cleaning rests on reading the code (the list under "DeltaNet's heads", "Coherence").

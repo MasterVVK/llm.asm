@@ -112,7 +112,7 @@
         .equ GMEM_IMPORT_RW,    0x0100D
         .equ IMPORT_USER_BUFFER, 3
         .equ GPU_ALLOC_LIMIT,   (64 << 20)      // total of our allocations
-        .equ GPU_MAX_ALLOCS,    24
+        .equ GPU_MAX_ALLOCS,    32              // (gpux.s: 10 buffers, 8 kernels, the router's 2, dnh's 2, the sync page and ring)
 
 // --- struct base_csf_notification (64 bytes, read() of the device) -----------
         .equ NOTE_TYPE,         0               // 0 event, 1 queue group error, 2 dump
