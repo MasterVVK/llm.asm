@@ -167,6 +167,7 @@ _start:
         FLAG    flg_gpucpu, .Lopt_gpucpu
         FLAG    flg_gpucpus, .Lopt_gpucpus
         FLAG    flg_gpuswcpu, .Lopt_gpuswcpu
+        FLAG    flg_gpuattcpu, .Lopt_gpuattcpu
         FLAG    flg_gpumerge, .Lopt_gpumerge
         FLAG    flg_gpuwarm, .Lopt_gpuwarm
         FLAG    flg_gpukern, .Lopt_gpukern
@@ -266,6 +267,11 @@ _start:
 .Lopt_gpuswcpu:                         // gpux.s: SwiGLU on the threads, not swq8
         mov     x0, #1
         ADR_L   x1, gx_nosw
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpuattcpu:                        // gpux.s: the attention's scores on the threads
+        mov     x0, #1
+        ADR_L   x1, gx_noat
         str     x0, [x1]
         b       .Lnext
 .Lopt_gpumerge:                         // gpux.s: down into gx_out, then the merge
@@ -1488,8 +1494,9 @@ _start:
         //            tokens as text (tok_encode_bpe takes them out); flags
         //            bit 16: the text is the prompt's token IDs instead
         //            (u32 each); bit 15: this request's GPU share (bits 0-7,
-        //            percent, at most 100) and --gpu-check (bit 8), else
-        //            those given at start (so 0: the text, as at start)
+        //            percent, at most 100), --gpu-check (bit 8) and
+        //            --gpu-attn-cpu (bit 9), else those given at start (so 0:
+        //            the text, as at start)
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
@@ -1512,6 +1519,9 @@ _start:
         ldr     x1, [x9]
         ADR_L   x9, srv_gpu0
         stp     x0, x1, [x9]
+        ADR_L   x10, gx_noat
+        ldr     x0, [x10]
+        str     x0, [x9, #16]
         ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: a snapshot of the state after
         cbz     x0, 1f                  // each prompt and its tokens (a prompt
         bl      q35_snap_bytes          // that extends the last one runs from
@@ -1577,16 +1587,20 @@ _start:
         ldr     w10, [x9, #12]          // flags
         ADR_L   x11, srv_gpu0
         ldp     x12, x13, [x11]
-        tbz     w10, #15, 1f            // this request's GPU share and check
-        and     w12, w10, #0xff
+        ldr     x15, [x11, #16]
+        tbz     w10, #15, 1f            // this request's GPU share and check,
+        and     w12, w10, #0xff         // the attention's scores on the CPU
         mov     w14, #100
         cmp     w12, w14
         csel    w12, w12, w14, ls
         ubfx    w13, w10, #8, #1
+        ubfx    w15, w10, #9, #1
 1:      ADR_L   x11, gx_share
         str     x12, [x11]
         ADR_L   x11, gx_check
         str     x13, [x11]
+        ADR_L   x11, gx_noat
+        str     x15, [x11]
         ubfx    w10, w10, #16, #1       // the text as token IDs
         ADR_L   x11, srv_ids
         str     x10, [x11]
@@ -2373,6 +2387,7 @@ flg_gpucpu: .asciz "--gpu-cpu"
 flg_gpucpus: .asciz "--gpu-cpus"
 flg_gpuswcpu: .asciz "--gpu-swiglu-cpu"
 flg_gpumerge: .asciz "--gpu-merge"
+flg_gpuattcpu: .asciz "--gpu-attn-cpu"
 flg_gpuwarm: .asciz "--gpu-warm"
 flg_gpukern: .asciz "--gpu-kernels"
 flg_gpulayers: .asciz "--gpu-layers"
@@ -2465,6 +2480,7 @@ msg_usage:
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"
         .ascii "                       that the threads leave, else the first CPU they leave); --gpu-cpu <n> is one CPU\n"
         .ascii "  --gpu-swiglu-cpu     With --gpu: SwiGLU between gate/up and down on those CPUs, not by the swq8 kernel\n"
+        .ascii "  --gpu-attn-cpu       With --gpu: the prompt attention's scores on the threads, not by the aqk kernel\n"
         .ascii "  --gpu-merge          With --gpu: down's outputs into GPU memory and then into buf_my by the threads, not\n"
         .ascii "                       written by the scatter kernels into buf_my\n"
         .ascii "  --gpu-warm <ms>      With --gpu: from the layer before a prompt's first GPU layer, keep the GPU busy for up\n"
@@ -2527,7 +2543,7 @@ lk_nd:    .skip 8
 lk_na:    .skip 8
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
 srv_hdr:  .skip 16                      // a request's header
-srv_gpu0: .skip 16                      // gx_share and gx_check given at start
+srv_gpu0: .skip 24                      // gx_share, gx_check, gx_noat given at start
 srv_ids:  .skip 8                       // 1: the request's text is token IDs
 srv_rec:  .skip 48                      // ready, end and error frames
 srv_ts0:  .skip 16                      // timeout 0 of srv_stopped

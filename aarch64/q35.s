@@ -994,7 +994,11 @@ dn_slot_bytes:
 // inputs of the fused projection and of gate/up (q4_mean4), and the outputs
 // of O into the streams in the MLP mixer's first item. With the router's
 // logits on the GPU (gpux.s: gpux_rbegin) each pass's go there as a job
-// after its MLP mixer (gpux_rpost), while the pass goes on.
+// after its MLP mixer (gpux_rpost), while the pass goes on. With the
+// attention's scores on the GPU (gpux.s: gpux_abegin) qa_item also writes
+// each token's K' rows and Qmix (gx_aput_token), a job per head group goes
+// out right after it (gpux_apost), and attn_pair_item's items, by head group,
+// each wait for their group's job and take its scores (gx_await_group).
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
@@ -1003,7 +1007,8 @@ dn_slot_bytes:
         .equ QF_SAVE_ATT, 136
         .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU
         .equ QF_START,    152             // the first position
-        .equ QF_SZ,       160
+        .equ QF_SAVE_N,   160             // the attention's items (across gpux_amode)
+        .equ QF_SZ,       176
 q35_prefill:
         stp     x29, x30, [sp, #-QF_SZ]!
         stp     x19, x20, [sp, #16]
@@ -1142,6 +1147,9 @@ q35_prefill:
         ldr     x0, [sp, #QF_START]             // the router's logits of the
         mov     x1, x20                         // prompt on the GPU? (gpux.s)
         bl      gpux_rbegin
+        ldr     x0, [sp, #QF_START]             // its attention's scores?
+        mov     x1, x20
+        bl      gpux_abegin
         mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
@@ -1285,9 +1293,16 @@ q35_prefill:
 3:      MPROF   18
         b       .Lqp_out
 .Lqp_attn:
+        mov     x0, x24                         // the pass's scores on the GPU?
+        mov     x1, x25                         // (gpux.s: qa_item writes K' and
+        mov     x2, x26                         // Qmix for it)
+        ldr     x3, [x28, #QP_DNB]
+        ldr     x4, [x28, #QP_ROW]
+        bl      gpux_apre
         ADR_L   x0, qa_item                     // QK-norm, RoPE, the cache
         mov     x1, x26
         bl      tp_for
+        bl      gpux_apost                      // their jobs, one per head group
         MPROF   19
         ldr     x0, [x19, #CTX_Q4F]             // QSA (qsa.s): the indexer of the
         tbz     x0, #2, .Lqp_dense              // pass; with a token past its
@@ -1320,8 +1335,12 @@ q35_prefill:
         ldr     x1, [x19, #CTX_N_HEADS]
         lsr     x1, x1, #1                      // pairs of heads
         mul     x1, x1, x2
+        str     x1, [sp, #QF_SAVE_N]
+        bl      gpux_amode                      // the GPU's scores of the pass?
+        ldr     x1, [sp, #QF_SAVE_N]
         ADR_L   x0, attn_pair_item
         bl      tp_for
+        bl      gpux_apass_end
         MPROF   20
         ADR_L   x9, ap_qsrc
         str     xzr, [x9]
@@ -1346,7 +1365,8 @@ q35_prefill:
         bl      tp_attn
         add     x23, x23, #1
         b       9b
-10:     MPROF   20
+10:     bl      gpux_apass_end                  // (no GPU job reaches here)
+        MPROF   20
         ldr     x0, [sp, #QF_SAVE_Q]
         str     x0, [x19, #CTX_BUF_Q]
         ldr     x0, [sp, #QF_SAVE_ATT]
@@ -1417,6 +1437,7 @@ q35_prefill:
         add     x23, x23, x9
         b       .Lqp_qsa_grp
 .Lqp_qsa_done:
+        bl      gpux_apass_end                  // (no GPU job reaches here)
         MPROF   20
         ADR_L   x9, fb_t0
         str     xzr, [x9]
@@ -1519,6 +1540,8 @@ q35_prefill:
         add     x25, x25, x26
         b       .Lqp_pass
 .Lqp_experts:
+        mov     x0, x24                         // the layer's attention on the
+        bl      gpux_alayer                     // GPU: its counts, --gpu-check
         ldr     x0, [sp, #QF_START]             // the experts of every token
         bl      q35_shift                       // from start (their rows' buffers
         mov     x0, x24                         // from start's rows)
@@ -1539,6 +1562,7 @@ q35_prefill:
         b       .Lqp_layer
 .Lqp_done:
         bl      gpux_rend
+        bl      gpux_aend
         ldr     x0, [sp, #QF_SAVE_BX]
         str     x0, [x19, #CTX_BUF_BX]
         ldr     x0, [sp, #QF_SAVE_BXB]
@@ -2666,7 +2690,8 @@ dnr_head_item:
 
 // void qa_item(uint64 t x0): token t of an attention pass: QK-norm of its q
 // and k heads, RoPE at pos0 + t (its cos and sin into its rows of buf_bcos,
-// buf_bsin), its K and V into the cache.
+// buf_bsin), its K and V into the cache; with the scores on the GPU its K'
+// rows and Qmix (gx_aput_token).
 qa_item:
         stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
@@ -2737,6 +2762,8 @@ qa_item:
         ldr     x2, [x21, #QP_POS0]
         add     x2, x2, x19
         bl      kv_store
+        mov     x0, x19                         // the scores on the GPU: its K'
+        bl      gx_aput_token                   // rows and Qmix (gpux.s)
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]

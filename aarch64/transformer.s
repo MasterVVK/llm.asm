@@ -3916,6 +3916,7 @@ attn_pair_dec:
         lsl     x21, x0, #1             // h
         mov     x9, #1
         str     x9, [sp, #AP_DEC]
+        str     xzr, [sp, #AP_GPU]      // the CPU's scores
         str     xzr, [sp, #AP_B0]       // one token, at tp_pos
         str     x9, [sp, #AP_B1]
         ADR_L   x9, tp_pos
@@ -3978,6 +3979,13 @@ attn_pair_dec:
 // scores and sums as over the whole union. The union's rows stay in the
 // cache: every chunk of them is staged on the stack by their positions
 // (ap_cvt, AP_QRL), widened from an f16 cache or copied from an f32 one.
+// With the pass's scores on the GPU (gx_agmode, gpux.s) the items go head
+// group by head group (of 4 heads, 2 pairs), each group's last tokens first,
+// and each item waits for its group's job (gx_await_group). If the scores came
+// they replace the scores phase: each token's rows of the GPU's buffer go into
+// its score rows before its softmax (ap_gsc); they are the bits of
+// ap_scores4 / ap_scores (aqk, KERNELS.md section 16). With --gpu-check
+// (gx_agmode 2) the item computes its own and compares them (ap_gsc).
         .equ AP_B0,     96              // first token of the group
         .equ AP_B1,     104             // past its last token
         .equ AP_POS0,   112
@@ -4005,7 +4013,9 @@ attn_pair_dec:
         .equ AP_QBITS,  280             // QSA's groups: rows of the chunk still to do
         .equ AP_QR,     288             //   the run being done: first row, end
         .equ AP_QRL,    304             // QSA's groups: the union's positions (qsa_rl), else 0
-        .equ AP_SZ,     320
+        .equ AP_HG,     320             // the scores on the GPU (gx_agmode): the head group,
+        .equ AP_GPU,    328             // 1: its scores came (gx_await_group)
+        .equ AP_SZ,     336
         .equ APK_SC,    0               // in ap_kern128 / ap_kern256: ap_scores
         .equ APK_SCPF,  8               //   ap_scores_pf
         .equ APK_SCH,   16              //   ap_scores_h_pf
@@ -4042,8 +4052,33 @@ attn_pair_item:
         str     x9, [sp, #AP_VLFN]
         ldr     x2, [x19, #CTX_N_HEADS]
         lsr     x2, x2, #1              // head pairs
+        str     xzr, [sp, #AP_GPU]
+        ADR_L   x9, gx_agmode           // the pass's scores on the GPU: by
+        ldr     x9, [x9]                // head group
+        cbnz    x9, .Lap_ghg
         udiv    x3, x0, x2              // rank of the group, last tokens first
         msub    x4, x3, x2, x0          // pair
+        b       .Lap_pair
+.Lap_ghg:
+        ADR_L   x9, tp_ab_b             // R groups of tokens: 2 R items a head
+        ldr     x5, [x9]                // group, its rank and pair
+        ADR_L   x9, tp_att_shift
+        ldr     x9, [x9]
+        mov     x10, #1
+        lsl     x10, x10, x9
+        add     x6, x5, x10
+        sub     x6, x6, #1
+        lsr     x6, x6, x9
+        lsl     x6, x6, #1
+        udiv    x7, x0, x6              // the head group
+        msub    x8, x7, x6, x0
+        lsr     x3, x8, #1              // rank
+        and     x4, x8, #1
+        add     x4, x4, x7, lsl #1      // pair
+        str     x7, [sp, #AP_HG]
+        mov     x9, #1                  // its job to wait for
+        str     x9, [sp, #AP_GPU]
+.Lap_pair:
         lsl     x21, x4, #1             // h
         ADR_L   x9, tp_ab_b
         ldr     x5, [x9]                // B
@@ -4171,7 +4206,17 @@ attn_pair_item:
         cmp     x10, x9
         csel    x10, x10, x9, ls
         str     x10, [sp, #AP_C]
-92:
+92:     ldr     x9, [sp, #AP_GPU]       // the GPU's scores of the head group:
+        cbz     x9, 94f                 // wait for its job (1: they came, else
+        ldr     x0, [sp, #AP_HG]        // 0: the CPU's)
+        bl      gx_await_group
+        str     x0, [sp, #AP_GPU]
+        cbz     x0, 94f
+        ADR_L   x9, gx_agmode           // mode 1: they replace the scores
+        ldr     x9, [x9]                // phase (ap_gsc copies them before
+        cmp     x9, #1                  // each softmax); 2: compared after it
+        b.eq    4f
+94:
 
         // scores: per chunk of positions, every token of the group
         str     xzr, [sp, #AP_C0]
@@ -4254,7 +4299,10 @@ attn_pair_item:
 5:      ldr     x1, [sp, #AP_B1]
         cmp     x22, x1
         b.hs    6f
-        ldr     x9, [sp, #AP_SSTR]      // QSA's masks: the union's rows that
+        ldr     x9, [sp, #AP_GPU]       // the GPU's scores: into the rows, or
+        cbz     x9, 51f                 // compared with them
+        bl      ap_gsc
+51:     ldr     x9, [sp, #AP_SSTR]      // QSA's masks: the union's rows that
         ldr     x10, [sp, #AP_SBASE]    // are not the token's own to -inf
         madd    x0, x22, x9, x10
         ldr     x9, [sp, #AP_RSTR]
@@ -4464,6 +4512,107 @@ attn_pair_item:
         b       71b
 72:     add     x22, x22, #1
         b       70b
+
+// ap_gsc: token x22 of attn_pair_item in a pass whose scores the GPU
+// computed (AP_GPU; same sp): its rows of heads h (x21) and h + 1 in the
+// GPU's buffer (gx_asc: [token][head][gx_aS] floats), n = its positions of
+// them (ap_npos), out of the CPUs' caches first (DC CIVAC: no CPU writes that
+// buffer, so this only drops stale lines); gx_agmode 1: copied into its score
+// rows, where its softmax then runs; 2 (--gpu-check): compared with them word
+// for word (the CPU's own, made by the scores phase), the counts into gx_achk
+// (compared, differing; the first item to find one records it: the token's
+// position, the head, the key's position, the GPU's and the CPU's words).
+// Leaf, reads the frame (same sp), clobbers x0-x17.
+ap_gsc:
+        ldr     x9, [sp, #AP_POS0]
+        add     x16, x9, x22            // the token's position
+        add     x1, x16, #1             // n
+        ldr     x9, [sp, #AP_NMAX]
+        cmp     x1, x9
+        csel    x1, x1, x9, ls
+        ldr     x9, [x19, #CTX_N_HEADS]
+        madd    x9, x22, x9, x21        // (token, h)
+        ADR_L   x10, gx_aS
+        ldr     x10, [x10]
+        mul     x9, x9, x10
+        ADR_L   x11, gx_asc
+        ldr     x11, [x11]
+        add     x2, x11, x9, lsl #2     // the GPU's row of h
+        ldr     x9, [sp, #AP_SSTR]
+        ldr     x11, [sp, #AP_SBASE]
+        madd    x4, x22, x9, x11        // the CPU's row of h
+        ldr     x9, [sp, #AP_RSTR]
+        mov     x17, #0                 // the head: h, then h + 1
+        mrs     x12, ctr_el0            // the line size
+        ubfx    x12, x12, #16, #4
+        mov     x13, #4
+        lsl     x12, x13, x12
+1:      add     x5, x2, x1, lsl #2      // DC CIVAC the GPU's row
+        sub     x13, x12, #1
+        bic     x6, x2, x13
+        dsb     sy
+2:      cmp     x6, x5
+        b.hs    3f
+        dc      civac, x6
+        add     x6, x6, x12
+        b       2b
+3:      dsb     sy
+        ADR_L   x13, gx_agmode
+        ldr     x13, [x13]
+        cmp     x13, #1
+        b.ne    .Lgs_cmp
+        mov     x6, #0                  // copy n floats
+4:      add     x7, x6, #4
+        cmp     x7, x1
+        b.hi    5f
+        lsl     x13, x6, #2
+        ldr     q0, [x2, x13]
+        str     q0, [x4, x13]
+        mov     x6, x7
+        b       4b
+5:      cmp     x6, x1
+        b.hs    .Lgs_next
+        ldr     s0, [x2, x6, lsl #2]
+        str     s0, [x4, x6, lsl #2]
+        add     x6, x6, #1
+        b       5b
+.Lgs_cmp:
+        mov     x6, #0                  // compare: differing, the first of them
+        mov     x7, #0
+        mov     x8, #-1
+6:      cmp     x6, x1
+        b.hs    8f
+        ldr     w13, [x2, x6, lsl #2]
+        ldr     w14, [x4, x6, lsl #2]
+        cmp     w13, w14
+        b.eq    7f
+        add     x7, x7, #1
+        cmn     x8, #1
+        csel    x8, x6, x8, eq
+7:      add     x6, x6, #1
+        b       6b
+8:      ADR_L   x13, gx_achk
+        add     x14, x13, #8
+        stadd   x1, [x14]               // compared
+        cbz     x7, .Lgs_next
+        ldaddal x7, x14, [x13]          // differing; the first to find one
+        cbnz    x14, .Lgs_next          // records it
+        add     x15, x21, x17
+        stp     x16, x15, [x13, #16]    // the token's position, the head
+        str     x8, [x13, #32]          // the key's position
+        ldr     w14, [x2, x8, lsl #2]
+        ldr     w15, [x4, x8, lsl #2]
+        stp     x14, x15, [x13, #40]    // the GPU's word, the CPU's
+.Lgs_next:
+        add     x17, x17, #1
+        cmp     x17, #2
+        b.hs    9f
+        ADR_L   x10, gx_aS              // head h + 1
+        ldr     x10, [x10]
+        add     x2, x2, x10, lsl #2
+        add     x4, x4, x9
+        b       1b
+9:      ret
 
 // ap_qsa_bits: x0 = the rows of the chunk [AP_C0] .. [AP_C1] - 1 that token
 // x0 owns by its QSA mask (qsa_pf_grp), bit i for row AP_C0 + i; a chunk
