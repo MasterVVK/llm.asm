@@ -1571,7 +1571,7 @@ Bit-identical so far:
   tokens (a first group of 5, then 8), 11, 1 and 0 tokens; heads 0, 1-2, 5, 30 and 2;
   typical and edge values, the latter with subnormal and signed-zero outputs in the
   emulated warps' words;
-- the board package's cases from the built binaries (scratchpad `dnh/kq`, `emu.txt`);
+- the board package's cases from the built binaries (the package's `emu.txt`);
 - **Mesa**: the cross-check passes on all instructions of both variants.
 
 The checks catch mistakes. Each of these gave differing outputs: a step's 16 rows in
