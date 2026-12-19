@@ -679,4 +679,19 @@
 #   a Russian question            6.68 / 6.86    6.63  (x0.98)
 #   a code question               6.79 / 6.90    6.60  (x0.96)
 # Every request's tokens those of plain decode. The fourth series did not start before the window's last start.
+# 41. Windows 83-85 (19 December, 21:04-23:58 UTC; decode on the CPU, no frequency written). Window 83: a probe of read
+# patterns (bwprobe, a static program of the decode-bw branch; 400 ms a pattern, 1536 MiB, the DDR at 2400 MHz in
+# every pattern): four A76 one stream each 23.0 GB/s, the pool's 32 KiB chunks 24.6, with PLDL1STRM 1 KiB ahead 24.9;
+# two A76 24.2-24.5; the four A76 and the four A55 19.8-20.9; the threads interleaved by 256 B or 4 KiB 14.5 and 16.1;
+# 2 MiB pages (MADV_HUGEPAGE, AnonHugePages 1.5 GB) 20.3-24.6, no higher. The decode kernels alone (dkbench): in L1 a
+# core at 2.27 GHz does Q8_0 32.9 GB/s, Q4_K 9.5, IQ4_XS 9.0, Q5_K 7.6, Q6_K 7.9; as the pool's jobs on the four A76 at
+# Qwen4's decode shapes, the chunks claimed one at a time against guided claims (an A76 takes an eighth of what is
+# left): the fused projection 25.2 against 21.5 GB/s, O 22.8 / 21.5, the mixers' down 25.0 / 23.4 and up 24.7 / 23.1,
+# the experts' gate/up 22.7 / 21.8 (IQ4_XS 22.9 / 22.4), their Q5_K down 19.5 / 18.5, the head 22.4 / 22.1; and the
+# prefetch 512 bytes ahead instead of 1024: 25.9, 23.0, 25.2, 25.4, 22.9 (IQ4_XS 23.9), 22.1 and 23.1 GB/s. The engine,
+# 886 tokens then 64, a build with guided claims (and DeltaNet's decode heads with their gates in one job, the shared
+# expert in the router's and the experts' jobs): 10.72 and 10.29 s against 9.62 and 9.54 s for ports (161-168
+# against 149-150 ms a token); not taken. Window 85 (the board slow to cool: three runs skipped at 67 C): the profile
+# builds, 24 tokens after 886, ports 3487 ms (145.3 ms a token) against the 512-byte prefetch 3409 ms (142.0), the
+# experts' down 310.5 -> 260.3 ms, the head 401.5 -> 388.9, the rest within 1%; the tokens and logits the same.
 
