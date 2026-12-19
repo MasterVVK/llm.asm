@@ -764,6 +764,7 @@ RK3588 还有一个 Mali-G610 MP4 GPU。使用 `--gpu` 时，提示词的混合�
 - `--gpu-check`：在线程上再算一遍 GPU 的专家，每层逐位比较（打印第一个差异），路由器的 logits 和注意力的分数也同样比较；运行继续使用线程的结果；
 - `--gpu-layers`：每层一行：分块、行、GPU 各内核的忙碌时间及按其自身周期计数器得到的频率、提交之间的空闲时间、各项等待；
 - `--gpu-attn-cpu`：提示词注意力的分数在线程上计算，而不由 `aqk_d256` 计算（`shaders/KERNELS.md` §16，`GPU-DESIGN.md`）；
+- `--gpu-dnh <n>`：提示词每一轮中 DeltaNet 的最后 `<n>` 个值头在 GPU 上计算（`dnh` 内核，见 `GPU-DESIGN.md`），其余的同时在线程上计算（默认 16；0 表示不用）；
 - `--gpu-swiglu-cpu` 和 `--gpu-merge` 保留早先的路径（SwiGLU 在 CPU 上；down 的输出由线程池复制到 `buf_my`），`--gpu-warm <ms>` 在提示词的第一个 GPU 层之前让 GPU 保持忙碌。
 
 无论是否使用 `--gpu`，`--hold <文件>` 都让引擎在加载和准备之后等待该文件出现（最多 10 分钟），提示词的计时从等待之后开始：测试脚本可以在加载与提示词之间让开发板降温或对其进行设置。在服务器模式（`--serve`）下，一个请求可以带上自己的 GPU 比例、`--gpu-check` 和 `--gpu-attn-cpu`，并直接以 token ID 给出提示词（请求帧的 flags 字段，见 `aarch64/main.s`；`scripts/serve.py` 会传递它们），因此一次加载即可完成一整组设置的测试。

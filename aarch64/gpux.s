@@ -279,6 +279,8 @@
         .global gpux_abegin, gpux_apre, gpux_apost, gpux_apass_end, gpux_alayer, gpux_aend
         .global gx_aput_token, gx_await_group, gx_agmode, gx_asc, gx_aS, gx_noat, gx_achk
         .global gpux_amode
+        .global gx_stop, gx_gen, gx_path, gx_meta_find, gx_num, gx_pathbuf  // (gxdnh.s)
+        .global gx_meta, gx_ticks_ns
 
 // void gpux_init(void): --gpu, after tp_init: the context, the GPU memory, the
 // kernels and the threads, then gx_on = 1; on any failure a message and the
@@ -571,11 +573,13 @@ gpux_init:
         bl      gx_msg
         bl      gx_rinit                        // the router's logits (mvb)
         bl      gx_ainit                        // the attention's scores (aqk)
+        bl      gx_dinit                        // DeltaNet's heads (dnh: gxdnh.s)
         b       .Lgi_ret
 8:      ADR_L   x0, gxm_stub
         bl      gx_msg
         bl      gx_rinit
         bl      gx_ainit
+        bl      gx_dinit
         b       .Lgi_ret
 .Lgi_fail:
         bl      gpu_close                       // whatever was made
@@ -2057,15 +2061,18 @@ gpux_close:
 
 // --- the main thread's helpers ---------------------------------------------
 
-// void gx_stop(void): gx_on = 0, and the router and the attention's scores
-// back on the CPU (gx_rk, gx_ract, gx_ak, gx_aact: nothing more is posted;
-// gx_stop comes between passes, after their jobs); the GPU thread
-// acknowledges gx_quit (after its helpers have ended) and ends; the context
-// closes (gpu_close: the queue and the group terminated, so the GPU writes
-// nothing more, then the imports of buf_my and buf_mbxb released, their
-// pages cleaned before: gx_imp_clean, gx_rimp_clean; the memory, the device)
+// void gx_stop(void): DeltaNet's heads back on the CPU (gx_dsave: the state
+// of the GPU's heads into the slots when a layer's passes are under way),
+// gx_on = 0, and the router and the attention's scores back on the CPU
+// (gx_rk, gx_ract, gx_ak, gx_aact: nothing more is posted; gx_stop comes
+// between passes, after their jobs); the GPU thread acknowledges gx_quit
+// (after its helpers have ended) and ends; the context closes (gpu_close: the
+// queue and the group terminated, so the GPU writes nothing more, then the
+// imports of buf_my and buf_mbxb released, their pages cleaned before:
+// gx_imp_clean, gx_rimp_clean; the memory, the device)
 gx_stop:
         stp     x29, x30, [sp, #-16]!
+        bl      gx_dsave                        // DeltaNet's GPU heads (gxdnh.s)
         ADR_L   x9, gx_on
         str     xzr, [x9]
         ADR_L   x9, gx_rk
@@ -2158,6 +2165,7 @@ gx_thread:
         ldr     x9, [x9]
         cbnz    x9, 3f
         bl      gx_rq_drain                     // the router's jobs, in order
+        bl      gx_dq_drain                     // DeltaNet's heads' (gxdnh.s)
         ADR_L   x9, gx_job                      // this generation's job, else a
         ldr     x10, [x9]                       // newer one came, else none
         lsr     x11, x10, #8

@@ -1,0 +1,329 @@
+; SPDX-License-Identifier: MIT
+; dnh: Gated DeltaNet's heads over a pass of the prompt with the CPU's float steps
+; (aarch64/shaders/KERNELS.md section 17): per value head j and token t in turn, from the state
+; S (128 x 128, rows i of the key dims, columns c of the value dims), q, k of key head j mod NKH
+; and v of head j, the bits of dn_head_core (aarch64/q35.s) before its gated norm:
+;   stk[c] = S^T k, stq[c] = S^T q: one FMA chain per column from +0 over i = 0..127 in order
+;   delta  = fmul(fma(-stk, decay, v), beta)          o = fma(delta, kq, fmul(stq, decay))
+;   S'     = fma(delta[c], k[i], fmul(S[i][c], decay))
+; kq = k . q and the gated norm stay with the CPU (kq comes in with the gates).
+;
+; A warp holds two columns of a head, c0 = 2 p and c1 = 2 p + 1, its state in registers for the
+; whole pass: lane L = 2 s + col keeps rows 16 s .. 16 s + 15 (segment s = 0..7) of column 2 p +
+; col. A column's chains run through its 8 segments, one step of 16 rows each, the partial sums
+; moving one segment on between steps (CLPER rotate by -2 lanes). The k chain and the q chain are
+; pipelined: at step n (n = 0..8) segment s does the k chain if n = s and the q chain if n = s + 1,
+; so 9 steps of 16 FMAs give both chains (8 steps of 32 would without the pipeline). The step's
+; multiplier group alternates, A at even steps and B at odd ones, so a lane keeps k in A and q in
+; B if its segment is even, the other way round if it is odd: one load address for both, the k
+; and q blocks being NKH * 512 bytes apart in a row of buf_dnb (B = A ^ that). After step 7 the
+; segment-7 lanes hold stk (delta), after step 8 stq (o). delta goes to all lanes by rotations
+; by 2, 4, 8 lanes with selects; o is collected over 8 tokens (lane s keeps token 8 u + s) and
+; each lane stores one word per 8 tokens. The update uses each lane's k: a select of A or B per row
+; (VARIANT csel), or k loaded again into B after step 7 (VARIANT reload; A is then free after step
+; 8 and the next token's A is loaded early). No barriers, no workgroup memory: the columns are
+; independent of each other, so any warp order gives the same bits.
+;
+; Assembled with -DVARIANT=csel|reload (default csel) and the shapes -DNKH=16 -DNVH=32 -DROW=49152
+; -DQROW=16384 (key heads, value heads, bytes of a row of buf_dnb: q | k | v | z, bytes of a row of
+; the output o: NVH * 128 floats).
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r55 and r57 (word 1 = 0x0280)
+;   WG    64 x 1 x 1 (4 warps), heads * 16 workgroups: warp w = 4 g + (local id >> 4) takes value head
+;         j = j0 + (w >> 6), columns 2 (w & 63) and + 1; warps past heads * 64 exit; task increment 4
+;   FAU   u0 = the state after the pass, u1 = the state before it (the CPU's slots: head j at 64 KiB j,
+;         four blocks of 32 columns, each 128 rows of 32 f32; u0 = u1 is allowed), u2 = the pass's rows
+;         of buf_dnb (ROW bytes per token: q heads, k heads, v heads, z heads, 512 bytes each),
+;         u3 = the gates (16 bytes per token and value head, [t][NVH]: decay, beta, kq, 0),
+;         u4 = o before the norm (QROW bytes per token, head j at 512 j: buf_batt's rows),
+;         u5.w0 = tokens of the pass T, u5.w1 = j0, u6.w0 = heads * 64, u6.w1 = NKH * 512,
+;         u7 = 14 | 12 << 32, u8 = 8 | 2 << 32 (lane thresholds)
+; Check: scripts/valhall_dnh.py runs it in the emulator against a NumPy model of the CPU's steps
+; (itself checked against dn_head_core under QEMU), bit for bit.
+
+.regs 64
+.preload r55 r57
+.wg_size 64
+.memorder relaxed                       ; the outputs (u0, u4) never alias the inputs read in flight
+.fau 0 sout the state after the pass, f32, the CPU's layout (64 KiB per value head)
+.fau 1 sin the state before the pass (may equal u0)
+.fau 2 rows the pass's rows of buf_dnb, ROW bytes each
+.fau 3 gates per token and value head 16 bytes: decay, beta, kq, 0
+.fau 4 oout o before the gated norm, QROW bytes per token, head j at 512 j
+.fau 5 tok w0 = tokens of the pass, w1 = the first value head j0
+.fau 6 warps w0 = heads * 64, w1 = NKH * 512 (q to k in a row)
+.fau 7 lt1 w0 = 14, w1 = 12
+.fau 8 lt2 w0 = 8, w1 = 2
+.ifndef VARIANT
+.set VARIANT "csel"
+.endif
+.if VARIANT != "csel" and VARIANT != "reload"
+.error unknown VARIANT
+.endif
+.ifndef NKH
+.set NKH 16
+.endif
+.ifndef NVH
+.set NVH 32
+.endif
+.ifndef ROW
+.set ROW {(2 * NKH + 2 * NVH) * 512}
+.endif
+.ifndef QROW
+.set QROW {NVH * 512}
+.endif
+.if NKH != 16 or NVH != 32 or ROW % (NKH * 1024) != 0 or QROW != NVH * 512
+.error the shapes: NKH 16 and NVH 32 (j mod 16 and QROW = 2^14 by shifts), ROW a multiple of NKH * 1024 (k = q ^ NKH * 512)
+.endif
+.meta variant {VARIANT}
+.meta nkh {NKH}
+.meta nvh {NVH}
+.meta row {ROW}
+.meta qrow {QROW}
+
+; registers
+;   r0-r15  S: rows 16 s + r of the lane's column             r16-r31 A    r32-r47 B
+;   r48 decay   r49 beta, then delta   r50 kq, then o   r51 v, then a temporary   (the gates, v)
+;   r52 offA: the lane's A rows in the token's row (from u2)  r53 the chain's partial sum
+;   r54 offV: the lane's v (from u2)   r55 L (lane)   r56 offG: the gates (from u3)   r57 R (o)
+;   r58 offO: the lane's o word of the group (from u4; < 0 in the first group for lanes before it)
+;   r59 L << 30 (csel: >= 2^31 for odd segments)   r60:r61 addresses   r62 tokens left   r63 temp
+
+; one step of a chain: 16 FMAs into the partial sum, multipliers in group \g (16: A, 32: B)
+.macro STEP g
+.irp r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    FMA.f32 r53, r\r, r{\g + \r}, r53
+.endr
+.endm
+
+; the partial sums one segment on: lane L takes lane L - 2 (rotate by 14 of 16); ROTW waits too
+.macro ROT
+    CLPER.i32.rotate r53, r53, 0xF0E0D0C.b22
+.endm
+.macro ROTW slot
+    CLPER.i32.rotate.wait\slot r53, r53, 0xF0E0D0C.b22
+.endm
+
+; the loads of a token's A (rows at r52), B (at r52 ^ NKH * 512), v, gates; then offsets on
+.macro LOADA
+    SHADDX.u64 [r60:r61], rows, [r52:r53].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r16:r17:r18:r19, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot0 @r20:r21:r22:r23, [r60:r61], offset:16
+    LOAD.i128.unsigned.slot0 @r24:r25:r26:r27, [r60:r61], offset:32
+    LOAD.i128.unsigned.slot0 @r28:r29:r30:r31, [r60:r61], offset:48
+.endm
+.macro LOADB
+    LSHIFT_XOR.i32 r60, r52, 0x0.b00, warps.w1
+    SHADDX.u64 [r60:r61], rows, [r60:r61].w0, shift:0x0
+    LOAD.i128.unsigned.slot1 @r32:r33:r34:r35, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot1 @r36:r37:r38:r39, [r60:r61], offset:16
+    LOAD.i128.unsigned.slot1 @r40:r41:r42:r43, [r60:r61], offset:32
+    LOAD.i128.unsigned.slot1 @r44:r45:r46:r47, [r60:r61], offset:48
+.endm
+.macro LOADVG
+    SHADDX.u64 [r60:r61], rows, [r54:r55].w0, shift:0x0
+    LOAD.i32.unsigned.slot2 @r51, [r60:r61], offset:0
+    SHADDX.u64 [r60:r61], gates, [r56:r57].w0, shift:0x0
+    LOAD.i96.unsigned.slot2 @r48:r49:r50, [r60:r61], offset:0
+    IADD_IMM.i32 r54, r54, #{ROW}
+    IADD_IMM.i32 r56, r56, #{NVH * 16}
+.endm
+
+; ---- the warp's head and columns --------------------------------------------------------------
+    RSHIFT_AND.i32 r60, r55, 0x07060504.b00, 0xFFFFFFFF   ; local id >> 4
+    LSHIFT_AND.i32 r61, r57, 0x3020100.b22, 0xFFFFFFFF    ; 4 workgroup
+    IADD.u32 r60, r60, r61                                 ; w
+    ICMP_OR.u32.ge.i1 r61, r60, warps.w0, 0x0
+    BRANCHZ.reconverge r61, offset:idle
+    RSHIFT_AND.i32 r17, r60, 0x07060504.b22, 0xFFFFFFFF   ; w >> 6
+    IADD.u32 r17, r17, tok.w1                              ; j
+    LSHIFT_AND.i32 r18, r60, 0x1b1a1918.b22, 0xFFFFFFFF   ; w << 26
+    RSHIFT_AND.i32 r18, r18, 0x1b1a1918.b22, 0xFFFFFFFF   ; p = w & 63
+    MOV.i32 r55, lane_id.w0                                ; L = 2 s + col
+    RSHIFT_AND.i32 r19, r55, 0x3020100.b11, 0xFFFFFFFF    ; s
+    LSHIFT_AND.i32 r20, r19, 0x3020100.b11, 0xFFFFFFFF    ; 2 s
+    ISUB.u32 r20, r55, r20                                 ; col
+    LSHIFT_AND.i32 r21, r18, 0x3020100.b11, 0xFFFFFFFF    ; 2 p
+    IADD.u32 r21, r21, r20                                 ; c
+    ; offA = 512 (j mod 16) + 64 s + NKH * 512 if s is even (k there, q if s is odd)
+    LSHIFT_AND.i32 r22, r17, 0x1f1e1d1c.b00, 0xFFFFFFFF   ; j << 28
+    RSHIFT_AND.i32 r22, r22, 0x13121110.b33, 0xFFFFFFFF   ; (j mod 16) << 9
+    LSHIFT_AND.i32 r23, r19, 0x7060504.b22, 0xFFFFFFFF    ; 64 s
+    IADD.u32 r22, r22, r23
+    LSHIFT_AND.i32 r23, r55, 0xF0E0D0C.b00, warps.w1       ; NKH * 512 if s is odd (L's bit 1 << 12)
+    LSHIFT_XOR.i32 r23, r23, 0x0.b00, warps.w1             ; NKH * 512 if s is even
+    IADD.u32 r52, r22, r23                                 ; offA (token 0)
+    ; offV = 2 NKH * 512 + 512 j + 4 c, offG = 16 j
+    LSHIFT_AND.i32 r24, r17, 0xb0a0908.b11, 0xFFFFFFFF    ; 512 j
+    LSHIFT_AND.i32 r25, r21, 0x3020100.b22, 0xFFFFFFFF    ; 4 c
+    IADD.u32 r54, r24, r25
+    IADD_IMM.i32 r54, r54, #{2 * NKH * 512}                ; offV (token 0)
+    LSHIFT_AND.i32 r56, r17, 0x7060504.b00, 0xFFFFFFFF    ; offG = 16 j (token 0)
+    ; offO = QROW (n0 - 8 + s) + 512 j + 4 c, n0 = ((T - 1) mod 8) + 1 tokens in the first group
+    IADD_IMM.i32 r26, tok.w0, #0xFFFFFFFF
+    LSHIFT_AND.i32 r26, r26, 0x1f1e1d1c.b11, 0xFFFFFFFF   ; << 29
+    RSHIFT_AND.i32 r26, r26, 0x1f1e1d1c.b11, 0xFFFFFFFF   ; (T - 1) mod 8
+    IADD.u32 r26, r26, r19
+    IADD_IMM.i32 r26, r26, #0xFFFFFFF9                     ; n0 - 8 + s
+    LSHIFT_AND.i32 r26, r26, 0xF0E0D0C.b22, 0xFFFFFFFF    ; QROW * that (QROW = 2^14)
+    IADD.u32 r58, r26, r24
+    IADD.u32 r58, r58, r25                                 ; offO
+.if VARIANT == "csel"
+    LSHIFT_AND.i32 r59, r55, 0x1f1e1d1c.b22, 0xFFFFFFFF   ; L << 30: >= 2^31 for odd segments
+.endif
+    MOV.i32 r57, 0x0                                       ; R
+    MOV.i32 r62, tok.w0                                    ; tokens left
+    ; the state's rows of the lane: 64 KiB j + 16 KiB (c >> 5) + 4 (c & 31) + 2048 s, 128 bytes apart
+    LSHIFT_AND.i32 r60, r17, 0x13121110.b00, 0xFFFFFFFF   ; j << 16
+    RSHIFT_AND.i32 r27, r21, 0x7060504.b11, 0xFFFFFFFF    ; c >> 5
+    LSHIFT_AND.i32 r27, r27, 0xF0E0D0C.b22, 0xFFFFFFFF    ; << 14
+    IADD.u32 r60, r60, r27
+    LSHIFT_AND.i32 r27, r21, 0x1b1a1918.b33, 0xFFFFFFFF   ; c << 27
+    RSHIFT_AND.i32 r27, r27, 0x1b1a1918.b11, 0xFFFFFFFF   ; (c & 31) << 2
+    IADD.u32 r60, r60, r27
+    LSHIFT_AND.i32 r27, r19, 0xb0a0908.b33, 0xFFFFFFFF    ; 2048 s
+    IADD.u32 r60, r60, r27
+    SHADDX.u64 [r60:r61], sin, [r60:r61].w0, shift:0x0
+.irp r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    LOAD.i32.unsigned.slot2 @r\r, [r60:r61], offset:{128 * \r}
+.endr
+    NOP.wait2                                              ; the state is in
+.if VARIANT == "csel"
+    BRANCHZ.eq.reconverge r62, offset:done                 ; no tokens
+.else
+    BRANCHZ.eq.reconverge r62, offset:done                 ; no tokens
+    LOADA                                                  ; token 0's A; then each token loads the
+    IADD_IMM.i32.reconverge r52, r52, #{ROW}               ; next one's during its step 8 (offA ahead)
+.endif
+
+; ---- per token: the chains in 9 steps, delta, o, the update -------------------------------------
+tok:
+.if VARIANT == "csel"
+    LOADB
+    LOADA
+    IADD_IMM.i32 r52, r52, #{ROW}
+.else
+    IADD_IMM.i32 r60, r52, #{(0 - ROW) & 0xFFFFFFFF}       ; this token's rows (offA runs a row ahead)
+    LSHIFT_XOR.i32 r60, r60, 0x0.b00, warps.w1
+    SHADDX.u64 [r60:r61], rows, [r60:r61].w0, shift:0x0
+    LOAD.i128.unsigned.slot1 @r32:r33:r34:r35, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot1 @r36:r37:r38:r39, [r60:r61], offset:16
+    LOAD.i128.unsigned.slot1 @r40:r41:r42:r43, [r60:r61], offset:32
+    LOAD.i128.unsigned.slot1 @r44:r45:r46:r47, [r60:r61], offset:48
+.endif
+    LOADVG
+    MOV.i32.wait0 r53, 0x0                                 ; the partial sums from +0; A is in
+    STEP 16                                                ; step 0: segment 0's k chain
+    ROTW 1                                             ; B is in after this
+    CSEL.u32.lt r53, r55, lt2.w1, 0x0, r53                 ; segment 0 starts the q chain from +0
+    STEP 32                                                ; step 1
+    ROT
+    STEP 16                                                ; step 2
+    ROT
+    STEP 32                                                ; step 3
+    ROT
+    STEP 16                                                ; step 4
+    ROT
+    STEP 32                                                ; step 5
+    ROT
+    STEP 16                                                ; step 6
+    ROTW 2                                             ; v and the gates are in after this
+    STEP 32                                                ; step 7: segment 7's k chain ends (stk)
+.if VARIANT == "reload"
+    ; k again into B for the update: A's address with bit NKH * 512 set (q -> k, k stays k)
+    IADD_IMM.i32 r60, r52, #{(0 - ROW) & 0xFFFFFFFF}
+    LSHIFT_OR.i32 r60, r60, 0x0.b00, warps.w1
+    SHADDX.u64 [r60:r61], rows, [r60:r61].w0, shift:0x0
+    LOAD.i128.unsigned.slot1 @r32:r33:r34:r35, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot1 @r36:r37:r38:r39, [r60:r61], offset:16
+    LOAD.i128.unsigned.slot1 @r40:r41:r42:r43, [r60:r61], offset:32
+    LOAD.i128.unsigned.slot1 @r44:r45:r46:r47, [r60:r61], offset:48
+.endif
+    FMA.f32 r51, r53.neg, r48, r51                         ; v - stk decay (fmls)
+    FMA.f32 r49, r51, r49, 0x0.neg                         ; delta = (v - stk decay) beta (fmul)
+    ROT
+    STEP 16                                                ; step 8: segment 7's q chain ends (stq)
+.if VARIANT == "reload"
+    ; the next token's A (the last token loads its own rows again: no row past the pass)
+    IADD_IMM.i32 r60, r52, #{(0 - ROW) & 0xFFFFFFFF}
+    CSEL.u32.ge r60, r62, lt2.w1, r52, r60
+    SHADDX.u64 [r60:r61], rows, [r60:r61].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r16:r17:r18:r19, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot0 @r20:r21:r22:r23, [r60:r61], offset:16
+    LOAD.i128.unsigned.slot0 @r24:r25:r26:r27, [r60:r61], offset:32
+    LOAD.i128.unsigned.slot0 @r28:r29:r30:r31, [r60:r61], offset:48
+    IADD_IMM.i32 r52, r52, #{ROW}
+.endif
+    FMA.f32 r53, r53, r48, 0x0.neg                         ; stq decay
+    FMA.f32 r50, r49, r50, r53                             ; o = fma(delta, kq, stq decay)
+    ; delta from segment 7 to all: segments < 7 take s + 1's, < 6 s + 2's, < 4 s + 4's
+    CLPER.i32.rotate r63, r49, 0x3020100.b22
+    CSEL.u32.lt r49, r55, lt1.w0, r63, r49
+    CLPER.i32.rotate r63, r49, 0x7060504.b00
+    CSEL.u32.lt r49, r55, lt1.w1, r63, r49
+    CLPER.i32.rotate r63, r49, 0xB0A0908.b00
+    CSEL.u32.lt r49, r55, lt2.w0, r63, r49
+    ; o into R: lane s takes s + 1's R, segment 7 the new o (lane s holds token 8 u + s at the end)
+    CLPER.i32.rotate r57, r57, 0x3020100.b22
+.if VARIANT == "csel"
+    CSEL.u32.lt r57, r55, lt1.w0, r57, r50
+    ; the update S = fma(delta, k, S decay), k in B for odd segments, in A for even ones
+.irp r, 0, 2, 4, 6, 8, 10, 12, 14
+    CSEL.u32.gt r51, r59, 0x7FFFFFFF, r{32 + \r}, r{16 + \r}
+    FMA.f32 r53, r\r, r48, 0x0.neg
+    CSEL.u32.gt r63, r59, 0x7FFFFFFF, r{33 + \r}, r{17 + \r}
+    FMA.f32 r50, r{\r + 1}, r48, 0x0.neg
+    FMA.f32 r\r, r49, r51, r53
+    FMA.f32 r{\r + 1}, r49, r63, r50
+.endr
+.else
+    CSEL.u32.lt.wait1 r57, r55, lt1.w0, r57, r50           ; the reloaded k is in after this
+    ; the update S = fma(delta, k, S decay), k in B
+.irp r, 0, 2, 4, 6, 8, 10, 12, 14
+    FMA.f32 r53, r\r, r48, 0x0.neg
+    FMA.f32 r50, r{\r + 1}, r48, 0x0.neg
+    FMA.f32 r\r, r49, r{32 + \r}, r53
+    FMA.f32 r{\r + 1}, r49, r{33 + \r}, r50
+.endr
+.endif
+    ; the next token, and o of a group of 8 tokens
+    IADD_IMM.i32 r62, r62, #0xFFFFFFFF
+    LSHIFT_AND.i32 r63, r62, 0x1f1e1d1c.b11, 0xFFFFFFFF   ; (tokens left mod 8) << 29
+    BRANCHZ.reconverge r63, offset:next
+    ICMP_OR.s32.lt.m1 r63, r58, 0x0, 0x0                   ; offO < 0: the lane has no token yet
+    BRANCHZ.reconverge r63, offset:nostore
+    SHADDX.u64 [r60:r61], oout, [r58:r59].w0, shift:0x0
+    STORE.i32.slot0.reconverge @r57, [r60:r61], offset:0
+nostore:
+    IADD_IMM.i32.reconverge r58, r58, #{8 * QROW}
+next:
+    BRANCHZ.reconverge r62, offset:tok
+
+; ---- the state after the pass ------------------------------------------------------------------
+done:
+    ; 512 j + 4 c = offV - 2 NKH * 512 - T ROW
+    IADD_IMM.i32 r60, 0x0, #{ROW}
+    IMUL.i32 r60, r60, tok.w0
+    ISUB.u32 r60, r54, r60
+    IADD_IMM.i32 r60, r60, #{(0 - 2 * NKH * 512) & 0xFFFFFFFF}
+    RSHIFT_AND.i32 r61, r60, 0xb0a0908.b11, 0xFFFFFFFF    ; j
+    LSHIFT_AND.i32 r61, r61, 0x13121110.b00, 0xFFFFFFFF   ; j << 16
+    LSHIFT_AND.i32 r63, r60, 0x17161514.b33, 0xFFFFFFFF   ; << 23
+    RSHIFT_AND.i32 r63, r63, 0x1b1a1918.b11, 0xFFFFFFFF   ; c (>> 25)
+    RSHIFT_AND.i32 r62, r63, 0x7060504.b11, 0xFFFFFFFF    ; c >> 5
+    LSHIFT_AND.i32 r62, r62, 0xF0E0D0C.b22, 0xFFFFFFFF    ; << 14
+    IADD.u32 r61, r61, r62
+    LSHIFT_AND.i32 r63, r63, 0x1b1a1918.b33, 0xFFFFFFFF   ; c << 27
+    RSHIFT_AND.i32 r63, r63, 0x1b1a1918.b11, 0xFFFFFFFF   ; (c & 31) << 2
+    IADD.u32 r61, r61, r63
+    RSHIFT_AND.i32 r63, r55, 0x3020100.b11, 0xFFFFFFFF    ; s
+    LSHIFT_AND.i32 r63, r63, 0xb0a0908.b33, 0xFFFFFFFF    ; 2048 s
+    IADD.u32 r60, r61, r63
+    SHADDX.u64 [r60:r61], sout, [r60:r61].w0, shift:0x0
+.irp r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+    STORE.i32.slot0 @r\r, [r60:r61], offset:{128 * \r}
+.endr
+    STORE.i32.slot0.end @r15, [r60:r61], offset:1920
+idle:
+    NOP.end

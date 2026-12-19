@@ -14,6 +14,7 @@ as `buf_my[t][j]` (§13). Outside the experts, `mvb` (§15) multiplies BF16 weig
 rows by f32 activation rows with the bits of `moe_dot4_a16` and `moe_dot4_bf16`:
 the router's logits and PLE's key and value projections. `aqk` (§16) computes the
 prompt attention's scores q · K with the bits of `ap_scores` and `ap_scores4`.
+`dnh` (§17) runs Gated DeltaNet's heads of a prompt pass with the bits of `dn_head_core`.
 
 Terms: `K` is the input length of a matrix and `M` its number of rows. The
 gate/up matrix of an expert has `M = 2 * exp_dim` rows (the gate's first) of
@@ -1391,3 +1392,185 @@ gputest kq aqk_d256.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
     in0=CASE.qmix in1=CASE.krows in2=CASE.work out=OUT_BYTES expect=CASE.expect \
     fau=out,in0,in1,in2,U4,U5
 ```
+
+## 17. Gated DeltaNet's heads (`dnh.vasm`)
+
+`dnh` runs the recurrent part of Gated DeltaNet for the prompt: per value head, the
+tokens of a pass in turn, the state S (128 × 128 f32) updated by each, with the bits of
+the CPU's `dn_head_core` (`aarch64/q35.s`) before its gated norm. On the CPU these heads
+take 1.33 s of the 886-token prompt (window 75's dnhead: 32 heads × 886 tokens × 30
+DeltaNet layers on four A76, 6.24 µs per head-token and core). GPU window 11 measured it
+at about the four A76's rate, so the engine splits each pass's heads between the GPU and
+the threads (`gxdnh.s`, GPU-DESIGN.md "DeltaNet's heads").
+
+### What the CPU computes
+
+`dnb_head_item` (q35.s) runs value head j over the pass's tokens in turn with key head
+`j mod 16` (Qwen3.6 and Qwen4: 16 key heads, 32 value heads of 128). Per token,
+`dn_head_core` with q, k (the key head's, after the L2 norms), v, decay and beta:
+
+```
+kq      = k . q: fmla into v0 (i = 8 m + l) and v1 (i = 8 m + 4 + l), m = 0..15, from +0;
+          fadd v0, v0, v1; faddp; faddp
+stk[c]  = chain over i = 0, 1, ..., 127 of fma(S[i][c], k[i], .) from +0       (fmla)
+stq[c]  = the same with q[i]
+delta   = fmul(fma(-stk, decay, v), beta)                                       (fmls, fmul)
+o       = fma(delta, kq, fmul(stq, decay))                                      (fmul, fmla)
+S[i][c] = fma(delta[c], k[i], fmul(S[i][c], decay))                             (fmul, fmla)
+```
+
+then the gated norm: the sum of o² in kq's order, × 1/128, + eps, `fsqrt`, `1 / it`
+(`fdiv`), the gate silu(z) (v6) or sigmoid(z) (v7) by EXP1 and an IEEE division, and
+((o r) w) g. The state lives in the layer's slots, 64 KiB per value head: four blocks of
+32 columns, each its 128 rows of 32 f32 (`[c >> 5][i][c & 31]`).
+
+`dnh` does everything above but kq and the gated norm: kq comes in with the gates (the
+CPU computes it per key head in the order above), and o goes out before the norm, which
+needs all 128 values of a head (64 warps of the GPU) and `fsqrt`.
+
+### The kernel
+
+A warp holds two columns of one head, `c = 2 p` and `2 p + 1`, its state in registers for
+the whole pass: lane `L = 2 s + col` keeps rows `16 s .. 16 s + 15` (segment s = 0..7) of
+column `2 p + col`, and the k and q rows of its segment. A head is 64 warps; a column is
+independent of every other, so no barrier and no workgroup memory are needed, and any warp
+order gives the same bits.
+
+- **The chains.** A column's chain runs through its 8 segments in order, one step of 16
+  FMAs each; between steps the partial sums move one segment on (`CLPER` rotate by 14 of
+  16: lane L takes lane L − 2). The k chain and the q chain are pipelined: at step n =
+  0..8 segment s does the k chain if n = s and the q chain if n = s + 1. So 9 steps of 16
+  FMAs give both chains where 8 steps of 32 would without the pipeline.
+- **The multipliers.** Step n uses register group A (n even) or B (n odd), the same in
+  every lane, so a lane keeps k in A and q in B if its segment is even, the other way
+  round if it is odd. Both come from one address: in a row of buf_dnb the k heads are
+  `16 × 512` bytes after the q heads, and B's address is A's with that bit flipped
+  (rows are 48 KiB, a multiple of 16 KiB).
+- **delta and o.** After step 7 the segment-7 lanes hold stk (delta), after step 8 stq
+  (o). delta reaches all lanes by rotations by 2, 4 and 8 lanes, each with a select
+  (`CSEL` by lane). o is collected over 8 tokens: each token rotates a register by 2
+  lanes and puts o into segment 7's lanes, so after 8 tokens lane s holds token 8u + s,
+  and each lane stores one word per 8 tokens. A pass whose length is not a multiple of 8
+  starts with the short group; the lanes without a token there skip the store.
+- **The update** needs each lane's k: `VARIANT=csel` (`dnh`) selects A or B per row by
+  the segment's parity (16 `CSEL` per token); `VARIANT=reload` (`dnh_rl`) loads k again
+  into B after step 7, so A is free after step 8 and the next token's A is loaded then.
+- Only rotations by a constant (the lane op window 4 checked on the board), selects and
+  FMAs: `FMA.f32 a, b, -0` is fmul, `FMA.f32 x, a.neg, b, c` is fmls.
+
+| Per warp and token (from the listing) | dnh | dnh_rl |
+|---|---|---|
+| FMA (chains 144, update 32, delta and o 4) | 180 | 180 |
+| CVT (selects, addresses, offsets, the loop) | 35 + 1 | 25 + 1 |
+| SFU (8 + 4 CLPER, the address flip, the group test) | 14 | 15 |
+| loads (k, q: 8; v, the gates: 2; dnh_rl's k again: 4) | 10 | 14 |
+| issue slots, with an eighth of the group's store | 240.75 | 235.75 |
+
+### Interface
+
+**Launch.** `dnh.vasm`, `-DVARIANT=csel|reload` (shapes `-DNKH=16 -DNVH=32 -DROW=49152
+-DQROW=16384`, the only ones the shifts support); `shaders.txt` builds `dnh` and `dnh_rl`.
+- `.regs 64`, flush-to-zero mode 0: SPD word 0 = `0x00000018`; preloads r55, r57: word 1
+  = `0x0280`;
+- workgroups of 64 threads, `16 × heads` of them (warp w = 4 g + (local id >> 4): value
+  head `j0 + (w >> 6)`, columns `2 (w & 63)` and `+ 1`; warps past `64 × heads` exit);
+- task increment 4 (Mesa's rule at `.regs 64`: 64 warps a core, one head).
+
+**Uniforms** (FAU, 9 entries of 64 bits):
+
+| Entry | Content |
+|---|---|
+| u0 | the state after the pass (the slots' layout, head j at 64 KiB j) |
+| u1 | the state before it (u0 = u1 works: each warp reads its own words first) |
+| u2 | the pass's rows of buf_dnb: 48 KiB a token, q, k, v, z heads of 512 bytes |
+| u3 | the gates: 16 bytes per token and value head, `[t][32]`: decay, beta, kq, 0 |
+| u4 | o before the norm: 16 KiB a token, head j at 512 j (buf_batt's rows) |
+| u5 | tokens T `\|` j0 `<< 32` |
+| u6 | `64 × heads` `\|` `8192 << 32` (the k heads' offset in a row) |
+| u7, u8 | `14 \| 12 << 32`, `8 \| 2 << 32` (lane thresholds of the selects) |
+
+- Writes: the state of heads j0 .. j0 + heads − 1 and their o words of every token;
+  nothing else.
+- Alignment: u2 and u3 multiples of 16, u0, u1 and u4 of 4. Offsets are 32-bit: T × 48
+  KiB and T × 16 KiB must stay below 2^31.
+- T may be any number, 0 included (the state is copied).
+
+**In the engine** (`gxdnh.s`): heads 16-31 of each pass on the GPU, 0-15 on the threads
+meanwhile. The threads write the GPU's rows (q, k and those heads' v, in buf_dnb's
+layout), the gate records with kq per key head, clean them, and after the job run the gated
+norm of the GPU's heads on their o. The GPU's state lives in GPU memory for a layer's
+passes only (u0 and u1 alternate between two buffers; the first pass reads a zero one or
+the slots' copy) and goes back into the slots after the layer's last pass.
+
+### Expected rate (estimates)
+
+- Issue: 240.75 slots per warp and token (dnh), 64 warps a head, 4 slots per cycle and
+  core (window 3): 3,852 cycles per head-token and core, **3.85 µs at 1 GHz** (dnh_rl
+  3.77), if the issue stays full. The other kernels reached 75-87 % of their static
+  bounds: 4.4-5.1 µs.
+- The A76 take 6.24 µs per head-token and core, about 5.6-5.9 of them for the steps dnh
+  does (kq and the norm are 5-10 % of `dn_head_core`'s instructions). So the GPU should be
+  1.1-1.6 times as fast as an A76, four cores against four.
+- Loads: 10.1 (dnh) and 14.1 (dnh_rl) per warp and token at 4 cycles each, 67 % and
+  96 % of the issue time: dnh_rl may be bound by both.
+- Latency: a warp alone needs about 2,000 cycles per token (241 instructions at the
+  8.4 cycles a warp waits between issues, dependent FMAs included: window 3) plus 9
+  CLPER latencies; its fetch unit needs 16 × 241 = 3,852 cycles for its 16 warps. So the
+  issue, not the chains' latency, should bound it, unless a CLPER takes more than about
+  200 cycles.
+- Split with the pool (about 60 % of the heads on the GPU, the pool paying kq and the
+  norm of the GPU's heads), dnhead would take about 0.55-0.65 s instead of 1.33 s, before
+  the integration's own costs.
+
+### Measured on the board
+
+GPU window 11 (`gputest kq`, about 1000 MHz): both builds gave the CPU's bits in every case
+(small, edge, pass, tail, half), so LOAD.i96, ICMP_OR.s32, LSHIFT_XOR and CSEL.ge work as
+emulated. Per dispatch:
+
+| Case | dnh | dnh_rl |
+|---|---|---|
+| a pass: 32 heads × 256 tokens | 11.8 ms (11.8 again at the end) | 16.1 ms |
+| the prompt's last pass: 32 heads × 118 tokens | 5.7 ms | 7.3 ms |
+| half of the heads: 16 × 256 tokens | 5.9 ms | 8.1 ms |
+
+- dnh: 5.76 µs per head-token and core on a whole pass (the A76: 6.24 with kq and the norm),
+  67 % of the issue bound (7.89 ms); linear in the heads (half: 5.9 ms).
+- dnh_rl, its loads at 96 % of the issue time, is bound by both: 48 % of its bound. The
+  engine takes dnh.
+
+### Validation
+
+`scripts/valhall_dnh.py`:
+- `heads_pass`, `head_step`, `dot8`, `gated_norm`: the CPU's steps with the emulator's
+  exactly rounded `fma32`;
+- `--cpu-check`: those steps against `dn_head_core` itself and its text cut before the
+  gated norm (o before the norm and kq), taken from q35.s into a static harness,
+  assembled with any AArch64 `as` and `ld`, run under QEMU: one head over a pass at a
+  time, the state carried, as `dnb_head_item` runs them;
+- the kernel in the emulator on a pass (the state, the rows, the gates), all workgroups
+  or a list of them: every word the emulated warps own is the model's bits, every other
+  word and the guard words stay 0xDEADBEEF;
+- `--write CASE` for `gputest kq`.
+
+Edge values (`--edge`): subnormal states, zeros of both signs in the state, q, k and v,
+states with rows from 2^-60 to 2^40; decay 1, 0.5, 2^-100, a subnormal and 0; beta 1, 0
+and a subnormal; small integers in k and q (rounding ties); v equal to decay S^T k where
+that is exact, so that delta is +0 or −0; v times 2^40.
+
+Bit-identical so far:
+- **the model against the CPU's code** (QEMU 6.2): 8 heads × 24 tokens of typical and of
+  edge values, silu and sigmoid gates: o before the norm, kq, the gated output (49,152
+  values each) and the state after the pass (262,144 values); the edge outputs include
+  826 subnormal, 1,561 +0 and 380 −0 values of o;
+- **the kernel against the model** (`scripts/valhall_test.py`, both variants): 13
+  tokens (a first group of 5, then 8), 11, 1 and 0 tokens; heads 0, 1-2, 5, 30 and 2;
+  typical and edge values, the latter with subnormal and signed-zero outputs in the
+  emulated warps' words;
+- the board package's cases from the built binaries (scratchpad `dnh/kq`, `emu.txt`);
+- **Mesa**: the cross-check passes on all instructions of both variants.
+
+The checks catch mistakes. Each of these gave differing outputs: a step's 16 rows in
+reverse order; the q chain of segment 0 not restarted from +0; o as `fma(stq, decay,
+delta kq)`; delta's fmul as an FMA with +0 (signed zeros); a wrong threshold in delta's
+broadcast; the update with the decay applied after the product.

@@ -10,7 +10,8 @@
 # (windows 63-68); 10: generation; 11: the GPU at 1000 MHz (window 69); 12: in one server process (window 70);
 # 13: profiles (window 71); 14: the DDR at 2400 MHz (window 72); 15: single runs again (window 73); 16: the IQ4_XS
 # layers on the GPU (GPU window 8, window 74); 17: a profile of that build (window 75); 18: the router on the GPU
-# (GPU window 9, windows 76-77); 19: the CPU's steps beside the NPU (window 77); 20: both (window 78).
+# (GPU window 9, windows 76-77); 19: the CPU's steps beside the NPU (window 77); 20: both (window 78);
+# 21: DeltaNet's heads (GPU window 11).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -189,3 +190,16 @@
 # experts; 75% 10.75 10.65 10.68, median 10.68 s, share 0 15.16 s; the build before 11.49 s (one run: the board came
 # warm from a decode window and the cooling before each request took 2-3 minutes). The build before took 0.7 s more
 # than in window 77, the swap had grown to 1.6 GB: the windows' absolute times differ, the A/B within one holds.
+#
+# 21. DeltaNet's heads (dnh, KERNELS.md section 17; 19 December). GPU window 11 (gputest kq, about 1000 MHz): both
+# builds of the kernel (dnh: the update's k by a select per row; dnh_rl: k loaded again after the k chains) gave the
+# CPU's bits (dn_head_core's o before its gated norm and the state after the pass) in every case: 2 value heads x 13
+# tokens; 8 heads x 21 tokens of edge values (subnormal and huge states, zeros of both signs, decay 1 to 0, beta 0,
+# v = decay S^T k exactly); Qwen4's pass of 32 heads x 256 tokens; the 886-token prompt's last pass of 118 tokens;
+# 16 heads x 256 tokens. Per dispatch, in ms:
+#                       dnh    dnh_rl
+#   32 heads x 256      11.8   16.1     (dnh 11.8 again at the end of the window)
+#   32 heads x 118       5.7    7.3
+#   16 heads x 256       5.9    8.1
+# dnh: 5.76 us per head-token and core on a whole pass, against the A76's 6.24 (window 75's dnhead, kq and the gated
+# norm included), linear in the heads; 67 % of its static issue bound. dnh_rl's loads bound it too.

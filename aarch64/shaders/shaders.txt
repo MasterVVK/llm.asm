@@ -34,3 +34,5 @@ swq8                swq8.vasm           -DE=512
 mvb_k2048           mvb.vasm            -DK=2048
 aqk_d256            aqk.vasm            -DD=256
 aqk_d256_r16        aqk.vasm            -DD=256 -DXCH=rot16
+dnh                 dnh.vasm            -DVARIANT=csel
+dnh_rl              dnh.vasm            -DVARIANT=reload
