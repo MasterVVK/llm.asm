@@ -6,26 +6,27 @@
 // compute queue group and its queue), allocates GPU memory for a weight ring
 // of two slots and the buffers of a batch of pair slots, loads the kernels of
 // --gpu-kernels (mm_q4k_gu, mm_q4k_dn, mm_q5k_dn, their scatter forms
-// mm_q4k_dn_sc and mm_q5k_dn_sc, swq8; each checked against its .meta) and
-// starts the GPU thread and its helpers, each on a CPU of its own
+// mm_q4k_dn_sc and mm_q5k_dn_sc, swq8, mm_iq4_gu; each checked against its
+// .meta) and starts the GPU thread and its helpers, each on a CPU of its own
 // (--gpu-cpus; by default cpu0-2 where the pool leaves them). Per layer of the
 // prompt, moe_layer_batch calls gpux_select after its counting sort: the
 // experts with the most tokens go to the GPU until gx_share percent of the
 // layer's pairs, in batches whose tiles fit a slot, and the job goes to the
-// GPU thread. With its helpers it makes batch 0's G4K / G5K tiles (gxtile.s)
-// from the CPU's repacked rows into slot 0 while the pool writes the pairs'
-// quantized rows (moe_q8_item's, in groups of 4 slots with their scale
-// tables, each expert's slots padded to a multiple of 4). Then, per batch,
-// one submission: gate/up (mm_q4k_gu), SwiGLU and its quantization (swq8),
-// down (mm_q*_dn_sc) writing each pair's output into buf_my[t][j] itself
-// (buf_my's rows of the prompt imported into the GPU's address space, kept
-// for the prompt). The next batch's submission is queued behind it as soon
-// as its tiles are made in the other slot, so the GPU runs the batches back
-// to back; when one is done the threads make the tiles of the one after the
-// next in its slot and drop its output rows from the CPUs' caches. Each
-// submission stores the GPU's timestamps and cycle counts around its
-// dispatches (STORE_STATE), and the GPU thread samples devfreq's clock
-// (read-only), for --gpu-layers and gpux_report.
+// GPU thread. With its helpers it makes batch 0's tiles (gxtile.s: gate/up
+// G4K for Q4_K, G8 for IQ4_XS; down G4K, or G5K for Q5_K) from the CPU's
+// repacked rows into slot 0 while the pool writes the pairs' quantized rows
+// (moe_q8_item's, in groups of 4 slots with their scale tables, each
+// expert's slots padded to a multiple of 4). Then, per batch, one
+// submission: gate/up (mm_q4k_gu, or mm_iq4_gu for IQ4_XS), SwiGLU and its
+// quantization (swq8), down (mm_q*_dn_sc) writing each pair's output into
+// buf_my[t][j] itself (buf_my's rows of the prompt imported into the GPU's
+// address space, kept for the prompt). The next batch's submission is queued
+// behind it as soon as its tiles are made in the other slot, so the GPU runs
+// the batches back to back; when one is done the threads make the tiles of
+// the one after the next in its slot and drop its output rows from the CPUs'
+// caches. Each submission stores the GPU's timestamps and cycle counts
+// around its dispatches (STORE_STATE), and the GPU thread samples devfreq's
+// clock (read-only), for --gpu-layers and gpux_report.
 // Without swq8 (or with --gpu-swiglu-cpu) SwiGLU runs on the threads between
 // a gate/up and a down submission. Without the scatter kernels or the import
 // (or with --gpu-merge) down writes gx_out, and the pool copies the outputs
@@ -131,7 +132,11 @@
         .equ GXN_DN4S,        3                 // mm_q4k_dn_sc: the same into buf_my
         .equ GXN_DN5S,        4                 // mm_q5k_dn_sc
         .equ GXN_SW,          5                 // swq8: E = exp_dim
-        .equ GXN_N,           6
+        .equ GXN_GU8,         6                 // mm_iq4_gu: G8 (IQ4_XS), K = dim
+        .equ GXN_N,           7
+        .if GXD_SPD + 0x40 * GXN_N > GXD_FAU
+        .error "the kernels' SPDs overlap the FAU tables"
+        .endif
         // gx_bx: per expert of the batch: first slot, real slots, slots, its
         // first pair in buf_mgrp's list (u32 each)
         .equ BX_FIRST,        0
@@ -685,7 +690,8 @@ gx_parse_cpus:
 // executable memory, its SPD written (spd_word0, preload_mask of the meta);
 // gx_kernel = 1 if mm_q4k_gu is, else none is kept (a message). A missing
 // down kernel keeps its layers on the CPU, a missing scatter form the merge,
-// a missing swq8 SwiGLU on the threads. DIR: gx_kdir.
+// a missing swq8 SwiGLU on the threads, a missing mm_iq4_gu the layers with
+// IQ4_XS gate/up on the CPU. DIR: gx_kdir.
 gx_load_kernels:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -726,10 +732,11 @@ gx_load_kernels:
 
 // uint64 gx_load_kernel(uint64 i x0) -> 1 if kernel i is loaded (gx_kgpu[i]
 // its code's GPU address, its SPD at GXD_SPD + 0x40 i), else 0 (gx_pathbuf:
-// the file at fault). A matmul's meta must say its type, its K (dim for
-// gate/up, exp_dim for down), a work-list entry per warp and its output
-// (scatter for the _sc forms; slots, or nothing, for the others); swq8's its
-// E (exp_dim) and its threads a slot (gx_sw_tps).
+// the file at fault). A matmul's meta must say its type (q4k, q5k; iq4 for
+// mm_iq4_gu, the G8 tiles), its K (dim for gate/up, exp_dim for down), a
+// work-list entry per warp and its output (scatter for the _sc forms; slots,
+// or nothing, for the others); swq8's its E (exp_dim) and its threads a slot
+// (gx_sw_tps).
 gx_load_kernel:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -795,14 +802,16 @@ gx_load_kernel:
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_DIM]
         ldr     x11, [x9, #CTX_EXP_DIM]
-        cmp     x19, #GXN_GU
+        cmp     x19, #GXN_GU                    // (gate/up: mm_q4k_gu, mm_iq4_gu)
+        ccmp    x19, #GXN_GU8, #4, ne
         csel    x10, x10, x11, eq
         cmp     x0, x10
         b.ne    8f
         ADR_L   x0, gxs_mout                    // its output
         bl      gx_meta_find
         cmp     x19, #GXN_DN4S
-        b.hs    2f
+        ccmp    x19, #GXN_DN5S, #4, ne
+        b.eq    2f
         cbz     x0, 3f
         ADR_L   x1, gxs_slots
         bl      gx_word_is
@@ -1013,15 +1022,16 @@ gx_word_is:
 // uint64 gpux_select(uint64 l x0, uint64 n x1) -> the experts of layer l the
 // GPU takes (0: none, and no job). After moe_layer_batch's counting sort
 // (buf_mgrp: start[experts + 1], then the cursors, then the list of pairs).
-// A layer goes to the GPU when its gate/up is Q4_K and its down Q4_K or
-// Q5_K (with the kernels: one loaded for it; the scatter form when buf_my's
-// rows of the n tokens are mapped on the GPU, gx_import). Its experts with
-// the most pairs (at least GX_MIN_TOKENS, their slots padded to a multiple
-// of 4 at most GX_SLOTS_MAX) go until gx_share percent of the layer's pairs,
-// into batches of at most GX_SLOTS_MAX slots and GX_EXP_MAX experts whose
-// tiles fit a slot, GX_MAX_BATCH at most; gx_sel[e] = 1 + its batch. The job
-// then goes to the GPU thread (gx_gen), and the pool writes the rows (and
-// the row table) of every batch.
+// A layer goes to the GPU when its gate/up is Q4_K (G4K tiles, mm_q4k_gu) or
+// IQ4_XS (G8, mm_iq4_gu) and its down Q4_K or Q5_K (with the kernels: those
+// loaded for it; the scatter form when buf_my's rows of the n tokens are
+// mapped on the GPU, gx_import). Its experts with the most pairs (at least
+// GX_MIN_TOKENS, their slots padded to a multiple of 4 at most GX_SLOTS_MAX)
+// go until gx_share percent of the layer's pairs, into batches of at most
+// GX_SLOTS_MAX slots and GX_EXP_MAX experts whose tiles fit a slot,
+// GX_MAX_BATCH at most; gx_sel[e] = 1 + its batch. The job then goes to the
+// GPU thread (gx_gen), and the pool writes the rows (and the row table) of
+// every batch.
 gpux_select:
         stp     x29, x30, [sp, #-112]!
         stp     x19, x20, [sp, #16]
@@ -1052,13 +1062,24 @@ gpux_select:
         str     x22, [x9]
         ldr     w23, [x22, #MOE_TAB_TGU]
         ldr     w24, [x22, #MOE_TAB_TDOWN]
-        cmp     w23, #2                         // gate/up Q4_K, down Q4_K or Q5_K
+        cmp     w23, #2                         // gate/up Q4_K or IQ4_XS, down
+        b.eq    30f                             // Q4_K or Q5_K
+        cmp     w23, #3
         b.ne    .Lgs_none
-        cmp     w24, #2
+30:     cmp     w24, #2
         b.eq    3f
         cmp     w24, #4
         b.ne    .Lgs_none
-3:      cmp     w24, #4                         // G5K for Q5_K
+3:      cmp     w23, #3                         // gate/up: G8 for IQ4_XS
+        cset    x9, eq                          // (mm_iq4_gu), else G4K
+        ADR_L   x10, gx_g8                      // (mm_q4k_gu)
+        str     x9, [x10]
+        mov     x10, #GXN_GU
+        mov     x11, #GXN_GU8
+        csel    x10, x11, x10, eq
+        ADR_L   x11, gx_kgu
+        str     x10, [x11]
+        cmp     w24, #4                         // G5K for Q5_K
         cset    x9, eq
         ADR_L   x10, gx_g5k
         str     x9, [x10]
@@ -1070,9 +1091,13 @@ gpux_select:
         ADR_L   x9, gx_kernel
         ldr     x9, [x9]
         cbz     x9, 31f                         // no kernels: empty jobs
-        ADR_L   x9, gx_kgpu                     // SwiGLU on the GPU (swq8), unless
-        ldr     x10, [x9, #(8 * GXN_SW)]        // --gpu-swiglu-cpu
-        ADR_L   x11, gx_nosw
+        ADR_L   x9, gx_kgpu                     // gate/up's kernel (without
+        ADR_L   x10, gx_kgu                     // mm_iq4_gu the IQ4_XS layers
+        ldr     x10, [x10]                      // stay on the threads)
+        ldr     x10, [x9, x10, lsl #3]
+        cbz     x10, .Lgs_none
+        ldr     x10, [x9, #(8 * GXN_SW)]        // SwiGLU on the GPU (swq8),
+        ADR_L   x11, gx_nosw                    // unless --gpu-swiglu-cpu
         ldr     x11, [x11]
         cmp     x10, #0
         ccmp    x11, #0, #0, ne
@@ -1115,29 +1140,30 @@ gpux_select:
         mul     x0, x0, x9
         ADR_L   x9, gx_src_gu
         stp     x26, x0, [x9]                   // gx_src_gu, gx_src_dn
-        ldr     x9, [x21, #CTX_DIM]             // their tiles' bytes, 0.75 M K (48 K
-        ldr     x10, [x21, #CTX_EXP_DIM]        // a tile of 64 rows), G5K 0.875 M K:
-        mul     x11, x9, x10
-        add     x12, x11, x11, lsl #1           // gate/up 1.5 dim exp_dim
-        lsr     x12, x12, #1
-        lsr     x13, x12, #1                    // down G4K 0.75 dim exp_dim
+        ldr     x9, [x21, #CTX_DIM]             // a tile's bytes (64 rows): 48 K
+        ldr     x10, [x21, #CTX_EXP_DIM]        // (G5K 56 K, G8 72 K); gate/up
+        mov     x15, #48                        // K = dim, down K = exp_dim
+        mov     x16, #72
+        ADR_L   x14, gx_g8
+        ldr     x14, [x14]
+        cmp     x14, #0
+        csel    x11, x15, x16, eq
+        mul     x11, x11, x9
+        mov     x16, #56
         ADR_L   x14, gx_g5k
         ldr     x14, [x14]
-        cbz     x14, 33f
-        mov     x15, #7                         // G5K 7/8 dim exp_dim
-        mul     x13, x11, x15
-        lsr     x13, x13, #3
-33:     ADR_L   x15, gx_gu_bytes
-        stp     x12, x13, [x15]                 // gx_gu_bytes, gx_dn_bytes
-        add     x25, x12, x13                   // x25 = an expert's tile bytes
-        mov     x15, #48                        // a tile's bytes: 48 K (G5K 56 K);
-        mul     x11, x9, x15                    // gate/up K = dim, down K = exp_dim
-        mov     x16, #56
         cmp     x14, #0
         csel    x16, x15, x16, eq
-        mul     x16, x10, x16
+        mul     x16, x16, x10
         ADR_L   x15, gx_tb_gu
         stp     x11, x16, [x15]                 // gx_tb_gu, gx_tb_dn
+        lsr     x12, x10, #5                    // an expert's: gate/up 2 exp_dim
+        mul     x12, x12, x11                   // / 64 tiles (G4K 1.5 dim exp_dim,
+        lsr     x13, x9, #6                     // G8 2.25), down dim / 64 (G4K
+        mul     x13, x13, x16                   // 0.75 dim exp_dim, G5K 0.875)
+        ADR_L   x15, gx_gu_bytes
+        stp     x12, x13, [x15]                 // gx_gu_bytes, gx_dn_bytes
+        add     x25, x12, x13                   // x25 = an expert's tile bytes
         ldr     x17, =GX_TILE_CHUNK             // tiles an item of the threads:
         udiv    x0, x17, x11                    // about GX_TILE_CHUNK bytes, at
         cmp     x0, #1                          // least one
@@ -2565,10 +2591,11 @@ gx_fnote:
 
 // void gx_warm_post(void): --gpu-warm MS, from gpux_select of a layer the GPU
 // does not take: when no layer of this prompt went to the GPU yet and the
-// next one may (its gate/up Q4_K, its down Q4_K or Q5_K), the GPU thread
-// keeps the GPU busy until that layer's job comes or MS ms have passed (a
-// warm-up: gx_warm_run), so that devfreq's clock is up by then. Once a
-// prompt (gx_warmed; gpux_report clears it).
+// next one may (its gate/up Q4_K, or IQ4_XS with mm_iq4_gu loaded; its down
+// Q4_K or Q5_K), the GPU thread keeps the GPU busy (mm_q4k_gu's kernel)
+// until that layer's job comes or MS ms have passed (a warm-up:
+// gx_warm_run), so that devfreq's clock is up by then. Once a prompt
+// (gx_warmed; gpux_report clears it).
 gx_warm_post:
         ADR_L   x9, gx_warm_ms
         ldr     x10, [x9]
@@ -2594,8 +2621,13 @@ gx_warm_post:
         ldr     w13, [x12, #MOE_TAB_TGU]
         ldr     w14, [x12, #MOE_TAB_TDOWN]
         cmp     w13, #2
+        b.eq    2f
+        cmp     w13, #3                         // IQ4_XS: with its kernel
         b.ne    9f
-        cmp     w14, #2
+        ADR_L   x9, gx_kgpu
+        ldr     x9, [x9, #(8 * GXN_GU8)]
+        cbz     x9, 9f
+2:      cmp     w14, #2
         b.eq    1f
         cmp     w14, #4
         b.ne    9f
@@ -2810,9 +2842,10 @@ gx_list_base:
 
 // void gx_tile_item(uint64 arg x0 = b | part << 32, uint64 i x1, uint64
 // thread x2): an item of the threads: chunk i % gx_ipe of expert i / gx_ipe
-// of batch b, part GXK_GU (its gate/up: G4K of 2 exp_dim rows of dim) or
-// GXK_DN (its down: G4K or G5K of dim rows of exp_dim): gx_tc tiles of 64 rows
-// (fewer at the end) made by gx_tiles into slot b & 1 (expert k of the batch
+// of batch b, part GXK_GU (its gate/up: G4K, or G8 for IQ4_XS, of 2 exp_dim
+// rows of dim) or GXK_DN (its down: G4K or G5K of dim rows of exp_dim): gx_tc
+// tiles of 64 rows (fewer at the end) made by gx_tiles (gx_tiles8 for G8)
+// into slot b & 1 (expert k of the batch
 // at k * (gate/up + down tile bytes), down after gate/up) from the repacked
 // copy that the CPU's kernels read (the file's offsets plus g_mm_delta), then
 // out of the CPU's caches
@@ -2834,11 +2867,13 @@ gx_tile_item:
         ADR_L   x9, g_ctx
         ldr     x14, [x9, #CTX_DIM]
         ldr     x15, [x9, #CTX_EXP_DIM]
-        mov     x21, #0                         // G5K
-        cmp     x20, #GXK_DN
-        b.eq    1f
+        cmp     x20, #GXK_DN                    // x21: the layout, 0 G4K, 1 G5K,
+        b.eq    1f                              // 2 G8
         lsl     x16, x15, #1                    // gate/up: M = 2 exp_dim, K = dim
         mov     x22, x14
+        ADR_L   x9, gx_g8
+        ldr     x21, [x9]
+        lsl     x21, x21, #1
         b       2f
 1:      mov     x16, x14                        // down: M = dim, K = exp_dim
         mov     x22, x15
@@ -2892,8 +2927,11 @@ gx_tile_item:
         lsl     x2, x16, #6                     // the chunk's rows
         mov     x3, x22
         mov     x4, x21
+        tbnz    x21, #1, 3f
         bl      gx_tiles
-        mov     x0, x20
+        b       4f
+3:      bl      gx_tiles8
+4:      mov     x0, x20
         mov     x1, x24
         bl      gpu_cache_clean
         mrs     x0, cntvct_el0
@@ -3309,11 +3347,11 @@ gx_build_work:
         ADR_L   x9, gx_gu_bytes
         ldp     x14, x15, [x9]
         add     x15, x14, x15                   // an expert's tile bytes
-        mov     x16, #48
+        ADR_L   x9, gx_tb_gu                    // a tile's bytes, gate/up's and
+        ldp     x6, x16, [x9]                   // down's (gpux_select)
         cmp     x20, #GXK_DN
         b.eq    1f
         lsr     x17, x13, #5                    // gate/up: 2 exp_dim / 64 tiles
-        mul     x6, x16, x12                    // of 48 dim bytes
         mov     x7, #0                          // from the expert's start
         ADR_L   x9, gx_mem
         ldr     x19, [x9, #(8 * GXM_WGU)]
@@ -3322,12 +3360,7 @@ gx_build_work:
         madd    x19, x8, x9, x19
         b       2f
 1:      lsr     x17, x12, #6                    // down: dim / 64 tiles
-        ADR_L   x9, gx_g5k
-        ldr     x9, [x9]
-        mov     x6, #56
-        cmp     x9, #0
-        csel    x6, x16, x6, eq
-        mul     x6, x6, x13                     // of 48 (G5K 56) exp_dim bytes
+        mov     x6, x16
         mov     x7, x14                         // after gate/up
         ADR_L   x9, gx_mem
         ldr     x19, [x9, #(8 * GXM_WDN)]
@@ -3543,8 +3576,12 @@ gx_emit:
         madd    x15, x14, x7, x15
         ldr     x16, [sp, #72]
         lsl     x17, x12, #1                    // M = 2 exp_dim
-        mov     x6, #3072                       // G4K
-        mov     x24, #GXN_GU
+        ADR_L   x10, gx_kgu                     // the layer's kernel: mm_q4k_gu
+        ldr     x24, [x10]                      // (G4K: 2 records, 3072 bytes)
+        mov     x6, #3072                       // or mm_iq4_gu (G8: 4608)
+        mov     x7, #4608
+        cmp     x24, #GXN_GU8
+        csel    x6, x7, x6, eq
         mov     x5, #8
         b       2f
 1:      ADR_L   x10, gx_kdn                     // down: the layer's kernel
@@ -3866,8 +3903,10 @@ gxs_kdn5:       .asciz "mm_q5k_dn"
 gxs_kdn4s:      .asciz "mm_q4k_dn_sc"
 gxs_kdn5s:      .asciz "mm_q5k_dn_sc"
 gxs_ksw:        .asciz "swq8"
+gxs_kgu8:       .asciz "mm_iq4_gu"
 gxs_q4k:        .asciz "q4k"
 gxs_q5k:        .asciz "q5k"
+gxs_iq4:        .asciz "iq4"
 gxs_meta:       .asciz ".meta"
 gxs_bin:        .asciz ".bin"
 gxs_mtype:      .asciz "meta type"
@@ -3943,7 +3982,8 @@ gxr_gl1:        .asciz ": the GPU busy "
 gxs_freq:       .asciz "/sys/class/devfreq/fb000000.gpu/cur_freq"
         .balign 8
 gx_knames:      .quad gxs_kgu, gxs_kdn4, gxs_kdn5, gxs_kdn4s, gxs_kdn5s, gxs_ksw
-gx_ktypes:      .quad gxs_q4k, gxs_q4k, gxs_q5k, gxs_q4k, gxs_q5k, 0
+                .quad gxs_kgu8
+gx_ktypes:      .quad gxs_q4k, gxs_q4k, gxs_q5k, gxs_q4k, gxs_q5k, 0, gxs_iq4
 // swq8's u3-u15 (KERNELS.md section 12: the CPU's expf_consts and q8_consts,
 // and those of the division), low word first
 gx_sw_fau:      .quad 0x3fb8aa3b42aeac50        // 87.33654 (-exp_lo) | log2e
@@ -4089,6 +4129,8 @@ gx_tc_dn:       .skip 8
 gx_ipe_gu:      .skip 8                         // items an expert
 gx_ipe_dn:      .skip 8
 gx_g5k:         .skip 8                         // 1: down is Q5_K (G5K)
+gx_g8:          .skip 8                         // 1: gate/up is IQ4_XS (G8)
+gx_kgu:         .skip 8                         // the layer's gate/up kernel (GXN_*)
 gx_kdn:         .skip 8                         // the layer's down kernel (GXN_*)
 gx_lsw:         .skip 8                         // 1: the layer's SwiGLU by swq8
 gx_lsc:         .skip 8                         // 1: its outputs into buf_my (scatter)

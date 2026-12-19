@@ -1,6 +1,6 @@
 # The prompt's experts on the Mali-G610 (`--gpu`)
 
-`gpux.s` runs part of each layer's experts on the GPU, while the threads run the rest. The kernels are in `shaders/KERNELS.md`: `mm_qk` (Q4_K gate/up, Q4_K or Q5_K down; its scatter form writes each output row where a table says) and `swq8` (SwiGLU and its int8 quantization). They give the CPU's bits, so the logits do not depend on which experts ran on the GPU.
+`gpux.s` runs part of each layer's experts on the GPU, while the threads run the rest. The kernels are in `shaders/KERNELS.md`: `mm_qk` (Q4_K gate/up, Q4_K or Q5_K down; its scatter form writes each output row where a table says; as `mm_iq4_gu`, IQ4_XS gate/up on G8 tiles) and `swq8` (SwiGLU and its int8 quantization). They give the CPU's bits, so the logits do not depend on which experts ran on the GPU.
 
 Without `--gpu` nothing runs differently. Without the kernels, the dispatches are empty jobs and those experts run on the threads.
 
@@ -31,10 +31,11 @@ It allocates the GPU memory, about 175 MiB for Qwen3.6 or Qwen4 (`gpu_alloc_limi
 It loads the kernels from `--gpu-kernels` (default `build/shaders`), each only if its `.meta` fits the model:
 - `mm_q4k_gu` (K = dim), `mm_q4k_dn`, `mm_q5k_dn` (K = exp_dim): the type, K and `meta work warp`;
 - `mm_q4k_dn_sc`, `mm_q5k_dn_sc`: the same and `meta out scatter`;
+- `mm_iq4_gu` (K = dim): `type iq4`, K and `meta work warp`;
 - `swq8`: `meta E` = exp_dim and its `meta threads_per_slot`;
 - each SPD takes `spd_word0` and `preload_mask` from the meta.
 
-If `mm_q4k_gu` is missing, none is used. A missing down kernel keeps its layers on the threads, a missing scatter form leaves the merge, a missing `swq8` SwiGLU on the threads.
+If `mm_q4k_gu` is missing, none is used. A missing down kernel keeps its layers on the threads, a missing scatter form leaves the merge, a missing `swq8` SwiGLU on the threads, a missing `mm_iq4_gu` the layers with IQ4_XS gate/up on the threads.
 
 Last, it starts the GPU thread and its helpers, each pinned to a CPU of its own:
 - `--gpu-cpus LIST` (`0-2` or `0,1,2`): the GPU thread on the first, a helper on each other one; `--gpu-cpu N` is a list of one;
@@ -46,17 +47,17 @@ With `taskset -c 0,4-7` that is cpu0 alone; `taskset -c 0-2,4-7` (or none) gives
 ## Which experts (`gpux_select`)
 
 A layer goes to the GPU if:
-- its gate/up is Q4_K;
+- its gate/up is Q4_K, or IQ4_XS with `mm_iq4_gu` loaded (below; without the kernels the empty jobs take both);
 - its down is Q4_K or Q5_K;
 - its matrices are whole 64-row tiles.
 
-Qwen4's IQ4_XS layers and Qwen3-30B's Q8_0 down layers stay on the threads.
+So all 40 of Qwen4's layers qualify; Qwen3-30B's Q8_0 down layers stay on the threads.
 
 Its experts with the most pairs then go to the GPU until `--gpu-share` percent of the layer's pairs (default 50). Each expert:
 - needs at least 8 tokens;
 - has its slots padded to a multiple of 4.
 
-They form batches whose tiles fit a slot (Qwen3.6, Qwen4: 2.25–2.375 MiB an expert, so 13–14) of at most 4096 slots and 128 experts, at most 16 batches and 8192 slots a layer. The first batch takes at most 1024 slots: its tiles are made before the GPU starts, and while it runs the next one's are made.
+They form batches whose tiles fit a slot (Qwen3.6, Qwen4: 2.25–2.375 MiB an expert, so 13–14; Qwen4's IQ4_XS layers 3.125 MiB, so 10) of at most 4096 slots and 128 experts, at most 16 batches and 8192 slots a layer. The first batch takes at most 1024 slots: its tiles are made before the GPU starts, and while it runs the next one's are made.
 
 The layer's path:
 - SwiGLU by `swq8` when it is loaded, unless `--gpu-swiglu-cpu`;
@@ -98,6 +99,34 @@ Without `swq8`: b's gate/up (meanwhile b + 1's gate/up tiles), SwiGLU on the thr
 - **The rows of every batch.** A job right after the choice (`gx_rows_item`, an item per expert). With the scatter form also the row table and the cleaning of the pairs' rows of `buf_my`. Then `gx_rows_done` lets the GPU thread submit.
 - **The merge**, without the scatter form: the outputs into `buf_my` after the wait (`gx_merge_item`).
 
+## IQ4_XS gate/up (G8)
+
+Qwen4-35B-A3B's first 8 layers have IQ4_XS gate/up and Q5_K down. Gate/up runs on the GPU from G8 tiles (`shaders/KERNELS.md` section 14) by `mm_iq4_gu`, down by the G5K path as in the other 32 layers. Everything else is Q4_K's: the share, the batches, the rows, `swq8`, the scatter into `buf_my`, the coherence rules, `--gpu-check`, `--gpu-layers`. Three things differ, all chosen per layer by `gpux_select` (`gx_g8`, `gx_kgu`):
+
+- **The tile maker.** `gx_tile_item` calls `gx_tiles8` for gate/up instead of `gx_tiles`.
+- **The sizes.** A G8 tile of 64 rows is 72 K bytes against G4K's 48 K (`gx_tb_gu`; the work list's tile offsets follow it). An expert's gate/up is 2.25 dim exp_dim bytes instead of 1.5 (`gx_gu_bytes`): at Qwen4's shapes 2.25 MiB, and with G5K down 3.125 MiB an expert against 2.375. A ring slot of 32 MiB holds 10 of them (13 in the Q4_K layers), so a layer's 16 batches take at most 160 experts. An item of the threads is one tile (144 KiB of G8; G4K two of 96 KiB), 16 items an expert's gate/up.
+- **The kernel.** Gate/up's dispatch runs `mm_iq4_gu` with u6 = 4608 (2 G8 records); the kernel reads neither u5 nor u6, the other uniforms are `mm_q4k_gu`'s.
+
+`--gpu-warm` still warms the GPU up with `mm_q4k_gu`, and is also posted before an IQ4_XS layer that qualifies. With Qwen4 the first GPU layer of a prompt is now layer 0, so no layer of the prompt runs before it to warm up in (the warm-up used to run in layer 7, before layer 8).
+
+**Making G8** (`gx_tiles8`, for the A55 helpers as `gx_tiles`). Per 4-row group and super-block, 576 source bytes give 8 records' lane pieces, 1152 bytes:
+- the 64-byte header: `fcvtl` of the 4 rows' fp16 `d`; per block pair, `S_j` of both sub-blocks by `IQ4X_S2`'s instructions (`sxtl`, `scvtf` of the signed scales, `fmul` by `d`), the bits the CPU's batch kernel uses;
+- the codes: `LD4` of the pair's 4-byte words (as for G4K), which gives each row's 32 code bytes in k order; then per sub-block `AND #15` (low nibbles) or `USHR #4` (high) and a `TBL` in the IQ4_NL grid (`iq4_kv`), one 16-byte store per row and half;
+- per pair of sub-blocks 61 instructions, 18 stores of 16 bytes;
+- the 4 groups whose lane pieces share 64-byte lines (lanes 4m .. 4m + 3) go together, super-block by super-block, so each line of a tile is written whole within 4.5 KiB of stores. Group by group, as `gx_tiles` goes, a group writes 16 bytes into each of 576 lines of its tile at K = 2048 (36 KiB, more than an A55's 32 KiB L1; G4K's 384 lines are 24 KiB). The source is still read once, in 4 streams.
+
+The cost per byte, from the instructions (the A55 has not run it yet):
+
+| per 4-row group and super-block | G4K (`gx_tiles`) | G8 (`gx_tiles8`) |
+|---|---|---|
+| source bytes read | 576 | 576 |
+| instructions | 339 | 253 |
+| bytes written (16-byte stores) | 768 (48) | 1152 (72) |
+| instructions per source byte | 0.59 | 0.44 |
+| instructions per byte written | 0.44 | 0.22 |
+
+So per source byte G8 takes 25% fewer instructions but writes 1.5 times the bytes, all of them cleaned to the point of coherency after. An expert's gate/up at Qwen4's shapes reads the same 1.125 MiB and writes 2.25 MiB of G8 instead of 1.5 MiB of G4K. If the A55 is bound by its instructions, it makes an IQ4_XS expert's gate/up in about 0.75 times a Q4_K one's time; if by the writes, in up to 1.5 times. `--gpu-layers` gives both (tile MiB and ms per layer: layers 0-7 against 8-39).
+
 ## The work
 
 **Tiles** (`gxtile.s`, NEON). G4K/G5K come straight from the repacked copy that the CPU kernels read: the file's offsets plus `g_mm_delta`. Per 4-row group and super-block:
@@ -106,7 +135,7 @@ Without `swq8`: b's gate/up (meanwhile b + 1's gate/up tiles), SwiGLU on the thr
 - for the codes: `LD4` of the 4-byte words, then `UZP1` / `UZP2` / `SLI #4` per row and sub-block;
 - for G5K, the fifth bits are compressed into `F`.
 
-An item reads its rows of the source once and in order.
+G8 (IQ4_XS gate/up, `gx_tiles8`, above) comes from `repack_iq4xs_4x4`'s copy the same way. An item reads its rows of the source once and in order.
 
 **Rows** (the pool). `moe_q8_item`'s quantized rows are copied in groups of 4 slots, each group followed by its scale table (xs, xf per sub-block). The padding slots repeat their expert's last row.
 
@@ -184,3 +213,12 @@ Under QEMU:
   - three `--serve` prompts import, import again and reuse `buf_my` with the same tokens;
   - with the fake running each queued submission only when its wait comes, a build that made batch b + 2's tiles before batch b was done gives other logits, the engine the same ones (in batches of 64 slots, and of 32 then 128);
   - `--gpu-warm` before a first GPU layer that is not layer 0 changes nothing in the logits.
+
+The IQ4_XS path (G8), under QEMU and with test-only tools:
+- `gx_tiles8` (the engine's `repack_iq4xs_4x4`, then `gx_tiles8` in one call and a tile at a time, as `gx_tile_item` calls it) against a model of G8 built from the repack's bytes, on all 2,048 IQ4_XS gate/up matrices of Qwen4-35B-A3B (layers 0-7, 256 experts each, 32,768 tiles): byte for byte. The model is checked against the asm IQ4_XS rows themselves (every int8 is `kv` of its code, every `S_j` the bits of `f32(sc) * f32(d)`), and the tiles against the spec's offsets at 20,000 random positions.
+- The same against `scripts/valhall_qk.py`'s `gpu_tiles_iq4(cpu_repack_iq4(rows))`, the model the kernel is checked with: its random and edge-value rows (`--extreme`) and five of Qwen4's experts, byte for byte, the repack included.
+- A 4-layer random `.asmbin` v5 (IQ4_XS gate/up with Q5_K, Q4_K and Q8_0 down, and a Q4_K + Q5_K layer; 16 experts of 256) behind the fake kbase, which also runs G8 (§14 of KERNELS.md on the engine's tiles) and fails a dispatch whose kernel does not match its tiles:
+  - the logits and tokens those of the commit before: at shares 50-100; in batches of 64 slots with one tile an item; a small first batch; with `--gpu-swiglu-cpu`, `--gpu-merge`, `--batch 1`; without `mm_iq4_gu` (those layers on the threads); without kernels (empty jobs, G8 tiles made); with `--gpu-warm` before an IQ4_XS layer and before a Q4_K one;
+  - `--gpu-check` equal in the IQ4_XS layers, and a flipped bit in an IQ4_XS layer's gate/up or down outputs found;
+  - the real `mm_iq4_gu` (`mm_qk.vasm -DTYPE=iq4`, K = 256) in `scripts/valhall_emu.py` on the engine's buffers of two IQ4_XS layers' gate/up dispatches: the fake's outputs bit for bit (and `mm_q4k_gu` on a Q4_K layer's).
+- The full Qwen4 model gives the tokens of the commit before, with and without `--gpu` (no GPU device: those experts stay on the threads).

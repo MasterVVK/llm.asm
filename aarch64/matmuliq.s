@@ -30,6 +30,7 @@
         .global matmul_iq4xs_4x4b_pf3, matmul_iq4xs_4x4b_pf
         .global matmul_iq4xs_4x4b_u1, matmul_iq4xs_4x4b_u2, matmul_iq4xs_4x4b_u3
         .global matmul_iq4xs_4x4b_u
+        .global iq4_kv                  // the grid, also for gxtile.s's G8 tiles
 
         .macro  TRN4ST a, b, c, d       // as matmulq4.s
         trn1    v16.4s, \a\().4s, \b\().4s
