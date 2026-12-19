@@ -11,7 +11,8 @@
 # 13: profiles (window 71); 14: the DDR at 2400 MHz (window 72); 15: single runs again (window 73); 16: the IQ4_XS
 # layers on the GPU (GPU window 8, window 74); 17: a profile of that build (window 75); 18: the router on the GPU
 # (GPU window 9, windows 76-77); 19: the CPU's steps beside the NPU (window 77); 20: both (window 78);
-# 21: DeltaNet's heads (GPU window 11).
+# 21: DeltaNet's heads (GPU window 11); 22: the attention, DeltaNet and PLE in the engine (GPU window 10,
+# windows 81-82).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -203,3 +204,22 @@
 #   16 heads x 256       5.9    8.1
 # dnh: 5.76 us per head-token and core on a whole pass, against the A76's 6.24 (window 75's dnhead, kq and the gated
 # norm included), linear in the heads; 67 % of its static issue bound. dnh_rl's loads bound it too.
+#
+# 22. The attention's scores, DeltaNet's heads and PLE in the engine (19 December). GPU window 10 (17:10 UTC, gputest
+# kq, about 1000 MHz): aqk_d256 (the lanes' exchanges by CLPER xor) gave the CPU's bits for every entry of the
+# 886-token prompt's last pass (5.79 ms a dispatch, band8) and of a 2048-token prompt's (16.7 ms), about 121 G FMA/s.
+# Window 81 (20:28-20:43 UTC; the first runs of the engine with them, no frequency written, --gpu-check, 886 tokens
+# and 24 more): the attention's scores (q4att1) equal in all 10 attention layers (6287056 values each), DeltaNet's GPU
+# heads (q4dnh1) in all 30 DeltaNet layers (2863104 each), PLE (q4ple1) "9072640 values equal"; the router and the
+# experts equal in all 40 layers in each run; the logits of windows 69-78. Window 82 (20:46-20:58 UTC), the merged
+# build (the router, the attention's scores, half of DeltaNet's heads, PLE and 75% of the experts on the GPU), one
+# server process, the GPU at 1000 MHz and the DDR at 2400 MHz for each prompt, the SoC at 66 C or below before each:
+#   --gpu-check: 121 lines equal (the router 40, the experts 40, the attention 10, DeltaNet 30, PLE 1);
+#   all on                                 9.060 9.185 9.121 s, median 9.12 s
+#   the attention's scores on the threads  9.237 9.244 s (flags bit 9)
+#   the attention, DeltaNet and PLE on the threads (a second process: the build of window 78's layout)
+#                                          10.315 10.242 10.220 s, median 10.24 s
+# Per prompt, all on: the attention's scores 144.5 ms of the GPU in 160 submissions, the pool's items waited 304 ms for
+# them (a sum over the items); DeltaNet's GPU heads 611 ms of the GPU, the pool's half 672 ms, the main thread waited
+# 140 ms; PLE 886 of 886 tokens on the GPU in 28 chunks, 327 ms, waited 4.6 ms. At most SoC 83.1 C, A76 86.7 C, GPU
+# 79.4 C; the tokens and logits of every request those of sections 11-20.
