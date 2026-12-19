@@ -227,9 +227,10 @@
         .equ GS_ALLOCS,         (GS_PROPS + 8 * GP_MAX_ID) // GPU_MAX_ALLOCS x 32
         .equ GS_IMP_ALIAS,      (GS_ALLOCS + 32 * GPU_MAX_ALLOCS) // the import:
         .equ GS_IMP_BYTES,      (GS_IMP_ALIAS + 8)  // alias (its GPU address), bytes,
-        .equ GS_IMP_COOKIE,     (GS_IMP_ALIAS + 16) // cookie, state (IMP_*)
-        .equ GS_IMP_STATE,      (GS_IMP_ALIAS + 24)
-        .equ GS_SIZE,           (GS_IMP_ALIAS + 32)
+        .equ GS_IMP_COOKIE,     (GS_IMP_ALIAS + 16) // cookie, state (IMP_*); the
+        .equ GS_IMP_STATE,      (GS_IMP_ALIAS + 24) // slot gpu_import_slot chose
+        .equ GS_IMP_SLOTS,      2                   // is 32 bytes on per slot
+        .equ GS_SIZE,           (GS_IMP_ALIAS + 32 * GS_IMP_SLOTS)
         .equ IMP_NONE,          0
         .equ IMP_COOKIE,        1               // imported, cookie not mapped
         .equ IMP_ALIAS,         2               // the alias mapped, pages not pinned

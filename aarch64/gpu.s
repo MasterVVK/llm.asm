@@ -40,6 +40,8 @@
 //   gpu_import (MEM_IMPORT), gpu_import_mmap, gpu_import_map,
 //   gpu_import_unmap and gpu_import_free are separate calls so that each
 //   phase can be timed; gpu_import_drop undoes whatever stage was reached.
+//   Two imports can be live, one per slot (GS_IMP_SLOTS): gpu_import_slot
+//   chooses the one those calls work on (slot 0 unless chosen).
 // - gpu_close: the canonical teardown, whatever stage was reached: unmap the
 //   I/O pages (unbinds the queue), QUEUE_TERMINATE, GROUP_TERMINATE, release
 //   an import (unmap, then munmap), unmap and free the buffers, unmap the USER
@@ -56,6 +58,16 @@
         .equ GLB_MAX_GROUPS,    64
         .equ GLB_MAX_STREAMS,   256
 
+// IMP_SLOT rd: rd = gpu_st plus the chosen import slot's offset, so that
+// [rd, #GS_IMP_*] are that slot's fields (gpu_import_slot). Clobbers x16.
+        .macro IMP_SLOT rd
+        adrp    \rd, gpu_imp_sel
+        ldr     x16, [\rd, :lo12:gpu_imp_sel]
+        adrp    \rd, gpu_st
+        add     \rd, \rd, :lo12:gpu_st
+        add     \rd, \rd, x16, lsl #5
+        .endm
+
         .text
         .global gpu_set_dev, gpu_open, gpu_info, gpu_prop, gpu_alloc, gpu_free
         .global gpu_queue_init, gpu_cs_begin, gpu_cs_emit, gpu_cs_move32
@@ -64,6 +76,7 @@
         .global gpu_cache_inval, gpu_write_hex, gpu_kv, gpu_err, gpu_st
         .global gpu_import, gpu_import_mmap, gpu_import_map, gpu_import_unmap
         .global gpu_import_free, gpu_import_drop, gpu_alloc_limit, gpu_import_rw
+        .global gpu_import_slot
 
 // void gpu_set_dev(const char *path x0): the node gpu_open opens (default
 // /dev/mali0)
@@ -894,11 +907,19 @@ gpu_cache_inval:
 
 // --- existing memory (import) ------------------------------------------------
 
+// void gpu_import_slot(uint64 slot x0): the import slot (below GS_IMP_SLOTS)
+// that the gpu_import* calls work on from now. Leaf.
+gpu_import_slot:
+        ADR_L   x9, gpu_imp_sel
+        str     x0, [x9]
+        ret
+
 // int64 gpu_import(void *p x0, uint64 len x1) -> 0 or -errno (printed):
 // MEM_IMPORT of p .. p + len as a USER_BUFFER, read-only for the GPU. The
 // kernel touches the pages (they must exist) but pins nothing; it returns a
-// cookie and the size in whole pages (GS_IMP_BYTES). One import at a time.
-// gpu_import_rw: the same, writable by the GPU too.
+// cookie and the size in whole pages (GS_IMP_BYTES). One import at a time
+// per slot (gpu_import_slot). gpu_import_rw: the same, writable by the GPU
+// too.
 gpu_import_rw:
         ldr     x2, =GMEM_IMPORT_RW
         b       1f
@@ -906,7 +927,7 @@ gpu_import:
         ldr     x2, =GMEM_IMPORT_RO
 1:      stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
-        ADR_L   x19, gpu_st
+        IMP_SLOT x19
         ADR_L   x20, gpu_ioc
         ldr     x9, [x19, #GS_IMP_STATE]
         cbnz    x9, 2f
@@ -950,7 +971,7 @@ gpu_import:
 // is the memory's GPU address.
 gpu_import_mmap:
         stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         ldr     x10, [x9, #GS_IMP_STATE]
         cmp     x10, #IMP_COOKIE
         b.ne    1f
@@ -961,7 +982,7 @@ gpu_import_mmap:
         bl      gpu_mmap
         cmn     x0, #4095
         b.hs    2f
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         str     x0, [x9, #GS_IMP_ALIAS]
         mov     x10, #IMP_ALIAS
         str     x10, [x9, #GS_IMP_STATE]
@@ -978,7 +999,7 @@ gpu_import_mmap:
 gpu_import_sticky:
         stp     x29, x30, [sp, #-16]!
         mov     x2, x1
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         ADR_L   x10, gpu_ioc
         ldr     x11, [x9, #GS_IMP_ALIAS]
         str     x11, [x10, #64]         // the array of one GPU address
@@ -995,7 +1016,7 @@ gpu_import_sticky:
 // them out of the CPU caches and map them on the GPU
 gpu_import_map:
         stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         ldr     x10, [x9, #GS_IMP_STATE]
         cmp     x10, #IMP_ALIAS
         b.ne    1f
@@ -1003,7 +1024,7 @@ gpu_import_map:
         ADR_L   x1, s_sticky_map
         bl      gpu_import_sticky
         tbnz    x0, #63, 2f
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         mov     x10, #IMP_MAPPED
         str     x10, [x9, #GS_IMP_STATE]
         b       2f
@@ -1017,7 +1038,7 @@ gpu_import_map:
 // its pages stay pinned until gpu_import_free
 gpu_import_unmap:
         stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         ldr     x10, [x9, #GS_IMP_STATE]
         cmp     x10, #IMP_MAPPED
         b.ne    1f
@@ -1025,7 +1046,7 @@ gpu_import_unmap:
         ADR_L   x1, s_sticky_unmap
         bl      gpu_import_sticky
         tbnz    x0, #63, 2f
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         mov     x10, #IMP_ALIAS
         str     x10, [x9, #GS_IMP_STATE]
         b       2f
@@ -1039,7 +1060,7 @@ gpu_import_unmap:
 // frees the import and unpins its pages (after gpu_import_unmap)
 gpu_import_free:
         stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         ldr     x10, [x9, #GS_IMP_STATE]
         cmp     x10, #IMP_ALIAS
         b.ne    1f
@@ -1059,12 +1080,12 @@ gpu_import_free:
 // unmap from the GPU, munmap the alias, or MEM_FREE a cookie never mapped
 gpu_import_drop:
         stp     x29, x30, [sp, #-16]!
-        ADR_L   x9, gpu_st
+        IMP_SLOT x9
         ldr     x10, [x9, #GS_IMP_STATE]
         cmp     x10, #IMP_MAPPED
         b.ne    1f
         bl      gpu_import_unmap
-        ADR_L   x9, gpu_st              // even if that failed, the munmap frees it
+        IMP_SLOT x9                     // even if that failed, the munmap frees it
         mov     x10, #IMP_ALIAS
         str     x10, [x9, #GS_IMP_STATE]
 1:      cmp     x10, #IMP_ALIAS
@@ -1680,7 +1701,15 @@ gpu_close:
         bl      gpu_ioctl
         mov     x0, #GSF_GROUP
         bl      gpu_clear_flag
-22:     bl      gpu_import_drop         // an import: unmap, munmap
+22:     mov     x0, #(GS_IMP_SLOTS - 1) // the imports: unmap, munmap
+221:    str     x0, [sp, #-16]!
+        bl      gpu_import_slot
+        bl      gpu_import_drop
+        ldr     x0, [sp], #16
+        subs    x0, x0, #1
+        b.hs    221b
+        mov     x0, #0
+        bl      gpu_import_slot
 3:      ldr     x9, [x19, #GS_NALLOC]
         cbz     x9, 4f
         sub     x9, x9, #1
@@ -1931,6 +1960,7 @@ gpu_alloc_limit: .quad GPU_ALLOC_LIMIT   // bytes of GPU memory at most
         .bss
         .balign 64
 gpu_st:         .skip GS_SIZE
+gpu_imp_sel:    .skip 8                 // the import slot of gpu_import* (0, 1)
         .balign 64
 gpu_ioc:        .skip 128               // ioctl arguments
 gpu_note:       .skip NOTE_SIZE         // a notification (or the DDK version)
