@@ -162,6 +162,7 @@ _start:
         FLAG    flg_gpucpus, .Lopt_gpucpus
         FLAG    flg_gpuswcpu, .Lopt_gpuswcpu
         FLAG    flg_gpumerge, .Lopt_gpumerge
+        FLAG    flg_gpuwarm, .Lopt_gpuwarm
         FLAG    flg_gpukern, .Lopt_gpukern
         FLAG    flg_gpulayers, .Lopt_gpulayers
         FLAG    flg_gpucheck, .Lopt_gpucheck
@@ -260,6 +261,11 @@ _start:
 .Lopt_gpumerge:                         // gpux.s: down into gx_out, then the merge
         mov     x0, #1
         ADR_L   x1, gx_nosc
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpuwarm: NEXT_ARG x0               // gpux.s: ms of warm-up before the
+        bl      parse_u64               // prompt's first GPU layer
+        ADR_L   x1, gx_warm_ms
         str     x0, [x1]
         b       .Lnext
 .Lopt_gpukern: NEXT_ARG x0               // gpux.s: the kernels' directory
@@ -1895,6 +1901,7 @@ flg_gpucpu: .asciz "--gpu-cpu"
 flg_gpucpus: .asciz "--gpu-cpus"
 flg_gpuswcpu: .asciz "--gpu-swiglu-cpu"
 flg_gpumerge: .asciz "--gpu-merge"
+flg_gpuwarm: .asciz "--gpu-warm"
 flg_gpukern: .asciz "--gpu-kernels"
 flg_gpulayers: .asciz "--gpu-layers"
 flg_gpucheck: .asciz "--gpu-check"
@@ -1974,6 +1981,8 @@ msg_usage:
         .ascii "  --gpu-swiglu-cpu     With --gpu: SwiGLU between gate/up and down on those CPUs, not by the swq8 kernel\n"
         .ascii "  --gpu-merge          With --gpu: down's outputs into GPU memory and then into buf_my by the threads, not\n"
         .ascii "                       written by the scatter kernels into buf_my\n"
+        .ascii "  --gpu-warm <ms>      With --gpu: from the layer before a prompt's first GPU layer, keep the GPU busy for up\n"
+        .ascii "                       to <ms> ms or until that layer's experts come, so that its clock is up (default 0: off)\n"
         .ascii "  --gpu-kernels <dir>  With --gpu: the kernels' .bin and .meta files (default build/shaders)\n"
         .ascii "  --gpu-layers         With --gpu: a line per layer (tiles, rows, GPU and CPU times, waits)\n"
         .ascii "  --gpu-check          With --gpu: the GPU's experts again on the CPU, compared bit for bit per layer\n"

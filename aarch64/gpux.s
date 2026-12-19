@@ -19,8 +19,13 @@
 // one submission: gate/up (mm_q4k_gu), SwiGLU and its quantization (swq8),
 // down (mm_q*_dn_sc) writing each pair's output into buf_my[t][j] itself
 // (buf_my's rows of the prompt imported into the GPU's address space, kept
-// for the prompt); meanwhile the threads make the next batch's tiles in the
-// other slot and drop the previous batch's output rows from the CPUs' caches.
+// for the prompt). The next batch's submission is queued behind it as soon
+// as its tiles are made in the other slot, so the GPU runs the batches back
+// to back; when one is done the threads make the tiles of the one after the
+// next in its slot and drop its output rows from the CPUs' caches. Each
+// submission stores the GPU's timestamps and cycle counts around its
+// dispatches (STORE_STATE), and the GPU thread samples devfreq's clock
+// (read-only), for --gpu-layers and gpux_report.
 // Without swq8 (or with --gpu-swiglu-cpu) SwiGLU runs on the threads between
 // a gate/up and a down submission. Without the scatter kernels or the import
 // (or with --gpu-merge) down writes gx_out, and the pool copies the outputs
@@ -51,7 +56,15 @@
 
         .equ GX_SLOT_BYTES,   (32 << 20)        // a slot of the weight ring
         .ifndef GX_SLOTS_MAX                    // (tests: --defsym for small batches)
-        .equ GX_SLOTS_MAX,    1024              // pair slots a batch (padded)
+        .equ GX_SLOTS_MAX,    4096              // pair slots a batch (padded)
+        .endif
+        .ifndef GX_BATCH0_SLOTS                 // the first batch's at most: its
+        .equ GX_BATCH0_SLOTS, 1024              // tiles are made before the GPU
+        .endif                                  // starts
+        .if GX_BATCH0_SLOTS > GX_SLOTS_MAX
+        .equ GX_B0,           GX_SLOTS_MAX
+        .else
+        .equ GX_B0,           GX_BATCH0_SLOTS
         .endif
         .ifndef GX_LAYER_SLOTS
         .equ GX_LAYER_SLOTS,  8192              // pair slots a layer (its rows, outputs)
@@ -66,6 +79,7 @@
         .equ GX_THREADS_MAX,  8                 // the GPU thread and its helpers
         .equ GX_SEGS_MAX,     4                 // segments of a job of the threads
         .equ GX_IMPORT_MAX,   (1 << 30)         // bytes of buf_my imported at most
+        .equ GX_WARM_ENTRIES, 4096              // the warm-up's work list (--gpu-warm)
         .equ GX_STACK,        65536
         .equ GX_WAIT_NS,      2000000000
         .equ GX_TASK,         4                 // task increment: Mesa's rule at
@@ -75,6 +89,7 @@
         .equ GXK_GU,          0                 // a dispatch's kind (FAU table):
         .equ GXK_DN,          1                 // gate/up, down, swq8; for the
         .equ GXK_SW,          2                 // tiles, the part of a slot
+        .equ GXK_WARM,        3                 // the warm-up (gate/up's kernel)
         .equ GXB_GU,          1                 // gx_submit: its dispatches
         .equ GXB_SW,          2
         .equ GXB_DN,          4
@@ -91,12 +106,24 @@
         .equ GXM_WGU,         5                 // the work lists, 16 bytes an entry
         .equ GXM_WDN,         6
         .equ GXM_ROWS,        7                 // the layer's row table (scatter): u32
-        .equ GXM_DESC,        8                 // TSD, SPDs, FAU tables (uncached)
-        .equ GXM_N,           9
+        .equ GXM_WARM,        8                 // the warm-up's work list
+        .equ GXM_DESC,        9                 // TSD, SPDs, FAU tables (uncached)
+        .equ GXM_N,           10
+        // the work lists and the FAU tables are in two sets, by the batch's
+        // parity: a batch is queued while the one before runs
         // the descriptor page
         .equ GXD_TSD,         0x000
         .equ GXD_SPD,         0x040             // + 0x40 per kernel
-        .equ GXD_FAU,         0x200             // + 0x80 per kind: 16 entries
+        .equ GXD_FAU,         0x200             // + 0x80 per kind (16 entries), + 0x180
+        .equ GXD_FAUW,        0x500             // per set; the warm-up's
+        // the GPU's timestamps and cycle counts of a submission (STORE_STATE),
+        // in the event page after the sync object, a set per batch parity:
+        // u64 ticks, u64 cycles at its start, before and after gate/up,
+        // SwiGLU and down (in that order), at its end
+        .equ GXT_BASE,        256
+        .equ GXT_SET,         128
+        .equ GXT_START,       0
+        .equ GXT_END,         112
         // the kernels
         .equ GXN_GU,          0                 // mm_q4k_gu: G4K, K = dim
         .equ GXN_DN4,         1                 // mm_q4k_dn: G4K, K = exp_dim
@@ -132,7 +159,24 @@
         .equ GXS_MERGE,       128               // ns of the merge (the pool)
         .equ GXS_CPU,         136               // ns of the threads' experts (the main thread)
         .equ GXS_WAIT,        144               // ns the main thread waited for the GPU thread
-        .equ GXS_N,           19
+        .equ GXS_BGU,         152               // ns the GPU ran gate/up (its timestamps),
+        .equ GXS_BSW,         160               // SwiGLU,
+        .equ GXS_BDN,         168               // down
+        .equ GXS_CYC,         176               // the GPU's cycles in them
+        .equ GXS_SUBS,        184               // ns from each submission's start to its end
+        .equ GXS_SPAN,        192               // ns from a layer's first start to its last end
+        .equ GXS_WALL,        200               // ns of the GPU thread's jobs
+        .equ GXS_FIRST,       208               // ns from a job's start to its first submission
+        .equ GXS_FMIN,        216               // devfreq's clock, MHz: the least, the
+        .equ GXS_FMAX,        224               // greatest seen
+        .equ GXS_WN,          232               // the warm-up: submissions, ns,
+        .equ GXS_WMS,         240               // devfreq at its start, at its end
+        .equ GXS_WF0,         248
+        .equ GXS_WF1,         256
+        .equ GXS_BUSY,        264               // gpux_report: the busy time,
+        .equ GXS_MHZ,         272               // cycles per microsecond, idle
+        .equ GXS_IDLE,        280               // between the submissions
+        .equ GXS_N,           36
         // gx_ly: the layer's counts of the GPU thread and its helpers
         .equ GXY_BYTES,       0                 // tile bytes
         .equ GXY_COPY,        8                 // ns making tiles (sum)
@@ -141,12 +185,31 @@
         .equ GXY_QUANT,       32                // ns of its quantization (sum)
         .equ GXY_INV,         40                // ns dropping outputs from the caches
         .equ GXY_GPU,         48                // ns waiting for the GPU
-        .equ GXY_N,           7
+        .equ GXY_BGU,         56                // as GXS_BGU .. GXS_FIRST, the layer's
+        .equ GXY_BSW,         64
+        .equ GXY_BDN,         72
+        .equ GXY_CYC,         80
+        .equ GXY_SUBS,        88
+        .equ GXY_SPAN,        96
+        .equ GXY_WALL,        104
+        .equ GXY_FIRST,       112
+        .equ GXY_F0,          120               // devfreq, MHz: at the job's start,
+        .equ GXY_FMIN,        128               // the least, the greatest
+        .equ GXY_FMAX,        136
+        .equ GXY_N,           18
+        // gx_lt: the layer's GPU timestamps (ticks) and the GPU thread's clock
+        .equ GXL_CYC,         3                 // (quads; 0-2: busy per dispatch)
+        .equ GXL_SUBS,        4
+        .equ GXL_FIRST,       5                 // the first submission's start, the
+        .equ GXL_LAST,        6                 // last one's end
+        .equ GXL_T0,          7                 // the job's start, its first
+        .equ GXL_SUB1,        8                 // submission (counter ticks)
+        .equ GXL_N,           9
 
         .text
         .global gpux_init, gpux_select, gpux_wait, gpux_report, gpux_close
         .global gx_on, gx_share, gx_sel, gx_kdir, gx_verbose, gx_parse_cpus
-        .global gpux_check, gx_check, gx_nosw, gx_nosc
+        .global gpux_check, gx_check, gx_nosw, gx_nosc, gx_warm_ms
 
 // void gpux_init(void): --gpu, after tp_init: the context, the GPU memory, the
 // kernels and the threads, then gx_on = 1; on any failure a message and the
@@ -208,13 +271,25 @@ gpux_init:
         lsr     x9, x21, #5                     // group of 4 slots; gate/up has
         mul     x9, x9, x10                     // 2 exp_dim / 64 tiles
         add     x9, x9, #3                      // (and the padding of the last
-        lsl     x9, x9, #4                      // workgroup)
+        lsl     x9, x9, #4                      // workgroup); two sets of whole
+        add     x9, x9, #63                     // lines
+        and     x9, x9, #~63
+        ADR_L   x11, gx_wsz_gu
+        str     x9, [x11]
+        lsl     x9, x9, #1
         str     x9, [x22, #(8 * GXM_WGU)]
         lsr     x9, x20, #6                     // down: dim / 64 tiles
         mul     x9, x9, x10
         add     x9, x9, #3
         lsl     x9, x9, #4
+        add     x9, x9, #63
+        and     x9, x9, #~63
+        ADR_L   x11, gx_wsz_dn
+        str     x9, [x11]
+        lsl     x9, x9, #1
         str     x9, [x22, #(8 * GXM_WDN)]
+        ldr     x9, =((GX_WARM_ENTRIES + 4) * 16)
+        str     x9, [x22, #(8 * GXM_WARM)]
         ldr     x9, =(4 * GX_LAYER_SLOTS)       // the row table: a u32 a slot
         str     x9, [x22, #(8 * GXM_ROWS)]
         mov     x9, #4096
@@ -256,6 +331,11 @@ gpux_init:
         lsl     x11, x11, #32
         stp     x10, x11, [x9, #GXD_TSD]
         bl      gx_load_kernels                 // gx_kernel = 1 with mm_q4k_gu
+        bl      gx_warm_build
+        ADR_L   x0, gxs_freq                    // devfreq's clock, read-only
+        bl      sys_open_ro
+        ADR_L   x9, gx_freq_fd
+        str     x0, [x9]
         bl      gx_pick_cpus                    // gx_tcpu[0 .. gx_nt)
         mov     x0, #GX_STACK                   // the GPU thread
         bl      sys_mmap_anon
@@ -1130,8 +1210,14 @@ gpux_select:
         ldr     x12, =GX_SLOT_BYTES
         cmp     x9, x12
         b.hi    6f
-        add     x9, x19, x15
-        cmp     x9, #GX_SLOTS_MAX
+        add     x9, x19, x15                    // its slots: GX_SLOTS_MAX a batch,
+        mov     x12, #GX_SLOTS_MAX              // GX_B0 the first (its tiles come
+        mov     x13, #GX_B0                     // before the GPU starts); an empty
+        cmp     x24, #0                         // batch takes it anyway
+        csel    x12, x13, x12, eq
+        cmp     x19, #0
+        csel    x12, x12, x9, ne
+        cmp     x9, x12
         b.hi    6f
         ADR_L   x12, gx_bfirst                  // experts of the batch
         ldr     w12, [x12, x24, lsl #2]
@@ -1194,6 +1280,9 @@ gpux_select:
         ADR_L   x0, gx_gen                      // the job to the GPU thread: it
         ldr     w9, [x0]                        // makes batch 0's tiles while
         add     w9, w9, #1                      // the pool writes the rows
+        lsl     x10, x9, #8                     // (a layer's: kind 0)
+        ADR_L   x11, gx_job
+        str     x10, [x11]
         stlr    w9, [x0]
         mov     x1, #FUTEX_WAKE_PRIVATE
         mov     x2, #1
@@ -1239,6 +1328,7 @@ gpux_select:
         mov     x0, x20
         b       .Lgs_ret
 .Lgs_none:
+        bl      gx_warm_post
         mov     x0, #0
 .Lgs_ret:
         ldp     x27, x28, [sp, #80]
@@ -1490,6 +1580,36 @@ gpux_wait:
         ADR_L   x0, gxr_layer
         mov     x1, x9
         bl      gx_fields
+        ADR_L   x9, gx_lv                       // the GPU's times
+        ADR_L   x10, gx_ly
+        ldp     x11, x12, [x10, #GXY_BGU]
+        ldr     x13, [x10, #GXY_BDN]
+        stp     x11, x12, [x9, #(8 * 19)]
+        str     x13, [x9, #(8 * 21)]
+        add     x11, x11, x12
+        add     x11, x11, x13
+        str     x11, [x9, #(8 * 18)]            // busy
+        ldr     x12, [x10, #GXY_CYC]            // MHz: cycles per microsecond
+        mov     x13, #1000
+        udiv    x11, x11, x13
+        udiv    x12, x12, x11
+        cmp     x11, #0
+        csel    x12, xzr, x12, eq
+        str     x12, [x9, #(8 * 22)]
+        ldp     x11, x12, [x10, #GXY_SUBS]      // the submissions, the span:
+        str     x11, [x9, #(8 * 23)]            // idle between them
+        subs    x12, x12, x11
+        csel    x12, xzr, x12, lo
+        str     x12, [x9, #(8 * 24)]
+        ldp     x11, x12, [x10, #GXY_WALL]
+        stp     x11, x12, [x9, #(8 * 25)]
+        ldp     x11, x12, [x10, #GXY_F0]
+        ldr     x13, [x10, #GXY_FMAX]
+        stp     x11, x12, [x9, #(8 * 27)]
+        str     x13, [x9, #(8 * 29)]
+        ADR_L   x0, gxr_layer2
+        mov     x1, x9
+        bl      gx_fields
 4:      cmp     x19, #GX_FAIL
         b.ne    5f
         ADR_L   x0, gxm_fail
@@ -1649,7 +1769,9 @@ gpux_check:
 // pairs, batches, the tiles made and their time, the GPU's threads' jobs, the
 // rows, SwiGLU on the threads, the outputs dropped from the caches, the GPU
 // thread's waits for the GPU, the merge, the threads' experts, the main
-// thread's waits; then the counts from zero
+// thread's waits; then a line of the GPU's own times (its timestamps: busy
+// per kernel, its clock from its cycles, idle between the submissions), the
+// GPU thread's, devfreq's clock and the warm-up; then the counts from zero
 gpux_report:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, gx_st
@@ -1658,13 +1780,35 @@ gpux_report:
         ADR_L   x0, gxr_prompt
         ADR_L   x1, gx_st
         bl      gx_fields
+        ADR_L   x9, gx_st                       // the GPU's times: busy, MHz,
+        ldp     x10, x11, [x9, #GXS_BGU]        // idle between the submissions
+        ldr     x12, [x9, #GXS_BDN]
+        add     x10, x10, x11
+        add     x10, x10, x12
+        str     x10, [x9, #GXS_BUSY]
+        mov     x13, #1000
+        udiv    x10, x10, x13
+        ldr     x11, [x9, #GXS_CYC]
+        udiv    x11, x11, x10
+        cmp     x10, #0
+        csel    x11, xzr, x11, eq
+        str     x11, [x9, #GXS_MHZ]
+        ldp     x10, x11, [x9, #GXS_SUBS]
+        subs    x11, x11, x10
+        csel    x11, xzr, x11, lo
+        str     x11, [x9, #GXS_IDLE]
+        ADR_L   x0, gxr_prompt2
+        ADR_L   x1, gx_st
+        bl      gx_fields
         ADR_L   x9, gx_st
         mov     x10, #0
 1:      str     xzr, [x9, x10, lsl #3]
         add     x10, x10, #1
         cmp     x10, #GXS_N
         b.lo    1b
-9:      ldp     x29, x30, [sp], #16
+9:      ADR_L   x9, gx_warmed                   // the next prompt may warm up
+        str     xzr, [x9]
+        ldp     x29, x30, [sp], #16
         ret
 
 // void gx_fields(const quad *table x0, const uint64 *values x1): on stderr,
@@ -1773,9 +1917,11 @@ gx_put_ms:
 // --- the GPU thread and its helpers ------------------------------------------
 
 // The GPU thread, from clone(): pinned to tp_cpu_list[gx_tcpu[0]], it waits
-// for a job (gx_gen), runs it (gx_run_layer), publishes gx_status and
-// gx_done, and waits again; with gx_quit its helpers end first (gx_pquit,
-// gx_hexit), then it acknowledges (gx_done) and exits.
+// for a job (gx_gen), runs it (a layer's: gx_run_layer, then gx_status; a
+// warm-up: gx_warm_run), publishes gx_done, and waits again. gx_job holds the
+// job's generation << 8 | kind in one word: a warm-up overtaken by a layer's
+// job before the thread saw it is skipped. With gx_quit its helpers end first
+// (gx_pquit, gx_hexit), then it acknowledges (gx_done) and exits.
 gx_thread:
         mov     x29, #0
         ADR_L   x9, gx_tcpu
@@ -1797,11 +1943,24 @@ gx_thread:
         ADR_L   x9, gx_quit
         ldr     x9, [x9]
         cbnz    x9, 3f
-        mov     w0, w19
+        ADR_L   x9, gx_job                      // this generation's job, else a
+        ldr     x10, [x9]                       // newer one came
+        lsr     x11, x10, #8
+        cmp     w11, w19
+        b.eq    21f
+        ADR_L   x0, gx_gen
+        ldar    w9, [x0]
+        b       2b
+21:     tst     x10, #0xff
+        b.eq    22f
+        mov     w0, w19                         // a warm-up
+        bl      gx_warm_run
+        b       23f
+22:     mov     w0, w19
         bl      gx_run_layer
         ADR_L   x9, gx_status
         str     x0, [x9]
-        ADR_L   x0, gx_done
+23:     ADR_L   x0, gx_done
         stlr    w19, [x0]
         mov     x1, #FUTEX_WAKE_PRIVATE
         mov     x2, #1
@@ -2052,12 +2211,15 @@ gx_par_work:
 // uint64 gx_run_layer(uint32 gen w0) -> gx_status: the job's batches in
 // turn. Batch b's tiles are in slot b & 1: batch 0's are made first, while
 // the pool writes every batch's rows (gpux_select: gx_rows_done = gen then).
-// With swq8, batch b is one submission (gate/up, SwiGLU, down); while the GPU
-// runs it, the threads make batch b + 1's tiles in the other slot (whose
-// batch b - 1 is done) and drop batch b - 1's output rows from the caches.
-// Without it: b's gate/up (meanwhile b + 1's gate/up tiles), SwiGLU on the
-// threads, b's down (meanwhile b + 1's down tiles). The outputs are in
-// buf_my (the scatter form) or in gx_out for the merge (gpux_wait).
+// With swq8, batch b is one submission (gate/up, SwiGLU, down), queued as
+// soon as its tiles are made: batch 1's behind batch 0's, and when batch b
+// is done (its times collected: gx_ts_collect), the threads make b + 2's
+// tiles in its slot and drop its output rows from the caches while the GPU
+// runs b + 1; then b + 2's submission is queued behind it. Without swq8: b's
+// gate/up (meanwhile b + 1's gate/up tiles), SwiGLU on the threads, b's down
+// (meanwhile b + 1's down tiles). The outputs are in buf_my (the scatter
+// form) or in gx_out for the merge (gpux_wait). The layer's times
+// (gx_layer_end) whatever the outcome.
 gx_run_layer:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -2070,6 +2232,15 @@ gx_run_layer:
         add     x10, x10, #1
         cmp     x10, #GXY_N
         b.lo    1b
+        ADR_L   x9, gx_lt
+        mov     x10, #0
+11:     str     xzr, [x9, x10, lsl #3]
+        add     x10, x10, #1
+        cmp     x10, #GXL_N
+        b.lo    11b
+        mrs     x10, cntvct_el0
+        str     x10, [x9, #(8 * GXL_T0)]
+        bl      gx_fnote
         ADR_L   x9, gx_nb
         ldr     x22, [x9]
         ADR_L   x9, gx_kernel
@@ -2094,31 +2265,52 @@ gx_run_layer:
         svc     #0
         b       2b
 3:      mov     x19, #0                         // b
-4:      cmp     x19, x22
-        b.hs    8f
         cbz     x24, 5f
-        mov     x0, x19                         // swq8: one submission
-        mov     x1, #(GXB_GU | GXB_SW | GXB_DN)
-        bl      gx_submit
+        mov     x0, #0                          // swq8: batch 0, then batch 1 as
+        bl      gx_submit_all                   // soon as its tiles are made
         tbnz    x0, #63, 9f
-        mov     x20, x0                         // its seq
-        add     x0, x19, #1                     // the next batch's tiles
+        cmp     x22, #1
+        b.ls    4f
+        mov     x0, #1
+        mov     x1, #GXK_GU
+        bl      gx_seg_tiles
+        mov     x0, #1
+        mov     x1, #GXK_DN
+        bl      gx_seg_tiles
+        bl      gx_par
+        mov     x0, #1
+        bl      gx_submit_all
+        tbnz    x0, #63, 9f
+4:      cmp     x19, x22                        // batch b done (b + 1 runs): its
+        b.hs    8f                              // times, b + 2's tiles in its slot,
+        and     x9, x19, #1                     // its outputs out of the caches,
+        ADR_L   x10, gx_seq                     // b + 2 queued
+        ldr     x0, [x10, x9, lsl #3]
+        bl      gx_gpu_wait
+        tbnz    x0, #63, 9f
+        mov     x0, x19
+        bl      gx_ts_collect
+        add     x0, x19, #2
         cmp     x0, x22
         b.hs    41f
         mov     x1, #GXK_GU
         bl      gx_seg_tiles
-        add     x0, x19, #1
+        add     x0, x19, #2
         mov     x1, #GXK_DN
         bl      gx_seg_tiles
-41:     sub     x0, x19, #1                     // the last one's outputs
+41:     mov     x0, x19
         bl      gx_seg_inv
         bl      gx_par
-        mov     x0, x20
-        bl      gx_gpu_wait
+        add     x0, x19, #2
+        cmp     x0, x22
+        b.hs    42f
+        bl      gx_submit_all
         tbnz    x0, #63, 9f
-        add     x19, x19, #1
+42:     add     x19, x19, #1
         b       4b
-5:      mov     x0, x19                         // gate/up
+5:      cmp     x19, x22                        // without swq8
+        b.hs    7f
+        mov     x0, x19                         // gate/up
         mov     x1, #GXB_GU
         bl      gx_submit
         tbnz    x0, #63, 9f
@@ -2134,6 +2326,8 @@ gx_run_layer:
         mov     x0, x20
         bl      gx_gpu_wait
         tbnz    x0, #63, 9f
+        mov     x0, x19
+        bl      gx_ts_collect
         cbz     x23, 52f                        // SwiGLU on the threads (with
         mov     x0, x19                         // the kernels)
         bl      gx_seg_sw
@@ -2152,22 +2346,400 @@ gx_run_layer:
 53:     mov     x0, x20
         bl      gx_gpu_wait
         tbnz    x0, #63, 9f
+        mov     x0, x19
+        bl      gx_ts_collect
         add     x19, x19, #1
-        b       4b
-8:      sub     x0, x22, #1                     // the last batch's outputs
+        b       5b
+7:      sub     x0, x22, #1                     // the last batch's outputs
         bl      gx_seg_inv
         bl      gx_par
-        cmp     x23, #0
+8:      cmp     x23, #0
         mov     x0, #GX_STUB
         mov     x1, #GX_OK
-        csel    x0, x0, x1, eq
+        csel    x19, x0, x1, eq
         b       10f
-9:      mov     x0, #GX_FAIL
-10:     ldp     x23, x24, [sp, #48]
+9:      mov     x19, #GX_FAIL
+10:     bl      gx_layer_end
+        mov     x0, x19
+        ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
         ret
+
+// int64 gx_submit_all(uint64 b x0) -> its seq (also in gx_seq[b & 1]), or
+// -errno: batch b's submission of gate/up, swq8 and down
+gx_submit_all:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        mov     x1, #(GXB_GU | GXB_SW | GXB_DN)
+        bl      gx_submit
+        tbnz    x0, #63, 1f
+        and     x9, x19, #1
+        ADR_L   x10, gx_seq
+        str     x0, [x10, x9, lsl #3]
+1:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void gx_ts_collect(uint64 b x0): after batch b's submission is done, its
+// GPU timestamps and cycle counts (STORE_STATE into set b & 1 of the event
+// page) into the layer's (gx_lt, ticks): each dispatch's busy time, their
+// cycles, the submission's span, the layer's first start and last end.
+// Nothing when they are missing (no kernels).
+gx_ts_collect:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, gpu_st
+        ldr     x19, [x9, #GS_EVT_CPU]
+        and     x10, x0, #1
+        add     x19, x19, #GXT_BASE
+        add     x19, x19, x10, lsl #7
+        mov     x0, x19                         // (its mapping may be cached)
+        mov     x1, #GXT_SET
+        bl      gpu_cache_inval
+        ldr     x10, [x19, #GXT_START]
+        cbz     x10, 9f
+        ldr     x11, [x19, #GXT_END]
+        cbz     x11, 9f
+        ADR_L   x20, gx_lt
+        mov     x12, #0                         // gate/up, SwiGLU, down
+1:      cmp     x12, #3
+        b.hs    3f
+        add     x13, x19, x12, lsl #5
+        ldp     x14, x15, [x13, #16]            // its start: ticks, cycles
+        ldp     x16, x17, [x13, #32]            // its end
+        cbz     x14, 2f
+        cbz     x16, 2f
+        sub     x16, x16, x14
+        ldr     x14, [x20, x12, lsl #3]
+        add     x14, x14, x16
+        str     x14, [x20, x12, lsl #3]
+        sub     x17, x17, x15
+        ldr     x14, [x20, #(8 * GXL_CYC)]
+        add     x14, x14, x17
+        str     x14, [x20, #(8 * GXL_CYC)]
+2:      add     x12, x12, #1
+        b       1b
+3:      sub     x12, x11, x10
+        ldr     x14, [x20, #(8 * GXL_SUBS)]
+        add     x14, x14, x12
+        str     x14, [x20, #(8 * GXL_SUBS)]
+        ldr     x14, [x20, #(8 * GXL_FIRST)]
+        cbnz    x14, 4f
+        str     x10, [x20, #(8 * GXL_FIRST)]
+4:      str     x11, [x20, #(8 * GXL_LAST)]
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void gx_layer_end(void): the layer's GPU times (gx_lt: ticks at CNTFRQ_EL0,
+// the GPU's timestamps' rate too) in gx_ly as ns, and added to the prompt's
+// (gx_st); the GPU thread's time for the job and to its first submission;
+// devfreq's least and greatest of the layer into the prompt's
+gx_layer_end:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        bl      gx_fnote
+        ADR_L   x19, gx_lt
+        ADR_L   x20, gx_ly
+        ADR_L   x21, gx_st
+        mov     x22, #0
+1:      cmp     x22, #3                         // busy: gate/up, SwiGLU, down
+        b.hs    2f
+        ldr     x0, [x19, x22, lsl #3]
+        bl      gx_ticks_ns
+        add     x9, x20, #GXY_BGU
+        str     x0, [x9, x22, lsl #3]
+        add     x9, x21, #GXS_BGU
+        ldr     x10, [x9, x22, lsl #3]
+        add     x10, x10, x0
+        str     x10, [x9, x22, lsl #3]
+        add     x22, x22, #1
+        b       1b
+2:      ldr     x0, [x19, #(8 * GXL_CYC)]       // cycles
+        str     x0, [x20, #GXY_CYC]
+        ldr     x10, [x21, #GXS_CYC]
+        add     x10, x10, x0
+        str     x10, [x21, #GXS_CYC]
+        ldr     x0, [x19, #(8 * GXL_SUBS)]      // the submissions' spans
+        bl      gx_ticks_ns
+        str     x0, [x20, #GXY_SUBS]
+        ldr     x10, [x21, #GXS_SUBS]
+        add     x10, x10, x0
+        str     x10, [x21, #GXS_SUBS]
+        ldp     x9, x10, [x19, #(8 * GXL_FIRST)] // the first start to the last end
+        sub     x0, x10, x9
+        cmp     x9, #0
+        csel    x0, xzr, x0, eq
+        bl      gx_ticks_ns
+        str     x0, [x20, #GXY_SPAN]
+        ldr     x10, [x21, #GXS_SPAN]
+        add     x10, x10, x0
+        str     x10, [x21, #GXS_SPAN]
+        mrs     x0, cntvct_el0                  // the GPU thread: the job
+        ldr     x9, [x19, #(8 * GXL_T0)]
+        sub     x0, x0, x9
+        bl      gx_ticks_ns
+        str     x0, [x20, #GXY_WALL]
+        ldr     x10, [x21, #GXS_WALL]
+        add     x10, x10, x0
+        str     x10, [x21, #GXS_WALL]
+        ldp     x9, x10, [x19, #(8 * GXL_T0)]   // up to its first submission
+        sub     x0, x10, x9
+        cmp     x10, #0
+        csel    x0, xzr, x0, eq
+        bl      gx_ticks_ns
+        str     x0, [x20, #GXY_FIRST]
+        ldr     x10, [x21, #GXS_FIRST]
+        add     x10, x10, x0
+        str     x10, [x21, #GXS_FIRST]
+        ldp     x9, x10, [x20, #GXY_FMIN]       // devfreq over the prompt
+        ldp     x11, x12, [x21, #GXS_FMIN]
+        cbz     x9, 4f
+        cbz     x11, 3f
+        cmp     x9, x11
+        b.hs    4f
+3:      mov     x11, x9
+4:      cmp     x10, x12
+        csel    x12, x10, x12, hi
+        stp     x11, x12, [x21, #GXS_FMIN]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 gx_freq(void) -> the GPU's clock by devfreq (cur_freq of
+// gx_freq_fd, read-only), MHz; 0 when it cannot be read
+gx_freq:
+        ADR_L   x9, gx_freq_fd
+        ldr     x0, [x9]
+        tbnz    x0, #63, 8f
+        ADR_L   x1, gx_freq_buf
+        mov     x2, #31
+        mov     x3, #0
+        mov     x8, #SYS_pread64
+        svc     #0
+        cmp     x0, #0
+        b.le    8f
+        ADR_L   x1, gx_freq_buf
+        mov     x2, #0                          // Hz
+        mov     x3, #10
+1:      cbz     x0, 2f
+        ldrb    w4, [x1], #1
+        sub     w4, w4, #'0'
+        cmp     w4, #9
+        b.hi    2f
+        madd    x2, x2, x3, x4
+        sub     x0, x0, #1
+        b       1b
+2:      ldr     x3, =1000000
+        udiv    x0, x2, x3
+        ret
+8:      mov     x0, #0
+        ret
+
+// void gx_fnote(void): a sample of devfreq's clock into the layer's first,
+// least and greatest (gx_ly)
+gx_fnote:
+        stp     x29, x30, [sp, #-16]!
+        bl      gx_freq
+        cbz     x0, 9f
+        ADR_L   x9, gx_ly
+        ldr     x10, [x9, #GXY_F0]
+        cbnz    x10, 1f
+        str     x0, [x9, #GXY_F0]
+1:      ldr     x10, [x9, #GXY_FMIN]
+        cbz     x10, 2f
+        cmp     x0, x10
+        b.hs    3f
+2:      str     x0, [x9, #GXY_FMIN]
+3:      ldr     x10, [x9, #GXY_FMAX]
+        cmp     x0, x10
+        b.ls    9f
+        str     x0, [x9, #GXY_FMAX]
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// void gx_warm_post(void): --gpu-warm MS, from gpux_select of a layer the GPU
+// does not take: when no layer of this prompt went to the GPU yet and the
+// next one may (its gate/up Q4_K, its down Q4_K or Q5_K), the GPU thread
+// keeps the GPU busy until that layer's job comes or MS ms have passed (a
+// warm-up: gx_warm_run), so that devfreq's clock is up by then. Once a
+// prompt (gx_warmed; gpux_report clears it).
+gx_warm_post:
+        ADR_L   x9, gx_warm_ms
+        ldr     x10, [x9]
+        cbz     x10, 9f
+        ADR_L   x9, gx_kernel
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        ADR_L   x9, gx_warmed
+        ldr     x11, [x9]
+        cbnz    x11, 9f
+        ADR_L   x9, gx_st
+        ldr     x11, [x9, #GXS_L]
+        cbnz    x11, 9f
+        ADR_L   x9, g_ctx
+        ADR_L   x11, gx_layer
+        ldr     x11, [x11]
+        add     x11, x11, #1                    // the next layer
+        ldr     x12, [x9, #CTX_N_LAYERS]
+        cmp     x11, x12
+        b.hs    9f
+        ldr     x12, [x9, #CTX_MOE_TAB]
+        add     x12, x12, x11, lsl #5
+        ldr     w13, [x12, #MOE_TAB_TGU]
+        ldr     w14, [x12, #MOE_TAB_TDOWN]
+        cmp     w13, #2
+        b.ne    9f
+        cmp     w14, #2
+        b.eq    1f
+        cmp     w14, #4
+        b.ne    9f
+1:      stp     x29, x30, [sp, #-32]!
+        str     x10, [sp, #16]
+        ADR_L   x9, gx_warmed
+        mov     x11, #1
+        str     x11, [x9]
+        bl      sys_clock_ns
+        ldr     x10, [sp, #16]
+        ldr     x11, =1000000
+        madd    x0, x10, x11, x0
+        ADR_L   x9, gx_warm_until
+        str     x0, [x9]
+        ADR_L   x0, gx_gen                      // the warm-up to the GPU thread
+        ldr     w9, [x0]
+        add     w9, w9, #1
+        lsl     x10, x9, #8
+        orr     x10, x10, #1
+        ADR_L   x11, gx_job
+        str     x10, [x11]
+        stlr    w9, [x0]
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #1
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+        ldp     x29, x30, [sp], #32
+9:      ret
+
+// void gx_warm_run(uint32 gen w0): the warm-up: gate/up's kernel over the
+// warm-up's work list (gx_warm_build), a submission at a time, until
+// gx_warm_until or a newer job (gx_gen); its submissions, time and devfreq
+// before and after in the prompt's counts. A failure ends it (the next
+// layer's job then finds the queue's state).
+gx_warm_run:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     w19, w0
+        mrs     x21, cntvct_el0
+        mov     x20, #0                         // submissions
+        bl      gx_freq
+        ADR_L   x9, gx_st
+        str     x0, [x9, #GXS_WF0]
+1:      ADR_L   x0, gx_gen
+        ldar    w9, [x0]
+        cmp     w9, w19
+        b.ne    8f
+        bl      sys_clock_ns
+        ADR_L   x9, gx_warm_until
+        ldr     x9, [x9]
+        cmp     x0, x9
+        b.hs    8f
+        bl      gpu_cs_begin
+        ldr     x0, =((CS_REQ_RESOURCE << 56) | 1)
+        bl      gpu_cs_emit
+        movz    x0, #(CS_SET_SB_ENTRY << 8), lsl #48
+        bl      gpu_cs_emit
+        mov     x0, #GXK_WARM
+        mov     x1, #0
+        bl      gx_emit
+        mov     x0, #CSR_FLUSH_ID
+        mov     x1, #0
+        bl      gpu_cs_move32
+        ldr     x0, =((CS_FLUSH_CACHE2 << 56) | (CSR_FLUSH_ID << 40) | CS_FLUSH_CLEAN_INV)
+        bl      gpu_cs_emit
+        ldr     x0, =((CS_WAIT << 56) | (1 << 16))
+        bl      gpu_cs_emit
+        bl      gpu_cs_tail
+        mov     x22, x0
+        bl      gpu_submit
+        tbnz    x0, #63, 8f
+        mov     x0, x22
+        ldr     x1, =GX_WAIT_NS
+        bl      gpu_wait
+        tbnz    x0, #63, 8f
+        add     x20, x20, #1
+        b       1b
+8:      bl      gx_freq
+        ADR_L   x9, gx_st
+        str     x0, [x9, #GXS_WF1]
+        ldr     x10, [x9, #GXS_WN]
+        add     x10, x10, x20
+        str     x10, [x9, #GXS_WN]
+        mrs     x0, cntvct_el0
+        sub     x0, x0, x21
+        bl      gx_ticks_ns
+        ADR_L   x9, gx_st
+        ldr     x10, [x9, #GXS_WMS]
+        add     x10, x10, x0
+        str     x10, [x9, #GXS_WMS]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void gx_warm_build(void): the warm-up's work list (gx_warm_n entries, a
+// multiple of 4): the gate/up tiles of slot 0's first expert, each over
+// groups of 4 slots, ordered as a batch's (its outputs go into gx_gu, its
+// rows come from gx_act, whatever they hold). Leaf but for the cleaning.
+gx_warm_build:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_DIM]
+        ldr     x11, [x9, #CTX_EXP_DIM]
+        lsr     x12, x11, #5                    // tiles: 2 exp_dim / 64
+        mov     x13, #48
+        mul     x13, x13, x10                   // a tile's bytes
+        mov     x14, #GX_WARM_ENTRIES
+        udiv    x14, x14, x12                   // groups a tile
+        mov     x15, #(GX_SLOTS_MAX / 4)
+        cmp     x14, x15
+        csel    x14, x14, x15, ls
+        ADR_L   x9, gx_mem
+        ldr     x16, [x9, #(8 * GXM_WARM)]
+        mov     x17, x16
+        mov     x6, #0                          // T
+1:      cmp     x6, x12
+        b.hs    4f
+        mul     x0, x6, x13
+        lsl     x3, x6, #6
+        mov     x7, #0                          // g
+2:      cmp     x7, x14
+        b.hs    3f
+        lsl     x1, x7, #2
+        mov     x2, #4
+        stp     w0, w1, [x17]
+        stp     w2, w3, [x17, #8]
+        add     x17, x17, #16
+        add     x7, x7, #1
+        b       2b
+3:      add     x6, x6, #1
+        b       1b
+4:      sub     x9, x17, x16                    // to a multiple of 4 entries
+        tst     x9, #(3 << 4)
+        b.eq    5f
+        stp     xzr, xzr, [x17], #16
+        b       4b
+5:      lsr     x9, x9, #4
+        ADR_L   x10, gx_warm_n
+        str     x9, [x10]
+        mov     x0, x16
+        sub     x1, x17, x16
+        b       gpu_cache_clean
 
 // void gx_layout(void): per expert of the layer's choice (gx_list order) its
 // slots in the layer's rows and outputs: gx_bx[i] = its first slot, pairs,
@@ -2708,19 +3280,21 @@ gx_ticks_ns:
         udiv    x0, x0, x9
         ret
 
-// uint64 gx_build_work(uint64 b x0, uint64 kind x1) -> its entries, a
-// multiple of 4: the work list of batch b's dispatch of kind (gx_wgu or
-// gx_wdn), an entry per warp (KERNELS.md section 6): per expert of the
-// batch, per 64-row tile of its matrix, per group of 4 of its slots, 16
-// bytes: u32 the tile's offset in the slot, the group's first slot, 4 (its
-// slots), the tile's first row; then entries of 0 slots up to a multiple of
-// 4 (the last workgroup); then out of the CPU's caches
+// uint64 gx_build_work(uint64 b x0, uint64 kind x1) -> x0 its entries, a
+// multiple of 4, x1 its address: the work list of batch b's dispatch of kind
+// (gx_wgu or gx_wdn, the set of b's parity), an entry per warp (KERNELS.md
+// section 6): per expert of the batch, per 64-row tile of its matrix, per
+// group of 4 of its slots, 16 bytes: u32 the tile's offset in the slot, the
+// group's first slot, 4 (its slots), the tile's first row; then entries of 0
+// slots up to a multiple of 4 (the last workgroup); then out of the CPU's
+// caches
 gx_build_work:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         mov     x20, x1
+        and     x8, x0, #1                      // the set
         ADR_L   x9, gx_bbase                    // the batch's first slot
         ldr     w23, [x9, x0, lsl #2]
         ADR_L   x9, gx_bfirst
@@ -2743,6 +3317,9 @@ gx_build_work:
         mov     x7, #0                          // from the expert's start
         ADR_L   x9, gx_mem
         ldr     x19, [x9, #(8 * GXM_WGU)]
+        ADR_L   x9, gx_wsz_gu
+        ldr     x9, [x9]
+        madd    x19, x8, x9, x19
         b       2f
 1:      lsr     x17, x12, #6                    // down: dim / 64 tiles
         ADR_L   x9, gx_g5k
@@ -2754,6 +3331,9 @@ gx_build_work:
         mov     x7, x14                         // after gate/up
         ADR_L   x9, gx_mem
         ldr     x19, [x9, #(8 * GXM_WDN)]
+        ADR_L   x9, gx_wsz_dn
+        ldr     x9, [x9]
+        madd    x19, x8, x9, x19
 2:      mov     x21, x19                        // the next entry
         ADR_L   x9, gx_bx
         add     x9, x9, x24, lsl #4
@@ -2793,6 +3373,7 @@ gx_build_work:
         mov     x1, x20
         bl      gpu_cache_clean
         lsr     x0, x20, #4
+        mov     x1, x19
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -2801,55 +3382,109 @@ gx_build_work:
 
 // int64 gx_submit(uint64 b x0, uint64 mask x1) -> the job's seq, or -errno:
 // one submission of batch b's dispatches of mask (GXB_GU, GXB_SW, GXB_DN, in
-// that order; gx_emit each): REQ_RESOURCE, the dispatches, then the caches
-// cleaned (the GPU's writes in memory), the WAIT for it, the completion.
-// Without the kernels the job is its completion alone, an empty dispatch.
+// that order; gx_emit each): REQ_RESOURCE, the GPU's timestamp and cycle
+// count (set b & 1 of the event page, cleared first), the dispatches with
+// theirs, the caches cleaned (the GPU's writes in memory) and the WAIT for
+// it, the timestamp and cycle count, the completion. Without the kernels the
+// job is its completion alone, an empty dispatch. Devfreq sampled; the
+// layer's first submission's time noted.
 gx_submit:
-        stp     x29, x30, [sp, #-32]!
+        stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
         mov     x19, x0
         mov     x20, x1
+        ADR_L   x9, gx_lt
+        ldr     x10, [x9, #(8 * GXL_SUB1)]
+        cbnz    x10, 1f
+        mrs     x10, cntvct_el0
+        str     x10, [x9, #(8 * GXL_SUB1)]
+1:      bl      gx_fnote
         bl      gpu_cs_begin
         ADR_L   x9, gx_kernel
         ldr     x9, [x9]
         cbz     x9, 8f
+        ADR_L   x9, gpu_st                      // its timestamps' set, cleared
+        ldr     x21, [x9, #GS_EVT_CPU]
+        ldr     x22, [x9, #GS_EVT_GPU]
+        and     x10, x19, #1
+        lsl     x10, x10, #7
+        add     x10, x10, #GXT_BASE
+        add     x21, x21, x10
+        add     x22, x22, x10
+        mov     x9, #0
+2:      str     xzr, [x21, x9]
+        add     x9, x9, #8
+        cmp     x9, #GXT_SET
+        b.lo    2b
+        mov     x0, x21
+        mov     x1, #GXT_SET
+        bl      gpu_cache_clean
         ldr     x0, =((CS_REQ_RESOURCE << 56) | 1)
         bl      gpu_cs_emit
         movz    x0, #(CS_SET_SB_ENTRY << 8), lsl #48 // endpoint 0, other 0
         bl      gpu_cs_emit
-        tbz     x20, #0, 1f                     // GXB_GU
+        mov     x0, #CSR_DATA                   // the set's GPU address
+        mov     x1, x22
+        bl      gpu_cs_move48
+        mov     x0, #GXT_START
+        bl      gx_cs_stamp
+        tbz     x20, #0, 3f                     // GXB_GU
         mov     x0, #GXK_GU
         mov     x1, x19
         bl      gx_emit
-1:      tbz     x20, #1, 2f                     // GXB_SW
+3:      tbz     x20, #1, 4f                     // GXB_SW
         mov     x0, #GXK_SW
         mov     x1, x19
         bl      gx_emit
-2:      tbz     x20, #2, 3f                     // GXB_DN
+4:      tbz     x20, #2, 5f                     // GXB_DN
         mov     x0, #GXK_DN
         mov     x1, x19
         bl      gx_emit
-3:      mov     x0, #CSR_FLUSH_ID
+5:      mov     x0, #CSR_FLUSH_ID
         mov     x1, #0
         bl      gpu_cs_move32
         ldr     x0, =((CS_FLUSH_CACHE2 << 56) | (CSR_FLUSH_ID << 40) | CS_FLUSH_CLEAN_INV)
         bl      gpu_cs_emit
         ldr     x0, =((CS_WAIT << 56) | (1 << 16))
         bl      gpu_cs_emit
+        mov     x0, #GXT_END
+        bl      gx_cs_stamp
 8:      bl      gpu_cs_tail
         mov     x19, x0
         bl      gpu_submit
         tbnz    x0, #63, 9f
         mov     x0, x19
-9:      ldp     x19, x20, [sp, #16]
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void gx_cs_stamp(uint64 offset x0): STORE_STATE of the GPU's timestamp to
+// [r44:r45 + offset], of its cycle counter to [r44:r45 + offset + 8]
+// (synchronous: no wait mask)
+gx_cs_stamp:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        ldr     x0, =((CS_STORE_STATE << 56) | (CSR_DATA << 40))
+        orr     x0, x0, x19
+        bl      gpu_cs_emit
+        ldr     x0, =((CS_STORE_STATE << 56) | (CSR_DATA << 40) | (1 << 32))
+        add     x0, x0, x19
+        add     x0, x0, #8
+        bl      gpu_cs_emit
+        ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 
 // void gx_emit(uint64 kind x0, uint64 b x1): batch b's dispatch of kind into
 // the command stream: the caches cleaned and invalidated (so a shader core
 // reads no line of an earlier batch's, and sees the dispatch before), its
-// FAU table, SRT 0, FAU, SPD, TSD, workgroups of 64 along x, RUN_COMPUTE
-// (task increment 4), the WAIT for it.
+// FAU table (the set of b's parity), SRT 0, FAU, SPD, TSD, workgroups of 64
+// along x, the GPU's timestamp and cycle count, RUN_COMPUTE (task increment
+// 4), the WAIT for it, the timestamp and cycle count again (in gx_submit's
+// set: gate/up's at 16, SwiGLU's at 48, down's at 80).
 // - GXK_GU, GXK_DN (KERNELS.md section 6): its work list; u0 the outputs, u1
 //   the slot, u2 the rows, u3 the work list, u4 M | entries << 32, u5 the
 //   masks, u6 2 records, u7 64; a workgroup per 4 entries. Down's kernel is
@@ -2857,24 +3492,41 @@ gx_submit:
 //   its GPU address, u8 = the batch's row table.
 // - GXK_SW (section 12): u0 gx_gu, u1 gx_dn, u2 the batch's slots, u3-u15
 //   the constants; ceil(slots * gx_sw_tps / 64) workgroups.
+// - GXK_WARM: gate/up's kernel over the warm-up's work list (b unused), its
+//   own FAU table, no timestamps.
 gx_emit:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
+        str     x25, [sp, #64]
         mov     x19, x0                         // kind
         mov     x20, x1                         // b
         ADR_L   x9, gx_mem
         ldr     x22, [x9, #(8 * GXM_DESC)]
-        mov     x10, #0x80
-        madd    x23, x19, x10, x22
-        add     x23, x23, #GXD_FAU              // its FAU table
+        cmp     x19, #GXK_WARM
+        b.eq    .Lge_warm
+        and     x10, x20, #1                    // its FAU table
+        mov     x11, #0x180
+        mul     x10, x10, x11
+        mov     x11, #0x80
+        madd    x23, x19, x11, x10
+        add     x23, x23, x22
+        add     x23, x23, #GXD_FAU
+        mov     x25, #16                        // its timestamps
+        cmp     x19, #GXK_SW
+        mov     x9, #48
+        csel    x25, x9, x25, eq
+        cmp     x19, #GXK_DN
+        mov     x9, #80
+        csel    x25, x9, x25, eq
         cmp     x19, #GXK_SW
         b.eq    .Lge_sw
         mov     x0, x20
         mov     x1, x19
         bl      gx_build_work
         mov     x21, x0                         // entries
+        str     x1, [sp, #72]                   // the list
         ADR_L   x9, gx_mem
         ADR_L   x10, g_ctx
         ldr     x11, [x10, #CTX_DIM]
@@ -2889,7 +3541,7 @@ gx_emit:
         lsl     x7, x7, #1
         lsr     x14, x14, #2
         madd    x15, x14, x7, x15
-        ldr     x16, [x9, #(8 * GXM_WGU)]
+        ldr     x16, [sp, #72]
         lsl     x17, x12, #1                    // M = 2 exp_dim
         mov     x6, #3072                       // G4K
         mov     x24, #GXN_GU
@@ -2912,7 +3564,7 @@ gx_emit:
         madd    x13, x14, x7, x13
         mov     x5, #8
 12:     ldr     x15, [x9, #(8 * GXM_DN)]
-        ldr     x16, [x9, #(8 * GXM_WDN)]
+        ldr     x16, [sp, #72]
         mov     x17, x11                        // M = dim
         ADR_L   x10, gx_g5k
         ldr     x10, [x10]
@@ -2955,6 +3607,31 @@ gx_emit:
         lsr     x21, x21, #6
         mov     x24, #GXN_SW
         mov     x5, #16
+        b       .Lge_cs
+.Lge_warm:
+        mov     x25, #-1                        // no timestamps
+        add     x23, x22, #GXD_FAUW
+        ADR_L   x9, gx_mem
+        ldr     x13, [x9, #(8 * GXM_GU)]        // u0 gx_gu, u1 slot 0, u2 the
+        ldr     x14, [x9, #(8 * GXM_RING)]      // layer's rows, u3 its list
+        stp     x13, x14, [x23]
+        ldr     x15, [x9, #(8 * GXM_ACT)]
+        ldr     x16, [x9, #(8 * GXM_WARM)]
+        stp     x15, x16, [x23, #16]
+        ADR_L   x10, g_ctx
+        ldr     x17, [x10, #CTX_EXP_DIM]
+        lsl     x17, x17, #1                    // M = 2 exp_dim
+        ADR_L   x10, gx_warm_n
+        ldr     x21, [x10]
+        orr     x17, x17, x21, lsl #32
+        ldr     x7, =0x101010100F0F0F0F
+        stp     x17, x7, [x23, #32]
+        mov     x6, #3072
+        mov     x7, #64
+        stp     x6, x7, [x23, #48]
+        lsr     x21, x21, #2
+        mov     x24, #GXN_GU
+        mov     x5, #8
 .Lge_cs:
         mov     x19, x5                         // FAU entries
         dsb     sy
@@ -3003,14 +3680,21 @@ gx_emit:
         mov     x0, #(CSR_JOB_SIZE + 2)
         mov     x1, #1
         bl      gpu_cs_move32
-        movz    x0, #(CS_RUN_COMPUTE << 8), lsl #48
+        tbnz    x25, #63, 4f
+        mov     x0, x25
+        bl      gx_cs_stamp
+4:      movz    x0, #(CS_RUN_COMPUTE << 8), lsl #48
         orr     x0, x0, #GX_TASK                // task increment, axis x
         bl      gpu_cs_emit
         bl      gpu_cs_wait_all
+        tbnz    x25, #63, 5f
+        add     x0, x25, #16
+        bl      gx_cs_stamp
+5:      ldr     x25, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #80
         ret
 
 // int64 gx_gpu_wait(uint64 seq x0) -> 0 or -errno: gpu_wait, its time in
@@ -3234,6 +3918,29 @@ gxr_l2:         .asciz " experts, "
 gxr_l3:         .asciz " pairs, "
 gxr_l4:         .asciz " slots, "
 gxr_l5:         .asciz " batches; tiles "
+gxr_g0:         .asciz "[asm-llm] gpu    : the GPU busy "
+gxr_g1:         .asciz " ms (gate/up "
+gxr_g2:         .asciz " ms, SwiGLU "
+gxr_g3:         .asciz " ms, down "
+gxr_g4:         .asciz " ms) at "
+gxr_g5:         .asciz " MHz; its submissions "
+gxr_g6:         .asciz " ms, idle between them "
+gxr_g7:         .asciz " ms; the GPU thread "
+gxr_g8:         .asciz " ms, to the first submissions "
+gxr_g8l:        .asciz " ms, to the first submission "
+gxr_g9:         .asciz " ms; devfreq "
+gxr_g10:        .asciz " MHz (least "
+gxr_g11:        .asciz ", greatest "
+gxr_g12:        .asciz ")\n"
+gxr_g13:        .asciz " ms; devfreq least "
+gxr_g14:        .asciz " MHz; warm-up "
+gxr_g15:        .asciz " submissions in "
+gxr_g16:        .asciz " ms, devfreq "
+gxr_g17:        .asciz " then "
+gxr_g18:        .asciz " MHz\n"
+gxr_gl0:        .asciz "[asm-llm] gpu l="
+gxr_gl1:        .asciz ": the GPU busy "
+gxs_freq:       .asciz "/sys/class/devfreq/fb000000.gpu/cur_freq"
         .balign 8
 gx_knames:      .quad gxs_kgu, gxs_kdn4, gxs_kdn5, gxs_kdn4s, gxs_kdn5s, gxs_ksw
 gx_ktypes:      .quad gxs_q4k, gxs_q4k, gxs_q5k, gxs_q4k, gxs_q5k, 0
@@ -3294,6 +4001,38 @@ gxr_layer:      .quad gxr_l0, 0, 0              // a layer's (gx_lv: layer,
                 .quad gxr_s9, 1, 17
                 .quad gxr_s10, 3, 0
                 .quad 0, 0, 0
+gxr_prompt2:    .quad gxr_g0, 1, GXS_BUSY / 8   // the prompt's GPU times (gx_st)
+                .quad gxr_g1, 1, GXS_BGU / 8
+                .quad gxr_g2, 1, GXS_BSW / 8
+                .quad gxr_g3, 1, GXS_BDN / 8
+                .quad gxr_g4, 0, GXS_MHZ / 8
+                .quad gxr_g5, 1, GXS_SUBS / 8
+                .quad gxr_g6, 1, GXS_IDLE / 8
+                .quad gxr_g7, 1, GXS_WALL / 8
+                .quad gxr_g8, 1, GXS_FIRST / 8
+                .quad gxr_g13, 0, GXS_FMIN / 8
+                .quad gxr_g11, 0, GXS_FMAX / 8
+                .quad gxr_g14, 0, GXS_WN / 8
+                .quad gxr_g15, 1, GXS_WMS / 8
+                .quad gxr_g16, 0, GXS_WF0 / 8
+                .quad gxr_g17, 0, GXS_WF1 / 8
+                .quad gxr_g18, 3, 0
+                .quad 0, 0, 0
+gxr_layer2:     .quad gxr_gl0, 0, 0             // a layer's GPU times (gx_lv 18-29:
+                .quad gxr_gl1, 1, 18            // busy, gate/up, SwiGLU, down, MHz,
+                .quad gxr_g1, 1, 19             // the submissions, idle between,
+                .quad gxr_g2, 1, 20             // the GPU thread, to the first
+                .quad gxr_g3, 1, 21             // submission, devfreq first,
+                .quad gxr_g4, 0, 22             // least, greatest)
+                .quad gxr_g5, 1, 23
+                .quad gxr_g6, 1, 24
+                .quad gxr_g7, 1, 25
+                .quad gxr_g8l, 1, 26
+                .quad gxr_g9, 0, 27
+                .quad gxr_g10, 0, 28
+                .quad gxr_g11, 0, 29
+                .quad gxr_g12, 3, 0
+                .quad 0, 0, 0
 gxr_chk_ne:     .quad gxr_c0, 0, 0              // gx_cv: layer, differing, values,
                 .quad gxr_c1, 0, 1              // batch, slot, expert, token,
                 .quad gxr_c2, 0, 2              // choice, element
@@ -3315,6 +4054,7 @@ gx_mib:         .double 1048576.0
         .balign 8
 gx_share:       .quad GX_SHARE_DEF              // --gpu-share
 gx_kdir:        .quad gxs_kdir_def              // --gpu-kernels
+gx_freq_fd:     .quad -1                        // devfreq's cur_freq, read-only
 
         .bss
         .balign 8
@@ -3372,7 +4112,17 @@ gx_size:        .skip 8 * GXM_N
 gx_kgpu:        .skip 8 * GXN_N                 // the kernels' code (GPU), 0: none
 gx_st:          .skip 8 * GXS_N
 gx_ly:          .skip 8 * GXY_N                 // the layer's (the GPU's threads)
-gx_lv:          .skip 8 * 20                    // the layer's line
+gx_lv:          .skip 8 * 32                    // the layer's lines
+gx_lt:          .skip 8 * GXL_N                 // its GPU timestamps (the GPU thread)
+gx_seq:         .skip 8 * 2                     // the batches' submissions, by parity
+gx_job:         .skip 8                         // the job: generation << 8 | kind
+gx_wsz_gu:      .skip 8                         // a set of the work lists: bytes
+gx_wsz_dn:      .skip 8
+gx_warm_ms:     .skip 8                         // --gpu-warm
+gx_warmed:      .skip 8                         // 1: this prompt's warm-up posted
+gx_warm_until:  .skip 8                         // its end, ns
+gx_warm_n:      .skip 8                         // its work list's entries
+gx_freq_buf:    .skip 32
 gx_pnseg:       .skip 8                         // the next job of the threads: its
 gx_pseg:        .skip 24 * GX_SEGS_MAX          // segments (fn, arg, items)
 gx_gen:         .skip 4                         // futex words: the job's generation,

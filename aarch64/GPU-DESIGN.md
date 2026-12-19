@@ -16,16 +16,17 @@ Decode (`moe_ffn`) and the passes of up to 5 tokens (`moe_few`) do not change.
 
 `gpux_init` opens one GPU context for the run (`gpu_open`), with one compute queue group and its queue (`gpu_queue_init`). The context lasts for the run, including every request of `--serve`.
 
-It allocates the GPU memory, about 160 MiB for Qwen3.6 or Qwen4 (`gpu_alloc_limit` set to exactly that):
+It allocates the GPU memory, about 175 MiB for Qwen3.6 or Qwen4 (`gpu_alloc_limit` set to exactly that):
 
 | Buffer | Contents |
 |---|---|
 | ring | 2 slots × 32 MiB of tiles |
 | gate/up rows, down outputs | a whole layer's: 8192 pair slots, 24 + 64 MiB (the outputs only for the merge and `--gpu-check`) |
 | row table | a whole layer's: a u32 per slot (the scatter form) |
-| gate/up outputs, down rows | a batch's: 1024 slots |
-| work lists | one per kind |
-| descriptors | one uncached page: TSD, an SPD per kernel, a FAU table of 16 entries per kind |
+| gate/up outputs, down rows | a batch's: 4096 slots |
+| work lists | one per kind, in two sets (by the batch's parity) |
+| warm-up work list | `--gpu-warm` |
+| descriptors | one uncached page: TSD, an SPD per kernel, a FAU table of 16 entries per kind and set |
 
 It loads the kernels from `--gpu-kernels` (default `build/shaders`), each only if its `.meta` fits the model:
 - `mm_q4k_gu` (K = dim), `mm_q4k_dn`, `mm_q5k_dn` (K = exp_dim): the type, K and `meta work warp`;
@@ -55,7 +56,7 @@ Its experts with the most pairs then go to the GPU until `--gpu-share` percent o
 - needs at least 8 tokens;
 - has its slots padded to a multiple of 4.
 
-They form batches of at most 1024 slots and 128 experts whose tiles fit a slot (Qwen3.6, Qwen4: 2.25–2.375 MiB an expert, so 13–14), at most 16 batches and 8192 slots a layer.
+They form batches whose tiles fit a slot (Qwen3.6, Qwen4: 2.25–2.375 MiB an expert, so 13–14) of at most 4096 slots and 128 experts, at most 16 batches and 8192 slots a layer. The first batch takes at most 1024 slots: its tiles are made before the GPU starts, and while it runs the next one's are made.
 
 The layer's path:
 - SwiGLU by `swq8` when it is loaded, unless `--gpu-swiglu-cpu`;
@@ -86,8 +87,10 @@ Each item cleans what the GPU will read before it counts itself done.
 **Per layer.**
 1. The threads make batch 0's tiles; the pool writes the rows of every batch meanwhile.
 2. For each batch b, one submission: gate/up, then `swq8`, then down. Between two dispatches: the WAIT for the one before, then the GPU's caches cleaned and invalidated.
-3. While the GPU runs it, the threads make batch b + 1's tiles in the other slot (batch b − 1's, whose job is done) and drop batch b − 1's output rows from the caches.
-4. After the last batch, its output rows.
+3. Batch 0 is submitted, the threads make batch 1's tiles in the other slot, and batch 1 is queued behind batch 0: the GPU runs the batches back to back, with no round trip through the CPU between them.
+4. When batch b is done (batch b + 1 runs), the threads make batch b + 2's tiles in its slot and drop its output rows from the caches; then batch b + 2 is queued.
+
+The work lists and FAU tables of the two queued batches are in two sets, by their parity; the GPU's intermediate buffers (`gx_gu`, `gx_dn`) are used in turn, since a queue runs its submissions in order.
 
 Without `swq8`: b's gate/up (meanwhile b + 1's gate/up tiles), SwiGLU on the threads, b's down (meanwhile b + 1's down tiles).
 
@@ -114,10 +117,12 @@ An item reads its rows of the source once and in order.
 **Row table.** A u32 per slot: `t · n_used + j` of its pair; a padding slot takes its expert's last pair's row (KERNELS.md §13).
 
 **Command stream** of a batch:
-1. REQ_RESOURCE;
-2. per dispatch: the caches cleaned and invalidated, the WAIT for it; SRT 0, its FAU table, SPD, TSD; its workgroups of 64 along x; RUN_COMPUTE with task increment 4; the WAIT for it;
-3. the caches cleaned, the WAIT for it;
+1. REQ_RESOURCE; STORE_STATE of the GPU's timestamp and cycle counter;
+2. per dispatch: the caches cleaned and invalidated, the WAIT for it; SRT 0, its FAU table, SPD, TSD; its workgroups of 64 along x; the timestamp and cycle counter; RUN_COMPUTE with task increment 4; the WAIT for it; the timestamp and cycle counter;
+3. the caches cleaned, the WAIT for it; the timestamp and cycle counter;
 4. SYNC_SET32 completion.
+
+The STORE_STATEs are synchronous (no wait mask) and go into the event page after the sync object, a set per batch parity; the GPU thread reads them after the batch's completion (`gx_ts_collect`).
 
 ## Coherence
 
@@ -141,7 +146,7 @@ The second half matters. SwiGLU once ran `silu_mul` in place on `gx_gu`, and the
 
 ## Calibration
 
-`gpux_report` prints, after each prompt:
+`gpux_report` prints two lines after each prompt. The first one has:
 - layers, experts, pairs, batches, and of these with SwiGLU on the GPU and into `buf_my`;
 - tile MiB and the threads' time making them (a sum over the threads), and the GPU thread's time in jobs of the threads (wall);
 - the pool's rows job (MiB, ms);
@@ -152,7 +157,16 @@ The second half matters. SwiGLU once ran `silu_mul` in place on `gx_gu`, and the
 - the threads' expert time;
 - the main thread's wait.
 
-`--gpu-layers` prints the same per layer, and the import's size and time. The share is right when the main thread barely waits and the GPU thread waits on the GPU rather than on its jobs.
+The second one has the GPU's own times, from its timestamps and cycle counter:
+- busy per kernel (gate/up, SwiGLU, down), and its clock: cycles per microsecond of busy time;
+- its submissions' time from start to end, and the idle time between them within each layer;
+- the GPU thread's time for its jobs, and from each job's start to its first submission;
+- devfreq's clock (`/sys/class/devfreq/fb000000.gpu/cur_freq`, read only), sampled by the GPU thread at each job's start and end and at each submission: the least and the greatest;
+- the warm-up, if any: submissions, time, devfreq before and after.
+
+`--gpu-layers` prints both per layer (devfreq: the job's first sample, least, greatest), and the import's size and time. The share is right when the main thread barely waits and the GPU thread waits on the GPU rather than on its jobs. A layer whose GPU busy time is far below the GPU thread's waits had the GPU idle; a clock well below devfreq's greatest means it ran slowly.
+
+`--gpu-warm MS` (off by default) is for a slow first layer: in the layer before a prompt's first GPU layer, the GPU thread keeps the GPU busy with gate/up's kernel over a work list of its own until that layer's job comes, or MS ms. Neither clocks nor governors are touched.
 
 `--gpu-check` keeps each layer's GPU outputs (with the scatter form, copied from `buf_my` into `gx_out` by the pool), lets the threads compute those experts again (the second pass), and compares the two bit for bit. It prints one line per layer:
 - either "N values equal";
@@ -167,4 +181,6 @@ Under QEMU:
 - A 3-layer random `.asmbin` v5 was used, with Q4_K, Q5_K and Q8_0 down and 16 experts of 256, behind a fake kbase that runs KERNELS.md §1, `swq8` with the CPU's own steps and the scatter form through the import's alias. These are test-only, not in the repository. On it:
   - the real `mm_qk`, its scatter form and `swq8`, assembled for K = E = 256 in `scripts/valhall_emu.py`, give on the engine's buffers the fake's outputs bit for bit (gate/up G4K, down G4K and G5K, padding slots included), and the engine's `swq8` constants are `valhall_swq8.fau`'s;
   - the engine's logits and tokens are those of the commit before: at shares 30–100; with one thread or three or four; in batches of 64 slots (4–6 a layer) with one tile an item; with the job run only at the wait (so a slot written too early would show); with `--gpu-swiglu-cpu`, `--gpu-merge`, without the new kernels, with a failing import; with `--gpu-check` (equal) and a flipped output (found); with a failing or a hanging dispatch; without kernels, without a device, and without `--gpu`;
-  - three `--serve` prompts import, import again and reuse `buf_my` with the same tokens.
+  - three `--serve` prompts import, import again and reuse `buf_my` with the same tokens;
+  - with the fake running each queued submission only when its wait comes, a build that made batch b + 2's tiles before batch b was done gives other logits, the engine the same ones (in batches of 64 slots, and of 32 then 128);
+  - `--gpu-warm` before a first GPU layer that is not layer 0 changes nothing in the logits.
