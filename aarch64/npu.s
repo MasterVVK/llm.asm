@@ -338,7 +338,7 @@
         .text
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
-        .global npu_mm_go, npu_mm_end
+        .global npu_mm_go, npu_mm_end, npu_lines4
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
         .global npu_finite, npu_prompt_save, npu_prompt_reset, npa_rewind
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
@@ -2132,6 +2132,37 @@ npu_scatter4:
         add     x7, x7, x12
         subs    x4, x4, #1
         b.ne    1b
+        ret
+
+// (x0, x1, x2, x3) npu_lines4(uint64 t0 x0): for tokens t0 .. t0 + 3 (t0 a
+// multiple of 4, all four in the pass) the 64-byte line of plane 0 in the
+// outputs of the last matmul (npu_up) and the bytes between its planes, then
+// the same in the input of the next matmul (npk): the addresses of
+// npu_gather4 and npu_scatter4, for an item that reads and writes the planes
+// itself (q4_mean4). Leaf.
+npu_lines4:
+        ADR_L   x9, npu_up
+        ldp     x10, x11, [x9]          // output buffer, Mt
+        ldr     x12, [x9, #16]          // N
+        udiv    x13, x0, x11            // tile
+        msub    x14, x13, x11, x0       // row in the tile (multiple of 4)
+        mul     x15, x11, x12
+        mul     x15, x15, x13
+        add     x10, x10, x15, lsl #1
+        add     x10, x10, x14, lsl #4
+        lsl     x11, x11, #4            // plane stride
+        ADR_L   x9, npk
+        ldp     x12, x13, [x9, #16]     // K, Mt
+        ldr     x2, [x9, #32]           // input buffer
+        udiv    x14, x0, x13
+        msub    x15, x14, x13, x0
+        mul     x16, x13, x12
+        mul     x16, x16, x14
+        add     x2, x2, x16, lsl #1
+        add     x2, x2, x15, lsl #4
+        lsl     x3, x13, #4
+        mov     x0, x10
+        mov     x1, x11
         ret
 
 // int npu_finite(const float *x x0, uint64 n x1) -> 1 when x[0 .. n) are all
