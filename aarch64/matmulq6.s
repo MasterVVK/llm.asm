@@ -266,7 +266,7 @@ repack_q6k_4x4:
         MM4X4Q6K matmul_q6k_4x4_pf1, PLDL2KEEP, 6144
         MM4X4Q6K matmul_q6k_4x4_pf2, PLDL2KEEP, 3072
         MM4X4Q6K matmul_q6k_4x4_pf3, PLDL1STRM, 1536
-        MM4X4Q6K matmul_q6k_4x4_pf, PLDL1STRM, 1024
+        MM4X4Q6K matmul_q6k_4x4_pf, PLDL1STRM, PF4
 
 // Q6PAIR2: Q6PAIR with a second x (\ya, \yb, its sums \accc, \accd): each code
 // unpacked once (Q6C4). v25 = 0x0F, v26 = 0x30, v29 = 32; clobbers v3-v6.

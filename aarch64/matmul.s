@@ -515,7 +515,7 @@ repack_q8_0_4x4:
         MM4X4 matmul_q8_0_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4 matmul_q8_0_4x4_pf2, 4, PLDL2KEEP, 3072
         MM4X4 matmul_q8_0_4x4_pf3, 2, PLDL1STRM, 1536
-        MM4X4 matmul_q8_0_4x4_pf, 4, PLDL1STRM, 1024
+        MM4X4 matmul_q8_0_4x4_pf, 4, PLDL1STRM, PF4
 
 
 // Batched prefill GEMM, 4 rows x 4 tokens register tile on the repacked

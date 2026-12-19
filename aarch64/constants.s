@@ -553,3 +553,7 @@
         EXP_STEP \b, \bm, \bk, \bki, \bp, \bq, \s
         .endr
         .endm
+
+        .ifndef PF4                     // the prefetch distance of the GEMV copies for four or
+        .equ    PF4, 512                // more A76 (bytes of weights ahead): 512 by the board's
+        .endif                          // decode shapes (window 83's dkbench), 1024 before

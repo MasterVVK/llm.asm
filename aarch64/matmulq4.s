@@ -1009,7 +1009,7 @@ repack_q4k_4x4:
         MM4X4Q4K matmul_q4k_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4Q4K matmul_q4k_4x4_pf2, 2, PLDL2KEEP, 3072
         MM4X4Q4K matmul_q4k_4x4_pf3, 2, PLDL1STRM, 1536
-        MM4X4Q4K matmul_q4k_4x4_pf, 2, PLDL1STRM, 1024
+        MM4X4Q4K matmul_q4k_4x4_pf, 2, PLDL1STRM, PF4
 
 // ----------------------------------------------------------------------------
 // matmul_q4k_4x4_{pf1,pf2,pf3,pf}_x2: MM4X4Q4K's _x entry for two x at once,
@@ -1870,7 +1870,7 @@ repack_q5k_4x4:
         MM4X4Q5K matmul_q5k_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4Q5K matmul_q5k_4x4_pf2, 2, PLDL2KEEP, 3072
         MM4X4Q5K matmul_q5k_4x4_pf3, 2, PLDL1STRM, 1536
-        MM4X4Q5K matmul_q5k_4x4_pf, 2, PLDL1STRM, 1024  // a third prefetch for the 176 B of
+        MM4X4Q5K matmul_q5k_4x4_pf, 2, PLDL1STRM, PF4  // a third prefetch for the 176 B of
                                                         // a pair: down +1 ms a token (window 25)
 
 // ----------------------------------------------------------------------------

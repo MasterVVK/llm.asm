@@ -215,7 +215,7 @@ repack_iq4xs_4x4:
         MM4X4IQ4 matmul_iq4xs_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4IQ4 matmul_iq4xs_4x4_pf2, 2, PLDL2KEEP, 3072
         MM4X4IQ4 matmul_iq4xs_4x4_pf3, 2, PLDL1STRM, 1536
-        MM4X4IQ4 matmul_iq4xs_4x4_pf, 2, PLDL1STRM, 1024
+        MM4X4IQ4 matmul_iq4xs_4x4_pf, 2, PLDL1STRM, PF4
 
 // ----------------------------------------------------------------------------
 // matmul_iq4xs_4x4_{pf1,pf2,pf3,pf}_x2: MM4X4IQ4's _x entry for two x at once
