@@ -10,7 +10,9 @@ not depend on which experts ran on the GPU. Two more pieces keep a batch on the 
 from gate/up to the outputs: SwiGLU with its int8 quantization between the two
 matmuls (`swq8`, §12, the bytes of the CPU's `silu_mul` and `quantize_core`) and
 a form of the matmul that writes each slot's output row where a table says, such
-as `buf_my[t][j]` (§13).
+as `buf_my[t][j]` (§13). Outside the experts, `mvb` (§15) multiplies BF16 weight
+rows by f32 activation rows with the bits of `moe_dot4_a16` and `moe_dot4_bf16`:
+the router's logits and PLE's key and value projections.
 
 Terms: `K` is the input length of a matrix and `M` its number of rows. The
 gate/up matrix of an expert has `M = 2 * exp_dim` rows (the gate's first) of
@@ -515,6 +517,15 @@ gputest kq swq8.bin wgs=WGS wg=64 regs=64 preload=0x1000 task=0 repeat=R \
     in0=CASE.in out=OUT_BYTES expect=CASE.expect fau=in0,out,SLOTS,U3,...,U15
 ```
 
+`mvb` (§15), with `scripts/valhall_mvb.py --write CASE` (`CASE.tiles`, `CASE.x`,
+`CASE.work`; `CASE.txt` holds `wgs`, `out_bytes`, `xstride`, `u5` and the `fau` list):
+
+```
+gputest kq mvb_k2048.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
+    in0=CASE.tiles in1=CASE.x in2=CASE.work out=OUT_BYTES expect=CASE.expect \
+    fau=out,in0,in1,XSTRIDE,in2,U5
+```
+
 
 ## 12. SwiGLU and its quantization (`swq8.vasm`)
 
@@ -903,3 +914,284 @@ files, in this order:
 2. a small case of edge values, which checks that the GPU's FMAs keep
    subnormals as the CPU does;
 3. window 6's shapes, A/B against `mm_q4k_gu` on window 6's own case.
+
+## 15. BF16 rows times f32 rows (`mvb.vasm`): the router, PLE's projections
+
+`mvb` is not an expert kernel. It multiplies a matrix of BF16 rows by f32 activation
+rows, with the bits of the CPU's `moe_dot4_a16` and `moe_dot4_bf16`
+(`aarch64/moe.s`). It is meant for two jobs of Qwen4's prompt:
+- the MoE router: 256 rows of K = 2048 per layer (`q4_r16`, from
+  `q4_rows_bf16`) against the `buf_mbxb` rows of a pass (up to 256 tokens);
+- PLE's projections: keys 8192 × 2048 and values 2048 × 2048 (the BF16 rows of
+  `q4_ple_bf16`) against e, the PLE input of each token.
+
+### What the CPU computes
+
+For a token's f32 row `x` and a BF16 row `b`, both functions compute `moe_dot(x, w)`:
+
+```
+w[k]   = f32 bits (b[k] << 16)                                  SHLL #16: exact
+acc[j] = +0.0                                                   j = 4 q + l = 0..15
+for c = 0, 1, ..., K/16 - 1:
+    acc[j] = fma(w[16 c + j], x[16 c + j], acc[j])              fmla: one rounding
+s[l]   = (acc[l] + acc[4 + l]) + (acc[8 + l] + acc[12 + l])     l = 0..3: fadd, fadd, fadd
+out    = (s[0] + s[1]) + (s[2] + s[3])                          faddp, faddp
+```
+
+- There are 16 chains: chain `j` sits in lane `l` of register `v(q)` and takes
+  `k = 16 c + j` in increasing `c`, from +0.
+- `DOT4SUM` makes the 15 adds in this association. Inside one operation the order
+  of the operands does not matter: `a * b`, `fma(a, b, c)` and `a + b` are
+  commutative in IEEE arithmetic, zeros' signs included.
+- In `moe_dot4_a16` (the router) the BF16 row is the router's and the four f32
+  rows are four tokens'. In `moe_dot4_bf16` (`q4_bmm`, so PLE) the f32 row is the
+  token's and the four BF16 rows are the matrix's. The products and sums are the
+  same.
+- `moe_dot4` and `moe_dot` (F32 rows) take the same steps. `q4_rows_bf16` and
+  `q4_ple_bf16` keep BF16 rows only when every value is exactly a BF16, so the
+  GPU's outputs equal the CPU's whichever path the CPU takes.
+
+The GPU takes the same steps:
+- `MKVEC.v2i16 r, 0x0.h0, w.h0` (or `.h1`) puts a BF16 half of a word above 16 zero
+  bits, which is its f32 exactly. MKVEC runs on the CVT unit at the full rate (Arm's
+  description and Mesa's cost model), like IADD.
+- `FMA.f32` stands for `fmla` (§1) and `FADD.f32` for `fadd` and `faddp`.
+- Subnormals are kept on both sides (flush-to-zero mode 0, `FPCR.FZ` clear), and both
+  round to nearest even.
+
+So the outputs are the CPU's bits for any finite weights and activations whose sums
+stay finite. NaNs are not covered: their payloads (and the NaN of `inf - inf`) are
+not checked against the CPU. Finite inputs make no NaN unless a sum overflows.
+
+### Weights: the B16T layout
+
+A matrix is cut into tiles of 32 rows. `M` must be a multiple of 32: the router
+has 256 rows, PLE 8192 and 2048, the indexer's keys 128. A warp does a tile, and its
+lane `L` owns the tile's rows `2 L` (row A) and `2 L + 1` (row B).
+
+A tile is `K/16` steps of 1024 bytes, one step per 16 k, so `64 K` bytes (128 KiB
+at K = 2048). Step `c` (`k = 16 c .. 16 c + 15`) is at `+ 1024 c` and holds 4 planes
+of 256 bytes. Lane `L`'s 16 bytes of plane `p` lie at `+ 256 p + 16 L`: the 8 BF16
+of one row, in k order.
+
+| Plane | Lane `L`'s 8 BF16 |
+|---|---|
+| 0 | row `2 L`, `k = 16 c + 0 .. 7` |
+| 1 | row `2 L`, `k = 16 c + 8 .. 15` |
+| 2 | row `2 L + 1`, `k = 16 c + 0 .. 7` |
+| 3 | row `2 L + 1`, `k = 16 c + 8 .. 15` |
+
+So a plane is one coalesced `LOAD.i128`. Its word `w` holds `k = 2 w` in the low
+half and `2 w + 1` in the high half (little-endian BF16 pairs).
+
+**Making it** from BF16 rows `[M][K]` (`q4_r16`'s router rows, PLE's rows): tile
+`T`, step `c`, plane `p`, lane `L` is a copy of the 16 bytes at
+`2 (16 c + 8 (p & 1))` of row `32 T + 2 L + (p >> 1)`. There is no arithmetic.
+`scripts/valhall_mvb.py` models it (`b16t_tiles`, and `tile_rows` reads it back).
+Sizes:
+- the routers: 1 MiB per layer, 40 MiB for 40 layers;
+- PLE: 32 MiB of keys and 8 MiB of values.
+
+### Interface
+
+**Launch.** `mvb.vasm` is assembled with `-DK=...` (a multiple of 64); `shaders.txt`
+builds `mvb_k2048`.
+- `.regs 64`, flush-to-zero mode 0: SPD word 0 = `0x00000018`;
+- preloads r55 (local id) and r57 (workgroup id): word 1 = `0x0280`;
+- workgroups of 64 threads (4 warps), `ceil(entries / 4)` of them;
+- task increment 4 (Mesa's rule at `.regs 64`).
+
+**Uniforms** (FAU, 6 entries of 64 bits):
+
+| Entry | Content |
+|---|---|
+| u0 | output base: f32 |
+| u1 | tiles base (B16T) |
+| u2 | x base: f32 rows of `K` values |
+| u3 | x's row stride in bytes (read as u3.w0) |
+| u4 | work list base |
+| u5 | `M` (the output's row stride in floats) `\|` entries `<< 32` |
+
+**Work list**: 16 bytes per warp, four u32:
+
+| Field | Content |
+|---|---|
+| `tile` | byte offset of the 32-row tile from u1 (tile `T` of a matrix: `64 K T` from its tile 0) |
+| `token` | the row of x: its `K` floats at `u2 + token * u3` |
+| `orow` | the output row |
+| `row0` | the tile's first row in the matrix (`32 T`) |
+
+- Warp `w` of workgroup `g` takes entry `4 g + w`. A warp whose entry is past the list
+  (`>= u5.w1`) exits at once, so the list needs no padding.
+- The warp writes `out[orow * M + row0 + i] = moe_dot(x[token], W[row0 + i])` for
+  `i = 0 .. 31`: 32 contiguous floats, written (not added). Lane `L` writes rows
+  `row0 + 2 L` and `+ 1` as one 8-byte store. Nothing else of the output is
+  touched.
+- Alignment: u1 + `tile`, u2, u3 and u4 multiples of 16; u0 a multiple of 8; `M`
+  and `row0` even.
+- 32-bit fields and products: `tile`, `token * u3` and `orow * M + row0 + 31` must be
+  below 2^32.
+- Any order of the entries gives the same outputs. In the order **tile, then
+  token**, the 16 warps of a task (4 workgroups) share their tile in L1, as in
+  `mm_qk` (§6). In the order **`group4`** (per group of 4 tiles, token after token,
+  a workgroup being the 4 tiles of one token), the 4 warps of a workgroup share
+  the token's x. Which order is faster is a question for the board: the `gputest`
+  package has both work lists for the router's and PLE's cases.
+
+**In the engine** (as planned):
+- **router of a pass**: u1 = the layer's 8 tiles, u2 = the pass's `buf_mbxb` rows
+  (u3 = 4 dim), u0 = the logits (`M` = n_exp = 256), and an entry
+  `(64 K T, t, t, 32 T)` for each tile T = 0..7 and token t of the pass;
+- **PLE keys** (`M` = 8192) or **values** (`M` = 2048): u1 = their tiles, u2 = e of
+  the tokens. Or both in one dispatch: tiles of both in one buffer, `M` = 10240,
+  `row0` = 8192 + 32 T for the values.
+- **Caches**, as for the experts:
+  - the tiles, x and the work list are cleaned from the CPU's caches (DC CVAC)
+    before the dispatch;
+  - the outputs are invalidated (DC CIVAC) after the wait, before a CPU reads them;
+  - no CPU core writes a line of the output buffer (the rule of window 65, §13).
+
+### The kernel (`mvb.vasm`)
+
+A thread does 2 rows × 1 token with all 64 registers:
+
+| Registers | Use |
+|---|---|
+| r0-r15, r16-r31 | the 16 chains of row A, of row B (`acc[j]` in `r(j)`, `r(16 + j)`) |
+| r32-r39, r40-r47 | x of the even halves, of the odd halves (8 floats each) |
+| r48-r51, r52-r55 | the 8 BF16 of row A, of row B in a half |
+| r56 | 32 (the unit of the pointer steps) |
+| r57 | the widened weight (MKVEC's result) |
+| r58:r59, r60:r61 | the weights (tile + 16 lane), the token's x |
+| r62 | the lane's first output (`orow * M + row0 + 2 L`) |
+| r63 | iterations left |
+
+The loop takes 4 steps (64 k) per iteration, and each step two halves of 8 k. Per
+half `h`:
+1. two coalesced `LOAD.i128` of the tile: planes `h & 1` and `2 + (h & 1)`, the 8 BF16
+   of row A and of row B (slot 0);
+2. two broadcast `LOAD.i128` of the next half's 8 x, in the other x registers (slot 1
+   or 2), so that they stay in flight during this half; half 0 loads its own x too;
+3. a wait for slot 0 and this half's x slot;
+4. for `k = 0 .. 7`: `MKVEC` of row A's BF16 and `FMA` into `acc[8 (h & 1) + k]`, then
+   the same for row B.
+
+After the loop come the 15 `FADD` of `DOT4SUM` per row, in the CPU's association, and
+one `STORE.i64`. The program has 378 instructions (3,072 bytes).
+
+From the listing:
+
+| Per 16 k and warp | |
+|---|---|
+| FMA (lanes) | 32 (512) |
+| MKVEC | 32 |
+| loads | 8: 4 weights (coalesced), 4 x (broadcast) |
+| issue slots (fma / cvt / msg), the loop's overhead included | 73.5 (32 / 33.5 / 8) |
+| cycles per core: issue, LS | 18.4, 32 |
+| waits | 2 |
+
+### Measured on the board
+
+GPU window 9 (`gputest kq`, about 1000 MHz): every output of every case was the CPU's
+bits word for word, the edge case's subnormals, signed zeros, scattered rows and idle
+warp included. Per dispatch:
+- a router pass (256 rows × 256 tokens): **2.56 ms in the `group4` order** (52 G FMA/s),
+  7.04 ms in the tile order (8.35 ms when run again at the end): the tile order's x
+  re-reads cost far more than estimated below, so the router takes the `group4` order;
+- PLE's keys (8192 rows × 64 tokens): **18.3 ms in the tile order** (59 G FMA/s), 20.0 ms
+  in the `group4` order.
+
+### Expected rate (the estimates made before the board ran it)
+
+- The loads bound it: 8 loads at 4 cycles (§4, §8) make 32 cycles per warp and 16 k,
+  while the issue needs 18.4. That is 512 FMA lanes per 32 cycles: **16 FMA lanes per
+  cycle per core**, 64 G FMA/s on 4 cores at 1 GHz.
+- At the 75-87 % of its static bound that `mm_qk` reached (§8, §14), that gives
+  **48-56 G FMA/s**.
+- Per job:
+  - a router pass (256 rows × 256 tokens × 2048) is 134 M FMA: 2.4-2.8 ms (the bound
+    2.1 ms);
+  - PLE's keys for 64 tokens (8192 × 2048) are 1.07 G FMA: 19-22 ms (the bound
+    16.8 ms);
+  - the 886-token prompt's PLE (18.6 G FMA) takes 0.33-0.39 s, and its routers (40
+    layers, 18.6 G FMA) the same. On the CPU they take about 0.70 s and 0.40-0.45 s,
+    estimated from window 75's profile (PLE's slot 750 ms and the router's 492 ms,
+    each with other work).
+- DRAM does not bound it but takes a good share:
+  - each warp reads its token's x once: 64 bytes per 16 k, 0.125 bytes per FMA,
+    6.25 GB/s at 50 G FMA/s when every x line comes from DRAM;
+  - in the tile order, a router pass reads its 2 MiB of x once per tile, 16 MiB in
+    all: 1.1 ms of the 15.7 GB/s against 2.4 ms of compute;
+  - the weights (2 bytes each) come from DRAM once per dispatch when the warps that
+    share a tile stay close together: 1 MiB per router pass, 32 MiB for the keys;
+  - the `group4` order reads x once per 4 tiles.
+- The issue has 40 % to spare, so the kernel's time depends on the loads alone.
+  If the board finds it bound by something else, a third row per lane would not fit
+  the 64 registers with 16 chains per output (48 accumulators, 12 weight registers,
+  8 x registers).
+
+### Validation
+
+`scripts/valhall_mvb.py` checks it offline:
+- `reference`: the CPU's steps above, with the emulator's exactly rounded `fma32`
+  and f32 adds;
+- `--cpu-check`: that reference against the real `moe_dot4_a16` and `moe_dot4_bf16`.
+  Their text is taken from `aarch64/moe.s` into a small static harness, assembled
+  with any AArch64 `as` and `ld`, and run natively or under QEMU;
+- `b16t_tiles` and `tile_rows`: the tiles read back to the rows;
+- the kernel in the emulator on a work list, compared with the reference bit for bit:
+  every owned word, and every other word left at 0xDEADBEEF. The lists cover both
+  orders, output rows apart from the tokens (a larger output in no order), x rows
+  with padding between them, and entries that do not fill the last workgroup;
+- `--write CASE` for `gputest kq`.
+
+Edge values (`--edge`) mix, per row and per token:
+- subnormal BF16 weights (alone or among normal ones);
+- subnormal x;
+- zeros of both signs, and outputs of -0 (every product a tiny negative that
+  rounds to -0);
+- huge BF16 weights (to 2^100) and x (to 2^24), tiny BF16 weights (to 2^-125) and
+  tiny x;
+- integers, whose exact products make rounding ties in the chains;
+- rows whose second half negates the first, against tokens whose second half
+  repeats the first: catastrophic cancellations, whose remainder depends on every
+  rounding of the order.
+
+Bit-identical so far:
+- **the reference against the CPU's code** (`--cpu-check`, QEMU 6.2, K = 2048):
+  1,024 outputs of each function from typical values and 1,024 from edge values.
+  The edge ones include 77 subnormal outputs, 116 of +0, 28 of -0, and outputs up
+  to 1e33;
+- **the kernel against the reference** (`scripts/valhall_test.py` runs five cases):
+  - K = 64, 128, 256 and 2048 (`mvb_k2048` itself);
+  - 32-160 rows, 1-8 tokens, typical and edge values;
+  - both orders, scattered output rows, x rows padded by 16 and 64 bytes, idle warps
+    in the last workgroup;
+- the board package's cases, run from the built binary in the emulator as `gputest`
+  launches them:
+  - the small, edge and router cases over all their workgroups;
+  - the PLE keys' over every 8th workgroup, which covers all 256 tiles;
+- **Mesa**: the cross-check passes on all 378 instructions and the three MKVEC
+  forms of `tests/valhall_encodings.txt`.
+
+The checks catch mistakes. Each of these gives differing outputs, by an ulp or more:
+- the last adds as `((s0 + s1) + s2) + s3`;
+- the first adds as `(acc[l] + acc[8 + l]) + (acc[4 + l] + acc[12 + l])`;
+- the steps of an iteration taken in the order 1, 0, 3, 2.
+
+Swapping the chains of lanes `l` and `l ^ 1` (for every `q`) changes nothing:
+`(s1 + s0) + (s3 + s2)` is the same sum, a symmetry of `DOT4SUM`, not a mistake.
+
+**On the board**: `gputest kq` (§11) with the files of `valhall_mvb.py --write`.
+`gputest5-arm64` takes it as it is: 3 inputs, 6 FAU entries, at most 4,096
+workgroups, and at most 35 MiB of GPU memory (the PLE keys' case).
+
+```
+gputest kq mvb_k2048.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
+    in0=CASE.tiles in1=CASE.x in2=CASE.work out=OUT_BYTES expect=CASE.expect \
+    fau=out,in0,in1,XSTRIDE,in2,U5
+```
+
+`CASE.txt` gives `wgs`, `out_bytes`, `xstride` (`4 K`, or more with `--xpad`), `u5`
+and the whole `fau` list. `CASE.expect` holds the CPU's bits for every output
+(`[rows][M]`; with `--scatter`, 0xDEADBEEF in the rows that no token has).

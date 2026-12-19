@@ -35,6 +35,9 @@ c0 7b 00 00 00 c0 10 01    IADD_IMM.i32 r0, 0x0, #0x7B
 04 c9 c1 10 00 c7 b6 00    RSHIFT_AND.v4i8 r7, r4, 0x7060504.b00, 0xFFFFFFFF
 02 03 81 00 03 c1 b8 00    MUX.i32.bit r1, r2, r3, u0.w1
 02 03 04 00 00 c1 b8 00    MUX.i32.neg r1, r2, r3, r4
+c0 37 05 04 00 c2 a1 00    MKVEC.v2i16 r2, 0x0.h0, r55.h1
+c0 30 05 00 00 f9 a1 00    MKVEC.v2i16 r57, 0x0.h0, r48.h0
+00 86 05 10 00 c1 a1 00    MKVEC.v2i16 r1, r0.h1, u3.w0.h0
 02 03 0a 00 00 ca c2 00    IDPADD.v4s8 r10, r2, r3, r10
 02 03 0a 01 00 ca c2 00    IDPADD.v4u8 r10, r2, r3, r10
 02 03 c0 40 00 ca c2 00    IDPADD.v4s8.saturate r10, r2, r3, 0x0

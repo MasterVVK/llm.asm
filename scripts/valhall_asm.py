@@ -30,7 +30,8 @@ hardware immediates as hex (0x0, 0xFFFFFFFF, 0x03020100, 1.0f is 0x3F800000,
 ...), special values lane_id.w0, core_id.w0, warp_id.w0,
 workgroup_local_pointer[.w0/.w1], ...; source modifiers .neg .abs .not, widen
 .h0 .h1 .b0-.b3 .w0, shift/lane byte .b00 .b11 .b22 .b33, byte swizzles .b0123
-etc. The last-use marker 'rN^' is rejected on purpose.
+etc.; MKVEC.v2i16 takes a 16-bit half of each source, .h0 or .h1. The last-use
+marker 'rN^' is rejected on purpose.
 
 Directives:
   .regs 32|64|auto     SPD register allocation (32 = r0-r15 and r48-r63 only)
@@ -267,6 +268,9 @@ FORMS = {
     'RSHIFT_AND.v4i8': _shift(('RSHIFT_AND', 'v4i8'), v4=True),
     'MUX.i32': dict(arm=('MUX', 'i32'), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {}), ('s32', 'src2', {})],
                     mods={m: ('muxf', m) for m in ('neg', 'int_zero', 'fp_zero', 'bit')}),
+    # (src0's half) | (src1's half) << 16; with src0 = 0x0.h0 it widens a BF16 half to its f32
+    'MKVEC.v2i16': dict(arm=('MKVEC', 'v2i16'), ops=[('d32',), ('s32', 'src0', {'lane16': 'lane0'}),
+                                                     ('s32', 'src1', {'lane16': 'lane1'})], mods={}),
     'IDPADD.v4s8': dict(arm=('IDPADD', 'v4s8'), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {}), ('s32', 'src2', {})],
                         mods={'saturate': ('saturate', 'sat')}),
     'IDPADD.v4u8': dict(arm=('IDPADD', 'v4u8'), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {}), ('s32', 'src2', {})],
@@ -695,6 +699,8 @@ def encode_src(ins, src, size, field, smods, where):
             word_sel = int(m[1])
         elif m in ('neg', 'abs', 'not') and m in smods:
             v[smods[m]] = m
+        elif 'lane16' in smods and m in ('h0', 'h1'):
+            v[smods['lane16']] = m
         elif 'widen' in smods and m in WIDEN_INT:
             v[smods['widen']] = m
         elif 'widen64' in smods and m in WIDEN_INT + ('w0', 'w1'):
@@ -908,6 +914,8 @@ def src_text(ins, s, size, field):
         if cls in ('neg', 'abs', 'not'):
             if val == cls:
                 t += '.' + cls
+        elif cls == 'lane16':                   # Mesa prints MKVEC's lanes always (an implied enum)
+            t += '.' + (val or f.default)
         elif cls in ('widen', 'widen64', 'lanes0', 'combine'):
             if val not in (None, 'none', 'b0123'):
                 t += '.' + val

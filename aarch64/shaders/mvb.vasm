@@ -1,0 +1,153 @@
+; SPDX-License-Identifier: MIT
+; mvb: BF16 weight rows times f32 activation rows with the CPU's float steps
+; (aarch64/shaders/KERNELS.md section 15). Each entry (tile, token, orow, row0) of the work
+; list gives out[orow * M + row0 + i] = moe_dot(x[token], W[row0 + i]) for the tile's 32 rows
+; i = 0..31, the bits of moe_dot4_a16 and moe_dot4_bf16 (aarch64/moe.s): per output 16 FMA
+; chains from +0, chain j = 4 q + l taking k = 16 c + j for c = 0, 1, ..., K/16 - 1 in that
+; order, then s_l = (chain l + chain 4 + l) + (chain 8 + l + chain 12 + l) and
+; (s_0 + s_1) + (s_2 + s_3) (DOT4SUM: fadd, fadd, fadd, faddp, faddp).
+;
+; A warp does one entry: a 32-row tile of the matrix (B16T) for one token. Lane L does the
+; tile's rows 2 L (row A) and 2 L + 1 (row B): 32 accumulators. Per half step (8 k): the 8
+; BF16 of row A and of row B (2 coalesced LOAD.i128), the token's 8 x (2 broadcast LOAD.i128,
+; issued a half ahead), then per k for A and B: MKVEC (the BF16 above 16 zero bits, which is
+; exactly its f32) and FMA. Four 16-k steps per iteration of the loop. Then the 15 adds of
+; DOT4SUM per row, and one 8-byte store of the lane's two outputs.
+;
+; Assembled with -DK=... (the rows' length, a multiple of 64).
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r55 and r57
+;         (word 1 = 0x0280)
+;   WG    64 x 1 x 1, ceil(entries / 4) workgroups: warp w of workgroup g takes entry 4 g + w,
+;         an entry past u5.w1 exits at once; task increment 4
+;   FAU   u0 = out (f32), u1 = the tiles (B16T, 64 K bytes per 32 rows), u2 = x (f32 rows of K),
+;         u3.w0 = x's row stride in bytes, u4 = the work list (16 bytes per entry: u32 tile
+;         offset from u1, token, output row, row0), u5.w0 = M (the output's row stride in
+;         floats), u5.w1 = entries
+; Check: scripts/valhall_mvb.py runs it in the emulator against a NumPy model of the CPU's
+; steps, bit for bit.
+
+.regs 64
+.preload r55 r57
+.wg_size 64
+.fau 0 out f32 outputs: entry (tile, token, orow, row0) writes floats orow * M + row0 .. + 31
+.fau 1 tiles the B16T tiles, 64 K bytes per 32 rows
+.fau 2 xrows f32 rows of K
+.fau 3 xstride w0 = the bytes from one x row to the next
+.fau 4 work the work list, 16 bytes per warp: u32 tile offset, token, output row, row0
+.fau 5 dims w0 = M (the output's row stride in floats), w1 = work-list entries
+.ifndef K
+.set K 2048
+.endif
+.if K % 64 != 0 or K < 64
+.error K must be a multiple of 64
+.endif
+.meta K {K}
+.meta tile_bytes {64 * K}
+.meta work warp
+
+; registers
+;   r0-r15  row A's chains: chain j (k = 16 c + j) in r(j)      r16-r31 row B's, in r(16 + j)
+;   r32-r39 x of the even halves (8 floats)                       r40-r47 x of the odd halves
+;   r48-r51 row A's 8 BF16 of the half, r52-r55 row B's (word w: k 2 w low, 2 w + 1 high)
+;   r56 32 (the pointer steps' unit)   r57 the widened weight
+;   r58:r59 the weights (tile + 16 lane)   r60:r61 the token's x
+;   r62 the lane's first output (orow * M + row0 + 2 lane, floats)   r63 iterations left
+
+; the 16 MKVEC + FMA of a half: x in r\x .. r\x + 7, chains \j .. \j + 7 of both rows
+.macro FMAS x, j
+.irp w, 0, 1, 2, 3
+.irp e, 0, 1
+    MKVEC.v2i16 r57, 0x0.h0, r{48 + \w}.h\e
+    FMA.f32 r{\j + 2 * \w + \e}, r57, r{\x + 2 * \w + \e}, r{\j + 2 * \w + \e}
+    MKVEC.v2i16 r57, 0x0.h0, r{52 + \w}.h\e
+    FMA.f32 r{16 + \j + 2 * \w + \e}, r57, r{\x + 2 * \w + \e}, r{16 + \j + 2 * \w + \e}
+.endr
+.endr
+.endm
+
+; half \h (0..7) of the iteration: step s = \h >> 1, k = 16 s + 8 (\h & 1) .. + 7. Its x X(h)
+; (32 bytes at 32 h) is in r32-r39 (h even, slot 1) or r40-r47 (h odd, slot 2); its weights
+; W(h) (planes (h & 1) and 2 + (h & 1) of step s) go to r48-r55 on slot 0. Half 0 loads X(0),
+; X(1) and W(0); half h > 0 loads W(h) and X(h + 1) (none after half 7), then waits for slot 0
+; and X(h)'s slot, so X(h + 1) stays in flight during the half.
+.macro HALF h
+.set XR {32 + 8 * (\h & 1)}
+.set XN {32 + 8 * ((\h + 1) & 1)}
+.set XS {1 + (\h & 1)}
+.set XNS {1 + ((\h + 1) & 1)}
+.set WO {1024 * (\h >> 1) + 256 * (\h & 1)}
+.if \h == 0
+    LOAD.i128.unsigned.slot1 @r32:r33:r34:r35, [r60:r61], offset:0
+    LOAD.i128.unsigned.slot1 @r36:r37:r38:r39, [r60:r61], offset:16
+    LOAD.i128.unsigned.slot2 @r40:r41:r42:r43, [r60:r61], offset:32
+    LOAD.i128.unsigned.slot2 @r44:r45:r46:r47, [r60:r61], offset:48
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r58:r59], offset:{WO}
+    LOAD.i128.unsigned.slot0.wait01 @r52:r53:r54:r55, [r58:r59], offset:{WO + 512}
+.else
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r58:r59], offset:{WO}
+.if \h < 7
+    LOAD.i128.unsigned.slot0 @r52:r53:r54:r55, [r58:r59], offset:{WO + 512}
+    LOAD.i128.unsigned.slot{XNS} @r{XN}:r{XN + 1}:r{XN + 2}:r{XN + 3}, [r60:r61], offset:{32 * (\h + 1)}
+    LOAD.i128.unsigned.slot{XNS}.wait0{XS} @r{XN + 4}:r{XN + 5}:r{XN + 6}:r{XN + 7}, [r60:r61], offset:{32 * (\h + 1) + 16}
+.else
+    LOAD.i128.unsigned.slot0.wait0{XS} @r52:r53:r54:r55, [r58:r59], offset:{WO + 512}
+.endif
+.endif
+    FMAS {XR}, {8 * (\h & 1)}
+.endm
+
+    ; the warp's entry e = 4 workgroup + (local id >> 4); none past the list
+    RSHIFT_AND.i32 r62, r55, 0x07060504.b00, 0xFFFFFFFF
+    LSHIFT_AND.i32 r63, r57, 0x3020100.b22, 0xFFFFFFFF
+    IADD.u32 r62, r62, r63
+    ICMP_OR.u32.ge.i1 r63, r62, dims.w1, 0x0
+    BRANCHZ.reconverge r63, offset:idle
+    SHADDX.u64 [r60:r61], work, [r62:r63].w0, shift:0x4
+    LOAD.i128.unsigned.slot0.wait0 @r56:r57:r58:r59, [r60:r61], offset:0    ; tile, token, orow, row0
+    IMUL.i32 r62, r58, dims.w0
+    IADD.u32 r62, r62, r59                                 ; orow * M + row0
+    MOV.i32 r63, lane_id.w0
+    LSHIFT_AND.i32 r58, r63, 0x07060504.b00, 0xFFFFFFFF    ; 16 lane
+    LSHIFT_AND.i32 r63, r63, 0x3020100.b11, 0xFFFFFFFF     ; 2 lane
+    IADD.u32 r62, r62, r63                                 ; the lane's first output
+    IADD.u32 r58, r58, r56                                 ; tile + 16 lane
+    IMUL.i32 r56, r57, xstride.w0                          ; token * stride
+    SHADDX.u64 [r58:r59], tiles, [r58:r59].w0, shift:0x0
+    SHADDX.u64 [r60:r61], xrows, [r56:r57].w0, shift:0x0
+    IADD_IMM.i32 r63, 0x0, #{K >> 6}                      ; iterations: 4 steps of 16 k each
+    IADD_IMM.i32 r56, 0x0, #32                            ; weights += 32 << 7, x += 32 << 3
+.irp a, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    MOV.i32 r\a, 0x0
+.endr
+    NOP.reconverge                      ; the loop head is a join point
+loop:
+    HALF 0
+    HALF 1
+    HALF 2
+    HALF 3
+    HALF 4
+    HALF 5
+    HALF 6
+    HALF 7
+    SHADDX.u64 [r58:r59], [r58:r59], [r56:r57].w0, shift:0x7   ; 4 steps of the tile: 4096 bytes
+    SHADDX.u64 [r60:r61], [r60:r61], [r56:r57].w0, shift:0x3   ; 64 x: 256 bytes
+    IADD_IMM.i32 r63, r63, #0xFFFFFFFF
+    BRANCHZ.reconverge r63, offset:loop
+    ; DOT4SUM per row: s_l = (c_l + c_{4+l}) + (c_{8+l} + c_{12+l}), then (s_0 + s_1) + (s_2 + s_3)
+.irp r, 0, 16
+.irp l, 0, 1, 2, 3
+    FADD.f32 r{\r + \l}, r{\r + \l}, r{\r + 4 + \l}
+    FADD.f32 r{\r + 8 + \l}, r{\r + 8 + \l}, r{\r + 12 + \l}
+    FADD.f32 r{\r + \l}, r{\r + \l}, r{\r + 8 + \l}
+.endr
+    FADD.f32 r\r, r\r, r{\r + 1}
+    FADD.f32 r{\r + 2}, r{\r + 2}, r{\r + 3}
+    FADD.f32 r\r, r\r, r{\r + 2}
+.endr
+    MOV.i32 r1, r16                                        ; rows 2 lane, 2 lane + 1
+    SHADDX.u64 [r58:r59], out, [r62:r63].w0, shift:0x2
+    STORE.i64.slot0.end @r0:r1, [r58:r59], offset:0
+idle:
+    NOP.end

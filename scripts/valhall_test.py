@@ -12,7 +12,9 @@ Offline tests of the Valhall tool chain (no GPU, no network, no Docker):
 2. checker: programs with known mistakes (a wait on the consumer instead of
    before it, a missing .reconverge, r20 with .regs 32, ...) are rejected;
 3. shaders: every variant of aarch64/shaders/shaders.txt assembles, and runs in
-   scripts/valhall_emu.py with results checked against Python;
+   scripts/valhall_emu.py with results checked against Python (the expert kernels
+   against scripts/valhall_qk.py, swq8 against valhall_swq8.py, mvb against
+   valhall_mvb.py);
 4. emulator: a missing wait is caught at run time ("poison").
 """
 
@@ -70,6 +72,9 @@ LSHIFT_AND.v4i8 r7, r4.b3210, 0x07060504.b00, 0xFFFFFFFF
 RSHIFT_AND.v4i8 r7, r4, 0x07060504.b00, 0xFFFFFFFF
 MUX.i32.bit r1, r2, r3, u0.w1
 MUX.i32.neg r1, r2, r3, r4
+MKVEC.v2i16 r2, 0x0.h0, r55.h1
+MKVEC.v2i16 r57, 0x0.h0, r48.h0
+MKVEC.v2i16 r1, r0.h1, u3.w0.h0
 IDPADD.v4s8 r10, r2, r3, r10
 IDPADD.v4u8 r10, r2, r3, r10
 IDPADD.v4s8.saturate r10, r2, r3, 0x0
@@ -419,6 +424,15 @@ def test_shaders(r):
                                         f'{", extreme" if extreme else ""}{", u5 = u6 = 0" if u56 else ""}): '
                                         'kernel vs the reference of the CPU kernel')
             continue
+        if name.startswith('mvb'):
+            import valhall_mvb as vm
+            for M, K, T, seed, edge, order, scatter, xpad in vm.TEST_CASES:
+                built = (code, meta) if K == defines['K'] else None
+                fails = vm.check(M, K, T, seed, edge, order, scatter, xpad, code=built, verbose=False)
+                r.check(fails == 0, f'{name} (M {M}, K {K}, {T} tokens, seed {seed}{", edge" if edge else ""}, '
+                                    f'{order}{", scattered rows" if scatter else ""}{f", x padded {xpad}" if xpad else ""}): '
+                                    'kernel vs the CPU steps')
+            continue
         if name.startswith('swq8'):
             import valhall_swq8 as vs
             r.check(vs.check(defines['E'], 8, 1, verbose=False) == 0, f'{name}: kernel vs the CPU steps')
@@ -494,6 +508,15 @@ join:
 def test_emulator(r):
     import numpy as np
     import valhall_emu as ve
+    # fma32 at the overflow threshold (2^128 - 2^103): past it +-inf whatever the error term's
+    # sign, at it a tie (to even: inf), below it FLT_MAX
+    big, flt_max, thr = 2.0 ** 127, 3.4028234663852886e38, 2.0 ** 103
+    for a, b, c, want in ((big, 2.0, -2.0 ** -149, np.inf), (big, 2.0, 2.0 ** -149, np.inf),
+                          (big, -2.0, 2.0 ** -149, -np.inf), (flt_max, 1.0, thr, np.inf),
+                          (flt_max, 1.0, thr - 2.0 ** 80, flt_max), (flt_max, 1.0, -2.0 ** 80, flt_max),
+                          (flt_max, 1.0, -thr, flt_max - 2.0 ** 104)):        # a tie below: to even
+        got = ve.fma32(np.float32(a), np.float32(b), np.float32(c))
+        r.check(got == np.float32(want), f'fma32({a}, {b}, {c}) = {got}, expected {want}')
     # divergent branches and reconvergence
     prog = assemble_text(DIVERGE, 'diverge')
     emu = ve.Emulator(prog.code(), regs=32, preload_mask=prog.preload_mask(), wg_size=(16, 1, 1))

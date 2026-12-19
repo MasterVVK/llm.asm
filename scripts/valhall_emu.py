@@ -75,6 +75,8 @@ def fma32(a, b, c):
         dn = np.nextafter(r, np.float32(-np.inf)).astype(np.float64)
         # s is a float32 tie that RNE resolved towards r: past it the true sum goes the other way
         tie = np.where(d > 0, 2 * d == up - r64, 2 * -d == r64 - dn) & (d != 0)
+        # r = +-inf: a tie only at the overflow threshold (FLT_MAX + half an ulp), not past it
+        tie = np.where(np.isinf(r), np.abs(s) == 2.0 ** 128 - 2.0 ** 103, tie)
         flip = tie & (e != 0) & ((e > 0) == (d > 0))
         return np.where(flip, np.where(d > 0, up, dn), r64).astype(np.float32)
 
@@ -116,19 +118,27 @@ class Memory:
 # ---------------------------------------------------------------------------
 # Decoded program
 
+_DECODED = {}           # word -> (table, fields): decoding is pure, and slow (every table is tried)
+
+
 class Op:
     def __init__(self, pc, word):
         self.pc, self.word = pc, word
-        self.table, self.f = va.decode(word)
+        if word not in _DECODED:
+            _DECODED[word] = va.decode(word)
+        self.table, self.f = _DECODED[word]
         self.key = self.table.key
         self.unit = self.table.unit
         self.flow = va.enum_name('flow_control_m', self.f['flow'])
         self.slot = self.f.get('message_slot_index')
+        self._names = {}
 
     def e(self, field):
-        """Enum name of a field."""
-        fld = self.table.byname[field]
-        return va.enum_name(fld.type, self.f[field])
+        """Enum name of a field (cached: the fields never change)."""
+        if field not in self._names:
+            fld = self.table.byname[field]
+            self._names[field] = va.enum_name(fld.type, self.f[field])
+        return self._names[field]
 
 
 def load_program(code):
@@ -491,6 +501,13 @@ class Emulator:
         else:
             r = np.where((m & np.uint32(0x7FFFFFFF)) == 0, a, b)
         self._dest(w, op, r, mask)
+
+    def op_MKVEC(self, w, op, mask, var):
+        if var != 'v2i16':
+            raise EmuError(f'pc {op.pc}: MKVEC.{var} not emulated')
+        a, b = (self.src32(w, op, f'src{i}', mask) >> np.uint32(16 * int(op.e(f'lane{i}')[1])) & np.uint32(0xFFFF)
+                for i in range(2))
+        self._dest(w, op, a | (b << np.uint32(16)), mask)
 
     def op_IDPADD(self, w, op, mask, var):
         a = _bytes(self.src32(w, op, 'src0', mask))

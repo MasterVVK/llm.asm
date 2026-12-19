@@ -36,7 +36,7 @@ SUBSET = [
     ('LSHIFT_OR', 'i32'), ('RSHIFT_OR', 'i32'),
     ('LSHIFT_XOR', 'i32'), ('RSHIFT_XOR', 'i32'),
     ('LSHIFT_AND', 'v4i8'), ('RSHIFT_AND', 'v4i8'),
-    ('MUX', 'i32'), ('IDPADD', 'v4s8'), ('IDPADD', 'v4u8'),
+    ('MUX', 'i32'), ('MKVEC', 'v2i16'), ('IDPADD', 'v4s8'), ('IDPADD', 'v4u8'),
     ('FMA', 'f32'), ('FADD', 'f32'),
     ('S32_TO_F32', ''), ('U32_TO_F32', ''), ('F32_TO_S32', ''), ('F32_TO_U32', ''),
     ('V2F32_TO_V2F16', ''),
