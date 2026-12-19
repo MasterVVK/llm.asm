@@ -1309,8 +1309,12 @@ _start:
         // stdout, until stdin closes. Frames of little-endian u32 (fields
         // in the order given; scripts/serve.py):
         //   request  "REQ1", text bytes, max tokens (0: MAX_GEN_TOKENS),
-        //            flags (0), the text: chat template applied, special
-        //            tokens as text (tok_encode_bpe takes them out)
+        //            flags, the text: chat template applied, special
+        //            tokens as text (tok_encode_bpe takes them out); flags
+        //            bit 16: the text is the prompt's token IDs instead
+        //            (u32 each); bit 15: this request's GPU share (bits 0-7,
+        //            percent, at most 100) and --gpu-check (bit 8), else
+        //            those given at start (so 0: the text, as at start)
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
@@ -1327,6 +1331,12 @@ _start:
         mov     x23, #0
         b       .Lnpu_setup
 .Lsrv_ready:
+        ADR_L   x9, gx_share            // the GPU's settings given at start
+        ldr     x0, [x9]
+        ADR_L   x9, gx_check
+        ldr     x1, [x9]
+        ADR_L   x9, srv_gpu0
+        stp     x0, x1, [x9]
         ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: a snapshot of the state after
         cbz     x0, 1f                  // each prompt and its tokens (a prompt
         bl      q35_snap_bytes          // that extends the last one runs from
@@ -1389,6 +1399,22 @@ _start:
         cmp     w10, w11
         b.ne    .Lsrv_exit              // out of step with the client
         ldr     w19, [x9, #4]           // text bytes
+        ldr     w10, [x9, #12]          // flags
+        ADR_L   x11, srv_gpu0
+        ldp     x12, x13, [x11]
+        tbz     w10, #15, 1f            // this request's GPU share and check
+        and     w12, w10, #0xff
+        mov     w14, #100
+        cmp     w12, w14
+        csel    w12, w12, w14, ls
+        ubfx    w13, w10, #8, #1
+1:      ADR_L   x11, gx_share
+        str     x12, [x11]
+        ADR_L   x11, gx_check
+        str     x13, [x11]
+        ubfx    w10, w10, #16, #1       // the text as token IDs
+        ADR_L   x11, srv_ids
+        str     x10, [x11]
         ldr     w0, [x9, #8]            // max tokens
         mov     x1, #MAX_GEN_TOKENS
         cmp     x0, #0
@@ -1406,6 +1432,9 @@ _start:
         bl      sys_read_all
         cmp     x0, x19
         b.ne    .Lsrv_exit
+        ADR_L   x9, srv_ids
+        ldr     x9, [x9]
+        cbnz    x9, .Lsrv_ids
         ADR_L   x0, srv_text
         mov     x1, x19
         ldr     x2, [x25, #CTX_BUF_PROMPT]
@@ -1418,6 +1447,7 @@ _start:
         ADR_L   x9, tok_full            // cut short, or no position left to
         ldr     x9, [x9]                // generate in
         cbnz    x9, .Lsrv_err
+.Lsrv_have:
         ldr     x0, [x25, #CTX_MAX_SEQ]
         cmp     x23, x0
         b.hs    .Lsrv_err
@@ -1433,6 +1463,25 @@ _start:
         cbz     x1, .Lprefill
         bl      npu_prompt_reset
         b       .Lprefill
+.Lsrv_ids:                              // token IDs (u32 each): code 1 when none,
+        lsr     x23, x19, #2            // a part of one or one outside the
+        mov     x1, #1                  // vocabulary
+        tst     x19, #3
+        b.ne    .Lsrv_err
+        cbz     x23, .Lsrv_err
+        ADR_L   x10, srv_text
+        ldr     x11, [x25, #CTX_BUF_PROMPT]
+        ldr     x12, [x25, #CTX_VOCAB_SIZE]
+        mov     x13, #0
+1:      ldr     w14, [x10, x13, lsl #2]
+        cmp     x14, x12
+        b.hs    .Lsrv_err
+        str     w14, [x11, x13, lsl #2]
+        add     x13, x13, #1
+        cmp     x13, x23
+        b.lo    1b
+        mov     x1, #2                  // (code 2 past the KV cache)
+        b       .Lsrv_have
 .Lsrv_drain:                            // a text over SRV_TEXT_MAX: read and
         mov     x2, #SRV_TEXT_MAX       // dropped
         cmp     x19, x2
@@ -2080,6 +2129,8 @@ spec_t0:  .skip 8                       // SPEC_T0's counter, the ticks of the
 spec_t:   .skip 40                      // parts (SPEC_T1)
 srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_npu_on
 srv_hdr:  .skip 16                      // a request's header
+srv_gpu0: .skip 16                      // gx_share and gx_check given at start
+srv_ids:  .skip 8                       // 1: the request's text is token IDs
 srv_rec:  .skip 48                      // ready, end and error frames
 srv_ts0:  .skip 16                      // timeout 0 of srv_stopped
 srv_byte: .skip 8

@@ -79,12 +79,14 @@ class Engine:
             raise EngineGone("the engine closed its output")
         return b
 
-    def run(self, text, max_tokens):
+    def run(self, text, max_tokens, flags=0):
         """Yields ("token", id, bytes) and then ("end", stats) or
-        ("error", code, prompt_tokens). The caller holds self.lock."""
-        data = text.encode("utf-8")
+        ("error", code, prompt_tokens). The caller holds self.lock. text:
+        a str, or bytes as they go (with flags bit 16, u32 token IDs);
+        flags as the engine's request frame (aarch64/main.s, "--serve")."""
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
         try:
-            self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, 0) + data)
+            self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags) + data)
             self.p.stdin.flush()
         except (BrokenPipeError, OSError) as e:
             raise EngineGone(str(e))
