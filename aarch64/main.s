@@ -38,7 +38,8 @@
         .equ O_MTPGATE, 248             // their threshold, f32 | 1 << 32 (--mtp-gate)
         .equ O_MTPFIRST, 256            // the first draft's at least, f32 (--mtp-first, 0.4; 0: any)
         .equ O_GPU,     264             // 1: the prompt's experts partly on the GPU (--gpu)
-        .equ O_SIZE,    272
+        .equ O_HOLD,    272             // the file the prompt waits for (--hold)
+        .equ O_SIZE,    280
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
 
@@ -166,6 +167,7 @@ _start:
         FLAG    flg_gpukern, .Lopt_gpukern
         FLAG    flg_gpulayers, .Lopt_gpulayers
         FLAG    flg_gpucheck, .Lopt_gpucheck
+        FLAG    flg_hold, .Lopt_hold
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
         FLAG    flg_mtp, .Lopt_mtp
@@ -281,6 +283,9 @@ _start:
         mov     x0, #1
         ADR_L   x1, gx_check
         str     x0, [x1]
+        b       .Lnext
+.Lopt_hold: NEXT_ARG x0                  // hold_wait: the prompt after this file
+        str     x0, [x24, #O_HOLD]
         b       .Lnext
 .Lopt_serve:
         mov     x0, #1
@@ -517,6 +522,9 @@ _start:
         str     x0, [x24, #O_BATCH]
         ldr     x0, [x24, #O_SERVE]
         cbnz    x0, .Lsrv_ready
+        ldr     x0, [x24, #O_HOLD]      // --hold: the prompt once the file exists
+        cbz     x0, .Lprefill
+        bl      hold_wait
         // ---------------- prefill ----------------
 .Lprefill:
         ADR_L   x9, tp_little_off       // the prompt on every thread of the pool
@@ -1766,6 +1774,45 @@ srv_stopped:
 9:      ldp     x29, x30, [sp], #32
         ret
 
+// void hold_wait(const char *path x0): --hold, after the load and every setup
+// before the prompt (its time starts after): "[asm-llm] hold   : PATH" on
+// stderr, then a look every 20 ms until PATH exists, so that a script can let
+// the board cool down and set it up between the load and the prompt; after
+// HOLD_MAX looks (10 minutes) the run ends with an error
+        .equ HOLD_MAX, 30000
+hold_wait:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x0, #2
+        ADR_L   x1, msg_hold
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x19
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, msg_hold_nl
+        bl      write_cstr
+        mov     x20, #HOLD_MAX
+1:      mov     x0, #AT_FDCWD
+        mov     x1, x19
+        mov     x2, #0                  // F_OK
+        SYSCALL SYS_faccessat
+        cbz     x0, 9f
+        subs    x20, x20, #1
+        b.eq    8f
+        mov     x0, #0                  // no descriptors: a 20 ms sleep
+        mov     x1, #0
+        ADR_L   x2, hold_ts
+        mov     x3, #0
+        mov     x4, #0
+        SYSCALL SYS_ppoll
+        b       1b
+8:      ERR     msg_err_hold
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
 // uint64 parse_tokens(const char *csv x0) — comma-separated token IDs into
 // buf_prompt, at most MAX_PROMPT_TOKENS; 0 if an ID is outside the vocabulary
 parse_tokens:
@@ -1905,6 +1952,7 @@ flg_gpuwarm: .asciz "--gpu-warm"
 flg_gpukern: .asciz "--gpu-kernels"
 flg_gpulayers: .asciz "--gpu-layers"
 flg_gpucheck: .asciz "--gpu-check"
+flg_hold: .asciz "--hold"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
 flg_mtp: .asciz "--mtp"
@@ -1947,6 +1995,11 @@ msg_tps_thr: .asciz " tok/s, threads="
 msg_close_nl: .asciz ")\n"
 msg_err_model: .asciz "error: failed to load the model (.asmbin v2 / v4 or ALF2)\n"
 msg_err_prompt: .asciz "error: empty prompt or invalid token ID\n"
+msg_hold: .asciz "[asm-llm] hold   : "
+msg_hold_nl: .asciz "\n"
+msg_err_hold: .asciz "error: --hold: the file did not appear in 10 minutes\n"
+        .balign 8
+hold_ts: .quad 0, 20000000              // 20 ms (hold_wait)
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
 msg_err_xrms: .asciz "error: --mtp-xrms: the model's dim is above 4096\n"
@@ -1987,6 +2040,7 @@ msg_usage:
         .ascii "  --gpu-layers         With --gpu: a line per layer (tiles, rows, GPU and CPU times, waits)\n"
         .ascii "  --gpu-check          With --gpu: the GPU's experts again on the CPU, compared bit for bit per layer\n"
         .ascii "                       (the first difference printed); the run goes on with the CPU's\n"
+        .ascii "  --hold <file>        Before the prompt (after the load), wait until <file> exists (at most 10 minutes)\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"

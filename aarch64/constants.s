@@ -6,6 +6,7 @@
         .arch   armv8.2-a+dotprod+fp16
 
 // --- Linux AArch64 (asm-generic) syscall numbers ---
+        .equ SYS_faccessat,     48
         .equ SYS_openat,        56
         .equ SYS_close,         57
         .equ SYS_read,          63
