@@ -8,7 +8,8 @@
 # engine's windows.
 # Section 1: memory bandwidth; 2: the GPU through gputest; 3: the kernels alone (GPU windows 5-7); 4-9: the engine
 # (windows 63-68); 10: generation; 11: the GPU at 1000 MHz (window 69); 12: in one server process (window 70);
-# 13: profiles (window 71); 14: the DDR at 2400 MHz (window 72); 15: single runs again (window 73).
+# 13: profiles (window 71); 14: the DDR at 2400 MHz (window 72); 15: single runs again (window 73); 16: the IQ4_XS
+# layers on the GPU (GPU window 8, window 74).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -141,3 +142,18 @@
 # the split into NPU passes is not the cause: single runs took 12.84-13.58 s against 12.19 s for a server's request,
 # and in them the threads waited 184-201 ms for the GPU (49 ms in the request), the GPU idled 347-394 ms between
 # submissions (286 ms) and most parts of the prompt took 5-10% longer. The cause is still not known.
+#
+# 16. The IQ4_XS layers on the GPU (19 December). Their gate/up as int8 tiles (G8, made on the A55 by TBL from the
+# repack) and mm_iq4_gu (KERNELS.md section 14). GPU window 8 (10:35 UTC, gputest kq, about 1000 MHz): every output
+# the CPU's bits, an edge case of subnormals included; Qwen4's gate/up shape (16 experts, 429 pairs in 448 slots)
+# 2.517 and 2.561 ms, 0.715 and 0.703 TOPS, mm_q4k_gu 2.393 ms (0.752) in the same window. Window 74 (10:40-10:50
+# UTC): series A, a server process of the build with them (q4gx9), and series B, one of the build before (q4gx8),
+# the GPU at 1000 MHz and the DDR at 2400 MHz for each prompt (share 0: the DDR only); the prompt in seconds:
+#   A, --gpu-check at 75%       16.79, all 40 layers equal (the IQ4_XS ones 0-7 included)
+#   A, share 0                  15.33 15.42 15.46   15.42
+#   A, 75%                      10.86 10.99 10.97   10.97 (-28.9% against share 0)
+#   A, 65%                      11.36 11.38 11.49   11.38
+#   A, 85%                      11.34 11.41 11.80   11.41
+#   B, 75%                      11.71 11.64 11.69   11.69
+# The tokens and logits of all 16 requests those of sections 11-15. The A76 at 2304 MHz throughout; at most SoC 81.3
+# C, A76 85.8 C, GPU 77.6 C.

@@ -49,7 +49,7 @@ DDR 固定时的预填充速度（token/秒）：本移植版在 1 / 2 / 4 个 A
 - **混合专家。** Qwen3-30B-A3B（305 亿参数，每个 token 用到 33 亿）直接使用其 Q4_K_M GGUF，转换无损。在四个 A76 上使用 `--npu` 时，227 到 1732 个 token 的提示词速度为 51–54 tok/s（全部八个核心为 53–59），是 Ollama 的 2.8–3.0 倍、llama.cpp 的 2.8–3.7 倍；生成速度为 6.0–10.1 tok/s，比 Ollama 快 23–46%。贪心生成的文本与 llama.cpp 逐字节相同（见 [Qwen3-30B-A3B](#qwen3-30b-a3b-混合专家模型)）。
 - **Gated DeltaNet。** Qwen3.6-35B-A3B（347 亿参数，每个 token 用到 30 亿；每四层中有三层使用线性注意力 Gated DeltaNet）由其 GGUF 生成的 `.asmbin` v6 运行。在四个 A76 上，34 到 1739 个 token 的提示词在 CPU 上为 29–45 tok/s（全部八个核心为 30–49），约为 llama.cpp 的两倍；投影放到 NPU 上后为 36–63 tok/s（八核为 36–67），是 llama.cpp 的 2.5–3.1 倍，且更接近 float64 参考；生成速度为 6.2–7.3 tok/s，是 llama.cpp 的 1.5 倍。贪心生成的文本与 llama.cpp 逐字节相同（见 [Qwen3.6-35B-A3B](#qwen36-35b-a3b-与-gated-deltanet)）。
 - **超连接与 n-gram 表。** Qwen4-35B-A3B（Qwen3.6 的各层加上每个块之前混合的四条残差流，以及一张 205 亿个值的 n-gram 表，每个 token 读取其中 16 行）由其 GGUF 生成的 `.asmbin` v7 运行，表保留在自己的文件中。在四个 A76 上，45 到 1750 个 token 的提示词在 CPU 上为 27–33 tok/s，是 llama.cpp 的 2.6–3.2 倍；把除专家以外的全部矩阵乘法放到 NPU 上为 28–47 tok/s，是 llama.cpp 的 3.3–4.9 倍（其 fp16 权重固定 2 GiB，其余层在每个提示词时重新转换）；生成速度为 4.6–6.0 tok/s，是 llama.cpp 的 1.55 倍。稀疏注意力（QSA）让上下文超过 2048 个 token：4,181 个 token 的提示词为 30 tok/s（使用 NPU 时 38 tok/s），10,914 个 token 的为 20.7 tok/s（27.1 tok/s）；两种长度下，贪心生成的 24 个 token 中前 20 个与 llama.cpp 相同。与基于 GGUF 精确权重的 float64 参考相比，使用 NPU 时三个提示词的第一个 token 都比 llama.cpp 更接近参考（在 CPU 上为三个中的两个）；在两个引擎的贪心文本分叉之处，本引擎保留了参考的 token（见 [Qwen4-35B-A3B](#qwen4-35b-a3b-超连接与-n-gram-表)）。
-- **GPU。** 使用 `--gpu` 时，RK3588 的 Mali-G610 承担提示词的一部分专家：通过 kbase 驱动而不用厂商库，内核用 Valhall 汇编编写，结果与 CPU 逐位相同。每层一半的 (token, 专家) 对放到 GPU 上时，Qwen4-35B-A3B 886 个 token、矩阵乘法在 NPU 上的提示词用时 13.68 秒，而不用 GPU 时为 16.65 秒（−17.8%），token 和 logits 相同。调速器让 GPU 在此期间停在 333–370 MHz；若在提示词期间把调速器的下限提高到 1000 MHz（这是开发板的设置），四分之三的对放到 GPU 上时提示词用时 12.20 秒，而不用 GPU 时为 16.65 秒（−26.7%）；再把 DDR 的下限提高到 2400 MHz 时为 11.71 秒，而不用 GPU 时为 16.79 秒（−30.3%）。解码仍在 CPU 上（见 [Mali-G610 GPU 上的专家](#mali-g610-gpu-上的专家--gpu)）。
+- **GPU。** 使用 `--gpu` 时，RK3588 的 Mali-G610 承担提示词的一部分专家：通过 kbase 驱动而不用厂商库，内核用 Valhall 汇编编写，结果与 CPU 逐位相同。每层一半的 (token, 专家) 对放到 GPU 上时，Qwen4-35B-A3B 886 个 token、矩阵乘法在 NPU 上的提示词用时 13.68 秒，而不用 GPU 时为 16.65 秒（−17.8%），token 和 logits 相同。调速器让 GPU 在此期间停在 333–370 MHz；若在提示词期间把调速器的下限提高到 1000 MHz（这是开发板的设置），四分之三的对放到 GPU 上时提示词用时 12.20 秒，而不用 GPU 时为 16.65 秒（−26.7%）；再把 DDR 的下限提高到 2400 MHz 时为 11.71 秒，而不用 GPU 时为 16.79 秒（−30.3%）；8 个 IQ4_XS 层的专家也放到 GPU 上时为 10.97 秒（−34.7%）。解码仍在 CPU 上（见 [Mali-G610 GPU 上的专家](#mali-g610-gpu-上的专家--gpu)）。
 - **预填充**改为批处理：矩阵乘法使用寄存器分块内核，注意力每层只派发一次任务，逐 token 步骤分配到各线程。在 4×A76 上，227 个 token 的提示词比 llama.cpp 快 45%（297–300 对 206 token/秒），34 个 token 的快 34%（286 对 213），1732 个 token 的快 52%（185 对 122，见[长提示词](#长提示词)），在单个 A76 上快 29%，在四个 A55 上快 62–77%（84–94 对 52–53；逐 token 预填充时 llama.cpp 快 1.6–4.3 倍）。
 
 ## Ollama 与两个操作系统同时运行
@@ -733,7 +733,7 @@ Qwen4-35B-A3B 保留了 Qwen3.6-35B-A3B 的 40 层（每三层 Gated DeltaNet �
 
 ## Mali-G610 GPU 上的专家（`--gpu`）
 
-RK3588 还有一个 Mali-G610 MP4 GPU。使用 `--gpu` 时，提示词的混合专家层中 token 最多的那些专家在 GPU 上计算，其余专家由线程计算：默认是每层 (token, 专家) 对的一半（`--gpu-share`），且每个这样的专家至少有 8 个 token。gate/up 为 Q4_K、down 为 Q4_K 或 Q5_K 的层才能上 GPU：Qwen4-35B-A3B 的 40 层中有 32 层，其余 8 个 gate/up 为 IQ4_XS 的层留在线程上。GPU 的结果与 CPU 内核逐位相同，因此在任何比例下 token 和 logits 都与不用 GPU 时相同。引擎一侧见 `GPU-DESIGN.md`，内核接口见 `shaders/KERNELS.md`，测量数据见 `results/gpu.txt`。
+RK3588 还有一个 Mali-G610 MP4 GPU。使用 `--gpu` 时，提示词的混合专家层中 token 最多的那些专家在 GPU 上计算，其余专家由线程计算：默认是每层 (token, 专家) 对的一半（`--gpu-share`），且每个这样的专家至少有 8 个 token。gate/up 为 Q4_K 或 IQ4_XS、down 为 Q4_K 或 Q5_K 的层可以上 GPU：即 Qwen4-35B-A3B 的全部 40 层，其中前 8 层的 gate/up 为 IQ4_XS。GPU 的结果与 CPU 内核逐位相同，因此在任何比例下 token 和 logits 都与不用 GPU 时相同。引擎一侧见 `GPU-DESIGN.md`，内核接口见 `shaders/KERNELS.md`，测量数据见 `results/gpu.txt`。
 
 **驱动。** 不运行任何厂商库，既没有 libmali，也没有 Mesa。`gpu.s` 通过 `/dev/mali0` 直接使用厂商内核的 kbase 驱动及其 CSF 接口（UK 1.31）：一个上下文，带一个计算队列组及其队列；由驱动分配的内存，以及导入给 GPU 的进程内存（固定并映射，`buf_my` 就是这样）；以及引擎自己写入的命令流指令环。一个批次就是一次提交：每个内核的描述符和 uniform 值、RUN_COMPUTE、对它的等待和缓存维护，最后是 CPU 等待的 SYNC_SET32。`gputest`（`build_gpu.sh`）在开发板上逐项检查这些部分，`gputest kq` 在来自文件的缓冲区上单独运行一个内核，并把输出与预期文件逐字比较。
 
@@ -746,6 +746,7 @@ RK3588 还有一个 Mali-G610 MP4 GPU。使用 `--gpu` 时，提示词的混合�
 | gate/up Q4_K，1024 × 2048 | 0.596 TOPS | **0.753 TOPS** |
 | down Q4_K，2048 × 512 | 0.590 TOPS | **0.731 TOPS** |
 | down Q5_K，2048 × 512 | 0.475 TOPS | **0.598 TOPS** |
+| gate/up IQ4_XS（`mm_iq4_gu`，int8 分块 G8），1024 × 2048 | | **0.703–0.715 TOPS** |
 
 工作组不论有多少槽位，都让 4 个 warp 停在一个分块上，因此每个专家 20–36 个 token 时有五分之一的 warp 空闲。`swq8` 处理 4,096 个槽位用时 1.00 毫秒（约 20 GB/s），写入 `buf_my` 的形式比连续写出的形式慢 0.2–0.5%。int8 点积（IDPADD）的探针在每个核心 128 个 warp 时达到每核心每周期 56.8 个通道：在 1006 MHz 下为 1.83 TOPS。
 
@@ -792,6 +793,8 @@ Qwen4-35B-A3B，886 个 token 的提示词，其矩阵乘法在 NPU 上（`--npu
 | DDR 在 2400 MHz | 15.36 | **11.71** |
 
 两个下限都提高时，75% 仍是最佳比例（65% 时 12.07 秒，85% 时 12.05 秒），token 和 logits 仍与不用 GPU 时逐位相同。
+
+**IQ4_XS 层。** 在有 G8 分块之前，前 8 层的专家留在线程上。IQ4_XS 的编码代表一张 16 个值的表，Valhall 无法在寄存器中按通道查表，因此由 A55 辅助线程查表（TBL）转换为 int8，GPU 得到 int8 分块，每个权重 9 位，而 Q4_K 为 6 位；`mm_iq4_gu` 就是去掉最小值项和解包的 Q4_K 内核，在 GPU 窗口 8 中达到 0.703–0.715 TOPS，同一窗口中 `mm_q4k_gu` 为 0.752 TOPS。在另一个窗口中（`results/gpu.txt` §16；每个提示词期间 GPU 为 1000 MHz、DDR 为 2400 MHz，每项三次运行，取中位数）：75% 的对放到 GPU 上时，IQ4_XS 层也在 GPU 上为 10.97 秒，不在时（上一个版本）为 11.69 秒；65% 为 11.38 秒，85% 为 11.41 秒；不用 GPU 为 15.42 秒。`--gpu-check` 发现全部 40 层相等，每个请求的 logits 都与不用 GPU 时相同。
 
 **生成**不变。解码留在 CPU 上，受内存带宽限制，而 GPU 无法增加带宽：CPU 单独读取为 21.4 GB/s，CPU 与 GPU 同时读取为 20.7 GB/s。
 
