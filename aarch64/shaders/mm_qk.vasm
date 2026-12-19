@@ -1,8 +1,8 @@
 ; SPDX-License-Identifier: MIT
-; mm_qk: the prompt's expert matmul on G4K (Q4_K) or G5K (Q5_K) weights
-; (aarch64/shaders/KERNELS.md): out[p][i] for every pair slot p of a batch and
-; row i of its expert's matrix, with the float steps of the CPU's batch kernels
-; in their order, so the outputs have their bits.
+; mm_qk: the prompt's expert matmul on G4K (Q4_K), G5K (Q5_K) or G8 (IQ4_XS)
+; weights (aarch64/shaders/KERNELS.md): out[p][i] for every pair slot p of a
+; batch and row i of its expert's matrix, with the float steps of the CPU's
+; batch kernels in their order, so the outputs have their bits.
 ;
 ; A warp does a 64-row tile of one expert's matrix for 4 of its pair slots, one
 ; entry of the work list; a workgroup (4 warps) takes 4 consecutive entries. A
@@ -15,9 +15,15 @@
 ; Q5_K adds the fifth bits (a word F per row and sub-block) to the unpacked
 ; codes: 2 shift-and-masks and 2 adds per code word. Two sub-blocks per
 ; iteration of the loop.
+; IQ4_XS (-DTYPE=iq4, KERNELS.md section 14): the G8 tiles hold the int8
+; weights kv[code] as they are, so per half the 4 rows are loaded one by one
+; (16 int8 each, in r32-r35 and r60-r63 in turn) and meet the slots' int8
+; with no unpack, 16 IDPADD per row; then per row and slot t = Sj * xs and
+; acc += f32(sum) * t, no Mj term. The weight step (2 records, 4608 bytes) is
+; the program's own: u5 and u6 are not read, so mm_q4k_gu's FAU works as it is.
 ;
 ; Assembled per matrix kind: -DK=... (the matrix's input length, a multiple of
-; 256: dim for gate/up, exp_dim for down) and -DTYPE=q4k or q5k.
+; 256: dim for gate/up, exp_dim for down) and -DTYPE=q4k, q5k or iq4.
 ;
 ; Launch:
 ;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r55 and
@@ -31,7 +37,8 @@
 ;         slots (4, or 0 for the padding of the last workgroup), first row),
 ;         u4.w0 = M, u4.w1 = work-list entries,
 ;         u5 = 0x0F0F0F0F | 0x10101010 << 32, u6 = 2 * record (the weight bytes
-;         of an iteration), u7 = 64 (its bytes of each group of rows)
+;         of an iteration), u7 = 64 (its bytes of each group of rows);
+;         iq4 reads neither u5 nor u6
 ; -DOUT=scatter (KERNELS.md section 13): slot p's output row goes to row
 ; rowtab[p] of u0 (f32 rows of M) instead of row p, u8 = rowtab (u32 per slot).
 ; Check: scripts/valhall_qk.py runs it in the emulator against a NumPy reference
@@ -45,8 +52,16 @@
 .fau 2 rows groups of 4 quantized rows and their scale table
 .fau 3 work the work list, 16 bytes per warp
 .fau 4 dims w0 = M, w1 = work-list entries
+.ifndef TYPE
+.set TYPE "q4k"
+.endif
+.if TYPE == "iq4"
+.fau 5 masks not read (iq4)
+.fau 6 wstep not read (iq4: its weight step, 2 records = 4608 bytes, is the program's own)
+.else
 .fau 5 masks w0 = 0x0F0F0F0F, w1 = 0x10101010
 .fau 6 wstep weight bytes per iteration (2 records), 64-bit
+.endif
 .fau 7 astep 64, the bytes of a group of rows per iteration, 64-bit
 .ifndef OUT
 .set OUT "slots"
@@ -64,16 +79,17 @@
 .if K % 256 != 0 or K < 256
 .error K must be a multiple of 256
 .endif
-.ifndef TYPE
-.set TYPE "q4k"
-.endif
 .if TYPE == "q4k"
 .set REC 1536
 .else
 .if TYPE == "q5k"
 .set REC 1792
 .else
-.error TYPE must be q4k or q5k
+.if TYPE == "iq4"
+.set REC 2304
+.else
+.error TYPE must be q4k, q5k or iq4
+.endif
 .endif
 .endif
 .set RS {(5 * K) >> 2}
@@ -94,6 +110,8 @@
 ;   r55 the output offset (p0 * M + row0), in floats; scatter: p0 << 16 | row0 / 64
 ;   r56:r57 weights   r58:r59 the group's rows   r60-r63 F of rows 0-3 (q5k)
 ;   float steps: r32-r35 Sj, r36-r39 Mj, r40-r47 xs, xf of slots 0-3, r48, r49 temporaries
+;   iq4: r32-r35, r60-r63 the 16 int8 of a row (rows 0, 2 and 1, 3 of a half), r52 the
+;   weight step (2 records); no Mj
 
 ; the fifth bits of code word \n of row \r (in F) at bit 4 of each byte: F shifted
 ; by 4 - 2 n (low nibbles) or 3 - 2 n (high), then & 0x10101010
@@ -174,6 +192,61 @@
 .endr
 .endm
 
+; iq4: IDPADD of row \r's 16 int8 (r\x .. r\x + 3: weights 4 w .. 4 w + 3 of the half in
+; word w) against the half's int8 of the 4 slots (r36-r51); the last one waits for slot \nx
+; (the next row's load; 9: none)
+.macro ROW8 r, x, h, nx
+.irp w, 0, 1, 2, 3
+.irp t, 0, 1, 2, 3
+.if \h == 0 and \w == 0
+    IDPADD.v4s8 r{16 + 4 * \r + \t}, r{\x + \w}, r{36 + 4 * \t + \w}, 0x0
+.else
+.if \w == 3 and \t == 3 and \nx != 9
+    IDPADD.v4s8.wait\nx r{16 + 4 * \r + \t}, r{\x + \w}, r{36 + 4 * \t + \w}, r{16 + 4 * \r + \t}
+.else
+    IDPADD.v4s8 r{16 + 4 * \r + \t}, r{\x + \w}, r{36 + 4 * \t + \w}, r{16 + 4 * \r + \t}
+.endif
+.endif
+.endr
+.endr
+.endm
+
+; iq4: half \h of sub-block \j. Row r's 16 int8 are at + 1024 h + 256 r of the record. Row 0
+; (r32-r35, slot 0) and the 4 slots' int8 (slot 1), then row 1 (r60-r63, slot 2): wait for
+; the first two. Row 2 goes into r32-r35 once row 0's IDPADDs are issued, row 3 into r60-r63
+; after row 1's; each row's last IDPADD waits for the next row. In half 1, Sj (+ 2048) goes
+; into r32-r35 once row 2's IDPADDs are issued.
+.macro HALF8 j, h
+    LOAD.i128.unsigned.slot0 @r32:r33:r34:r35, [r56:r57], offset:{REC * \j + 1024 * \h}
+.irp t, 0, 1, 2, 3
+    LOAD.i128.unsigned.slot1 @r{36 + 4 * \t}:r{37 + 4 * \t}:r{38 + 4 * \t}:r{39 + 4 * \t}, [r58:r59], offset:{\t * RS + 32 * \j + 16 * \h}
+.endr
+    LOAD.i128.unsigned.slot2.wait01 @r60:r61:r62:r63, [r56:r57], offset:{REC * \j + 1024 * \h + 256}
+    ROW8 0, 32, \h, 2
+    LOAD.i128.unsigned.slot0 @r32:r33:r34:r35, [r56:r57], offset:{REC * \j + 1024 * \h + 512}
+    ROW8 1, 60, \h, 0
+    LOAD.i128.unsigned.slot2 @r60:r61:r62:r63, [r56:r57], offset:{REC * \j + 1024 * \h + 768}
+    ROW8 2, 32, \h, 2
+.if \h == 1
+    LOAD.i128.unsigned.slot0 @r32:r33:r34:r35, [r56:r57], offset:{REC * \j + 2048}   ; Sj
+.endif
+    ROW8 3, 60, \h, 9
+.endm
+
+; iq4: the float steps of sub-block \j (Sj already loaded): per row r and slot t, in the CPU
+; kernel's order, t = Sj * xs and acc += f32(sum) * t
+.macro FLOATS8 j
+    LOAD.i128.unsigned.slot1 @r40:r41:r42:r43, [r58:r59], offset:{TAB + 32 * \j}
+    LOAD.i128.unsigned.slot1.wait01 @r44:r45:r46:r47, [r58:r59], offset:{TAB + 32 * \j + 16}
+.irp r, 0, 1, 2, 3
+.irp t, 0, 1, 2, 3
+    S32_TO_F32 r48, r{16 + 4 * \r + \t}
+    FMA.f32 r49, r{32 + \r}, r{40 + 2 * \t}, 0x0.neg                     ; t = Sj * xs
+    FMA.f32 r{4 * \t + \r}, r48, r49, r{4 * \t + \r}                     ; acc += sum * t
+.endr
+.endr
+.endm
+
     ; the warp's entry (4 workgroup + w): tile, first slot p0, slots (4, or 0), row0
     RSHIFT_AND.i32 r54, r55, 0x07060504.b00, 0xFFFFFFFF    ; warp w = local id >> 4
     LSHIFT_AND.i32 r52, r57, 0x3020100.b22, 0xFFFFFFFF
@@ -198,11 +271,23 @@
     IMUL.i32 r52, r61, r52
     SHADDX.u64 [r58:r59], rows, [r52:r53].w0, shift:0x0
     IADD_IMM.i32 r54, 0x0, #{K >> 6}
+.if TYPE == "iq4"
+    IADD_IMM.i32 r52, 0x0, #{2 * REC}                      ; the weight step
+.endif
 .irp a, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     MOV.i32 r\a, 0x0
 .endr
     NOP.reconverge                      ; the loop head is a join point
 loop:
+.if TYPE == "iq4"
+    HALF8 0, 0
+    HALF8 0, 1
+    FLOATS8 0
+    HALF8 1, 0
+    HALF8 1, 1
+    FLOATS8 1
+    SHADDX.u64 [r56:r57], [r56:r57], [r52:r53].w0, shift:0x0
+.else
     HALF 0, 0
     HALF 0, 1
     FLOATS 0
@@ -210,6 +295,7 @@ loop:
     HALF 1, 1
     FLOATS 1
     SHADDX.u64 [r56:r57], [r56:r57], wstep, shift:0x0
+.endif
     SHADDX.u64 [r58:r59], [r58:r59], astep, shift:0x0
     IADD_IMM.i32 r54, r54, #0xFFFFFFFF
     BRANCHZ.reconverge r54, offset:loop

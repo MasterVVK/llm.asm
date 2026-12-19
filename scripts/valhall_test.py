@@ -370,6 +370,16 @@ def check_records(r, name, rec, n, checksum):
             f'{name}: checksums {rec[:4, 8].tolist()} expected {want[:4].tolist()}')
 
 
+# mm_iq4_gu (TYPE iq4) beyond the standard case: (M, K, slots, seed, extreme, u5/u6). extreme
+# draws edge values (valhall_qk.make_rows_iq4, make_x_extreme: |kv| = 127, |x| = 127, scales
+# -32 and 31, fp16 d subnormal and huge, subnormal xs and t = Sj * xs, subnormal outputs);
+# u5 = u6 = 0 shows that the kernel reads neither (it takes mm_q4k_gu's FAU as it is).
+IQ4_CASES = [(64, 256, [1, 4], 2, False, None), (128, 512, [7, 2], 3, False, None),
+             (64, 1024, [6], 4, False, None), (64, 256, [3, 9, 2], 5, True, None),
+             (128, 512, [6], 6, True, None), (64, 2048, [3], 7, True, None),
+             (64, 512, [3], 8, False, (0, 0))]
+
+
 def test_shaders(r):
     import numpy as np
     import valhall_emu as ve
@@ -402,6 +412,12 @@ def test_shaders(r):
             fails = vq.check(defines['TYPE'], 64, defines['K'], [5, 1], seed=1, verbose=False,
                              scatter=defines.get('OUT') == 'scatter')
             r.check(fails == 0, f'{name}: kernel vs the reference of the CPU kernels')
+            if defines['TYPE'] == 'iq4':
+                for M, K, slots, seed, extreme, u56 in IQ4_CASES:
+                    fails = vq.check('iq4', M, K, slots, seed, verbose=False, extreme=extreme, u56=u56)
+                    r.check(fails == 0, f'{name} (K {K}, M {M}, slots {slots}, seed {seed}'
+                                        f'{", extreme" if extreme else ""}{", u5 = u6 = 0" if u56 else ""}): '
+                                        'kernel vs the reference of the CPU kernel')
             continue
         if name.startswith('swq8'):
             import valhall_swq8 as vs

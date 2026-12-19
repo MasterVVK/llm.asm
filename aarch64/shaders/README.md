@@ -5,7 +5,8 @@ for a driver that talks to the kernel directly (no libmali, no Mesa at run
 time). The sources are assembled offline by `scripts/valhall_asm.py`. The
 probes and the expert kernel `mm_qk` have run on the board (`mm_qk` with the
 CPU kernels' bits); `swq8` and `mm_qk`'s scatter form have been checked in the
-emulator, against the CPU's steps, so far.
+emulator, against the CPU's steps, so far. So has `mm_iq4_gu` (IQ4_XS gate/up
+on G8 tiles, `KERNELS.md` section 14), which has not run on the board yet.
 
 | File | Purpose |
 |---|---|
@@ -16,7 +17,7 @@ emulator, against the CPU's steps, so far.
 | `probe_ls.vasm` | load bandwidth of LOAD.i128, .i64 or .i32 (`WIDTH`), coalesced / broadcast / strided |
 | `probe_kmix.vasm` | the instruction and load mix of a Q4_K kernel with 2 rows x 4 tokens per thread, llama.cpp rows or 16-row interleaved codes |
 | `probe_kmix44.vasm` | the same with 4 rows x 4 tokens per thread, the codes loaded once, and the CPU kernels' float steps |
-| `mm_qk.vasm` | the prompt's expert matmul on G4K / G5K weights (`KERNELS.md`), bit-identical to the CPU's Q4_K / Q5_K batch kernels; `-DOUT=scatter` writes each slot's row where a table says (`KERNELS.md` section 13) |
+| `mm_qk.vasm` | the prompt's expert matmul on G4K / G5K / G8 weights (`KERNELS.md`), bit-identical to the CPU's Q4_K / Q5_K / IQ4_XS batch kernels (`-DTYPE=iq4`: IQ4_XS gate/up, `KERNELS.md` section 14); `-DOUT=scatter` writes each slot's row where a table says (`KERNELS.md` section 13) |
 | `swq8.vasm` | SwiGLU and its int8 quantization between gate/up and down, the bytes of the CPU's `silu_mul` and `quantize_core` (`KERNELS.md` section 12) |
 | `common.vinc` | clock reads and the probe record (included by the probes) |
 | `shaders.txt` | the variants to build: name, source, `-D` options |
@@ -26,8 +27,9 @@ emulator, against the CPU's steps, so far.
 
 ```
 aarch64/shaders/build.sh                       # build/shaders/NAME.{bin,meta,lst,mesa}
-python3 -I scripts/valhall_test.py             # offline tests, about 40 s
+python3 -I scripts/valhall_test.py             # offline tests, about 75 s
 python3 -I scripts/valhall_qk.py --type q5k    # one kernel check (KERNELS.md)
+python3 -I scripts/valhall_qk.py --type iq4 --extreme   # IQ4_XS on G8, edge values
 python3 -I scripts/valhall_qk.py --scatter     # the scatter form
 python3 -I scripts/valhall_swq8.py             # swq8 against the CPU's steps
 python3 -I scripts/valhall_mesa_check.py --mesa MESA --wheels WHEELS
@@ -90,7 +92,7 @@ table below and in `NAME.meta`.
 | probe_ls_* | 64 | 0x00000018 | 0x1000 | 64x1x1 (a multiple of 16) | u0 = out, u1 = src, u2 = iterations \| mask << 32, u3 = lane_stride \| warp_stride << 32 | out: 48 bytes per invocation; src: mask + 1 + 15 * lane_stride + 8 * STEP bytes, 16-byte aligned |
 | probe_kmix_* | 64 | 0x00000018 | 0x1000 | 256x1x1 (a multiple of 16) | u0 = out, u1 = base, u2 = iterations \| mask << 32, u3 = lane_stride \| activation offset << 32 | see the header of `probe_kmix.vasm` |
 | probe_kmix44 | 64 | 0x00000018 | 0x1000 | 256x1x1 (a multiple of 16) | u0 = out, u1 = base, u2 = iterations \| mask << 32, u3 = 2047 \| activation offset << 32 | see the header of `probe_kmix44.vasm` |
-| mm_q4k_gu, mm_q4k_dn, mm_q5k_dn (and `_sc`) | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0-u7 (`_sc`: u0-u8), `KERNELS.md` sections 6 and 13 | `KERNELS.md` sections 2-5 |
+| mm_q4k_gu, mm_q4k_dn, mm_q5k_dn (and `_sc`), mm_iq4_gu | 64 | 0x00000018 | 0x0280 (r55, r57) | 64x1x1, a workgroup per 4 work-list entries | u0-u7 (`_sc`: u0-u8; mm_iq4_gu does not read u5, u6), `KERNELS.md` sections 6, 13 and 14 | `KERNELS.md` sections 2-5 and 14 |
 | swq8 | 64 | 0x00000018 | 0x1000 | 64x1x1, `ceil(slots * B / 64)` workgroups | u0 = gate/up outputs, u1 = grouped rows, u2 = slots, u3-u15 constants (`KERNELS.md` section 12) | in: `8E` bytes per slot; out: `6E` bytes per group of 4 slots |
 
 For `probe_ls_*`:

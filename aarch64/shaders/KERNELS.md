@@ -1,11 +1,12 @@
 # GPU expert kernels: interface
 
 This is the contract between the GPU kernels for the prompt's mixture-of-experts
-matmuls (Q4_K gate/up, Q5_K down) and the engine code that feeds them
-(`aarch64/gpux.s`: weight ring, activation rows, dispatches). The kernels' aim
-is to give **the same bits as the CPU's batch kernels** (`matmul_q4k_4x4b_*`,
-`matmul_q5k_4x4b_*` in `aarch64/matmulq4.s`), so a layer's output does not
-depend on which experts ran on the GPU. Two more pieces keep a batch on the GPU
+matmuls (Q4_K or IQ4_XS gate/up, Q4_K or Q5_K down) and the engine code that
+feeds them (`aarch64/gpux.s`: weight ring, activation rows, dispatches). The
+kernels' aim is to give **the same bits as the CPU's batch kernels**
+(`matmul_q4k_4x4b_*`, `matmul_q5k_4x4b_*` in `aarch64/matmulq4.s`,
+`matmul_iq4xs_4x4b_*` in `aarch64/matmuliq.s`: §14), so a layer's output does
+not depend on which experts ran on the GPU. Two more pieces keep a batch on the GPU
 from gate/up to the outputs: SwiGLU with its int8 quantization between the two
 matmuls (`swq8`, §12, the bytes of the CPU's `silu_mul` and `quantize_core`) and
 a form of the matmul that writes each slot's output row where a table says, such
@@ -211,10 +212,11 @@ row to row `rowtab[p]` of the output instead.
 
 One dispatch per batch and matrix kind (gate/up, then down), launched as
 `gputest`'s `hello`:
-- the kernel `mm_qk.vasm`, assembled per matrix kind with `-DTYPE=q4k|q5k
+- the kernel `mm_qk.vasm`, assembled per matrix kind with `-DTYPE=q4k|q5k|iq4
   -DK=...`: `shaders.txt` builds `mm_q4k_gu` (K = 2048), `mm_q4k_dn` and
-  `mm_q5k_dn` (K = 512), and the scatter forms `mm_q4k_dn_sc`, `mm_q5k_dn_sc`
-  (`-DOUT=scatter`, §13);
+  `mm_q5k_dn` (K = 512), the scatter forms `mm_q4k_dn_sc`, `mm_q5k_dn_sc`
+  (`-DOUT=scatter`, §13), and `mm_iq4_gu` (K = 2048, IQ4_XS gate/up on G8
+  tiles, §14);
 - `.regs 64`, flush-to-zero mode 0: SPD word 0 = `0x00000018`;
 - preloads r55 (local id; warp = id >> 4) and r57 (workgroup id): SPD word 1 =
   `0x0280`;
@@ -252,7 +254,8 @@ workgroup `g` taking entries `4g .. 4g + 3`:
 | u6 | weight bytes per loop iteration: 3072 (G4K) or 3584 (G5K) |
 | u7 | 64 (the rows' bytes per loop iteration) |
 
-The scatter form adds u8, its row table (§13).
+The scatter form adds u8, its row table (§13). `mm_iq4_gu` reads neither u5
+nor u6 (§14), so its dispatch can pass `mm_q4k_gu`'s table as it is.
 
 u6 and u7 are read as 64-bit operands. Arm's encoding of the upper word of a
 64-bit uniform (widen `w1`) is reserved in Mesa's description, so the kernel
@@ -403,6 +406,9 @@ Bit-identical so far:
 - `scripts/valhall_test.py` runs the built variants this way;
 - the Mesa cross-check passes on all their instructions.
 
+IQ4_XS (`--type iq4`, §14) adds the model of `repack_iq4xs_4x4`, G8 and the
+IQ4_XS batch kernel, with edge values (`--extreme`).
+
 `scripts/valhall_swq8.py` checks `swq8` the same way (§12).
 
 On the board: every kernel's output against the CPU's bits with `gputest kq`
@@ -486,6 +492,10 @@ gputest kq mm_q4k_gu.bin wgs=WGS wg=64 regs=64 preload=0x0280 task=4 repeat=R \
 
 `CASE.expect` holds the CPU kernels' bits for every slot, the padding
 included.
+
+`mm_iq4_gu` (§14), with `valhall_qk.py --type iq4 --write CASE`, takes the same
+command with its own binary; `CASE.txt` gives U6 = 3072, `mm_q4k_gu`'s value,
+which it does not read.
 
 The scatter form (§13), with `valhall_qk.py --scatter --write CASE`: the row
 table is `CASE.rowtab` (in3, u8), and `CASE.expect` is the larger output, with
@@ -725,3 +735,171 @@ is also written by CPUs: the rows of the CPU's pairs.
   cache line.
 
 Then `gx_merge_item` and its copies go (`gx_scatter`).
+
+## 14. IQ4_XS gate/up: the G8 layout (`-DTYPE=iq4`)
+
+Qwen4-35B-A3B's first 8 MoE layers have IQ4_XS gate/up experts; down is Q5_K
+in all 40 layers. `mm_qk.vasm` with `-DTYPE=iq4` (`mm_iq4_gu`, K = dim) runs
+those gate/up matrices from an int8 tile layout, G8, with the CPU's bits. Their
+down matrices take the G5K path as before (`mm_q5k_dn`).
+
+**What the CPU computes** (`matmul_iq4xs_4x4b_*` in `aarch64/matmuliq.s`). Per
+pair `p` and row `i`, from `acc = +0.0`, through the sub-blocks `s = 0, 1, ...`
+in this order:
+
+```
+Sj   = fmul(f32(sc[i][s]), f32(d[i][s / 8]))      IQ4X_S2: sxtl and scvtf of sc, fcvtl of d
+isum = sum over k in sub-block s of kv[q[i][k]] * x[p][k]      int32, exact (TBL, then SDOT)
+t    = fmul(Sj, xs[p][s])
+acc  = fma(f32(isum), t, acc)                       fmla
+out[p][i] = acc
+```
+
+- `kv` is the IQ4_NL grid {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13,
+  25, 38, 53, 69, 89, 113} (`iq4_kv`); `sc = ls - 32` is a signed 6-bit scale
+  (-32..31).
+- There is no minimum term, so `xf` is not read.
+- `|isum| <= 32 * 127 * 127 = 516,128 < 2^24`, so `S32_TO_F32` is exact. `Sj`
+  is exact too (at most 5 + 11 significant bits), but the tile maker forms it
+  with the CPU's `fmul` anyway.
+- The rules of §1 hold: `FMA.f32 a, b, -0.0` for `fmul`, `FMA.f32` for
+  `fmla`, subnormals kept, round to nearest even. The A76 forms
+  (`matmul_iq4xs_4x4b_u*`) and the GEMV take the same steps in the same order.
+
+**G8** (gate/up only). Tiles of 64 rows (`M % 64 == 0`, otherwise the expert
+stays on the CPU); lane `L` owns rows `64 T + 4 L .. 64 T + 4 L + 3`, the CPU
+repack's 4-row group `16 T + L`, as in G4K. A tile is `K/32` records of 2304
+bytes in increasing `s`: `72 K` bytes a tile, `1.125 M K` bytes a matrix (9 bits
+per weight against IQ4_XS's 4.5 in the asm rows). A record holds 9 chunks of
+256 bytes, lane `L`'s 16 bytes at `+ 16 L` of each:
+
+| Offset | Lane `L`'s 16 bytes |
+|---|---|
+| `+256 (4h + r)`, h = 0, 1; r = 0..3 | the int8 `kv[q]` of row `4L + r`, `k = 32 s + 16 h .. + 15`, in k order |
+| +2048 | f32 `Sj` of rows `4L .. 4L+3` |
+
+So half `h` of row `r` is one 16-byte load. Its 4 words meet the 4 words of
+that half's activations as they lie (int8, contiguous per slot, as for Q4_K):
+the int8 weights go to `IDPADD` as they are, with no unpack.
+
+**Making it from the CPU repack** (`repack_iq4xs_4x4`; the engine's
+`gx_tiles8`). Per 4-row group and super-block, 576 source bytes:
+- a 64-byte header: `sc_j` of rows 0..3 as signed bytes `[j][r]` (`j < 4`,
+  then `j >= 4`), fp16 `d` of rows 0..3, zeros;
+- the 4 rows' codes as `repack_q4k_4x4` lays them (§2): sub-block `2g` is the
+  low nibbles of pair `g`, `2g + 1` the high ones.
+
+They give 8 records' lane pieces (1152 bytes):
+- per sub-block, the 4 rows' 32 codes looked up in `kv` (`TBL`), 16 bytes per
+  row and half;
+- `Sj` of the 4 rows by `IQ4X_S2`'s steps (`sxtl`, `scvtf`, `fcvtl`, `fmul`).
+
+`scripts/valhall_qk.py` models it (`cpu_repack_iq4`, `gpu_tiles_iq4`; and
+`tile_values_iq4` reads a tile back). Per expert of Qwen4 (1024 × 2048), the
+tile maker reads 1.125 MiB of repack and writes 2.25 MiB of G8 (G4K: 1.5 MiB).
+
+**The kernel's interface is `mm_q4k_gu`'s** (§4-§6): the same buffers, work
+list (`.meta work warp`), dispatch, 4 rows × 4 slots per thread, inputs,
+outputs and padding. Two differences:
+- the metadata says `type iq4` and `record 2304`;
+- u5 and u6 are not read. There is nothing to unpack, and the weight step (2
+  records, 4608 bytes) is the program's own constant (r52). So a dispatch can
+  pass `mm_q4k_gu`'s FAU as it is.
+
+**The kernel.** Per sub-block, per half:
+1. `LOAD.i128` row 0's 16 int8 (r32-r35), the 16 int8 of each of the 4 slots
+   (broadcast, r36-r51) and row 1's 16 int8 (r60-r63); wait for the first two.
+2. Row 0: 16 `IDPADD` (4 words × 4 slots); the last one waits for row 1.
+3. Row 2 into r32-r35, then row 1's 16 `IDPADD` (the last waits for row 2).
+   Row 3 into r60-r63, then row 2's (the last waits for row 3), then row 3's.
+   In half 1, `Sj` goes into r32-r35 before row 3's `IDPADD`.
+
+Then the 2 loads of the scale table (only `xs` is used) and, per row and
+slot, `S32_TO_F32`, `t = FMA(Sj, xs, -0.0)` and `acc = FMA(f32(isum), t, acc)`.
+Two sub-blocks per iteration; the program has 443 instructions (3,584 bytes).
+
+Registers: those of §7, except
+- r32-r35 and r60-r63 hold a row's 16 int8 (rows 0, 2 and rows 1, 3), then
+  r32-r35 holds `Sj`;
+- r52 holds the weight step;
+- there is no `Mj`.
+
+That is 63 of the 64 registers, so the occupancy is `mm_q4k_gu`'s (1024 threads
+per core).
+
+Per sub-block, from the assembler's listings:
+
+| | `mm_q4k_gu` | `mm_iq4_gu` |
+|---|---|---|
+| `IDPADD` | 128 | 128 |
+| load instructions | 16 (codes 4, int8 8, Sj and Mj 2, table 2) | 19 (weights 8, int8 8, Sj 1, table 2) |
+| issue slots (fma / cvt / sfu / msg) | 243 (176 / 19 / 32 / 16) | 198 (160 / 19 / 0 / 19) |
+| cycles per core: issue, LS | 61, 64 | 50, 76 |
+| waits | 5 | 9 |
+
+**Measured on the board** (GPU window 8, `gputest kq`, the GPU at about 1000
+MHz): every output of the three cases was the CPU's bits word for word, the
+edge case's 94 subnormal words included. Window 6's shapes (16 experts, 429
+pairs in 448 slots, 1024 × 2048): `mm_iq4_gu` 2.517 ms and, run again, 2.561 ms,
+that is **0.715 and 0.703 TOPS**; `mm_q4k_gu` on its own case in the same window
+2.393 ms (0.752 TOPS, as in window 6). So the int8 weights cost about 5-7%
+against Q4_K, less than the estimates below.
+
+**Expected rate.** These estimates were made before the board ran it.
+- Without the nibble unpack the issue slots fall by 45 per sub-block. But the
+  int8 weights take twice the loads (8 instead of 4), and LS rises from 64 to
+  76 cycles per sub-block. So the kernel is bound by the loads, not the issue.
+- At `mm_q4k_gu`'s measured ratio of time to static bound (83 / 64 = 1.30,
+  window 6), 76 cycles become about 99 per active warp and sub-block:
+  0.753 × 83 / 99 = about **0.63 TOPS**. `valhall_qk.py`'s model (the bound
+  over 75 %) gives 101 cycles, 0.62 TOPS.
+- Weights from L2 rather than L1 (47.8 bytes per cycle instead of 64) make the
+  9 coalesced loads 48 cycles instead of 36, the bound 88. Q4_K's bound by
+  that count is 72, which it reached at 87 %; at 87 % the 88 give about 101
+  cycles, so the estimate holds.
+- If a kernel bound by the loads alone ran nearer its bound (the issue has a
+  third to spare), the rate could reach about 0.70 TOPS (85 %).
+- DRAM: G8 is 1.125 bytes per weight. At t ≈ 27 slots per expert that is
+  `2 t / 1.125` = 48 operations per byte, times 15.7 GB/s: 0.75 TOPS. This is
+  close to the compute rate, so DRAM may slow the dispatch further (on window
+  6's case 2.4 ms of DRAM against 2.9 ms of compute).
+- A tile is 144 KiB at K = 2048 (G4K: 96 KiB). As in §8, its weights come
+  from DRAM once only while the warps that share it stay within a few records
+  of each other; the records are 1.5 times larger, so L1 and L2 hold fewer.
+
+So on window 6's case (16 experts, 429 pairs in 448 slots, 1024 × 2048), the
+estimate was about 2.9 ms at 1000 MHz (2.6-3.3 ms), against `mm_q4k_gu`'s
+measured 2.391 ms; the board took 2.52-2.56 ms.
+
+**Validation, offline.** `scripts/valhall_qk.py --type iq4` (§9) checks the
+whole chain:
+- random asm IQ4_XS rows;
+- their CPU repack, and the G8 tiles made from it (read back to the same int8
+  weights and `Sj` bits);
+- activations quantized as `quantize_core`;
+- `reference_iq4`, the batch kernel's steps with an exactly rounded FMA;
+- `mm_iq4_gu` in the emulator, compared with it bit for bit.
+
+Bit-identical so far:
+- K = 256, 512, 1024, 2048; M = 64-192 and 1024; 1-16 experts of 1-36 slots;
+- edge values (`--extreme`): `kv` -127 and 113, blocks whose int8 are all
+  ±127, scales -32 and 31, fp16 `d` subnormal, huge and zero of either sign;
+  per case hundreds to thousands of subnormal `t = Sj * xs`, tens of subnormal
+  outputs, outputs up to 1e33;
+- u5 = u6 = 0 (they are not read);
+- `scripts/valhall_test.py` runs 8 such cases;
+- the board package's three cases (the real one with all 448 workgroups),
+  emulated from the built binary and compared with their expected files word
+  for word;
+- the Mesa cross-check passes on all 443 instructions.
+
+The checks catch mistakes: the float steps in another order (`f32(isum) *
+Sj` first), a wrong offset of `Sj` or of a row, each give differing outputs; a
+missing reset of the int sums is rejected by the assembler.
+
+**On the board**, `gputest kq` (§11) with `valhall_qk.py --type iq4 --write`
+files, in this order:
+1. a small case of typical values;
+2. a small case of edge values, which checks that the GPU's FMAs keep
+   subnormals as the CPU does;
+3. window 6's shapes, A/B against `mm_q4k_gu` on window 6's own case.

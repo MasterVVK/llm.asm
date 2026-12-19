@@ -29,4 +29,5 @@ mm_q4k_dn           mm_qk.vasm          -DTYPE=q4k -DK=512
 mm_q5k_dn           mm_qk.vasm          -DTYPE=q5k -DK=512
 mm_q4k_dn_sc        mm_qk.vasm          -DTYPE=q4k -DK=512 -DOUT=scatter
 mm_q5k_dn_sc        mm_qk.vasm          -DTYPE=q5k -DK=512 -DOUT=scatter
+mm_iq4_gu           mm_qk.vasm          -DTYPE=iq4 -DK=2048
 swq8                swq8.vasm           -DE=512
