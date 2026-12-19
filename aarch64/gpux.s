@@ -146,9 +146,10 @@
         .equ GX_RLOG_MAX,     16384             // tokens of a prompt whose logits fit
         .equ GX_RMIN,         MAX_BATCH         // fewer tokens: the CPU's router
         .equ GX_RFAU,         6                 // mvb's FAU entries
-        .ifndef GX_RORDER                       // the router's work list: 0 tile
-        .equ GX_RORDER,       0                 // after tile, each tile's tokens; 1
-        .endif                                  // per 4 tiles token after token
+        .ifndef GX_RORDER                       // the router's work list: 1 per 4
+        .equ GX_RORDER,       1                 // tiles token after token (GPU
+        .endif                                  // window 9: 2.7 times faster than 0,
+                                                // tile after tile)
         // the kernels
         .equ GXN_GU,          0                 // mm_q4k_gu: G4K, K = dim
         .equ GXN_DN4,         1                 // mm_q4k_dn: G4K, K = exp_dim
@@ -4719,11 +4720,11 @@ gx_rq_drain:
 // (layer l, B tokens from row r of the prompt) by mvb over the layer's B16T
 // tiles (KERNELS.md section 15). Its work list (gx_rwl, an entry per warp:
 // per tile T, per token t of the pass, 16 bytes: u32 the tile's offset in the
-// layer's tiles, t, its output row r + t, the tile's first row 32 T; tile
-// after tile, so that the 16 warps of a task share their tile in L1, or with
-// GX_RORDER = 1 per group of 4 tiles token after token, so that the 4 warps
-// of a workgroup share the token's x: which is faster is the board's
-// question), then out of the caches; its FAU table (GXD_FAUR: u0 the logits, u1 the layer's
+// layer's tiles, t, its output row r + t, the tile's first row 32 T; per group
+// of 4 tiles token after token, so that the 4 warps of a workgroup share the
+// token's x, which in GPU window 9 took 2.56 ms a pass of 256 tokens against
+// 7.04 ms tile after tile, with each tile's tokens in turn (GX_RORDER = 0,
+// which re-reads x), then out of the caches; its FAU table (GXD_FAUR: u0 the logits, u1 the layer's
 // tiles, u2 the pass's first row of buf_mbxb at the import's GPU address, u3
 // a row's bytes, u4 the work list, u5 M = experts | entries << 32); one
 // submission (REQ_RESOURCE, the router's timestamps cleared, the dispatch by
