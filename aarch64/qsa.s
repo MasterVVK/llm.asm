@@ -35,6 +35,7 @@
 
         .text
         .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
+        .global qsa_pf_pre
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
 // after the arena, when Q4F_QSA), as offsets first and then one mapping: the
@@ -258,7 +259,8 @@ qsa_dec:
 // buf_bxb, their rotations in buf_bcos / buf_bsin): the raw keys into the
 // layer's ring in order, each block's key when a token ends it; with a token
 // past the budget, the queries of all B tokens (the rows of qsa_q, for
-// qsa_pf_grp). qsa_st[0] = 0.
+// qsa_pf_grp). qsa_st[0] = 0. The raw keys and the queries' matmuls as
+// qsa_pf_pre made them for this pass, if it did (qsa_pre).
 qsa_pf:
         stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
@@ -277,17 +279,14 @@ qsa_pf:
         cbz     x9, 9f                          // no indexer
         ldr     x23, [x19, #CTX_DESC7]
         add     x23, x23, x20, lsl #7
-        ldr     x24, [x19, #CTX_MMAP_BASE]
-        ldr     x0, [x23, #D7_IK]               // the raw keys
-        add     x0, x0, x24
-        ldr     x1, [x19, #CTX_BUF_BXB]
-        ADR_L   x2, qsa_kb
-        ldr     x2, [x2]
-        mov     x3, #QSA_D
-        ldr     x4, [x19, #CTX_DIM]
-        mov     x5, x21
-        bl      q4_bmm
-        mov     x25, #0                         // token of the pass
+        ADR_L   x9, qsa_pre                     // the raw keys
+        ldr     x9, [x9]
+        tbnz    x9, #0, 5f
+        mov     x0, x23
+        mov     x1, x21
+        mov     x2, #0
+        bl      qsa_bmm
+5:      mov     x25, #0                         // token of the pass
 1:      cmp     x25, x21
         b.hs    3f
         add     x9, x22, x25                    // its position
@@ -320,16 +319,14 @@ qsa_pf:
         ldr     x10, [x10]                      // (mtp_kv_batch): no queries
         cbnz    x10, 9f
         mov     x26, #1
-        ldr     x0, [x23, #D7_IQ]               // the queries
-        add     x0, x0, x24
-        ldr     x1, [x19, #CTX_BUF_BXB]
-        ADR_L   x2, qsa_q
-        ldr     x2, [x2]
-        mov     x3, #(QSA_H * QSA_D)
-        ldr     x4, [x19, #CTX_DIM]
-        mov     x5, x21
-        bl      q4_bmm
-        mov     x25, #0
+        ADR_L   x9, qsa_pre                     // the queries
+        ldr     x9, [x9]
+        tbnz    x9, #1, 6f
+        mov     x0, x23
+        mov     x1, x21
+        mov     x2, #1
+        bl      qsa_bmm
+6:      mov     x25, #0
 4:      cmp     x25, x21
         b.hs    9f
         ADR_L   x0, qsa_q
@@ -346,12 +343,82 @@ qsa_pf:
         bl      qsa_qprep
         add     x25, x25, #1
         b       4b
-9:      mov     x0, x26
+9:      ADR_L   x9, qsa_pre
+        str     xzr, [x9]
+        mov     x0, x26
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #80
+        ret
+
+// void qsa_pf_pre(uint64 layer x0, uint64 B x1, uint64 pos0 x2): qsa_pf's
+// matmuls of the pass ahead of it (q35_prefill: while the NPU runs the fused
+// projection, as they read only the rows of buf_bxb): the raw keys, and the
+// queries when qsa_pf will need them (a token past the budget); qsa_pre says
+// which it made, and qsa_pf takes those as they are
+qsa_pf_pre:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x20, x0
+        mov     x21, x1
+        mov     x22, x2
+        ADR_L   x9, qsa_pk
+        ldr     x9, [x9, x20, lsl #3]
+        cbz     x9, 9f                          // no indexer
+        ADR_L   x19, g_ctx
+        ldr     x0, [x19, #CTX_DESC7]
+        add     x0, x0, x20, lsl #7
+        mov     x1, x21
+        mov     x2, #0
+        bl      qsa_bmm
+        mov     x9, #1                          // the keys
+        add     x10, x22, x21                   // qsa_pf's test: the last token's
+        lsr     x10, x10, #2                    // visible blocks past keep, and
+        ADR_L   x11, qsa_keep                   // not the MTP block's entries
+        ldr     x11, [x11]
+        cmp     x10, x11
+        b.ls    8f
+        ADR_L   x10, tf_kvonly
+        ldr     x10, [x10]
+        cbnz    x10, 8f
+        ldr     x0, [x19, #CTX_DESC7]
+        add     x0, x0, x20, lsl #7
+        mov     x1, x21
+        mov     x2, #1
+        bl      qsa_bmm
+        mov     x9, #3                          // and the queries
+8:      ADR_L   x10, qsa_pre
+        str     x9, [x10]
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void qsa_bmm(const uint64 *desc x0, uint64 B x1, uint64 q x2): the raw
+// keys (q = 0: the layer's k rows, into qsa_kb) or the queries (q = 1: its
+// q rows, into qsa_q) of the pass's B tokens, from their rows of buf_bxb
+qsa_bmm:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_MMAP_BASE]
+        mov     x5, x1
+        ldr     x4, [x9, #CTX_DIM]
+        ldr     x1, [x9, #CTX_BUF_BXB]
+        cbnz    x2, 1f
+        ldr     x0, [x0, #D7_IK]
+        ADR_L   x2, qsa_kb
+        mov     x3, #QSA_D
+        b       2f
+1:      ldr     x0, [x0, #D7_IQ]
+        ADR_L   x2, qsa_q
+        mov     x3, #(QSA_H * QSA_D)
+2:      add     x0, x0, x10
+        ldr     x2, [x2]
+        bl      q4_bmm
+        ldp     x29, x30, [sp], #16
         ret
 
 // void qsa_pf_grp(uint64 layer x0, uint64 b0 x1, uint64 n x2, uint64 pos0
@@ -1032,6 +1099,7 @@ qsa_sel:  .skip 8               // [QSA_G][keep] blocks
 qsa_scs:  .skip 8               // bytes of a row of qsa_sc
 qsa_sls:  .skip 8               // of qsa_sel
 qsa_gp:   .skip 16              // qsa_pf_grp: the layer, the group's first token
+qsa_pre:  .skip 8               // qsa_pf_pre: 1 the raw keys of the pass made, 3 and the queries
         .p2align 6
 qsa_tmp:  .skip (QSA_D * 4)     // a block's mean
 qsa_cs:   .skip 512             // cos, sin of a block's first position

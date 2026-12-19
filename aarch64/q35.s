@@ -64,6 +64,17 @@
         ADR_L   x9, g_ktab
         str     x10, [x9]
         .endm
+        .macro  QP_DNBA                 // q35_prefill: DeltaNet's b and a of the
+        ldr     x0, [x27, #D_DTA]       // pass's tokens from their rows of
+        add     x0, x0, x22             // buf_bxb (dnb_ba_item), and the gates
+        str     x0, [x28, #QP_DTA]      // from them (dnb_gates_item): the
+        ADR_L   x0, dnb_ba_item         // steps of the layer that need not
+        mov     x1, x26                 // the fused projection
+        bl      tp_for
+        ADR_L   x0, dnb_gates_item
+        mov     x1, x26
+        bl      tp_for
+        .endm
         .macro  SET_KTAB_LMH            // the LM head's (Q6_K in v7 files with
         ADR_L   x9, g_lmh_wt            // Q4F_LMH6)
         ldr     w10, [x9]
@@ -967,15 +978,18 @@ dn_slot_bytes:
 // input of the next matmul, q35_rows_item its outputs into buf_dnb,
 // dnb_qn_item the gated buf_batt into the input of O, npu_silu_item and
 // q35_shadd_item the shared expert); DeltaNet, the attention and the
-// experts stay on the threads. In v7 (q4.s) gated residuals over the
-// streams of every token take the place of the norms (q4_pf_mix before the
-// mixer and the MLP, q4_pf_hadd and q4_pf_hy add their outputs to the
-// streams), PLE runs at the start of its layer (q4_pf_ple) and the final
-// mixer of the last token's streams is the final norm (q4_pf_final). With
-// the NPU the mixers' matmuls run there too (q35_mixn), their norms, silu
-// and means on the threads; the blocks' inputs in buf_bxb go into the inputs
-// of the fused projection and of gate/up (q35_pack_item), and the outputs of
-// O come back into those rows (q35_rows_item) for q4_pf_hadd.
+// experts stay on the threads. While the NPU runs the fused projection the
+// threads compute what reads only its input rows of buf_bxb: DeltaNet's b,
+// a and gates (QP_DNBA), the indexer's raw keys and queries (qsa_pf_pre).
+// In v7 (q4.s) gated residuals over the streams of every token take the
+// place of the norms (q4_pf_mix before the mixer and the MLP, q4_pf_hadd and
+// q4_pf_hy add their outputs to the streams), PLE runs at the start of its
+// layer (q4_pf_ple) and the final mixer of the last token's streams is the
+// final norm (q4_pf_final). With the NPU the mixers' matmuls run there too
+// (q35_mixn), their norms, silu and means on the threads; the blocks' inputs
+// in buf_bxb go into the inputs of the fused projection and of gate/up
+// (q35_pack_item), and the outputs of O come back into those rows
+// (q35_rows_item) for q4_pf_hadd.
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
@@ -1240,21 +1254,14 @@ q35_prefill:
         MPROF   16
         ldr     x0, [x27, #D_KIND]
         cbnz    x0, .Lqp_attn
-        ADR_L   x0, dnb_ba_item                 // DeltaNet
-        mov     x1, x26
-        bl      tp_for
-        ADR_L   x0, dnb_conv_item
-        ldr     x1, [x19, #CTX_NKH]
+        QP_DNBA                                 // DeltaNet: b, a, the gates (with
+.Lqp_dn:                                        // the NPU while it ran the fused
+        ADR_L   x0, dnb_conv_item               // projection), the convolution,
+        ldr     x1, [x19, #CTX_NKH]             // the L2 norms
         ldr     x2, [x19, #CTX_NVH]
         add     x1, x2, x1, lsl #1              // channels / 128
         bl      tp_for
         ADR_L   x0, dnb_norm_item
-        mov     x1, x26
-        bl      tp_for
-        ldr     x0, [x27, #D_DTA]               // the gates of each token
-        add     x0, x0, x22
-        str     x0, [x28, #QP_DTA]
-        ADR_L   x0, dnb_gates_item
         mov     x1, x26
         bl      tp_for
         MPROF   17
@@ -1624,9 +1631,20 @@ q35_prefill:
         bl      tp_for
         ADR_L   x9, fb_post
         str     xzr, [x9]
-.Lqp_npu_proj:
+.Lqp_npu_proj:                                  // the fused projection; while the
+        mov     x0, x24                         // NPU runs it, the threads' steps
+        bl      npu_mm_go                       // of the pass on its inputs alone
+        ldr     x0, [x27, #D_KIND]              // (the rows of buf_bxb): DeltaNet's
+        cbnz    x0, 41f                         // b, a and gates, the indexer's
+        QP_DNBA                                 // raw keys (and queries past its
+        b       42f                             // budget: qsa_pf_pre)
+41:     ldr     x0, [x19, #CTX_Q4F]
+        tbz     x0, #2, 42f
         mov     x0, x24
-        bl      npu_mm_run
+        mov     x1, x26
+        mov     x2, x25
+        bl      qsa_pf_pre
+42:     bl      npu_mm_end
         cbnz    x0, .Lqp_npu_err
         ldr     x0, [x28, #QP_DNB]
         ldr     x1, [x28, #QP_ROW]
@@ -1637,7 +1655,10 @@ q35_prefill:
         add     x1, x26, #3
         lsr     x1, x1, #2
         bl      tp_for
-        b       .Lqp_mix
+        MPROF   16
+        ldr     x0, [x27, #D_KIND]
+        cbnz    x0, .Lqp_attn
+        b       .Lqp_dn
 .Lqp_npu_out:                                   // the NPU: buf_batt (gated) into
         mov     x0, #1                          // the input of O, O
         mov     x1, x26

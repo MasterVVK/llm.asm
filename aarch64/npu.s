@@ -338,6 +338,7 @@
         .text
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
+        .global npu_mm_go, npu_mm_end
         .global npu_mm_submit, npu_mm_wait, npu_mm_post, npu_use, npu_hok, npu_pipe_ok
         .global npu_finite, npu_prompt_save, npu_prompt_reset, npa_rewind
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
@@ -2609,14 +2610,31 @@ npu_mm_post:
 
 // int npu_mm_run(uint64 layer x0) -> 0, else the ioctl's error: the matmul
 // of npu_mm_in in slot 0, waited for; then npu_up describes its outputs (and
-// npk the slot's last input)
+// npk the slot's last input). Its two halves for a caller whose threads have
+// work that needs neither the matmul's input buffer nor its outputs:
+// npu_mm_go (the start, and meanwhile a matmul of the next layer's weights
+// when it is of the ring), then that work, then npu_mm_end (the wait).
 npu_mm_run:
+        stp     x29, x30, [sp, #-16]!
+        bl      npu_mm_go
+        bl      npu_mm_end
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void npu_mm_go(uint64 layer x0): npu_mm_run's start
+npu_mm_go:
         stp     x29, x30, [sp, #-32]!
         str     x0, [sp, #24]
         mov     x1, #0
         bl      npu_mm_submit
         ldr     x0, [sp, #24]           // meanwhile the next layer's weights
         bl      npu_ring_pf             // (the ring)
+        ldp     x29, x30, [sp], #32
+        ret
+
+// int npu_mm_end(void) -> 0, else the ioctl's error: npu_mm_run's wait
+npu_mm_end:
+        stp     x29, x30, [sp, #-32]!
         bl      npu_mm_wait
         cbnz    x0, 9f
         .ifdef NPU_PROF
