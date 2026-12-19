@@ -2,13 +2,17 @@
 
 `gpux.s` runs part of each layer's experts on the GPU, while the threads run the rest. The kernels are in `shaders/KERNELS.md`: `mm_qk` (Q4_K gate/up, Q4_K or Q5_K down; its scatter form writes each output row where a table says; as `mm_iq4_gu`, IQ4_XS gate/up on G8 tiles) and `swq8` (SwiGLU and its int8 quantization). They give the CPU's bits, so the logits do not depend on which experts ran on the GPU.
 
-Without `--gpu` nothing runs differently. Without the kernels, the dispatches are empty jobs and those experts run on the threads.
+With Qwen4 the GPU also computes the router's logits, pass by pass during the prompt (`mvb_k2048`, KERNELS.md section 15: the layers' BF16 router rows times the experts' input rows, with the bits of `moe_dot4_a16`). See "The router's logits" below.
+
+Without `--gpu` nothing runs differently. Without the kernels, the dispatches are empty jobs and those experts run on the threads; without `mvb_k2048` the router runs on the threads, as before.
 
 ## Where it plugs in
 
 `moe_layer_batch` (`moe.s`) runs one layer's experts for all the tokens of a prompt. Both `moe_prefill` (v5) and `q35_prefill` (v6, v7) call it once per layer.
 
 After the router and the counting sort, `gpux_select` picks the GPU's experts. The loop over experts then skips them, and after the loop `gpux_wait` reports whether the GPU's outputs are in `buf_my`. If they are not (no kernels, a failure, `--gpu-check`), a second pass of the loop runs those experts on the threads. Then `moe_acc_item` adds every token's outputs in its order of choice, as before.
+
+Before the router's items, `gpux_rwait` says whether the GPU's logits of the layer are there (`q35_prefill` posted them after each pass's MLP mixer). If so, `moe_rsel_item` makes the choices and weights from them; else `moe_router_item` computes them on the threads, as before.
 
 Decode (`moe_ffn`) and the passes of up to 5 tokens (`moe_few`) do not change.
 
@@ -26,16 +30,24 @@ It allocates the GPU memory, about 175 MiB for Qwen3.6 or Qwen4 (`gpu_alloc_limi
 | gate/up outputs, down rows | a batch's: 4096 slots |
 | work lists | one per kind, in two sets (by the batch's parity) |
 | warm-up work list | `--gpu-warm` |
-| descriptors | one uncached page: TSD, an SPD per kernel, a FAU table of 16 entries per kind and set |
+| descriptors | one uncached page: TSD, an SPD per kernel, a FAU table of 16 entries per kind and set, the warm-up's and the router's |
+
+With `mvb_k2048`, two more (`gx_rinit`, `gpu_alloc_limit` raised by them), outside that table:
+
+| Buffer | Contents |
+|---|---|
+| router tiles | every layer's router in B16T tiles: 40 MiB for Qwen4 (256 × 2048 BF16 a layer) |
+| router logits | [token][expert] f32 of up to min(max_seq, 16384) tokens (1 KiB a token), then the work list of a pass (8 tiles × 256 tokens × 16 bytes) |
 
 It loads the kernels from `--gpu-kernels` (default `build/shaders`), each only if its `.meta` fits the model:
 - `mm_q4k_gu` (K = dim), `mm_q4k_dn`, `mm_q5k_dn` (K = exp_dim): the type, K and `meta work warp`;
 - `mm_q4k_dn_sc`, `mm_q5k_dn_sc`: the same and `meta out scatter`;
 - `mm_iq4_gu` (K = dim): `type iq4`, K and `meta work warp`;
 - `swq8`: `meta E` = exp_dim and its `meta threads_per_slot`;
+- `mvb_k2048`: `meta work warp`, `meta K` = dim and `meta tile_bytes` = 64 dim;
 - each SPD takes `spd_word0` and `preload_mask` from the meta.
 
-If `mm_q4k_gu` is missing, none is used. A missing down kernel keeps its layers on the threads, a missing scatter form leaves the merge, a missing `swq8` SwiGLU on the threads, a missing `mm_iq4_gu` the layers with IQ4_XS gate/up on the threads.
+If `mm_q4k_gu` is missing, none of the experts' kernels is used. A missing down kernel keeps its layers on the threads, a missing scatter form leaves the merge, a missing `swq8` SwiGLU on the threads, a missing `mm_iq4_gu` the layers with IQ4_XS gate/up on the threads. `mvb_k2048` is loaded with or without the experts' kernels; missing, the router stays on the threads.
 
 Last, it starts the GPU thread and its helpers, each pinned to a CPU of its own:
 - `--gpu-cpus LIST` (`0-2` or `0,1,2`): the GPU thread on the first, a helper on each other one; `--gpu-cpu N` is a list of one;
@@ -127,6 +139,39 @@ The cost per byte, from the instructions (the A55 has not run it yet):
 
 So per source byte G8 takes 25% fewer instructions but writes 1.5 times the bytes, all of them cleaned to the point of coherency after. An expert's gate/up at Qwen4's shapes reads the same 1.125 MiB and writes 2.25 MiB of G8 instead of 1.5 MiB of G4K. If the A55 is bound by its instructions, it makes an IQ4_XS expert's gate/up in about 0.75 times a Q4_K one's time; if by the writes, in up to 1.5 times. `--gpu-layers` gives both (tile MiB and ms per layer: layers 0-7 against 8-39).
 
+## The router's logits (`mvb`)
+
+Qwen4's routers (256 rows of 2048 a layer, in BF16 rows since `q4_rows_bf16`) cost the prompt about 0.4-0.45 s on the threads (`moe_router_item`, in MOE_PROF's slot 0). The GPU computes them pass by pass instead, while the threads and the NPU go on.
+
+**Tiles**, once (`gx_rinit`, at the end of `gpux_init`). When `mvb_k2048` is loaded, the experts are whole tiles of 32 rows and every layer's router is in BF16 rows, the pool turns the routers into B16T tiles (`gx_rt_item`; KERNELS.md section 15):
+- a tile is 32 rows, 64 K bytes (128 KiB at K = 2048), 8 a layer;
+- per 16 values `k = 16 c ..`, one KiB of four planes of 256 bytes;
+- lane L's 16 bytes in each plane: row 2 L's k 0-7, then its k 8-15, then row 2 L + 1's the same.
+
+They stay for the run (40 MiB for Qwen4). Otherwise the router stays on the threads, with a message.
+
+**Per prompt** (`gpux_rbegin`, before the layers of `q35_prefill`). The GPU takes the prompt's router when:
+- the prompt runs at least 32 tokens (MAX_BATCH: fewer are faster on the threads, and `--mtp-spec`'s passes stay there) and at most the logits' 16384;
+- its rows of `buf_mbxb` are in the GPU's address space. That is a second import (slot 1 of `gpu.s`; `buf_my`'s is slot 0), read-only for the GPU and kept while it holds the prompt's rows, as `buf_my`'s. It is made once the GPU thread is idle (`gx_idle`, which also ends a warm-up).
+
+**Per pass.** After the MLP mixer (`q4_pf_mix` on the threads, `q35_mixn` with the NPU) the pass's rows of `buf_mbxb` hold the experts' input. `q35_prefill` posts a job to the GPU thread's queue (`gpux_rpost`: the layer, B tokens, the pass's first row; `gx_rq`, 256 jobs, in order) and goes on with the shared expert and the next pass.
+
+**The GPU thread** runs the queue's jobs first whenever it wakes (`gx_rq_drain`), then the job of that generation, if any (a layer's experts, a warm-up). A post is a new generation without a job, as is `gx_idle`'s. The order is natural: a layer's jobs are posted before its experts' job, which comes only after they are done. A job (`gx_run_router`):
+- the work list, an entry per warp (16 bytes): per tile T, per token t of the pass: the tile's offset in the layer's tiles, t, its output row (the token's row of the prompt), the tile's first row 32 T. Per group of 4 tiles, token after token, so that a workgroup's 4 warps share the token's x: in GPU window 9 (`gputest kq`, about 1000 MHz) a pass of 256 tokens took 2.56 ms so, against 7.04 ms tile after tile (a build with `--defsym GX_RORDER=0`), which reads x again for every tile;
+- the FAU table: u0 the logits, u1 the layer's tiles, u2 the pass's first row of `buf_mbxb` at the import's GPU address, u3 a row's bytes, u4 the work list, u5 M (256) | entries << 32;
+- one submission, as a batch's: REQ_RESOURCE, the timestamps (a set of their own), the caches cleaned and invalidated, the dispatch (8 B warps, workgroups of 4), the caches cleaned, the completion; then the wait.
+
+**In the expert phase** `moe_layer_batch` waits for every job (`gpux_rwait`; the last pass's ran during its shared expert). If the layer's jobs covered all its tokens, `moe_rsel_item` takes each token's logits out of the CPUs' caches (DC CIVAC), copies them onto the stack and makes the choices and weights there with `moe_router_item`'s own code. The int8 rows and the counting sort follow as before.
+
+**Bits.** `mvb` does `moe_dot4_a16`'s steps: the BF16 widened exactly, 16 FMA chains from +0 per output (chain j takes k = 16 c + j), then `DOT4SUM`'s adds in its order. The choices come from the same logits by the same code, so everything after them is the threads' run.
+
+**The threads' router** (`moe_router_item`) runs instead:
+- without `mvb_k2048`, without the BF16 routers, without `--gpu` or a device;
+- for prompts below 32 tokens or above 16384;
+- when the import fails (for that prompt);
+- with `--gpu-check`, which compares the two;
+- for the layer of a failed router dispatch; the GPU is then off for the rest of the run, as for the experts.
+
 ## The work
 
 **Tiles** (`gxtile.s`, NEON). G4K/G5K come straight from the repacked copy that the CPU kernels read: the file's offsets plus `g_mm_delta`. Per 4-row group and super-block:
@@ -157,10 +202,10 @@ The STORE_STATEs are synchronous (no wait mask) and go into the event page after
 
 The GPU is not coherent with the CPUs' caches, and the rule has two halves.
 
-**Memory the GPU reads** (tiles, rows, work lists, the row table) is cleaned by the core that wrote it: DC CVAC over exactly what it wrote, then DSB, before the release that leads to the dispatch.
+**Memory the GPU reads** (tiles, rows, work lists, the row table) is cleaned by the core that wrote it: DC CVAC over exactly what it wrote, then DSB, before the release that leads to the dispatch. The router's input rows of `buf_mbxb` too: the MLP mixer's means (`q4_mean_item`, `q4_means_item`) clean the row (or the item's 2 KiB of it) while the prompt's router is on the GPU, and nothing writes those rows again in the layer. The GPU's own caches may still hold an earlier layer's lines of them; each dispatch begins with the GPU's caches cleaned and invalidated.
 
 **Memory the GPU writes** has no dirty line in a CPU's cache while it does, and its readers clean and invalidate it (DC CIVAC, the only invalidation EL0 has) after the GPU's completion and before any load:
-- `gx_gu` and `gx_out` are never written by a CPU;
+- `gx_gu`, `gx_out` and the router's logits are never written by a CPU (`moe_rsel_item` and the check DC CIVAC the logits first, and choose on a copy);
 - `buf_my` is: the threads write the rows of the CPU's pairs, and the second pass those of the GPU's. Rows are 8 KiB, so they share no line. The rows job cleans the rows of the GPU's pairs before the dispatch (CPUs wrote them in earlier layers), and after it the helpers clean and invalidate them before `moe_acc_item` reads them.
 
 The second half matters. SwiGLU once ran `silu_mul` in place on `gx_gu`, and the dirty lines it left in the caches were cleaned over the GPU's outputs for the next batch.
@@ -169,7 +214,8 @@ The second half matters. SwiGLU once ran `silu_mul` in place on `gx_gu`, and the
 
 ## Failures and teardown
 
-- **Failed dispatch or wait.** Any failure (a fault, or no completion within 2 s): that layer's GPU experts run on the threads, the threads end, and the context closes. `gpu_close` terminates the queue and the group before it releases the import, so the GPU writes nothing into `buf_my` after; the import's pages are cleaned before. The GPU stays off for the rest of the run.
+- **Failed dispatch or wait.** Any failure (a fault, or no completion within 2 s): that layer's GPU experts run on the threads, the threads end, and the context closes. `gpu_close` terminates the queue and the group before it releases the imports, so the GPU writes nothing into `buf_my` after; the imports' pages are cleaned before (`buf_mbxb`'s too: the release invalidates them in the CPUs' caches). The GPU stays off for the rest of the run.
+- **Failed router dispatch.** The same: the queue's later jobs only count as done, that layer's router runs on the threads, and the GPU is off for the rest of the run.
 - **Failed start.** If `gpux_init` fails, the run is the CPU's alone.
 - **End of the run.** `gpux_close` runs at the end of the run and of `--serve`.
 
@@ -191,15 +237,22 @@ The second one has the GPU's own times, from its timestamps and cycle counter:
 - its submissions' time from start to end, and the idle time between them within each layer;
 - the GPU thread's time for its jobs, and from each job's start to its first submission;
 - devfreq's clock (`/sys/class/devfreq/fb000000.gpu/cur_freq`, read only), sampled by the GPU thread at each job's start and end and at each submission: the least and the greatest;
-- the warm-up, if any: submissions, time, devfreq before and after.
+- the warm-up, if any: submissions, time, devfreq before and after;
+- with the router on the GPU: `mvb`'s busy time and submissions, the GPU thread's time for those jobs, the main thread's waits for them (`gpux_rwait`).
 
-`--gpu-layers` prints both per layer (devfreq: the job's first sample, least, greatest), and the import's size and time. The share is right when the main thread barely waits and the GPU thread waits on the GPU rather than on its jobs. A layer whose GPU busy time is far below the GPU thread's waits had the GPU idle; a clock well below devfreq's greatest means it ran slowly.
+`--gpu-layers` prints both per layer (devfreq: the job's first sample, least, greatest; the router's busy time, submissions and wait at the end of the second line), and each import's size and time. The share is right when the main thread barely waits and the GPU thread waits on the GPU rather than on its jobs. A layer whose GPU busy time is far below the GPU thread's waits had the GPU idle; a clock well below devfreq's greatest means it ran slowly.
 
 `--gpu-warm MS` (off by default) is for a slow first layer: in the layer before a prompt's first GPU layer, the GPU thread keeps the GPU busy with gate/up's kernel over a work list of its own until that layer's job comes, or MS ms. Neither clocks nor governors are touched.
 
 `--gpu-check` keeps each layer's GPU outputs (with the scatter form, copied from `buf_my` into `gx_out` by the pool), lets the threads compute those experts again (the second pass), and compares the two bit for bit. It prints one line per layer:
 - either "N values equal";
 - or "D of N values differ", with the first difference: batch, expert, slot, token, choice, element and both words.
+
+With the router on the GPU it also computes each layer's router logits on the threads (`gx_rchk_item`, `moe_dot4_a16` as `moe_router_item` calls it) and compares them with the GPU's, a line per layer before the experts' one:
+- "gpu check router l=L: N values equal";
+- or "D of N values differ; the first: token t, expert e: GPU 0x.., CPU 0x..".
+
+The choices then come from the threads' logits.
 
 The run then goes on with the threads' outputs, so a single window can find where a difference starts.
 
@@ -222,3 +275,16 @@ The IQ4_XS path (G8), under QEMU and with test-only tools:
   - `--gpu-check` equal in the IQ4_XS layers, and a flipped bit in an IQ4_XS layer's gate/up or down outputs found;
   - the real `mm_iq4_gu` (`mm_qk.vasm -DTYPE=iq4`, K = 256) in `scripts/valhall_emu.py` on the engine's buffers of two IQ4_XS layers' gate/up dispatches: the fake's outputs bit for bit (and `mm_q4k_gu` on a Q4_K layer's).
 - The full Qwen4 model gives the tokens of the commit before, with and without `--gpu` (no GPU device: those experts stay on the threads).
+
+The router's logits (`mvb`), under QEMU and with test-only tools:
+- A copy of the fake kbase runs `mvb` too: KERNELS.md section 15 on the engine's tiles, work list and FAU table, the x rows only through a mapped import's alias, the outputs only into GPU memory. It also keeps two imports live, and takes each expert kernel's K or E from its test binary, so that the experts' kernels run at Qwen4's shapes as well.
+- A 4-layer copy of Qwen4 (IQ4_XS gate/up, Q5_K down; BF16 routers; PLE), prompts of 34 and 215 tokens in passes of 32 (2 and 7 jobs a layer; a last pass of 2 tokens goes through `q4_means_item`):
+  - the logits and tokens of the commit before: with the router alone on the GPU (the experts' dispatches empty) and with the experts too (G8 gate/up, `swq8`, the scatter into `buf_my`: both imports live); with each job run only at its wait; with `--batch 1`; without `mvb_k2048`; without a device;
+  - `--gpu-check`: the router's logits equal in every layer (8,704 values a layer at 34 tokens, 55,040 at 215), and the experts' outputs too;
+  - a bit flipped in one logit found by `--gpu-check`, with its token and expert (bit 30 in layer 0's first job, token 0; bit 0 in layer 1's first job; in layer 0's second job, token 32); without `--gpu-check` the logits then differ, so the GPU's are the ones used;
+  - a failing kick: "a router dispatch failed", the threads' router, the same logits; a failing MEM_IMPORT or STICKY_RESOURCE_MAP of `buf_mbxb`: the threads' router for that prompt, the same logits;
+  - both work-list orders.
+- The real `mvb` (`mvb.vasm`, K = 2048, in `scripts/valhall_emu.py`) on the buffers of router jobs that the fake captured from the engine (the layer's tiles, the pass's rows of `buf_mbxb`, the work list, the FAU table): a whole pass of 32 tokens and the passes of 2 and 23 tokens after the first ones, whose output rows start at 32 and 192. Its outputs are the fake's bit for bit, so the threads' (`--gpu-check` found them equal), and it writes nothing else; `scripts/valhall_mvb.py`'s model on the engine's tiles read back gives the same words.
+- The engine's work list of a pass of 256 tokens is the one of GPU window 9's `group4` case, byte for byte.
+- The tiny models of the IQ4_XS tests (F32 routers, so the router stays on the threads) behind that fake: the logits and tokens of the commit before in the experts' variants (shares 50-100, merge, SwiGLU on the threads, `--batch 1`, `--gpu-warm`, a failing dispatch or import), and the flipped outputs found.
+- The full Qwen4 model gives the tokens of the commit before (2, 36480, 518, 5534), with and without `--gpu` (no device: the router and the experts on the threads).
