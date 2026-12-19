@@ -665,3 +665,18 @@
 #             passes without drafts); the tokens plain decode's, all 64
 # A second run with drafts reached 90 C again during its prompt and was stopped there (the colleague's rule: the
 # second 90 C ends a window); the second plain run did not start. The least MemAvailable 7456 MB.
+#
+# 40. Window 79 (19 December, 15:44-16:16 UTC; ports at f293447, the A76 at 2304 MHz but 9-13 s at 2208 MHz in one
+# series; at most SoC 85.0 C, A76 90.3 C in one second, the guard's 2 s samples at most 89 C): decode with --lookup 4
+# (drafts from the text so far) against plain decode, one server process per series, the prompts on the NPU, decode
+# on four A76, the SoC at 66 C or below before each request, 128 tokens (320 for the long edit). Tokens per second,
+# plain A1 / A2, then --lookup 4 (B1):
+#   typo fixes (61 tokens)        7.03 / 6.75   12.04  (x1.75)
+#   a long edit (307)             6.90 / 6.61   12.32  (x1.82)
+#   an edit (45)                  6.73 / 6.89    9.87  (x1.45)
+#   an answer quoting its context 6.74 / 6.85    7.23  (x1.06)
+#   a summary                     6.67 / 6.74    6.75  (x1.01)
+#   a Russian question            6.68 / 6.86    6.63  (x0.98)
+#   a code question               6.79 / 6.90    6.60  (x0.96)
+# Every request's tokens those of plain decode. The fourth series did not start before the window's last start.
+

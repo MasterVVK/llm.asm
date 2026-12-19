@@ -9,7 +9,8 @@
 # Section 1: memory bandwidth; 2: the GPU through gputest; 3: the kernels alone (GPU windows 5-7); 4-9: the engine
 # (windows 63-68); 10: generation; 11: the GPU at 1000 MHz (window 69); 12: in one server process (window 70);
 # 13: profiles (window 71); 14: the DDR at 2400 MHz (window 72); 15: single runs again (window 73); 16: the IQ4_XS
-# layers on the GPU (GPU window 8, window 74).
+# layers on the GPU (GPU window 8, window 74); 17: a profile of that build (window 75); 18: the router on the GPU
+# (GPU window 9, windows 76-77); 19: the CPU's steps beside the NPU (window 77); 20: both (window 78).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -157,3 +158,34 @@
 #   B, 75%                      11.71 11.64 11.69   11.69
 # The tokens and logits of all 16 requests those of sections 11-15. The A76 at 2304 MHz throughout; at most SoC 81.3
 # C, A76 85.8 C, GPU 77.6 C.
+#
+# 17. Window 75 (19 December, 11:07-11:10 UTC): a profile build of section 16's build in one server process, the
+# counters per request: share 0 15.48 and 15.35 s, 75% 10.92 and 11.02 s. At 75% the prompt's 10.9 s went to the
+# experts' steps (the router, the int8 rows, gate/up, SwiGLU, down, the copies and sums) 3.34 s (7.84 s at share 0),
+# the NPU's fused projection and shared expert 1.25 s, DeltaNet and the attention on the A76 2.55 s, and the
+# attention and MLP mixers, O, the adds to the streams and PLE 3.69 s; the GPU was busy 2.03 s.
+#
+# 18. The router on the GPU. mvb (shaders/KERNELS.md section 15), BF16 rows times f32 rows with moe_dot4's bits.
+# GPU window 9 (13:15 UTC, gputest kq, about 1000 MHz): every output the CPU's bits; a router pass (256 rows, 256
+# tokens, K 2048) 2.56 ms with a workgroup on 4 tiles of one token, 7.04 ms tile by tile; PLE's keys (8192 rows,
+# 64 tokens) 18.3 ms tile by tile, 20.0 ms the other way. Window 76 (13:55-13:59 UTC): the first build's router
+# logits came back all zero in all 40 layers (--gpu-check: GPU 0x00000000 against the CPU's values) while the kernel
+# ran its full work, 8.6 ms a layer: the pass's x rows had been imported for the GPU read-only before the prompt
+# wrote them, and kbase pins such pages without FOLL_WRITE, so the GPU read the shared zero page. Without the check
+# every token chose the same experts and the logits changed; the window's rule stopped there. Since: imported for
+# writing, and a pass whose logits all come back +0 prints an error and puts the router on the CPU for the run.
+# Window 77 (14:41-14:57 UTC), the fixed build, the GPU at 1000 MHz and the DDR at 2400 MHz for each prompt:
+# --gpu-check equal in all 40 layers (226816 values each), no error; 75% 10.43 10.47 10.51, median 10.47 s, against
+# 10.73 10.89 10.77, median 10.77 s, for the build before in the same window; the router's GPU busy 0.35 s in 160
+# submissions. The tokens and logits of every request those of sections 11-17.
+#
+# 19. The CPU's steps beside the NPU (window 77). While the NPU runs a pass's fused projection, the pool computes
+# DeltaNet's b, a and gates and the indexer's matmuls; and the mixers' CPU steps between NPU matmuls run as one pool
+# job per four tokens (the norm with the fp16 packing, the mean read from the up projection's fp16 planes), 6 jobs a
+# pass and layer instead of 18, with the bits of the build before: 75% 10.29 10.56 10.44, median 10.44 s; the first
+# change alone 10.75 10.62 10.61, median 10.62 s; share 0 15.04-15.51 s in all three builds.
+#
+# 20. Both in one build (window 78, 16:21-16:45 UTC): --gpu-check equal in all 40 layers for the router and the
+# experts; 75% 10.75 10.65 10.68, median 10.68 s, share 0 15.16 s; the build before 11.49 s (one run: the board came
+# warm from a decode window and the cooling before each request took 2-3 minutes). The build before took 0.7 s more
+# than in window 77, the swap had grown to 1.6 GB: the windows' absolute times differ, the A/B within one holds.
