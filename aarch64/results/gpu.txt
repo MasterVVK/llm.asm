@@ -2,10 +2,11 @@
 # aarch64/shaders/, their interface in aarch64/shaders/KERNELS.md), December 2026. CM3588 Plus (RK3588, 32 GB),
 # Debian 12, kernel 6.1 with the vendor's kbase driver (CSF, interface UK 1.31), driven without the vendor's
 # user-space library. The board's governors as they are, read and never set: the GPU's devfreq simple_ondemand
-# (300-1000 MHz, polled every 100 ms), the DDR's dmc_ondemand. A window is one session of tests on the board; the
-# GPU windows ran gputest alone and are numbered apart from the engine's windows.
+# (300-1000 MHz, polled every 100 ms), the DDR's dmc_ondemand; only in window 69 (section 11), with the owner's
+# permission, a script raised the GPU governor's lower bound for each prompt. A window is one session of tests on the
+# board; the GPU windows ran gputest alone and are numbered apart from the engine's windows.
 # Section 1: memory bandwidth; 2: the GPU through gputest; 3: the kernels alone (GPU windows 5-7); 4-9: the engine
-# (windows 63-68); 10: generation.
+# (windows 63-68); 10: generation; 11: the GPU at 1000 MHz (window 69).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -68,3 +69,21 @@
 # did not either. The kernels of section 3 ran at about 1000 MHz.
 #
 # 10. Generation: unchanged; decode does not use the GPU (section 1).
+#
+# 11. Window 69 (19 December, 07:48-08:07 UTC): the GPU at 1000 MHz for the prompt. With the owner's permission the
+# window's script wrote /sys/class/devfreq/fb000000.gpu/min_freq, 1000000000, for each GPU prompt alone and set it
+# back to 300000000 at its end (the governor simple_ondemand and max_freq 1000000000, through which the kernel's
+# thermal limit works, untouched). --hold FILE (main.s): the engine loads, sets up the NPU and the GPU, then waits for
+# FILE; the script let the SoC cool to 66 C or below, raised min_freq and created FILE, so the prompt started cool
+# (in window 68 the load had warmed it to about 70 C) and the clock was raised for the prompt alone. The same
+# prompt, mask and build as window 68 but --hold (q4gx7). The prompt in seconds; the GPU's clock by its own cycles:
+#   without the GPU 16.72
+#   1000 MHz: 50% 14.51 (-13.2%), 65% 13.48 (-19.4%), 75% 12.86 (-23.1%), 85% 13.22 (-20.9%); 995-996 MHz in
+#             every layer; the GPU busy 1.11 s at 50%, 1.43 s at 65%, 1.64 s at 75%, 1.85 s at 85%
+#   the default clock: 50% 13.65 (-18.3%), 334 MHz; the GPU busy 3.09 s
+#   --gpu-check at 75% and 1000 MHz: all 32 layers equal
+# The tokens and logits of every run those without the GPU, bit for bit. One run each. At 85% the threads waited
+# 1.10 s for the GPU and the A55 made 6.05 s of tiles (their sum), at 75% 0.19 s and 4.47 s. The DDR's own governor
+# moved between 534 and 2400 MHz in every prompt: by the samples once a second, it held less than 2400 MHz in 7 of
+# the 13 seconds of the 50% prompt at 1000 MHz and in 4 of the 13 at the default clock. The A76 at 2304 MHz
+# throughout; at most SoC 81.3 C, A76 85.8 C, GPU 77.6 C; the kernel's GPU cooling state 0 throughout.
