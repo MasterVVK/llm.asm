@@ -174,6 +174,7 @@ _start:
         FLAG    flg_gpulayers, .Lopt_gpulayers
         FLAG    flg_gpucheck, .Lopt_gpucheck
         FLAG    flg_gpudnh, .Lopt_gpudnh
+        FLAG    flg_gpuple, .Lopt_gpuple
         FLAG    flg_hold, .Lopt_hold
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
@@ -304,6 +305,13 @@ _start:
         cmp     x0, #32
         b.hi    .Lusage
         ADR_L   x1, gx_dnh
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpuple: NEXT_ARG x0                // gpux.s: PLE's chunks of tokens on the
+        bl      parse_u64               // GPU, at most 64 (gx_pemask's bits);
+        cmp     x0, #64                 // 0: PLE on the CPU
+        b.hi    .Lusage
+        ADR_L   x1, gx_pchunk
         str     x0, [x1]
         b       .Lnext
 .Lopt_hold: NEXT_ARG x0                  // hold_wait: the prompt after this file
@@ -2401,6 +2409,7 @@ flg_gpukern: .asciz "--gpu-kernels"
 flg_gpulayers: .asciz "--gpu-layers"
 flg_gpucheck: .asciz "--gpu-check"
 flg_gpudnh: .asciz "--gpu-dnh"
+flg_gpuple: .asciz "--gpu-ple"
 flg_hold: .asciz "--hold"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
@@ -2500,6 +2509,8 @@ msg_usage:
         .ascii "                       (the first difference printed); the run goes on with the CPU's\n"
         .ascii "  --gpu-dnh <n>        With --gpu: DeltaNet's last <n> value heads of each pass of the prompt on the GPU\n"
         .ascii "                       (the dnh kernel), the others on the threads meanwhile (default 16; 0: none)\n"
+        .ascii "  --gpu-ple <n>        With --gpu: Qwen4's PLE keys and values of the prompt on the GPU from its start, in\n"
+        .ascii "                       chunks of <n> tokens (default 32, at most 64; 0: on the CPU)\n"
         .ascii "  --hold <file>        Before the prompt (after the load), wait until <file> exists (at most 10 minutes)\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"

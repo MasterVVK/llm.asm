@@ -66,6 +66,21 @@
 // bits of moe_dot4_a16; else (no kernel, few tokens, a failure) the CPU's
 // router as before. q4_mean_item cleans the rows the GPU reads. A layer whose
 // logits come back all zero turns the router back to the CPU for the run.
+//
+// PLE's key and value projections (mvb_k2048 too; the PLE layer's rows in
+// BF16, q4_ple_bf16): gpux_init makes the B16T tiles of both matrices once
+// (gx_pinit). They depend only on the prompt's token IDs, so from a prompt's
+// start (gpux_pbegin) the GPU thread computes them in chunks of gx_pchunk
+// tokens whenever it has no other job (gx_pstep): its helpers make e of the
+// chunk's tokens (q4_e, only when their n-gram rows are in memory, so that the
+// GPU thread never waits for the eMMC), then mvb writes the chunk's keys and
+// values [token][(HC + 1) dim] into gx_pout, while the helpers make the next
+// chunk's e. The PLE layer's passes take their tokens' keys and values from
+// there (gpux_pple, from q4_pf_ple; q4_pg_item cleans and invalidates the
+// rows), waiting for a chunk in flight; the tokens the GPU has not reached
+// when it is stuck (rows not in memory), or past gx_prows, are the CPU's, as
+// before. A chunk whose first token's outputs come back all +0 turns PLE back
+// to the CPU for the run.
 // ============================================================================
         .include "constants.s"
         .include "gpu_defs.s"
@@ -108,6 +123,7 @@
         .equ GXK_WARM,        3                 // the warm-up (gate/up's kernel)
         .equ GXK_RT,          4                 // the router's logits (mvb)
         .equ GXK_AT,          5                 // the attention's scores (aqk)
+        .equ GXK_PLE,         6                 // PLE's keys and values (mvb)
         .equ GXB_GU,          1                 // gx_submit: its dispatches
         .equ GXB_SW,          2
         .equ GXB_DN,          4
@@ -134,8 +150,9 @@
         .equ GXD_SPD,         0x040             // + 0x40 per kernel
         .equ GXD_FAU,         0x280             // + 0x80 per kind (16 entries), + 0x180
         .equ GXD_FAUW,        0x580             // per set; the warm-up's, the
-        .equ GXD_FAUR,        0x600             // router's, the attention's
-        .equ GXD_FAUA,        0x640
+        .equ GXD_FAUR,        0x600             // router's, the attention's,
+        .equ GXD_FAUA,        0x640             // PLE's
+        .equ GXD_FAUP,        0x680
         // the GPU's timestamps and cycle counts of a submission (STORE_STATE),
         // in the event page after the sync object, a set per batch parity:
         // u64 ticks, u64 cycles at its start, before and after gate/up,
@@ -147,6 +164,7 @@
         .equ GXT_RBASE,       (GXT_BASE + 2 * GXT_SET) // the router's set (its
                                                 // dispatch at 16)
         .equ GXT_ABASE,       (GXT_BASE + 3 * GXT_SET) // the attention's set
+        .equ GXT_PBASE,       (GXT_BASE + 4 * GXT_SET) // PLE's set
         // the router's logits (mvb): a job of the GPU thread's queue per pass
         .equ GX_RQ_MAX,       256               // jobs posted, not yet done (a power of 2)
         .equ GX_RLOG_MAX,     16384             // tokens of a prompt whose logits fit
@@ -171,6 +189,26 @@
                                                 // tokens read per block the q and K'
                                                 // of GPU window 10's fastest order,
                                                 // band8 over both groups of a kv head)
+        // PLE's keys and values (mvb): chunks of the GPU thread
+        .ifndef GX_PMAX
+        .equ GX_PMAX,         2048              // tokens of a prompt whose outputs fit
+        .endif
+        .equ GX_PCHUNK_DEF,   32                // tokens a chunk (--gpu-ple)
+        .equ GX_PCHUNK_MAX,   64                // (bits of gx_pemask)
+        .equ GX_PNAP_NS,      2000000           // stuck: the next try after 2 ms
+        .equ GXP_NONE,        0                 // gx_pstep: no chunk to make,
+        .equ GXP_AGAIN,       1                 // one made (or given up): again,
+        .equ GXP_STUCK,       2                 // its rows not in memory: later
+        .equ GXPS_STUCK,      1                 // gx_pstate: the GPU thread's last
+        .equ GXPS_FAIL,       2                 // try found rows not in memory; a
+        .equ GXPS_ZERO,       4                 // dispatch failed; outputs all +0
+        .equ GXPL_BUSY,       0                 // gx_ply: the prompt's chunks (the GPU
+        .equ GXPL_CH,         8                 // thread): busy ticks, chunks, tokens,
+        .equ GXPL_TOK,        16                // e ns (wall), the steps' ticks
+        .equ GXPL_E,          24
+        .equ GXPL_WALL,       32
+        .equ GX_PCLR,         14                // gpux_pbegin clears gx_ply (5), gx_pwt,
+                                                // gx_pgot, gx_pchk (7)
         // the kernels
         .equ GXN_GU,          0                 // mm_q4k_gu: G4K, K = dim
         .equ GXN_DN4,         1                 // mm_q4k_dn: G4K, K = exp_dim
@@ -187,6 +225,18 @@
         .endif
         .if GXD_FAU + 2 * 0x180 > GXD_FAUW
         .error "the FAU tables overlap the warm-up's"
+        .endif
+        .if GXD_FAUR + 8 * GX_RFAU > GXD_FAUA
+        .error "the router's FAU table overlaps the attention's"
+        .endif
+        .if GXD_FAUA + 8 * GX_AFAU > GXD_FAUP
+        .error "the attention's FAU table overlaps PLE's"
+        .endif
+        .if GXD_FAUP + 8 * GX_RFAU > 4096
+        .error "PLE's FAU table is past the descriptor page"
+        .endif
+        .if GXT_PBASE + GXT_SET > 4096
+        .error "PLE's timestamps are past the event page"
         .endif
         // gx_bx: per expert of the batch: first slot, real slots, slots, its
         // first pair in buf_mgrp's list (u32 each)
@@ -240,7 +290,14 @@
         .equ GXS_ASUBS,       328               // its submissions, ns of the GPU
         .equ GXS_AWALL,       336               // thread's jobs, ns the pool's items
         .equ GXS_AWAIT,       344               // waited for them (their sum)
-        .equ GXS_N,           44
+        .equ GXS_PTOK,        352               // PLE: tokens of the GPU's, of the
+        .equ GXS_PN,          360               // prompt, chunks, ns the GPU ran
+        .equ GXS_PCH,         368               // them, ns of the GPU thread in
+        .equ GXS_PBUSY,       376               // them, of the helpers making e
+        .equ GXS_PWALL,       384               // (wall), ns the main thread
+        .equ GXS_PE,          392               // waited (gpux_pfin)
+        .equ GXS_PWAIT,       400
+        .equ GXS_N,           51
         // gx_ly: the layer's counts of the GPU thread and its helpers
         .equ GXY_BYTES,       0                 // tile bytes
         .equ GXY_COPY,        8                 // ns making tiles (sum)
@@ -272,6 +329,7 @@
 
         .text
         .global gpux_init, gpux_select, gpux_wait, gpux_report, gpux_close
+        .global gpux_pbegin, gpux_pple, gpux_pcheck, gpux_pfin, gx_pchunk
         .global gx_on, gx_share, gx_sel, gx_kdir, gx_verbose, gx_parse_cpus
         .global gpux_check, gx_check, gx_nosw, gx_nosc, gx_warm_ms
         .global gpux_rbegin, gpux_rpost, gpux_rwait, gpux_rcheck, gpux_rend
@@ -574,10 +632,12 @@ gpux_init:
         bl      gx_rinit                        // the router's logits (mvb)
         bl      gx_ainit                        // the attention's scores (aqk)
         bl      gx_dinit                        // DeltaNet's heads (dnh: gxdnh.s)
+        bl      gx_pinit                        // PLE's keys and values (mvb)
         b       .Lgi_ret
 8:      ADR_L   x0, gxm_stub
         bl      gx_msg
         bl      gx_rinit
+        bl      gx_pinit
         bl      gx_ainit
         bl      gx_dinit
         b       .Lgi_ret
@@ -1957,12 +2017,15 @@ gpux_check:
 // thread's waits for the GPU, the merge, the threads' experts, the main
 // thread's waits; then a line of the GPU's own times (its timestamps: busy
 // per kernel, its clock from its cycles, idle between the submissions), the
-// GPU thread's, devfreq's clock and the warm-up; then the counts from zero
+// GPU thread's, devfreq's clock and the warm-up, PLE's chunks and the
+// router's; then the counts from zero
 gpux_report:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, gx_st
         ldr     x10, [x9, #GXS_L]
         ldr     x11, [x9, #GXS_RSUBS]
+        orr     x10, x10, x11
+        ldr     x11, [x9, #GXS_PN]
         orr     x10, x10, x11
         ldr     x11, [x9, #GXS_ASUBS]
         orr     x10, x10, x11
@@ -1990,7 +2053,13 @@ gpux_report:
         ADR_L   x0, gxr_prompt2
         ADR_L   x1, gx_st
         bl      gx_fields
-        ADR_L   x0, gxr_prompt3                 // the router's, with it on the
+        ADR_L   x9, gx_st                       // PLE's, with it on the GPU
+        ldr     x9, [x9, #GXS_PN]
+        cbz     x9, 2f
+        ADR_L   x0, gxr_prompt5
+        ADR_L   x1, gx_st
+        bl      gx_fields
+2:      ADR_L   x0, gxr_prompt3                 // the router's, with it on the
         ADR_L   x9, gx_rk                       // GPU
         ldr     x9, [x9]
         ADR_L   x10, gxr_lend
@@ -2063,9 +2132,10 @@ gpux_close:
 
 // void gx_stop(void): DeltaNet's heads back on the CPU (gx_dsave: the state
 // of the GPU's heads into the slots when a layer's passes are under way),
-// gx_on = 0, and the router and the attention's scores back on the CPU
-// (gx_rk, gx_ract, gx_ak, gx_aact: nothing more is posted; gx_stop comes
-// between passes, after their jobs); the GPU thread acknowledges gx_quit
+// gx_on = 0, and the router, the attention's scores and PLE back on the CPU
+// (gx_rk, gx_ract, gx_ak, gx_aact, gx_pact: nothing more is posted, PLE's
+// passes ask the GPU for nothing; gx_stop comes between passes, after their
+// jobs); the GPU thread acknowledges gx_quit
 // (after its helpers have ended) and ends; the context closes (gpu_close: the
 // queue and the group terminated, so the GPU writes nothing more, then the
 // imports of buf_my and buf_mbxb released, their pages cleaned before:
@@ -2082,6 +2152,8 @@ gx_stop:
         ADR_L   x9, gx_ak                       // the attention's scores too: no
         str     xzr, [x9]                       // pass posts a job after this
         ADR_L   x9, gx_aact
+        str     xzr, [x9]
+        ADR_L   x9, gx_pact
         str     xzr, [x9]
         ADR_L   x9, gx_up
         ldr     x10, [x9]
@@ -2138,6 +2210,9 @@ gx_put_ms:
 // for a job (gx_gen), runs the router's jobs posted so far (gx_rq_drain),
 // then the job of that generation if any (a layer's: gx_run_layer, then
 // gx_status; a warm-up: gx_warm_run), publishes gx_done, and waits again.
+// While no generation waits it makes PLE's chunks of the prompt (gx_pstep)
+// one after the other; when the rows of the next one are not in memory, it
+// waits for a job at most GX_PNAP_NS, then tries again.
 // gx_job holds the job's generation << 8 | kind in one word: a warm-up
 // overtaken by a layer's job before the thread saw it is skipped; a
 // generation without a job is the router's alone (gpux_rpost) or gx_idle's.
@@ -2154,9 +2229,16 @@ gx_thread:
         ldar    w9, [x0]
         cmp     w9, w19
         b.ne    2f
+        mov     w0, w19                         // no job: a chunk of PLE, if any
+        bl      gx_pstep
+        cmp     x0, #GXP_AGAIN
+        b.eq    1b
+        cmp     x0, #GXP_STUCK                  // stuck: wake up for the next try
+        ADR_L   x3, gx_pnap
+        csel    x3, x3, xzr, eq
+        ADR_L   x0, gx_gen
         mov     x1, #FUTEX_WAIT_PRIVATE
         mov     w2, w19
-        mov     x3, #0
         mov     x8, #SYS_futex
         svc     #0
         b       1b
@@ -2326,12 +2408,13 @@ gx_seg_inv:
         b       gx_seg_add
 1:      ret
 
-// void gx_par(void): the job of gx_pseg's segments on the GPU thread (thread
-// 0) and its helpers: each claims the next item (gx_pclaim: items << 32 |
-// next, so a late claim of a job before cannot take this job's items), runs
-// fn(arg, i, thread) and counts it (gx_pdone); an item cleans what the GPU
-// reads before its count is released. Returns when all are done, the
-// segments emptied; its time in the counts (GXS_PAR, GXY_PAR).
+// uint64 gx_par(void) -> ns: the job of gx_pseg's segments on the GPU thread
+// (thread 0) and its helpers: each claims the next item (gx_pclaim: items <<
+// 32 | next, so a late claim of a job before cannot take this job's items),
+// runs fn(arg, i, thread) and counts it (gx_pdone); an item cleans what the
+// GPU reads before its count is released. Returns when all are done, the
+// segments emptied; its time in the counts (GXS_PAR, GXY_PAR), but for PLE's
+// e (gx_pmode: gx_pstep counts it).
 gx_par:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -2345,7 +2428,8 @@ gx_par:
         add     x11, x11, #24
         sub     x10, x10, #1
         b       1b
-2:      cbz     x20, 9f
+2:      mov     x0, #0
+        cbz     x20, 9f
         mrs     x19, cntvct_el0
         ADR_L   x9, gx_pdone
         str     wzr, [x9]
@@ -2379,6 +2463,9 @@ gx_par:
 5:      mrs     x0, cntvct_el0
         sub     x0, x0, x19
         bl      gx_ticks_ns
+        ADR_L   x9, gx_pmode
+        ldr     x9, [x9]
+        cbnz    x9, 9f
         ADR_L   x9, gx_st
         ldr     x10, [x9, #GXS_PAR]
         add     x10, x10, x0
@@ -3729,6 +3816,7 @@ gx_cs_stamp:
 // - GXK_RT: mvb over the router's work list of b entries (gx_run_router
 //   wrote it and the FAU table at GXD_FAUR), its timestamps at 16 of the
 //   router's set.
+// - GXK_PLE: the same over a chunk of PLE's (gx_pstep: GXD_FAUP, PLE's set).
 // - GXK_AT: aqk over the attention's work list of b entries (gx_run_attn
 //   wrote it and the FAU table at GXD_FAUA), its timestamps at 16 of the
 //   attention's set.
@@ -3748,6 +3836,8 @@ gx_emit:
         b.eq    .Lge_rt
         cmp     x19, #GXK_AT
         b.eq    .Lge_at
+        cmp     x19, #GXK_PLE
+        b.eq    .Lge_ple
         and     x10, x20, #1                    // its FAU table
         mov     x11, #0x180
         mul     x10, x10, x11
@@ -3881,7 +3971,10 @@ gx_emit:
         b       .Lge_cs
 .Lge_rt:
         add     x23, x22, #GXD_FAUR             // its table (gx_run_router wrote it)
-        mov     x25, #16                        // its timestamps (the router's set)
+        b       6f
+.Lge_ple:
+        add     x23, x22, #GXD_FAUP             // PLE's (gx_pstep wrote it)
+6:      mov     x25, #16                        // its timestamps (the set's)
         add     x21, x20, #3                    // a workgroup per 4 entries (a warp
         lsr     x21, x21, #2                    // past them exits at once)
         mov     x24, #GXN_MVB
@@ -4223,7 +4316,8 @@ gx_rinit:
 // section 15): per 16 values k = 16 c .., 1 KiB of four planes of 256 bytes,
 // lane L's 16 bytes in each: row 2 L's k = 16 c .. 16 c + 7, then 16 c + 8
 // .. 16 c + 15, then row 2 L + 1's the same (the BF16 values as they are);
-// then out of the caches. Leaf but for the cleaning.
+// then out of the caches (gx_b16t, also PLE's: gx_pt_item). Leaf but for the
+// cleaning.
 gx_rt_item:
         ADR_L   x9, gx_rtl
         ldr     x9, [x9]
@@ -4237,6 +4331,9 @@ gx_rt_item:
         ADR_L   x9, gx_rt
         ldr     x9, [x9]
         madd    x2, x0, x15, x9                 // the tile
+// gx_b16t: the tile x2 of the 32 BF16 rows of x14 = dim values from x1 (x15 =
+// 64 dim, its bytes)
+gx_b16t:
         mov     x7, x2
         lsr     x8, x14, #4                     // values / 16
         lsl     x16, x14, #2                    // two rows' bytes
@@ -4311,9 +4408,12 @@ gpux_rbegin:
         ret
 
 // void gpux_rend(void): the end of q35_prefill: no router job after it (each
-// layer waited for its own: gpux_rwait). Leaf.
+// layer waited for its own: gpux_rwait), and no chunk of PLE (gpux_pfin
+// ended them with the PLE layer). Leaf.
 gpux_rend:
         ADR_L   x9, gx_ract
+        str     xzr, [x9]
+        ADR_L   x9, gx_pact
         str     xzr, [x9]
         ret
 
@@ -6165,6 +6265,926 @@ gx_run_attn:
         ldp     x29, x30, [sp], #128
         ret
 
+// --- PLE's keys and values (mvb) ---------------------------------------------
+
+// void gx_pinit(void): at the end of gpux_init, after gx_rinit: PLE's key and
+// value projections go to the GPU (gx_pk = 1) when mvb_k2048 is loaded (K =
+// dim), the PLE layer's rows are BF16 (q4_pkv16) and --gpu-ple is not 0.
+// Its GPU memory, outside gx_mem (gpu_alloc_limit raised by it): the B16T
+// tiles of both matrices, the keys' HC dim rows then the value's dim (gx_pt,
+// made by the pool: gx_pt_item), and one buffer of two slots of
+// GX_PCHUNK_MAX rows of e (gx_pe), the work list of a chunk (gx_pwl) and the
+// outputs [token][(HC + 1) dim] f32 of up to gx_prows = min(max_seq,
+// GX_PMAX) tokens (gx_pout). A message once mvb is loaded and PLE's rows are
+// BF16.
+gx_pinit:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        ADR_L   x9, gx_kgpu
+        ldr     x9, [x9, #(8 * GXN_MVB)]
+        cbz     x9, .Lpi_ret                    // no kernel: nothing to say
+        ADR_L   x9, gx_pchunk
+        ldr     x9, [x9]
+        cbz     x9, .Lpi_ret                    // --gpu-ple 0
+        bl      q4_pkv16
+        cbz     x0, .Lpi_ret                    // no PLE, or its rows F32
+        ADR_L   x9, gx_pk16
+        stp     x0, x1, [x9]                    // gx_pk16, gx_pv16
+        ADR_L   x19, g_ctx
+        ldr     x20, [x19, #CTX_DIM]
+        add     x21, x20, x20, lsl #2           // M: (HC + 1) dim rows
+        mul     x22, x21, x20
+        lsl     x22, x22, #1                    // the tiles' bytes
+        ldr     x9, [x19, #CTX_MAX_SEQ]         // the outputs' tokens
+        ldr     x10, =GX_PMAX
+        cmp     x9, x10
+        csel    x9, x9, x10, lo
+        ADR_L   x10, gx_prows
+        str     x9, [x10]
+        lsl     x10, x21, #2                    // a token's outputs
+        mul     x23, x9, x10                    // theirs
+        mov     x10, #(2 * GX_PCHUNK_MAX * 4)   // e: two slots of rows
+        mul     x24, x10, x20
+        lsr     x10, x21, #5                    // the work list: tiles x
+        mov     x11, #(GX_PCHUNK_MAX * 16)      // GX_PCHUNK_MAX tokens, 16 bytes
+        mul     x25, x10, x11                   // an entry
+        add     x26, x24, x25
+        add     x26, x26, x23                   // e, work list, outputs
+        add     x9, x22, #4095                  // so much more GPU memory
+        and     x9, x9, #~4095
+        add     x10, x26, #4095
+        and     x10, x10, #~4095
+        add     x9, x9, x10
+        ADR_L   x10, gpu_alloc_limit
+        ldr     x11, [x10]
+        add     x11, x11, x9
+        str     x11, [x10]
+        mov     x0, x22                         // CPU-cached: written by the
+        ldr     x1, =GMEM_DATA_CACHED           // pool, then DC CVAC
+        bl      gpu_alloc
+        cbz     x0, .Lpi_mem
+        ADR_L   x9, gx_pt
+        str     x0, [x9]
+        mov     x0, x26                         // CPU-cached: e and the work list
+        ldr     x1, =GMEM_DATA_CACHED           // written by the GPU's threads
+        bl      gpu_alloc                       // (then DC CVAC), the outputs by
+        cbz     x0, .Lpi_mem                    // the GPU (read after DC CIVAC)
+        ADR_L   x9, gx_pe
+        str     x0, [x9]
+        add     x0, x0, x24
+        ADR_L   x9, gx_pwl
+        str     x0, [x9]
+        add     x0, x0, x25
+        ADR_L   x9, gx_pout
+        str     x0, [x9]
+        ADR_L   x9, gx_pwl_c                    // no work list made yet
+        str     xzr, [x9]
+        ADR_L   x0, gx_pt_item                  // the tiles, a job of the pool
+        lsr     x1, x21, #5
+        bl      tp_for
+        mov     x9, #1
+        ADR_L   x10, gx_pk
+        str     x9, [x10]
+        mov     x0, #2
+        ADR_L   x1, gxm_pk1
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x9, gx_pchunk
+        ldr     x1, [x9]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, gxm_pk2
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x9, gx_prows
+        ldr     x1, [x9]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, gxm_pk3
+        bl      write_cstr
+        ucvtf   d0, x22
+        ADR_L   x9, gx_mib
+        ldr     d1, [x9]
+        fdiv    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        mov     x0, #2
+        ADR_L   x1, gxm_pk4
+        bl      write_cstr
+        ucvtf   d0, x23
+        ADR_L   x9, gx_mib
+        ldr     d1, [x9]
+        fdiv    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        ADR_L   x0, gxm_rk3
+        bl      gx_msg
+        b       .Lpi_ret
+.Lpi_mem:
+        ADR_L   x0, gxm_pkmem
+        bl      gx_msg
+.Lpi_ret:
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+
+// void gx_pt_item(uint64 T x0): a job of the pool (gx_pinit): tile T of PLE's
+// matrices, the keys' HC dim rows (tiles 0 .. HC dim / 32 - 1) then the
+// value's dim, in B16T as gx_rt_item makes the router's
+gx_pt_item:
+        ADR_L   x9, g_ctx
+        ldr     x14, [x9, #CTX_DIM]
+        lsl     x15, x14, #6                    // a tile's bytes, 32 rows'
+        lsr     x10, x14, #3                    // the keys' tiles: HC dim / 32
+        ADR_L   x9, gx_pk16
+        ldp     x11, x12, [x9]                  // the keys' rows, the value's
+        subs    x13, x0, x10                    // past the keys': the value's
+        csel    x11, x12, x11, hs
+        csel    x13, x13, x0, hs
+        madd    x1, x13, x15, x11               // its first row
+        ADR_L   x9, gx_pt
+        ldr     x9, [x9]
+        madd    x2, x0, x15, x9                 // the tile
+        b       gx_b16t
+
+// void gpux_pbegin(const uint32 *toks x0, uint64 start x1, uint64 n x2):
+// q35_prefill, before its layers (after gpux_rbegin): whether PLE's keys and
+// values of this prompt's tokens start .. n - 1 go to the GPU (gx_pact):
+// with them there (gx_pk, gx_on), from GX_RMIN tokens (fewer are left to the
+// CPU, as the router's). The GPU's are the first gx_prows (to gx_pend), the
+// rest the CPU's. Once the GPU thread is idle (gx_idle: no step of an
+// earlier prompt's is left), the state from zero, then a generation without
+// a job wakes it; from then on it makes chunks whenever no job waits
+// (gx_pstep).
+gpux_pbegin:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x9, gx_pact
+        str     xzr, [x9]
+        ADR_L   x9, gx_pk
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        ADR_L   x9, gx_on
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        sub     x10, x2, x1
+        cmp     x10, #GX_RMIN
+        b.lo    9f
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        bl      gx_idle
+        ADR_L   x9, gx_prows                    // the GPU's end
+        ldr     x9, [x9]
+        add     x9, x20, x9
+        cmp     x21, x9
+        csel    x9, x21, x9, lo
+        ADR_L   x10, gx_ptoks
+        stp     x19, x20, [x10]                 // gx_ptoks, gx_pstart
+        sub     x11, x21, x20
+        stp     x9, x11, [x10, #16]             // gx_pend, gx_pn
+        ADR_L   x10, gx_pnext
+        stp     w20, w20, [x10]                 // gx_pnext, gx_pready
+        stp     wzr, wzr, [x10, #8]             // gx_pfly, gx_pstate
+        mov     x11, #-1                        // no slot of e holds a token
+        ADR_L   x10, gx_petag
+        stp     x11, x11, [x10]
+        ADR_L   x10, gx_ply                     // the counts from zero (gx_ply,
+        mov     x11, #0                         // gx_pwt, gx_pgot, gx_pchk)
+1:      str     xzr, [x10, x11, lsl #3]
+        add     x11, x11, #1
+        cmp     x11, #GX_PCLR
+        b.lo    1b
+        mov     x9, #1
+        ADR_L   x10, gx_pact
+        str     x9, [x10]
+        ADR_L   x0, gx_gen                      // the GPU thread woken
+        ldr     w9, [x0]
+        add     w9, w9, #1
+        stlr    w9, [x0]
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #1
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 gx_pstep(uint32 gen w0) -> GXP_NONE (no chunk to make), GXP_AGAIN
+// (one was made, or given up: call again), GXP_STUCK (the n-gram rows of the
+// next one are not all in memory: try again later): the GPU thread, while no
+// generation newer than gen waits, makes a chunk of PLE: up to gx_pchunk
+// tokens from gx_pnext (a to b), until gx_pend.
+// - e of its tokens (gx_pe_par: gx_pe_item on the GPU thread and its helpers)
+//   into a slot of gx_pe, unless the slot holds them already (made ahead);
+//   a token whose rows are not in memory is left for a later try, and the
+//   chunk waits for it (gx_pstate's GXPS_STUCK, the main thread woken: it
+//   may take those tokens for the CPU);
+// - the claim: gx_pnext from a to b (CAS), against the main thread's, which
+//   moves it past the tokens it takes (gpux_pple); gx_pfly = b while it runs;
+// - its work list (gx_pwork, when the size changes) and FAU table at GXD_FAUP:
+//   u0 the outputs of token a (gx_pout's row a - gx_pstart), u1 the tiles,
+//   u2 the slot, u3 a row of e's bytes, u4 the work list, u5 M = (HC + 1) dim
+//   | entries << 32;
+// - one submission, as the router's (REQ_RESOURCE, PLE's timestamps, the
+//   dispatch by gx_emit, the caches cleaned so the outputs are in memory,
+//   the completion); while the GPU runs it, e of the next chunk into the
+//   other slot (unless a job waits); its wait;
+// - a self-check: token a's outputs (out of the caches first) all +0 mean
+//   that the GPU did not see e or the tiles (GXPS_ZERO, gx_pz = a);
+// - its counts (gx_ply), then gx_pfly = 0, gx_pready = b (release), gx_pseq
+//   bumped and the main thread woken (gx_pwake).
+// A failed submission or wait sets GXPS_FAIL. The main thread acts on both.
+gx_pstep:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     w19, w0                         // the generation seen
+        mov     x0, #GXP_NONE
+        ADR_L   x9, gx_pact
+        ldr     x9, [x9]
+        cbz     x9, .Lps_ret
+        ADR_L   x9, gx_pstate
+        ldr     w9, [x9]
+        tst     w9, #(GXPS_FAIL | GXPS_ZERO)
+        b.ne    .Lps_ret
+        ADR_L   x9, gx_pnext
+        ldar    w20, [x9]                       // a
+        ADR_L   x9, gx_pend
+        ldr     x10, [x9]
+        cmp     x20, x10
+        b.hs    .Lps_ret
+        mrs     x28, cntvct_el0                 // the step's start
+        sub     x10, x10, x20
+        ADR_L   x9, gx_pchunk
+        ldr     x11, [x9]
+        cmp     x10, x11
+        csel    x21, x10, x11, lo               // c
+        add     x22, x20, x21                   // b
+        ADR_L   x9, gx_petag                    // its slot of e: the one made
+        ldp     x10, x11, [x9]                  // ahead for a, else slot 0 from
+        mov     x23, #0                         // nothing
+        cmp     x10, x20
+        b.eq    1f
+        mov     x23, #1
+        cmp     x11, x20
+        b.eq    1f
+        mov     x23, #0
+        str     x20, [x9]
+        ADR_L   x9, gx_pemask
+        str     xzr, [x9]
+1:      ADR_L   x9, gx_pstate                   // a new try
+        ldr     w10, [x9]
+        bic     w10, w10, #GXPS_STUCK
+        str     w10, [x9]
+        mov     x0, x23                         // e of the chunk's tokens not made
+        mov     x1, x21
+        bl      gx_pe_par
+        mov     x27, x0                         // e's ns
+        ADR_L   x9, gx_pemask
+        ldr     x10, [x9, x23, lsl #3]
+        mov     x11, #-1                        // c bits
+        neg     x12, x21
+        lsr     x11, x11, x12
+        cmp     x10, x11
+        b.ne    .Lps_stuck
+        ADR_L   x9, gx_gen                      // a job came meanwhile: it first
+        ldar    w10, [x9]                       // (e stays in its slot)
+        cmp     w10, w19
+        b.ne    .Lps_again
+        ADR_L   x9, gx_pnext                    // the claim
+        mov     w10, w20
+        casal   w10, w22, [x9]
+        cmp     w10, w20
+        b.ne    .Lps_again                      // the main thread took them
+        ADR_L   x9, gx_pfly
+        stlr    w22, [x9]
+        ADR_L   x9, gx_pwl_c                    // the work list, for c tokens
+        ldr     x10, [x9]
+        cmp     x10, x21
+        b.eq    2f
+        str     x21, [x9]
+        mov     x0, x21
+        bl      gx_pwork
+2:      ADR_L   x9, gx_mem                      // the FAU table (uncached)
+        ldr     x9, [x9, #(8 * GXM_DESC)]
+        add     x9, x9, #GXD_FAUP
+        ADR_L   x10, g_ctx
+        ldr     x10, [x10, #CTX_DIM]
+        add     x11, x10, x10, lsl #2           // M
+        ADR_L   x12, gx_pstart
+        ldr     x12, [x12]
+        sub     x12, x20, x12                   // a's row of the outputs
+        mul     x12, x12, x11
+        ADR_L   x13, gx_pout
+        ldr     x13, [x13]
+        add     x12, x13, x12, lsl #2
+        ADR_L   x13, gx_pt
+        ldr     x13, [x13]
+        stp     x12, x13, [x9]                  // u0, u1
+        ADR_L   x12, gx_pe
+        ldr     x12, [x12]
+        mov     x13, #(GX_PCHUNK_MAX * 4)       // a slot: GX_PCHUNK_MAX rows
+        mul     x13, x13, x10
+        madd    x12, x23, x13, x12
+        lsl     x13, x10, #2                    // a row's bytes
+        stp     x12, x13, [x9, #16]             // u2, u3
+        lsr     x12, x11, #5                    // tiles x c entries
+        mul     x24, x12, x21
+        ADR_L   x12, gx_pwl
+        ldr     x12, [x12]
+        orr     x13, x11, x24, lsl #32
+        stp     x12, x13, [x9, #32]             // u4, u5
+        bl      gpu_cs_begin
+        ADR_L   x9, gpu_st                      // PLE's timestamps, cleared
+        ldr     x25, [x9, #GS_EVT_CPU]
+        ldr     x26, [x9, #GS_EVT_GPU]
+        add     x25, x25, #GXT_PBASE
+        add     x26, x26, #GXT_PBASE
+        mov     x9, #0
+3:      str     xzr, [x25, x9]
+        add     x9, x9, #8
+        cmp     x9, #GXT_SET
+        b.lo    3b
+        mov     x0, x25
+        mov     x1, #GXT_SET
+        bl      gpu_cache_clean
+        ldr     x0, =((CS_REQ_RESOURCE << 56) | 1)
+        bl      gpu_cs_emit
+        movz    x0, #(CS_SET_SB_ENTRY << 8), lsl #48 // endpoint 0, other 0
+        bl      gpu_cs_emit
+        mov     x0, #CSR_DATA                   // the set's GPU address
+        mov     x1, x26
+        bl      gpu_cs_move48
+        mov     x0, #GXT_START
+        bl      gx_cs_stamp
+        mov     x0, #GXK_PLE
+        mov     x1, x24
+        bl      gx_emit
+        mov     x0, #CSR_FLUSH_ID
+        mov     x1, #0
+        bl      gpu_cs_move32
+        ldr     x0, =((CS_FLUSH_CACHE2 << 56) | (CSR_FLUSH_ID << 40) | CS_FLUSH_CLEAN_INV)
+        bl      gpu_cs_emit
+        ldr     x0, =((CS_WAIT << 56) | (1 << 16))
+        bl      gpu_cs_emit
+        mov     x0, #GXT_END
+        bl      gx_cs_stamp
+        bl      gpu_cs_tail
+        mov     x24, x0                         // its seq
+        bl      gpu_submit
+        tbnz    x0, #63, .Lps_fail
+        ADR_L   x9, gx_pend                     // meanwhile e of the next chunk
+        ldr     x10, [x9]                       // into the other slot, unless
+        cmp     x22, x10                        // a job waits
+        b.hs    4f
+        ADR_L   x9, gx_gen
+        ldar    w11, [x9]
+        cmp     w11, w19
+        b.ne    4f
+        eor     x12, x23, #1
+        ADR_L   x9, gx_petag
+        str     x22, [x9, x12, lsl #3]
+        ADR_L   x9, gx_pemask
+        str     xzr, [x9, x12, lsl #3]
+        sub     x10, x10, x22
+        ADR_L   x9, gx_pchunk
+        ldr     x11, [x9]
+        cmp     x10, x11
+        csel    x1, x10, x11, lo
+        mov     x0, x12
+        bl      gx_pe_par
+        add     x27, x27, x0
+4:      mov     x0, x24                         // the wait
+        ldr     x1, =GX_WAIT_NS
+        bl      gpu_wait
+        tbnz    x0, #63, .Lps_fail
+        mov     x0, x25                         // its times (the mapping may be
+        mov     x1, #GXT_SET                    // cached)
+        bl      gpu_cache_inval
+        ADR_L   x9, gx_ply
+        ldr     x10, [x25, #16]                 // the dispatch: before, after
+        ldr     x11, [x25, #32]
+        cbz     x10, 5f
+        cbz     x11, 5f
+        sub     x11, x11, x10
+        ldr     x12, [x9, #GXPL_BUSY]
+        add     x12, x12, x11
+        str     x12, [x9, #GXPL_BUSY]
+5:      ADR_L   x9, g_ctx                       // the self-check: token a's
+        ldr     x10, [x9, #CTX_DIM]             // outputs all +0?
+        add     x10, x10, x10, lsl #2
+        lsl     x26, x10, #2                    // a row's bytes
+        ADR_L   x9, gx_pstart
+        ldr     x9, [x9]
+        sub     x9, x20, x9
+        ADR_L   x10, gx_pout
+        ldr     x10, [x10]
+        madd    x24, x9, x26, x10
+        mov     x0, x24
+        mov     x1, x26
+        bl      gpu_cache_inval
+        movi    v0.16b, #0
+6:      ldp     q1, q2, [x24], #32
+        orr     v0.16b, v0.16b, v1.16b
+        orr     v0.16b, v0.16b, v2.16b
+        subs    x26, x26, #32
+        b.ne    6b
+        fmov    x9, d0
+        mov     x10, v0.d[1]
+        orr     x9, x9, x10
+        cbz     x9, .Lps_zero
+        ADR_L   x9, gx_ply                      // its counts
+        ldp     x10, x11, [x9, #GXPL_CH]        // chunks, tokens
+        add     x10, x10, #1
+        add     x11, x11, x21
+        stp     x10, x11, [x9, #GXPL_CH]
+        ldr     x10, [x9, #GXPL_E]              // e's ns
+        add     x10, x10, x27
+        str     x10, [x9, #GXPL_E]
+        mrs     x10, cntvct_el0                 // the step's ticks
+        sub     x10, x10, x28
+        ldr     x11, [x9, #GXPL_WALL]
+        add     x11, x11, x10
+        str     x11, [x9, #GXPL_WALL]
+        ADR_L   x9, gx_pready                   // after its outputs and counts,
+        stlr    w22, [x9]                       // then nothing in flight (a
+        ADR_L   x9, gx_pfly                     // reader of gx_pfly = 0 sees
+        stlr    wzr, [x9]                       // this gx_pready)
+        bl      gx_pwake
+.Lps_again:
+        mov     x0, #GXP_AGAIN
+        b       .Lps_ret
+.Lps_stuck:
+        ADR_L   x9, gx_pstate
+        ldr     w10, [x9]
+        orr     w10, w10, #GXPS_STUCK
+        str     w10, [x9]
+        bl      gx_pwake
+        mov     x0, #GXP_STUCK
+        b       .Lps_ret
+.Lps_zero:
+        ADR_L   x9, gx_pz
+        str     x20, [x9]
+        mov     w11, #GXPS_ZERO
+        b       7f
+.Lps_fail:
+        mov     w11, #GXPS_FAIL
+7:      ADR_L   x9, gx_pstate
+        ldr     w10, [x9]
+        orr     w10, w10, w11
+        str     w10, [x9]
+        ADR_L   x9, gx_pfly
+        stlr    wzr, [x9]
+        bl      gx_pwake
+        mov     x0, #GXP_NONE
+.Lps_ret:
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
+// void gx_pwake(void): gx_pseq + 1 (release: what the GPU thread wrote
+// before it is seen with it; only that thread writes it), the main thread
+// woken (gpux_pple waits on it)
+gx_pwake:
+        ADR_L   x0, gx_pseq
+        ldr     w9, [x0]
+        add     w9, w9, #1
+        stlr    w9, [x0]
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #1
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+        ret
+
+// uint64 gx_pe_par(uint64 slot x0, uint64 c x1) -> ns: e of the c tokens
+// from gx_petag[slot] into the slot (gx_pe_item), a job of the GPU thread and
+// its helpers (gx_par, its time not the experts')
+gx_pe_par:
+        stp     x29, x30, [sp, #-16]!
+        mov     x2, x1
+        mov     x1, x0
+        ADR_L   x0, gx_pe_item
+        bl      gx_seg_add
+        ADR_L   x9, gx_pmode
+        mov     x10, #1
+        str     x10, [x9]
+        bl      gx_par
+        ADR_L   x9, gx_pmode
+        str     xzr, [x9]
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void gx_pe_item(uint64 slot x0, uint64 i x1, uint64 thread x2): an item of
+// gx_pe_par: unless bit i of gx_pemask[slot] says it is made, e of position
+// p = gx_petag[slot] + i (q4_ctx_at, q4_e: the CPU's code, so its bits) into
+// row i of the slot, then out of the caches and the bit set; but only when
+// the pages of its 16 n-gram rows are all in memory (mincore; an error
+// counts as in memory), so that the GPU's threads never wait for the eMMC
+// (the prompt's prefetch thread asked for them, q4_pf_ple_prefetch)
+gx_pe_item:
+        stp     x29, x30, [sp, #-208]!          // [sp, #64]: token, E1, E2,
+        stp     x19, x20, [sp, #16]             // [sp, #76]: mincore's vector,
+        stp     x21, x22, [sp, #32]             // [sp, #80]: the 16 rows
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x20, x1
+        ADR_L   x9, gx_pemask
+        ldr     x10, [x9, x19, lsl #3]
+        lsr     x10, x10, x20
+        tbnz    x10, #0, 9f                     // made before
+        ADR_L   x9, gx_petag
+        ldr     x1, [x9, x19, lsl #3]
+        add     x1, x1, x20                     // p
+        ADR_L   x9, gx_ptoks
+        ldr     x0, [x9]
+        bl      q4_ctx_at
+        stp     w0, w1, [sp, #64]
+        str     w2, [sp, #72]
+        add     x3, sp, #80
+        bl      q4_e_rows
+        ADR_L   x9, g_ctx
+        ldr     x21, [x9, #CTX_PLE_TAB]
+        mov     x22, #0
+1:      add     x9, sp, #80                     // row x22's bytes: their pages
+        ldr     x0, [x9, x22, lsl #3]           // in memory?
+        mov     x10, #72
+        madd    x0, x0, x10, x21
+        and     x23, x0, #4095
+        add     x23, x23, #72                   // their span from the first page
+        and     x0, x0, #~4095
+        mov     x1, x23
+        add     x2, sp, #76
+        strh    wzr, [x2]
+        mov     x8, #SYS_mincore
+        svc     #0
+        tbnz    x0, #63, 2f                     // an error: as if in memory
+        ldrb    w9, [sp, #76]
+        tbz     w9, #0, 9f
+        cmp     x23, #4096                      // the second page
+        b.ls    2f
+        ldrb    w9, [sp, #77]
+        tbz     w9, #0, 9f
+2:      add     x22, x22, #1
+        cmp     x22, #16
+        b.lo    1b
+        ADR_L   x9, g_ctx                       // row i of the slot
+        ldr     x10, [x9, #CTX_DIM]
+        mov     x11, #GX_PCHUNK_MAX
+        madd    x11, x19, x11, x20
+        mul     x11, x11, x10
+        ADR_L   x9, gx_pe
+        ldr     x9, [x9]
+        add     x21, x9, x11, lsl #2
+        ldp     w0, w1, [sp, #64]
+        ldr     w2, [sp, #72]
+        mov     x3, x21
+        bl      q4_e
+        mov     x0, x21                         // out of the caches
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_DIM]
+        lsl     x1, x1, #2
+        bl      gpu_cache_clean
+        mov     x9, #1                          // made
+        lsl     x9, x9, x20
+        ADR_L   x10, gx_pemask
+        add     x10, x10, x19, lsl #3
+        ldsetal x9, x9, [x10]
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #208
+        ret
+
+// void gx_pwork(uint64 c x0): the work list of a chunk of c tokens (gx_pwl),
+// an entry per warp (KERNELS.md section 15), tile after tile: per tile T of
+// gx_pt (the keys', then the value's), per token t < c, 16 bytes: u32 T's
+// offset, t (its row of e), t (its row of the chunk's outputs), T's first
+// row 32 T; the 16 warps of a task then share their tile (GPU window 9: PLE's
+// keys 8192 rows x 64 tokens in 18.3 ms so, 20.0 in the group4 order); then
+// out of the caches. Leaf but for the cleaning.
+gx_pwork:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_DIM]
+        add     x11, x10, x10, lsl #2           // M
+        lsr     x11, x11, #5                    // tiles
+        lsl     x12, x10, #6                    // a tile's bytes
+        ADR_L   x9, gx_pwl
+        ldr     x9, [x9]
+        mov     x13, x9
+        mov     x14, #0                         // T
+1:      cmp     x14, x11
+        b.hs    3f
+        mul     x15, x14, x12                   // its offset
+        lsl     x16, x14, #5                    // its first row
+        mov     x17, #0                         // t
+2:      stp     w15, w17, [x13]
+        stp     w17, w16, [x13, #8]
+        add     x13, x13, #16
+        add     x17, x17, #1
+        cmp     x17, x0
+        b.lo    2b
+        add     x14, x14, #1
+        b       1b
+3:      mov     x0, x9
+        sub     x1, x13, x9
+        b       gpu_cache_clean
+
+// (x0, x1) gpux_pple(uint64 p0 x0, uint64 B x1): q4_pf_ple, per pass of
+// positions p0 .. p0 + B - 1: x0 = g, the pass's first g tokens whose keys
+// and values the GPU made (x1: the row of p0 in gx_pout; a row is (HC + 1)
+// dim f32, the HC keys then the value), the others to the CPU. Up to
+// gx_pend, it waits while a chunk of the GPU's is in flight (gx_pfly) or
+// about to be (e being made); when the GPU thread has nothing in flight and
+// is stuck (GXPS_STUCK: the n-gram rows of its next chunk not in memory), it
+// takes the rest of the pass for the CPU (gx_pnext moved past it, CAS) and
+// the GPU goes on from there. A failed dispatch: a message, the GPU off for
+// the rest of the run (gx_stop); a chunk whose outputs came back all +0: a
+// message, PLE on the CPU for the rest of the run (gx_pk = 0); the pass on
+// the CPU either way. Nothing without gx_pact. Its waits and the GPU's
+// tokens counted (gx_pwt, gx_pgot).
+gpux_pple:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0                         // p0
+        mov     x22, #0                         // g
+        ADR_L   x9, gx_pact
+        ldr     x9, [x9]
+        cbz     x9, .Lpp_ret
+        add     x20, x0, x1
+        ADR_L   x9, gx_pend
+        ldr     x9, [x9]
+        cmp     x20, x9
+        csel    x20, x20, x9, ls                // e: the pass's end on the GPU
+        cmp     x20, x19
+        b.ls    .Lpp_ret
+        bl      sys_clock_ns
+        mov     x21, x0
+1:      ADR_L   x9, gx_pseq
+        ldar    w12, [x9]                       // the state of this count
+        ADR_L   x9, gx_pstate
+        ldr     w10, [x9]
+        tst     w10, #(GXPS_FAIL | GXPS_ZERO)
+        b.ne    .Lpp_bad
+        ADR_L   x9, gx_pfly                     // (before gx_pready: none in
+        ldar    w15, [x9]                       // flight means its last is seen)
+        ADR_L   x9, gx_pready
+        ldar    w11, [x9]
+        cmp     x11, x20
+        b.hs    3f                              // done to e
+        cbnz    w15, 2f                         // a chunk in flight
+        tbz     w10, #0, 2f                     // not stuck: a chunk soon
+        ADR_L   x9, gx_pnext                    // stuck, nothing in flight: the
+        ldar    w13, [x9]                       // rest of the pass to the CPU
+        cmp     x13, x20
+        b.hs    2f
+        mov     w14, w13
+        casal   w14, w20, [x9]
+        cmp     w14, w13
+        b.ne    1b                              // the GPU took a chunk meanwhile
+        b       3f
+2:      ADR_L   x0, gx_pseq                     // until the next count
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        mov     w2, w12
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+        b       1b
+3:      ADR_L   x9, gx_pready                   // g = done - p0 in 0 .. e - p0
+        ldar    w11, [x9]
+        subs    x22, x11, x19
+        csel    x22, xzr, x22, lo
+        sub     x10, x20, x19
+        cmp     x22, x10
+        csel    x22, x22, x10, lo
+        bl      sys_clock_ns
+        sub     x0, x0, x21
+        ADR_L   x9, gx_pwt
+        ldp     x10, x11, [x9]                  // gx_pwt, gx_pgot
+        add     x10, x10, x0
+        add     x11, x11, x22
+        stp     x10, x11, [x9]
+        b       .Lpp_ret
+.Lpp_bad:
+        ADR_L   x9, gx_pact                     // the pass and the rest on the CPU
+        str     xzr, [x9]
+        tbz     w10, #2, 4f                     // GXPS_ZERO
+        ADR_L   x9, gx_pk
+        str     xzr, [x9]
+        ADR_L   x0, gxr_pzero
+        ADR_L   x1, gx_pz
+        bl      gx_fields
+        b       .Lpp_ret
+4:      ADR_L   x0, gxm_pfail
+        bl      gx_msg
+        bl      gx_stop
+.Lpp_ret:
+        mov     x0, x22
+        mov     x1, #0
+        cbz     x22, 9f
+        ADR_L   x9, gx_pstart                   // the row of p0
+        ldr     x9, [x9]
+        sub     x9, x19, x9
+        ADR_L   x10, g_ctx
+        ldr     x10, [x10, #CTX_DIM]
+        add     x10, x10, x10, lsl #2
+        lsl     x10, x10, #2
+        ADR_L   x11, gx_pout
+        ldr     x11, [x11]
+        madd    x1, x9, x10, x11
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void gpux_pcheck(uint64 p0 x0, uint64 g x1, const float *keys x2, const
+// float *vals x3): --gpu-check, q4_pf_ple after the CPU's keys and values of
+// its pass from p0 (keys: HC dim floats a token, values: dim): those of its
+// first g tokens against the GPU's (gx_pout, out of the caches first), bit
+// for bit; in gx_pchk the count of those that differ, of the words compared
+// and the first that differs: its token, row, the GPU's and the CPU's words
+// (gpux_pfin prints them)
+gpux_pcheck:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        ADR_L   x9, g_ctx
+        ldr     x23, [x9, #CTX_DIM]
+        lsl     x24, x23, #2                    // HC dim: the keys of a token
+        add     x25, x24, x23                   // M
+        ADR_L   x9, gx_pstart                   // the GPU's row of p0
+        ldr     x9, [x9]
+        sub     x9, x19, x9
+        mul     x9, x9, x25
+        ADR_L   x10, gx_pout
+        ldr     x10, [x10]
+        add     x26, x10, x9, lsl #2
+        mov     x27, #0                         // t
+1:      cmp     x27, x20
+        b.hs    9f
+        mov     x0, x26
+        lsl     x1, x25, #2
+        bl      gpu_cache_inval
+        ADR_L   x9, gx_pchk
+        mov     x10, #0                         // j
+2:      cmp     x10, x24                        // the CPU's word: a key, else
+        b.hs    3f                              // the value
+        mul     x11, x27, x24
+        add     x11, x11, x10
+        ldr     w12, [x21, x11, lsl #2]
+        b       4f
+3:      mul     x11, x27, x23
+        add     x11, x11, x10
+        sub     x11, x11, x24
+        ldr     w12, [x22, x11, lsl #2]
+4:      ldr     w13, [x26, x10, lsl #2]
+        cmp     w12, w13
+        b.eq    5f
+        ldr     x14, [x9, #8]
+        add     x14, x14, #1
+        str     x14, [x9, #8]
+        cmp     x14, #1
+        b.ne    5f
+        add     x15, x19, x27
+        stp     x15, x10, [x9, #24]             // the first: token, row,
+        stp     x13, x12, [x9, #40]             // the GPU's word, the CPU's
+5:      add     x10, x10, #1
+        cmp     x10, x25
+        b.lo    2b
+        ldr     x14, [x9, #16]                  // words compared
+        add     x14, x14, x25
+        str     x14, [x9, #16]
+        add     x26, x26, x25, lsl #2
+        add     x27, x27, #1
+        b       1b
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
+// void gpux_pfin(uint64 l x0): q35_prefill after the last pass's PLE of its
+// layer l: the GPU makes no more chunks of the prompt (gx_pnext = gx_pend;
+// none was in flight, gpux_pple waited for those of its passes); with
+// --gpu-check a line, "[asm-llm] gpu check ple l=L: N values equal" or "D of
+// N values differ; the first: token t, row r: GPU 0x.., CPU 0x.." (r: a row
+// of the HC keys, then the value's); with --gpu-layers a line on the GPU's
+// share: its tokens of the prompt's, its chunks, its busy time, the GPU
+// thread's time in them and the helpers' in e, the main thread's waits; all
+// of them also in the prompt's counts for gpux_report.
+gpux_pfin:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        ADR_L   x9, gx_pact
+        ldr     x10, [x9]
+        cbz     x10, 9f
+        str     xzr, [x9]
+        ADR_L   x9, gx_pend
+        ldr     x10, [x9]
+        ADR_L   x9, gx_pnext
+        stlr    w10, [x9]
+        ADR_L   x20, gx_pv                      // gx_fields' values: layer, the
+        ADR_L   x9, gx_pgot                     // GPU's tokens, the prompt's,
+        ldr     x10, [x9]                       // chunks, busy, the GPU thread,
+        stp     x19, x10, [x20]                 // e, waited
+        ADR_L   x9, gx_pn
+        ldr     x10, [x9]
+        ADR_L   x9, gx_ply
+        ldr     x11, [x9, #GXPL_CH]
+        stp     x10, x11, [x20, #16]
+        ldr     x0, [x9, #GXPL_BUSY]
+        bl      gx_ticks_ns
+        str     x0, [x20, #32]
+        ADR_L   x9, gx_ply
+        ldr     x0, [x9, #GXPL_WALL]
+        bl      gx_ticks_ns
+        str     x0, [x20, #40]
+        ADR_L   x9, gx_ply
+        ldr     x10, [x9, #GXPL_E]
+        ADR_L   x9, gx_pwt
+        ldr     x11, [x9]
+        stp     x10, x11, [x20, #48]
+        ADR_L   x9, gx_st                       // the prompt's
+        mov     x10, #0
+1:      add     x11, x9, x10, lsl #3
+        ldr     x12, [x11, #GXS_PTOK]
+        add     x13, x10, #1
+        ldr     x13, [x20, x13, lsl #3]
+        add     x12, x12, x13
+        str     x12, [x11, #GXS_PTOK]
+        add     x10, x10, #1
+        cmp     x10, #7
+        b.lo    1b
+        ADR_L   x9, gx_check                    // --gpu-check: its line
+        ldr     x9, [x9]
+        cbz     x9, 3f
+        ADR_L   x9, gx_pchk
+        ldp     x10, x11, [x9, #8]              // (gx_pchk 0: the line's layer)
+        str     x19, [x9]
+        ADR_L   x0, gxr_pchk_eq
+        cbz     x10, 2f
+        ADR_L   x0, gxr_pchk_ne
+2:      mov     x1, x9
+        bl      gx_fields
+        ADR_L   x9, gx_pchk
+        ldr     x10, [x9, #8]
+        cbz     x10, 3f
+        mov     x0, #2
+        ADR_L   x1, gxr_c_gpu
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x9, gx_pchk
+        ldr     x1, [x9, #40]
+        mov     x2, #8
+        bl      gpu_write_hex
+        mov     x0, #2
+        ADR_L   x1, gxr_c_cpu
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x9, gx_pchk
+        ldr     x1, [x9, #48]
+        mov     x2, #8
+        bl      gpu_write_hex
+        ADR_L   x0, gxm_nl
+        bl      gx_msg
+3:      ADR_L   x9, gx_verbose                  // --gpu-layers: its line
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        ADR_L   x0, gxr_pl
+        mov     x1, x20
+        bl      gx_fields
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
         .ltorg
 
         .section .rodata
@@ -6208,6 +7228,24 @@ gxm_rfail:      .asciz "[asm-llm] gpu    : a router dispatch failed: its layer's
 gxr_rz0:        .asciz "[asm-llm] gpu    : ERROR: the router's logits of layer "
 gxr_rz1:        .asciz " came back all zero (row "
 gxr_rz2:        .asciz "): the GPU did not see its input; the router on the CPU for the rest of the run\n"
+gxm_pk1:        .asciz "[asm-llm] gpu    : PLE's keys and values on the GPU (mvb_k2048) in chunks of "
+gxm_pk2:        .asciz " tokens, of up to "
+gxm_pk3:        .asciz " tokens a prompt; their tiles "
+gxm_pk4:        .asciz " MiB, outputs "
+gxm_pkmem:      .asciz "[asm-llm] gpu    : no GPU memory for PLE's tiles: PLE on the CPU\n"
+gxm_pfail:      .asciz "[asm-llm] gpu    : a dispatch of PLE's failed: PLE and the rest of the run on the CPU\n"
+gxr_pz0:        .asciz "[asm-llm] gpu    : ERROR: PLE's keys and values came back all zero (token "
+gxr_pz1:        .asciz "): the GPU did not see its input; PLE on the CPU for the rest of the run\n"
+gxr_pc0:        .asciz "[asm-llm] gpu check ple l="
+gxr_pc1:        .asciz ", row "
+gxr_pl0:        .asciz "[asm-llm] gpu ple l="
+gxr_pl1:        .asciz " tokens on the GPU in "
+gxr_pl2:        .asciz " chunks, busy "
+gxr_pl3:        .asciz " ms (the GPU thread "
+gxr_pl4:        .asciz " ms, e "
+gxr_pl5:        .asciz " ms), waited "
+gxr_pl6:        .asciz " ms"
+gxr_pr4:        .asciz "; ple: "
 gxm_ak1:        .asciz "[asm-llm] gpu    : the attention's scores on the GPU (aqk_d256), rows of up to "
 gxm_ak2:        .asciz " positions; K' "
 gxm_ak3:        .asciz " MiB, scores "
@@ -6486,12 +7524,46 @@ gxr_achk_eq:    .quad gxr_ac0, 0, 0
                 .quad gxr_c1, 0, 2
                 .quad gxr_c9, 3, 0
                 .quad 0, 0, 0
+gxr_pzero:      .quad gxr_pz0, 0, 0             // gx_pz: the token
+                .quad gxr_pz1, 3, 0
+                .quad 0, 0, 0
+gxr_pchk_ne:    .quad gxr_pc0, 0, 0             // gx_pchk: layer, differing,
+                .quad gxr_c1, 0, 1              // values, token, row
+                .quad gxr_c2, 0, 2
+                .quad gxr_rc1, 0, 3
+                .quad gxr_pc1, 0, 4
+                .quad 0, 0, 0
+gxr_pchk_eq:    .quad gxr_pc0, 0, 0
+                .quad gxr_c1, 0, 2
+                .quad gxr_c9, 3, 0
+                .quad 0, 0, 0
+gxr_pl:         .quad gxr_pl0, 0, 0             // gx_pv: layer, the GPU's tokens,
+                .quad gxr_c1, 0, 1              // the prompt's, chunks, busy,
+                .quad gxr_c2, 0, 2              // the GPU thread, e, waited
+                .quad gxr_pl1, 0, 3
+                .quad gxr_pl2, 1, 4
+                .quad gxr_pl3, 1, 5
+                .quad gxr_pl4, 1, 6
+                .quad gxr_pl5, 1, 7
+                .quad gxr_s10, 3, 0
+                .quad 0, 0, 0
+gxr_prompt5:    .quad gxr_pr4, 0, GXS_PTOK / 8  // the prompt's PLE (gx_st)
+                .quad gxr_c2, 0, GXS_PN / 8
+                .quad gxr_pl1, 0, GXS_PCH / 8
+                .quad gxr_pl2, 1, GXS_PBUSY / 8
+                .quad gxr_pl3, 1, GXS_PWALL / 8
+                .quad gxr_pl4, 1, GXS_PE / 8
+                .quad gxr_pl5, 1, GXS_PWAIT / 8
+                .quad gxr_pl6, 3, 0
+                .quad 0, 0, 0
+gx_pnap:        .quad 0, GX_PNAP_NS             // the GPU thread's wait when stuck
 gx_1e6:         .double 1000000.0
 gx_mib:         .double 1048576.0
 
         .data
         .balign 8
 gx_share:       .quad GX_SHARE_DEF              // --gpu-share
+gx_pchunk:      .quad GX_PCHUNK_DEF             // --gpu-ple: tokens a chunk (0: PLE on the CPU)
 gx_kdir:        .quad gxs_kdir_def              // --gpu-kernels
 gx_freq_fd:     .quad -1                        // devfreq's cur_freq, read-only
 
@@ -6585,6 +7657,30 @@ gx_rchk:        .skip 8 * 3                     // --gpu-check: layer, n, pendin
 gx_rq_fail:     .skip 8                         // 1: a job of the queue failed
 gx_rly:         .skip 8 * 4                     // the layer's jobs: busy and wall ticks,
                                                 // cycles, submissions (the GPU thread)
+gx_pk:          .skip 8                         // 1: PLE's keys and values on the GPU (gx_pinit)
+gx_pact:        .skip 8                         // 1: this prompt's (gpux_pbegin .. gpux_pfin)
+gx_pk16:        .skip 8                         // the keys' BF16 rows, the value's
+gx_pv16:        .skip 8                         // (q4_pkv16)
+gx_pt:          .skip 8                         // their B16T tiles (GPU memory)
+gx_pe:          .skip 8                         // e: two slots of GX_PCHUNK_MAX rows (GPU
+gx_pwl:         .skip 8                         // memory), then the work list of a chunk,
+gx_pout:        .skip 8                         // then the outputs [token][(HC + 1) dim]
+gx_prows:       .skip 8                         // tokens the outputs hold
+gx_pwl_c:       .skip 8                         // the tokens the work list is for (0: none)
+gx_ptoks:       .skip 8                         // the prompt's IDs, its first position, the
+gx_pstart:      .skip 8                         // GPU's end, the prompt's tokens
+gx_pend:        .skip 8                         // (gpux_pbegin)
+gx_pn:          .skip 8
+gx_petag:       .skip 8 * 2                     // per slot of e: its first position (-1:
+gx_pemask:      .skip 8 * 2                     // none), its tokens made (a bit each)
+gx_pz:          .skip 8                         // the token of a chunk of all +0 outputs
+gx_pmode:       .skip 8                         // 1: gx_par's time is PLE's e
+gx_ply:         .skip 8 * 5                     // the prompt's chunks (GXPL_*)
+gx_pwt:         .skip 8                         // ns gpux_pple waited, tokens it gave the
+gx_pgot:        .skip 8                         // GPU
+gx_pchk:        .skip 8 * 7                     // --gpu-check: layer, differing, compared,
+                                                // the first: token, row, both words
+gx_pv:          .skip 8 * 8                     // gpux_pfin's line
 gx_ak:          .skip 8                         // 1: the attention's scores on the GPU (aqk)
 gx_aact:        .skip 8                         // 1: this prompt's (gpux_abegin)
 gx_noat:        .skip 8                         // --gpu-attn-cpu (or a request's)
@@ -6624,6 +7720,11 @@ gx_rows_done:   .skip 4                         // whose rows are there, helpers
 gx_hexit:       .skip 4
 gx_rq_post:     .skip 4                         // the router's queue: jobs posted
 gx_rq_done:     .skip 4                         // (the main thread), done (the GPU thread)
+gx_pnext:       .skip 4                         // PLE: the next position the GPU may take
+gx_pready:      .skip 4                         // (CAS: the GPU thread, the main thread),
+gx_pfly:        .skip 4                         // the end of its last chunk done (release),
+gx_pstate:      .skip 4                         // of the one in flight (0: none), GXPS_*,
+gx_pseq:        .skip 4                         // a futex word bumped at each change
         .balign 64                              // the threads' job, a line each:
 gx_pclaim:      .skip 64                        // items << 32 | next item (u64),
 gx_pdone:       .skip 64                        // items done (u32), the job's

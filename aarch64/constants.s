@@ -21,6 +21,7 @@
         .equ SYS_clone,         220
         .equ SYS_mmap,          222
         .equ SYS_madvise,       233
+        .equ SYS_mincore,       232
         .equ SYS_sched_setaffinity, 122
         .equ SYS_sched_getaffinity, 123
         .equ SYS_futex,         98

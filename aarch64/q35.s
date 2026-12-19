@@ -990,19 +990,23 @@ dn_slot_bytes:
 // a and gates (QP_DNBA), the indexer's raw keys and queries (qsa_pf_pre).
 // In v7 (q4.s) gated residuals over the streams of every token take the
 // place of the norms (q4_pf_mix before the mixer and the MLP, q4_pf_hadd and
-// q4_pf_hy add their outputs to the streams), PLE runs at the start of its
-// layer (q4_pf_ple) and the final mixer of the last token's streams is the
-// final norm (q4_pf_final). With the NPU the mixers' matmuls run there too
-// (q35_mixn), their norms, silu and means on the threads, the steps between
-// two matmuls in one item per four tokens: the means go into buf_bxb and the
-// inputs of the fused projection and of gate/up (q4_mean4), and the outputs
-// of O into the streams in the MLP mixer's first item. With the router's
-// logits on the GPU (gpux.s: gpux_rbegin) each pass's go there as a job
-// after its MLP mixer (gpux_rpost), while the pass goes on. With the
-// attention's scores on the GPU (gpux.s: gpux_abegin) qa_item also writes
-// each token's K' rows and Qmix (gx_aput_token), a job per head group goes
-// out right after it (gpux_apost), and attn_pair_item's items, by head group,
-// each wait for their group's job and take its scores (gx_await_group).
+// q4_pf_hy add their outputs to the streams), PLE runs on its layer for the
+// tokens of each pass before its mixer (q4_pf_ple) and the final mixer of the
+// last token's streams is the final norm (q4_pf_final). With the NPU the
+// mixers' matmuls run there too (q35_mixn), their norms, silu and means on
+// the threads, the steps between two matmuls in one item per four tokens:
+// the means go into buf_bxb and the inputs of the fused projection and of
+// gate/up (q4_mean4), and the outputs of O into the streams in the MLP
+// mixer's first item. With the router's logits on the GPU (gpux.s:
+// gpux_rbegin) each pass's go there as a job after its MLP mixer
+// (gpux_rpost), while the pass goes on. With the attention's scores on the
+// GPU (gpux.s: gpux_abegin) qa_item also writes each token's K' rows and Qmix
+// (gx_aput_token), a job per head group goes out right after it
+// (gpux_apost), and attn_pair_item's items, by head group, each wait for
+// their group's job and take its scores (gx_await_group). With PLE's keys
+// and values on the GPU (gpux_pbegin) it computes them from the prompt's
+// start, in chunks, while it has no other job; PLE's passes take them from
+// there (gpux_pple).
         .equ QF_TOKS,     96
         .equ QF_LOGITS,   104
         .equ QF_SAVE_BX,  112
@@ -1157,22 +1161,15 @@ q35_prefill:
         ldr     x0, [sp, #QF_START]             // DeltaNet's heads too? (gxdnh.s)
         mov     x1, x20
         bl      gx_dbegin
+        ldr     x0, [sp, #QF_TOKS]              // and PLE's keys and values
+        ldr     x1, [sp, #QF_START]             // from now
+        mov     x2, x20
+        bl      gpux_pbegin
         mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
         b.hs    .Lqp_done
-        ldr     x0, [x19, #CTX_Q4F]             // v7: PLE on its layer, first
-        tbz     x0, #1, 8f                      // (Q4F_PLE)
-        ldr     w0, [x22, #HDR7_PLE]
-        cmp     x24, x0
-        b.ne    8f
-        ldr     x0, [sp, #QF_TOKS]
-        mov     x1, x20
-        ldr     x2, [sp, #QF_START]
-        bl      q4_pf_ple
-        MPROF   13
-8:
         ldr     x27, [x19, #CTX_LAYERS_PTR]
         add     x27, x27, x24, lsl #7           // descriptor
         ADR_L   x9, g_kv_off
@@ -1217,7 +1214,22 @@ q35_prefill:
         csel    x9, x9, x10, ne
         cmp     x26, x9
         csel    x26, x26, x9, ls                // B
-        str     x26, [x28, #QP_B]
+        ldr     x0, [x19, #CTX_Q4F]             // v7: on its layer, PLE of the
+        tbz     x0, #1, 82f                     // pass's tokens first (Q4F_PLE)
+        ldr     w0, [x22, #HDR7_PLE]
+        cmp     x24, x0
+        b.ne    82f
+        ldr     x0, [sp, #QF_TOKS]
+        add     x1, x25, x26
+        mov     x2, x25
+        bl      q4_pf_ple
+        add     x9, x25, x26                    // after the last pass, the GPU's
+        cmp     x9, x20                         // share told (gpux.s)
+        b.lo    81f
+        mov     x0, x24
+        bl      gpux_pfin
+81:     MPROF   13
+82:     str     x26, [x28, #QP_B]
         str     x25, [x28, #QP_POS0]
         mul     x0, x25, x21
         lsl     x0, x0, #2
@@ -1570,7 +1582,7 @@ q35_prefill:
         add     x24, x24, #1
         b       .Lqp_layer
 .Lqp_done:
-        bl      gpux_rend
+        bl      gpux_rend                       // (and PLE's)
         bl      gpux_aend
         bl      gx_dend
         ldr     x0, [sp, #QF_SAVE_BX]
