@@ -1,0 +1,70 @@
+# The prompt's experts on the RK3588's Mali-G610 MP4 GPU (--gpu: aarch64/gpu.s, gpux.s and gxtile.s; the kernels of
+# aarch64/shaders/, their interface in aarch64/shaders/KERNELS.md), December 2026. CM3588 Plus (RK3588, 32 GB),
+# Debian 12, kernel 6.1 with the vendor's kbase driver (CSF, interface UK 1.31), driven without the vendor's
+# user-space library. The board's governors as they are, read and never set: the GPU's devfreq simple_ondemand
+# (300-1000 MHz, polled every 100 ms), the DDR's dmc_ondemand. A window is one session of tests on the board; the
+# GPU windows ran gputest alone and are numbered apart from the engine's windows.
+# Section 1: memory bandwidth; 2: the GPU through gputest; 3: the kernels alone (GPU windows 5-7); 4-9: the engine
+# (windows 63-68); 10: generation.
+#
+# 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
+# Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
+#
+# 2. The GPU through gputest (aarch64/build_gpu.sh), before the kernels:
+#   - the device probed (its properties and the CSF global interface); 2000 jobs of command-stream instructions
+#     alone, 17-18 us each after the first; a 16-byte shader writing out[i] = i in five dispatch variants; no fault
+#     in the kernel log;
+#   - memory of the process imported for the GPU and released again, phase by phase: 105-112 ms per GiB (92 with
+#     transparent huge pages); pinned pages mapped again 57-69 ms per GiB; for comparison, a copy into a CPU-cached
+#     kbase buffer on one A76 with the cache clean: 9.3-10.9 GB/s;
+#   - the probe shaders (IDPADD, the FMA/CVT/SFU mix, CLPER, LOAD.i128): each gave its expected checksums;
+#   - IDPADD, the int8 dot product of 4 bytes a lane (GPU window 2): 56.8 lanes per cycle per core at 128 warps per
+#     core, 1.83 TOPS at 1006 MHz.
+#
+# 3. The kernels alone (gputest kq: the inputs from files, the output compared word for word with the CPU's).
+# Qwen4's shapes: gate/up 1024 x 2048 in Q4_K, down 2048 x 512 in Q4_K or Q5_K; 16 experts of 20-36 tokens; the GPU
+# at about 1000 MHz. TOPS count two operations per weight and token. Every output of every step was the CPU's bits.
+#   GPU window 5, an entry of the work list per workgroup of 4 warps:
+#     gate/up Q4_K 3.0 ms (0.60 TOPS), down Q4_K 1.53 ms (0.59 TOPS), down Q5_K 1.86 ms (0.48 TOPS)
+#   GPU window 6, those builds again against an entry per warp:
+#     gate/up Q4_K 0.596 -> 0.753 TOPS, down Q4_K 0.590 -> 0.731, down Q5_K 0.475 -> 0.598
+#     A workgroup kept its 4 warps on a tile whatever its slots: with 20-36 tokens an expert, a fifth of the warps
+#     had idled. Loading the codes of rows 2-3 ahead was 2-3 % slower and was dropped.
+#   GPU window 7: swq8 (SwiGLU and the int8 quantization of down's input) 1.00 ms for 4,096 slots (about 20 GB/s); the
+#     scatter forms of down (each slot's output row at the row its table names) 0.2-0.5 % slower than the
+#     contiguous ones; their outputs the CPU's bytes.
+#
+# 4. The engine (--gpu), windows 63-68: Qwen4-35B-A3B (.asmbin v7), the 886-token prompt with its matmuls on the
+# NPU (--npu); the prompt's time. 32 of the 40 layers go to the GPU (Q4_K gate/up, Q5_K down); the 8 with IQ4_XS
+# gate/up stay on the threads. Without the GPU the prompt took 16.65-16.82 s in these windows.
+#
+# 5. Window 63: --gpu with empty dispatches (no kernels): the tokens and logits those without --gpu, bit for bit.
+#
+# 6. Window 64: one GPU thread on an A55 made the tiles, grouped the tokens' rows, ran SwiGLU and copied the outputs
+# into buf_my. The tokens and logits those without the GPU, bit for bit; the prompt 16.66 s without the GPU,
+# 16.18 s with it (-2.9 %), 16.47 s with the GPU thread on an A76 and 3 pool threads. The GPU thread's rows, SwiGLU
+# and outputs took 64 ms a layer on the A55.
+#
+# 7. Windows 65 and 66. In window 65, with the rows and the outputs moved to the pool, the logits differed. SwiGLU ran
+# in place in the buffer the GPU writes gate/up into; the GPU is not coherent with the CPUs' caches, and the dirty
+# lines SwiGLU left were written back over the GPU's outputs of a later batch (until then the GPU thread's own traffic
+# had evicted them in time). The rule since: no CPU core writes a buffer the GPU writes. Window 66, after the fix,
+# with the GPU thread on an A55: --gpu-check (the GPU's experts again on the threads, compared bit for bit) equal in
+# all 32 layers; the tokens and logits at 50, 60 and 70 % those without the GPU; the prompt:
+#   without the GPU 16.74 s; 50 % 14.69 s (-12.2 %), 60 % 15.12 s, 70 % 16.31 s (there the A55 making the tiles
+#   is the limit)
+#
+# 8. Window 67: the tiles on three A55 (taskset -c 0-2,4-7: the pool on the four A76, the GPU thread and two
+# helpers on cpu0-2), swq8 on the GPU, down's outputs written by the scatter forms straight into buf_my (imported
+# for the GPU for the whole prompt), one submission per batch. --gpu-check equal in all 32 layers; the tokens and
+# logits at 50-80 % those without the GPU, bit for bit; the prompt:
+#   without the GPU 16.65 s; 50 % 13.68 s (-17.8 %), 60 % 14.34 s, 70 % 14.59 s, 80 % 14.66 s
+#
+# 9. Window 68: a batch's submission queued as soon as its tiles are made, before the previous batch ends (two in
+# flight; batches of up to 4,096 slots, the first up to 1,024); the GPU's timestamp and cycle counter stored around
+# every dispatch. The tokens and logits at 50-70 % those without the GPU; the prompt 16.82 s without the GPU,
+# 13.87 s at 50 %. The GPU was idle only 1-9 ms between submissions, but by its own cycles it ran at 333-370 MHz:
+# its bursts of about 100 ms a layer do not lift devfreq above its lowest step, and a 300 ms warm-up (--gpu-warm)
+# did not either. The kernels of section 3 ran at about 1000 MHz.
+#
+# 10. Generation: unchanged; decode does not use the GPU (section 1).
