@@ -12,7 +12,7 @@
 # layers on the GPU (GPU window 8, window 74); 17: a profile of that build (window 75); 18: the router on the GPU
 # (GPU window 9, windows 76-77); 19: the CPU's steps beside the NPU (window 77); 20: both (window 78);
 # 21: DeltaNet's heads (GPU window 11); 22: the attention, DeltaNet and PLE in the engine (GPU window 10,
-# windows 81-82).
+# windows 81-82); 23: the share again, the mixers' profile and their gates from a table (windows 86, 88, 89).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -223,3 +223,21 @@
 # them (a sum over the items); DeltaNet's GPU heads 611 ms of the GPU, the pool's half 672 ms, the main thread waited
 # 140 ms; PLE 886 of 886 tokens on the GPU in 28 chunks, 327 ms, waited 4.6 ms. At most SoC 83.1 C, A76 86.7 C, GPU
 # 79.4 C; the tokens and logits of every request those of sections 11-20.
+#
+# 23. Windows 86, 88 and 89 (20 December; the merged build, one server process a series, the GPU at 1000 MHz and the
+# DDR at 2400 MHz for each prompt, the 886-token prompt). A background process that had taken half a core to a core
+# of the board since a power cut on 19 December was restarted before them; windows 77-85 ran beside it.
+# Window 86, the share of the experts on the GPU now that it runs the attention's scores, DeltaNet's heads and PLE
+# too: 75% 8.947 8.979 s, 65% 9.456 9.393 s, 85% 9.376 9.334 s: 75% stays the best. Its profile build at 75%
+# (8.86 s): the experts 2.9 s (gate/up 1.44, down 0.85, the sums 0.25, the int8 rows 0.17), the attention's and the
+# MLP's mixers 1.35 and 1.12 s, DeltaNet 1.27 s (its CPU steps 0.38, the heads 0.90), the NPU's fused projection
+# 0.94 s, the attention 0.50 s, O 0.39, the shared expert 0.27, PLE 0.06 s (0.87 s with PLE on the threads).
+# Window 88, a profile build with six more slots in q35_mixn (the mixers on the NPU's path), the second request
+# (8.86 s): the threads' norms of the streams into down's input 0.54 s, the NPU's down 0.53 s, silu and the
+# streams' weights 0.03 s, the NPU's up 0.22 s, the gated means into the blocks' inputs 1.00 s.
+# The gates: a test program on one A76 (values in L1, 2304 MHz): the engine's SIGMOID (EXP1, FDIV) 2.96 ns a value,
+# two of them interleaved 2.59, a table of the sigmoid of every fp16 value (the gates' logits come from up's fp16
+# output planes) 0.95 ns, the same checksum. Window 89, the table in the engine (34ccf00) against the build before
+# in series B1 S B2: 9.145 8.953 8.913 / 8.509 8.755 8.585 / 9.094 9.084 s: the table's median 8.59 s against 9.08
+# s (-0.37 to -0.50 s), the logits of windows 69-88 in every request.
+
