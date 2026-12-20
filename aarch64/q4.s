@@ -1994,13 +1994,26 @@ q4_means_item:
 // router's logits from those means (the MLP mixer's, gpux.s: gx_ract) the
 // four rows of buf_bxb out of the core's caches (DC CVAC), as q4_mean_item
 // does for the last group's. Leaf, clobbers x0-x17, v0-v31.
+        .macro  QM4L raw, a, b, c, d            // v7 = sigmoid of 4 fp16 lanes of raw: q4_sigt
+        umov    w25, \raw\().h[\a]               // (x9), whose entries are QM4's steps before
+        add     x26, x9, w25, uxtw #2           // it (fcvtl, SIGMOID) on every pattern
+        ld1     {v7.s}[0], [x26]
+        umov    w25, \raw\().h[\b]
+        add     x26, x9, w25, uxtw #2
+        ld1     {v7.s}[1], [x26]
+        umov    w25, \raw\().h[\c]
+        add     x26, x9, w25, uxtw #2
+        ld1     {v7.s}[2], [x26]
+        umov    w25, \raw\().h[\d]
+        add     x26, x9, w25, uxtw #2
+        ld1     {v7.s}[3], [x26]
+        .endm
         .macro  QM4 acc, raw, hi, hn, off, first // 4 values of a token, a stream
         .if \hi
-        fcvtl2  v16.4s, \raw\().8h
+        QM4L    \raw, 4, 5, 6, 7
         .else
-        fcvtl   v16.4s, \raw\().4h
+        QM4L    \raw, 0, 1, 2, 3
         .endif
-        SIGMOID v16, v7
         ldr     q17, [\hn, #\off]
         .if \first
         fmul    \acc\().4s, v7.4s, v17.4s
@@ -2064,9 +2077,10 @@ q4_means_item:
         fcvtn2  \l1\().8h, v12.4s
         .endm
 q4_mean4:
-        stp     x19, x20, [sp, #-48]!
+        stp     x19, x20, [sp, #-64]!
         stp     x21, x22, [sp, #16]
         stp     x23, x24, [sp, #32]
+        stp     x25, x26, [sp, #48]
         ADR_L   x9, g_ctx
         ldr     x19, [x9, #CTX_DIM]
         lsl     x15, x19, #2                    // 4 dim bytes: a token's next
@@ -2087,7 +2101,7 @@ q4_mean4:
         add     x7, x6, x24                     // of 3
         lsl     x8, x1, #2                      // 4 planes on (prefetched)
         mov     x4, x23
-        EXP_CONSTS
+        ADR_L   x9, q4_sigt                     // the gates' sigmoids (q4_sigt_fill)
         fmov    v8.4s, #0.25
 1:      prfm    pldl1keep, [x0, x8]
         prfm    pldl1keep, [x5, x8]
@@ -2128,10 +2142,39 @@ q4_mean4:
         cmp     x10, x11
         b.lo    4b
         dsb     sy
-3:      ldp     x23, x24, [sp, #32]
+3:      ldp     x25, x26, [sp, #48]
+        ldp     x23, x24, [sp, #32]
         ldp     x21, x22, [sp, #16]
-        ldp     x19, x20, [sp], #48
+        ldp     x19, x20, [sp], #64
         ret
+
+// void q4_sigt_fill(void): q4_sigt[h] = sigmoid of the fp16 value with the bits h, for all 65536 patterns, by
+// the steps QM4 took before the table (fcvtl, SIGMOID), so its lookups are those steps' bits: fp16 to f32 is
+// exact, and every gate's logit on the NPU's path is an fp16 value of up's output planes. Once (q4_sigt_ok),
+// before a pass's first mixer on the NPU (q35_mixn). Leaf, clobbers x9-x12, v1-v7, v16, v18-v31.
+        .global q4_sigt_fill
+q4_sigt_fill:
+        ADR_L   x9, q4_sigt_ok
+        ldr     x10, [x9]
+        cbnz    x10, 9f
+        EXP_CONSTS
+        ADR_L   x10, q4_sigt
+        ADR_L   x11, q4_sigt_lanes
+        ldr     q19, [x11]
+        mov     w12, #0
+1:      dup     v18.4s, w12                     // 4 patterns: h .. h + 3
+        add     v18.4s, v18.4s, v19.4s
+        xtn     v18.4h, v18.4s
+        fcvtl   v16.4s, v18.4h
+        SIGMOID v16, v7
+        str     q7, [x10], #16
+        add     w12, w12, #4
+        cmp     w12, #65536
+        b.lo    1b
+        ADR_L   x9, q4_sigt_ok
+        mov     x10, #1
+        str     x10, [x9]
+9:      ret
 
 // void q4_pf_hadd(uint64 B x0, uint64 pos0 x1, const float *inj x2): the
 // streams of the pass's tokens += their weights times their rows of buf_bxb
@@ -2716,6 +2759,13 @@ q4r16_msg2: .asciz ", DeltaNet b and a "
 q4r16_msg3: .asciz ", the indexer "
 q4r16_msg4: .asciz "; "
 
+        .section .rodata
+        .balign 16
+q4_sigt_lanes: .word 0, 1, 2, 3
+        .bss
+        .balign 64
+q4_sigt:        .skip   65536 * 4               // sigmoid of every fp16 pattern (q4_sigt_fill)
+q4_sigt_ok:     .skip   8
         .bss
         .p2align 3
 q4_mvp: .skip   48

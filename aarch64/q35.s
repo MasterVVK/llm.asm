@@ -2046,6 +2046,7 @@ q35_mixn:
         stp     x25, x26, [sp, #64]
         str     x27, [sp, #80]
         mov     x20, x1                         // B
+        bl      q4_sigt_fill                    // the gates' table, once (q4.s)
         mov     x21, x5                         // m
         mov     x22, x6                         // layer
         mov     x25, x7                         // next
