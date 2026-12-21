@@ -286,3 +286,23 @@
 # SoC read 66 C before each timed prompt (A waited 1-13 s, B 40-52 s). Peaks: SoC 83.1 C,
 # A76 87.6 C, GPU 79.4 C. Least MemAvailable 7835 MiB. Two monitoring-tool allocation failures
 # during A, none during B. No OOM or new IOVA messages.
+#
+# 28. Window 94 (21 December). Same prompt, clocks and settings as window 93. One process per
+# build, A then B. B queues batch b+2 before invalidating b's scatter outputs in a separate job.
+# Each initial --gpu-check matched all 121 comparisons. All ten requests returned the same eight
+# tokens and reference logits checksum. Timed requests after the checks, in order:
+#                              prompt (s)      GPU idle (ms)    CPU wait (ms)
+#   A ringchunk (e91dafa)         8.494           378.41            137.75
+#                                 8.603           450.14            170.07
+#                                 8.557           433.58            189.37
+#                                 8.560           439.49            171.17
+#   B early submit (dc5d148)      8.457           404.41            148.86
+#                                 8.487           399.25            159.43
+#                                 8.549           422.34            165.31
+#                                 8.521           377.33            111.52
+# GPU idle between expert submissions and CPU wait after the threads' experts are sums over
+# 40 layers. They overlap. Medians A to B: idle 436.54 to 401.83 ms, wait 170.62 to 154.15 ms,
+# prompt 8.5585 to 8.504 s (-0.64%). The prompt ranges overlap and the order was fixed.
+# SoC read 66 C before timed requests (A waited 1-13 s, B 29-47 s). Peaks: SoC 83.1 C,
+# A76 86.7 C, GPU 78.5 C. Least MemAvailable 8004 MiB. One monitoring-tool allocation failure
+# during A, none during B. No OOM or new IOVA messages.
