@@ -735,7 +735,6 @@ _start:
         ldr     x9, [x24, #O_MTPSPEC]
         cbz     x9, 60f
         sub     x0, x23, #1
-        mov     x1, #1
         bl      spec_chain_n
 60:     ldr     x0, [x24, #O_MTPSPEC]   // spec_mtp: the MTP block drafts in
         ADR_L   x9, mtp_on              // the spec loop. --lookup: lk_first,
@@ -783,7 +782,6 @@ _start:
         ldr     x9, [x25, #CTX_BUF_PROMPT]
         str     w27, [x9, x23, lsl #2]
         add     x0, x23, #1
-        mov     x1, #1
         bl      lk_drafts
 62:
         // ---------------- decode ----------------
@@ -804,17 +802,8 @@ _start:
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
         // --mtp-spec: greedy decode in passes of the trunk over
-        // the pending tokens and the MTP block's drafts. P (x26): the trunk's
-        // state is that after position P - 1, the snapshot's too when spec_ok;
-        // spec_k tokens wait at P .. P + k - 1 (known, not yet run), the nd
-        // drafts (mtp_dr, spec_nd: with --mtp-draft up to 4, the MTP block on
-        // its own streams after the first while the product of their
-        // probabilities stays at --mtp-gate) go at P + k ... One q35_prefill on
-        // the CPU (bit for bit the token path) runs the k + nd; the trunk's
-        // tokens after P + k - 1 .. P + k + nd - 1 decide. The first a drafts
-        // taken: they and the trunk's token after them out, P moves past
-        // them; none taken: the trunk's token joins the pending ones and the
-        // snapshot's state comes back. A pass writes DeltaNet's states into
+        // one confirmed token at P (x26) and up to four drafts at P+1...
+        // The confirmed token advances DeltaNet in place. Only drafts use
         // other slots (spec_dn, dn_delta: S into the last draft's set,
         // dn_sdelta; with more drafts the convolution's history after each
         // draft but the last into the next set, dn_dlt); the set of the last
@@ -855,27 +844,18 @@ _start:
         ldr     x9, [x25, #CTX_BUF_PROMPT]
         str     w27, [x9, x26, lsl #2]  // the first token, at n_prompt
         SPEC_EMIT
-        mov     x9, #1
-        ADR_L   x10, spec_k
-        str     x9, [x10]
         ADR_L   x10, spec_next
         str     x26, [x10]
-        ADR_L   x10, spec_ok
-        str     xzr, [x10]
 80:     ldr     x0, [x24, #O_MAX_TOK]   // -n reached: no pass after it
         mov     x21, #1
         cmp     x28, x0
         b.hs    8f
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x11, x26, x10
+        add     x11, x26, #1
         add     x9, x11, #1
         ldr     x12, [x25, #CTX_MAX_SEQ]
         mov     x21, #2
         cmp     x9, x12
         b.hi    8f
-        cmp     x10, #(MAX_BATCH - 1)   // that many drafts refused in a row: an
-        b.hs    8f                      // end (a pass holds MAX_BATCH tokens)
         ADR_L   x13, spec_nd            // drafts past the context dropped
         ldr     x14, [x13]
         add     x9, x11, x14
@@ -886,22 +866,14 @@ _start:
 801:    ADR_L   x9, spec_nd             // no drafts (--mtp-first): the
         ldr     x9, [x9]                // pending tokens on the trunk's own
         cbz     x9, 88f                 // state, nothing to undo
-        ADR_L   x9, spec_ok             // the state after P - 1 into the
-        ldr     x9, [x9]                // snapshot unless it holds it
-        cbnz    x9, 81f
         SPEC_T0
         mov     x0, #0
         bl      spec_snapshot
         SPEC_T1 3
-        ADR_L   x9, spec_ok
-        mov     x10, #1
-        str     x10, [x9]
-81:     SPEC_T0                         // the drafts at P + k .., one pass of
-        ADR_L   x10, spec_k             // the trunk over the k + nd (no logits)
-        ldr     x10, [x10]
+        SPEC_T0
         ADR_L   x9, spec_nd
         ldr     x13, [x9]
-        add     x11, x26, x10           // P + k
+        add     x11, x26, #1            // first draft
         ldr     x12, [x25, #CTX_BUF_PROMPT]
         ADR_L   x14, mtp_dr
         mov     x15, #0
@@ -913,7 +885,7 @@ _start:
         b.lo    811b
         ldr     x9, [x25, #CTX_BUF_DN]  // DeltaNet's states into other slots:
         ADR_L   x14, spec_dn            // set i the state after the pass's
-        ADR_L   x15, dn_dlt             // token k + i, the last set after all
+        ADR_L   x15, dn_dlt             // draft i, the last set after all
         mov     x16, #0
 812:    ldr     x17, [x14, x16, lsl #3]
         sub     x17, x17, x9
@@ -932,15 +904,13 @@ _start:
         cset    x17, hi
         ADR_L   x14, dn_rkeep
         str     x17, [x14]
-        ADR_L   x14, dn_keep0
-        str     x10, [x14]
         mov     x17, #1                 // QSA past the budget one token at a
-        ADR_L   x14, qp_g1              // time, as decode (refused passes let
-        str     x17, [x14]              // k + nd grow past SPEC_BMAX)
+        ADR_L   x14, qp_g1              // time, as decode
+        str     x17, [x14]
         mov     x0, x12
-        add     x1, x11, x13            // P + k + nd
+        add     x1, x11, x13            // P + 1 + nd
         mov     x2, #0
-        sub     x3, x1, x26             // k + nd
+        sub     x3, x1, x26             // 1 + nd
         mov     x4, x26
         bl      q35_prefill
         ADR_L   x9, dn_delta
@@ -950,11 +920,9 @@ _start:
         ADR_L   x9, qp_g1
         str     xzr, [x9]
         SPEC_T1 0
-        SPEC_T0                         // the trunk's tokens after P + k - 1 ..
-        ADR_L   x10, spec_k             // P + k + nd - 1 into hn_tok in one
-        ldr     x10, [x10]              // pass over the Q6_K head (else, with nd
-        add     x0, x26, x10            // 1, the first one; the next one when
-        ADR_L   x9, spec_nd             // the draft is taken)
+        SPEC_T0
+        add     x0, x26, #1             // Q6_K computes all heads in one sweep
+        ADR_L   x9, spec_nd
         ldr     x1, [x9]
         cmp     x1, #1
         b.ne    82f
@@ -1010,15 +978,12 @@ _start:
         ldr     x9, [x12]
         add     x9, x9, x16
         str     x9, [x12]
-        cbz     x16, 89f
+        cbz     x16, 87f
         ADR_L   x9, spec_h2             // taken; with nd 1 and no Q6_K head the
         ldr     x9, [x9]                // trunk's token after the draft by its
         cbnz    x9, 87f                 // own head
         SPEC_T0
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x0, x26, x10
-        add     x0, x0, #1
+        add     x0, x26, #2
         bl      mtp_trunk_next
         ADR_L   x9, hn_tok
         str     x0, [x9, #8]
@@ -1038,15 +1003,12 @@ _start:
         ldr     x11, [x11]
         cmp     x10, x11
         b.ls    871b
-        ADR_L   x9, spec_a              // kept up to c = P + k + a - 1: the set
-        ldr     x16, [x9]               // a - 1 is the trunk's now, its slots
-        ADR_L   x10, spec_k             // the free set a - 1 (with drafts
-        ldr     x10, [x10]              // refused after it, its S first from
-        add     x17, x26, x10           // the trunk's on the k + a tokens:
-        add     x17, x17, x16           // q35_replay)
-        sub     x17, x17, #1
+        ADR_L   x9, spec_a
+        ldr     x16, [x9]
+        add     x17, x26, x16           // c = P + accepted drafts
         ADR_L   x9, spec_c
         str     x17, [x9]
+        cbz     x16, .Lspec_restore_slots
         ADR_L   x9, spec_nd
         ldr     x13, [x9]
         cmp     x16, x13
@@ -1054,9 +1016,7 @@ _start:
         SPEC_T0
         ADR_L   x9, spec_a
         ldr     x16, [x9]
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x0, x10, x16
+        mov     x0, x16                 // replay accepted drafts only
         sub     x11, x16, #1
         ADR_L   x9, dn_dlt
         ldr     x1, [x9, x11, lsl #3]
@@ -1072,7 +1032,8 @@ _start:
         ldr     x13, [x25, #CTX_BUF_DN]
         str     x12, [x25, #CTX_BUF_DN]
         str     x13, [x9, x11, lsl #3]
-        ADR_L   x9, spec_nd             // drafts refused after the taken ones:
+.Lspec_restore_slots:
+        ADR_L   x9, spec_nd             // restore only refused drafts
         ldr     x13, [x9]               // their positions' ring slots back from
         cmp     x16, x13                // the snapshot, PLE's context as after
         b.hs    872f                    // c
@@ -1082,12 +1043,8 @@ _start:
         ADR_L   x9, g_dn_bytes
         ldr     x9, [x9]
         add     x0, x0, x9
-        add     x1, x17, #1             // c + 1 .. P + k + nd - 1
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x2, x26, x10
-        add     x2, x2, x13
-        sub     x2, x2, #1
+        add     x1, x17, #1             // c + 1 .. P + nd
+        add     x2, x26, x13            // last draft at P + nd
         bl      q35_snap_slots
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         ADR_L   x9, spec_c
@@ -1118,7 +1075,6 @@ _start:
         ldr     x9, [x9]                // c + 1 (the MTP block's entries
         cbz     x9, 876f                // wait)
         add     x0, x17, #2
-        mov     x1, #1
         bl      lk_drafts
         cbnz    x0, 874f
 876:    ADR_L   x9, lk_src              // else the MTP block's, or none
@@ -1136,7 +1092,6 @@ _start:
         str     x0, [x9]
         ADR_L   x9, spec_c
         ldr     x0, [x9]
-        mov     x1, #1
         bl      spec_chain_n
         ADR_L   x9, spec_c              // its entries up to c made
         ldr     x9, [x9]
@@ -1152,7 +1107,6 @@ _start:
         ADR_L   x9, spec_c
         ldr     x0, [x9]
         add     x0, x0, #2
-        mov     x1, #1
         bl      lk_drafts
         b       874f
 875:    ADR_L   x9, spec_nd
@@ -1161,42 +1115,10 @@ _start:
         ADR_L   x9, spec_c              // P = c + 1, one token pending
         ldr     x26, [x9]
         add     x26, x26, #1
-        mov     x10, #1
-        ADR_L   x9, spec_k
-        str     x10, [x9]
-        ADR_L   x9, spec_ok
-        str     xzr, [x9]
         b       80b
-88:     SPEC_T0                         // a pass without drafts: the k pending
-        ADR_L   x10, spec_k             // tokens as decode runs them, on the
-        ldr     x10, [x10]              // trunk's state in place (no other
-        ADR_L   x9, lk_n                // slots: dn_delta 0), QSA past the
-        ldr     x9, [x9]                // budget one token at a time; with
-        cmp     x10, #1                 // --lookup and one token pending
-        ccmp    x9, #0, #4, eq          // decode's own step
-        b.ne    881f
-        mov     x17, #1
-        ADR_L   x14, qp_g1
-        str     x17, [x14]
-        ldr     x0, [x25, #CTX_BUF_PROMPT]
-        add     x1, x26, x10            // P + k
-        mov     x2, #0
-        mov     x3, x10                 // k
-        mov     x4, x26
-        bl      q35_prefill
-        ADR_L   x9, qp_g1
-        str     xzr, [x9]
-        SPEC_T1 0
-        SPEC_T0                         // the trunk's token after P + k - 1
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x0, x26, x10
-        bl      mtp_trunk_next
-        ADR_L   x9, hn_tok
-        str     x0, [x9]
-        SPEC_T1 1
-        b       882f
-881:    ldr     x9, [x25, #CTX_BUF_PROMPT]      // --lookup, the token at P alone:
+88:     // No draft: run the confirmed token through the decode path.
+        SPEC_T0
+        ldr     x9, [x25, #CTX_BUF_PROMPT]      // token at P
         ldr     w0, [x9, x26, lsl #2]           // transformer_forward (the state
         mov     x1, x26                         // and logits of the pass bit for
         mov     x2, #1                          // bit, at decode's speed), its
@@ -1215,91 +1137,18 @@ _start:
         ADR_L   x9, hn_tok
         str     x0, [x9]
         SPEC_T1 1
-882:    ADR_L   x9, spec_nodr
+        ADR_L   x9, spec_nodr
         ldr     x10, [x9]
         add     x10, x10, #1
         str     x10, [x9]
         ADR_L   x9, hn_tok
         ldr     x27, [x9]
         SPEC_EMIT
-        ADR_L   x9, spec_a              // kept up to c = P + k - 1 (the tail
-        str     xzr, [x9]               // of a pass that kept its drafts, with
-        ADR_L   x10, spec_k             // none: the MTP block's entries up to
-        ldr     x10, [x10]              // c, the next drafts, P = c + 1)
-        add     x17, x26, x10
-        sub     x17, x17, #1
+        ADR_L   x9, spec_a
+        str     xzr, [x9]
         ADR_L   x9, spec_c
-        str     x17, [x9]
+        str     x26, [x9]
         b       872b
-89:     ADR_L   x9, hn_tok              // refused: the trunk's token at P + k
-        ldr     x27, [x9]               // pending too, the state after P - 1
-        SPEC_EMIT                       // back from the snapshot
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x11, x26, x10
-        ldr     x12, [x25, #CTX_BUF_PROMPT]
-        str     w27, [x12, x11, lsl #2]
-        SPEC_T0
-        mov     x0, #1
-        bl      spec_snapshot
-        SPEC_T1 4
-        SPEC_T0
-        ADR_L   x9, lk_first                    // --lookup first: its drafts
-        ldr     x9, [x9]                        // after P + k, k + 1 pending
-        cbz     x9, 893f                        // (the MTP block's entries
-        ADR_L   x10, spec_k                     // wait)
-        ldr     x10, [x10]
-        add     x0, x26, x10
-        add     x0, x0, #1
-        add     x1, x10, #1
-        bl      lk_drafts
-        cbnz    x0, 891f
-893:    ADR_L   x9, lk_src                      // else the MTP block's, or none
-        str     xzr, [x9]
-        ADR_L   x9, spec_mtp
-        ldr     x9, [x9]
-        cbnz    x9, 892f
-        ADR_L   x9, spec_nd
-        str     xzr, [x9]
-        b       891f
-892:    ldr     x0, [x25, #CTX_BUF_PROMPT]      // the MTP block's entries up to
-        ADR_L   x9, spec_next                   // P + k - 1, the last one drafting,
-        ldr     x1, [x9]                        // and the drafts after it
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x2, x26, x10
-        sub     x2, x2, #1
-        bl      mtp_draft_from
-        ADR_L   x9, mtp_draft
-        str     x0, [x9]
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x0, x26, x10
-        sub     x0, x0, #1
-        add     x1, x10, #1
-        bl      spec_chain_n
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x9, x26, x10
-        ADR_L   x11, spec_next
-        str     x9, [x11]
-        ADR_L   x9, spec_nd                     // none (its first below
-        ldr     x9, [x9]                        // --mtp-first): --lookup's
-        ADR_L   x11, lk_first                   // after it, if not tried
-        ldr     x11, [x11]                      // first
-        orr     x9, x9, x11
-        cbnz    x9, 891f
-        add     x0, x26, x10
-        add     x0, x0, #1
-        add     x1, x10, #1
-        bl      lk_drafts
-891:    SPEC_T1 2
-        ADR_L   x10, spec_k
-        ldr     x10, [x10]
-        add     x10, x10, #1
-        ADR_L   x9, spec_k
-        str     x10, [x9]
-        b       80b
 7:      ldr     x0, [x24, #O_MAX_TOK]   // x21: why it stops (the end frame of
         mov     x21, #1                 // --serve)
         cmp     x28, x0
@@ -1883,12 +1732,8 @@ spec_setup:
         ldp     x29, x30, [sp], #32
         ret
 
-// void spec_chain_n(uint64 b x0, uint64 k x1): the drafts of the next pass
-// after the one just made at b (mtp_draft): up to spec_dmax, with more than
-// one at most SPEC_BMAX tokens with the k pending (SPEC_BMAX - 1 when k > 1:
-// a pass of 5 tokens pays when a cycle before kept its draft), the block's
-// entries of the later ones (b + 1 ..) inside the context (mtp_chain; spec_nd
-// of them in mtp_dr)
+// void spec_chain_n(uint64 b x0): extend the first draft at b+2 within
+// the context and spec_dmax. The confirmed token at b+1 starts the pass.
 spec_chain_n:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, spec_gate1                  // --mtp-first: a first draft below
@@ -1905,15 +1750,6 @@ spec_chain_n:
         b       8f
 7:      ADR_L   x9, spec_dmax
         ldr     x2, [x9]
-        mov     x10, #SPEC_BMAX                 // a pass's tokens: SPEC_BMAX after
-        cmp     x1, #1                          // a pass that kept a draft, one
-        b.ls    1f                              // fewer with refused ones pending
-        sub     x10, x10, #1
-1:      cmp     x1, x10
-        sub     x10, x10, x1
-        csel    x10, x10, xzr, lo
-        cmp     x2, x10
-        csel    x2, x2, x10, ls
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_MAX_SEQ]
         subs    x9, x9, x0                      // max_seq - b, or 0
@@ -1955,32 +1791,21 @@ lk_setup:
         str     x10, [x11]
         ret
 
-// uint64 lk_drafts(uint64 L x0, uint64 k x1) -> x0: --lookup's drafts of
-// positions L .. from the tokens known (buf_prompt 0 .. L - 1, the last k of
-// them pending): the latest earlier occurrence of the longest n-gram that
+// uint64 lk_drafts(uint64 L x0) -> x0: --lookup's drafts of positions
+// L .. from the latest earlier occurrence of the longest n-gram that
 // ends at L - 1 (LK_NMAX down to lk_min tokens), and the tokens after it
 // there, as many as the match has tokens less one (at least one: a longer
 // match is a surer copy; offline, on the greedy text of three edits, a RAG
 // answer, a summary and six chats, that kept the edits' gain of lk_n drafts
 // from any match and took most refused passes off the summary and chats),
-// up to lk_n, all of them known; with k pending at most SPEC_BMAX - k
-// (SPEC_BMAX - 1 - k when k > 1), as spec_chain_n allows the MTP block's.
+// up to lk_n, all of them known.
 // Found: they go into mtp_dr and spec_nd, lk_src 1, no chain entries
 // (mtp_csteps 0); x0 their count. None: 0, lk_src 0. Leaf.
 lk_drafts:
         ADR_L   x9, lk_src
         str     xzr, [x9]
-        mov     x10, #SPEC_BMAX                 // the pass's limit
-        cmp     x1, #1
-        b.ls    1f
-        sub     x10, x10, #1
-1:      cmp     x1, x10
-        b.hs    9f                              // k at the limit: none
-        sub     x10, x10, x1
         ADR_L   x9, lk_n
-        ldr     x9, [x9]
-        cmp     x10, x9
-        csel    x10, x10, x9, ls                // drafts at most
+        ldr     x10, [x9]
         cbz     x10, 9f
         cmp     x0, #2
         b.lo    9f
@@ -2533,9 +2358,7 @@ msg_usage:
         .bss
         .balign 8
 opts:   .skip   O_SIZE
-spec_k:   .skip 8                       // --mtp-spec: tokens pending, the MTP
-spec_next: .skip 8                      // block's first entry not made, 1: the
-spec_ok:  .skip 8                       // snapshot holds the state after P - 1,
+spec_next: .skip 8                      // first MTP entry not made
 spec_snap: .skip 8                      // the snapshot's buffer
 spec_dn:  .skip 8                       // the DeltaNet slots a pass writes,
 spec_dn1: .skip 8                       // sets 1 .. SPEC_DMAX - 1 (more drafts:

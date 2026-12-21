@@ -56,7 +56,7 @@
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
-        .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, dn_keep0, q35_snap_slots
+        .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots
         .global dn_sdelta, dn_rkeep, dn_rbuf, q35_replay, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
 
@@ -1398,10 +1398,7 @@ q35_prefill:
         ldr     x0, [x28, #QP_DNB]              // from fb_t0), each over the union
         ldr     x1, [x28, #QP_ROW]              // of their rows with a mask of its
         stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache;
-                                                // a pass of --mtp-spec (qp_g1, of
-                                                // any length: after refused passes
-                                                // its pending tokens grow past
-                                                // SPEC_BMAX) one token at a time:
+                                                // --mtp-spec (qp_g1) one token at a time:
                                                 // the union is then the token's own
                                                 // rows, in the lanes decode adds
                                                 // them, so the pass is decode's
@@ -2379,10 +2376,8 @@ dnb_ba_item:
 
 // void dnb_conv_item(uint64 i x0): the convolution of channels 128 i ..
 // 128 i + 127 for the pass's tokens in turn (their rows of buf_dnb). With
-// --mtp-spec's dn_delta the history goes into the other slots first; with
-// more than one draft the history after each of the tokens dn_keep0 .. B - 2
-// is kept there and the next tokens update a copy of it in the next set of
-// slots (dn_dlt), as dnb_head_item does with S.
+// With dn_delta, update the trunk for the confirmed token and fork the
+// history before each draft into its own set of slots (dn_dlt).
 dnb_conv_item:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -2403,12 +2398,6 @@ dnb_conv_item:
         add     x21, x21, x10, lsl #16          // the history
         add     x21, x21, x20
         mov     x25, x21                        // (the trunk's)
-        ADR_L   x10, dn_delta                   // --mtp-spec: this block's
-        ldr     x10, [x10]                      // history (3 planes of 512
-        cbz     x10, 4f                         // bytes) into the other slots,
-        add     x13, x21, x10                   // which the pass then updates
-        bl      dnb_hist
-        mov     x21, x13
 4:      ADR_L   x9, qp
         ldr     x22, [x9, #QP_CONV]
         add     x22, x22, x20
@@ -2434,13 +2423,9 @@ dnb_conv_item:
         ADR_L   x9, dn_delta
         ldr     x9, [x9]
         cbz     x9, 1b
-        ADR_L   x9, dn_keep0                    // the token just done at or
-        ldr     x9, [x9]                        // past dn_keep0: the history
-        cmp     x26, x9                         // kept, the next tokens on a
-        b.ls    1b                              // copy in the next set
-        add     x27, x27, #1
         ADR_L   x9, dn_dlt
         ldr     x9, [x9, x27, lsl #3]
+        add     x27, x27, #1
         add     x13, x25, x9
         bl      dnb_hist
         mov     x21, x13
@@ -2491,8 +2476,8 @@ dnb_norm_item:
 
 // void dnb_head_item(uint64 j x0): value head j over the pass's tokens in
 // turn (dn_head_core), the outputs into the tokens' rows of buf_batt. With
-// --mtp-spec (dn_delta) S goes into other slots first, those of the pass's
-// last draft (dn_sdelta), which the tokens then update in place; the state
+// --mtp-spec (dn_delta), advance S in place for the confirmed token,
+// then update the last draft's slots (dn_sdelta) for all drafts. The state
 // after an earlier draft, when the later ones are refused, comes from
 // q35_replay on the inputs dnr_save keeps.
 dnb_head_item:
@@ -2511,15 +2496,6 @@ dnb_head_item:
         ldr     x23, [x20, #QP_B]
         ldr     x24, [x20, #QP_S]
         add     x24, x24, x19, lsl #16          // S of head j
-        ADR_L   x10, dn_delta                   // --mtp-spec: S into the other
-        ldr     x10, [x10]                      // slots (64 KiB), which the
-        cbz     x10, 3f                         // pass's tokens then update in
-        ADR_L   x10, dn_sdelta                  // place: the slots of the
-        ldr     x10, [x10]                      // state before the pass stay
-        add     x11, x24, x10
-        DN_COPY x24, x11, 65536, x12
-        mov     x24, x11
-3:
         ADR_L   x9, g_ctx
         ldr     x25, [x9, #CTX_BUF_BATT]
         add     x25, x25, x19, lsl #9           // its output in the token's row
@@ -2544,6 +2520,19 @@ dnb_head_item:
         ldr     s27, [x27]                      // beta
         ldr     s26, [x27, #256]                // decay
         bl      dn_head_core
+        // Keep the confirmed token in the trunk. Fork S once, before draft 1.
+        ldr     x9, [x20, #QP_B]
+        cmp     x23, x9
+        b.ne    3f
+        ADR_L   x10, dn_delta
+        ldr     x10, [x10]
+        cbz     x10, 3f
+        ADR_L   x10, dn_sdelta
+        ldr     x10, [x10]
+        add     x11, x24, x10
+        DN_COPY x24, x11, 65536, x12
+        mov     x24, x11
+3:
         ldr     x9, [x20, #QP_ROW]
         add     x22, x22, x9
         add     x25, x25, x26
@@ -2582,7 +2571,7 @@ dnr_save:
         mov     x20, x1
         bl      dnr_bytes
         mov     x21, x0                         // a record's bytes
-        mov     x22, #0                         // t
+        mov     x22, #1                         // skip confirmed token
 1:      cmp     x22, x20
         b.hs    9f
         mov     x9, #SPEC_BMAX
@@ -2614,7 +2603,7 @@ dnr_save:
         ret
 
 // void q35_replay(uint64 n x0, int64 delta x1): --mtp-spec, a pass that keeps
-// its first n tokens only: S of every DeltaNet layer after them into the
+// its first n drafts only: S of every DeltaNet layer after them into the
 // slots delta bytes from the trunk's (the set of the last draft taken): the
 // trunk's S copied there and the n tokens' updates run again on the inputs
 // dnr_save kept (dn_head_core, bit for bit the pass's own steps; their
@@ -2650,6 +2639,7 @@ q35_replay:
         ADR_L   x13, dn_rbuf
         ldr     x13, [x13]
         madd    x13, x20, x12, x13              // its records
+        add     x13, x13, x11                   // first draft
         str     x13, [x9, #32]
         ADR_L   x0, dnr_head_item
         ldr     x1, [x19, #CTX_NVH]
@@ -2682,7 +2672,7 @@ dnr_head_item:
         add     x11, x24, x10                   // into the set's slots
         DN_COPY x24, x11, 65536, x12
         mov     x24, x11
-        ldr     x25, [x9, #32]                  // token 0's record
+        ldr     x25, [x9, #32]                  // first draft's record
         ldr     x26, [x9, #24]
 1:      cbz     x23, 9f
         add     x2, x25, x22, lsl #9            // q
@@ -3112,8 +3102,6 @@ qp_g1:    .skip 8                               // 1: a pass of --mtp-spec (QSA'
 dn_rbuf:  .skip 8                               // its records [layer][SPEC_BMAX]
 dnr_p:    .skip 40                              // q35_replay: n, delta, S, record bytes, records
 dn_dlt:   .skip 8 * SPEC_DMAX                   // --mtp-spec: the sets of slots of a
-dn_keep0: .skip 8                               // pass (dn_delta = dn_dlt[0]), its
-                                                // pending tokens (dnb_head_item)
 dn_delta: .skip 8                               // --mtp-spec: the slots a pass
                                                 // writes minus those it reads (0:
                                                 // in place; dnb_conv/head_item)
