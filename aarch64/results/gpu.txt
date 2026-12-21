@@ -264,3 +264,13 @@
 # All nine requests matched the reference logits checksum and eight tokens. No layer checks.
 # Peak A76 86.7 C, SoC 83.1 C, GPU 79.4 C. Least MemAvailable 6556 MB. Four monitoring-tool page
 # allocation failures in the kernel log, no other allocation failures, OOM or new IOVA messages.
+#
+# 26. Window 92 (21 December). First load stopped at 5999 MiB available (6144 MiB guard).
+# Retry with the same guard, prompt and clocks as window 91, build 6746086 with GX_BALANCE.
+# A targets 77% while selected experts average >=128 pairs after reaching 75%. F targets 75%.
+# The initial A --gpu-check matched all 121 comparisons. Prompt seconds excluding that request:
+#   A 8.460   F 8.507   F 8.488   A 8.505   A 8.516   F 8.535   F 8.483   A 8.634
+# A changed 15/40 layers (215570 vs 213587 GPU pairs). Median A 8.5105 s vs F 8.4975 s.
+# Each won two adjacent pairs. All nine requests matched the reference logits checksum and tokens.
+# The SoC read 66 C before each timed request after 2-44 s of cooling. Peaks: SoC 83.1 C,
+# A76 86.7 C, GPU 79.4 C. Least MemAvailable 6887 MiB on retry, no allocation failures or OOM.
