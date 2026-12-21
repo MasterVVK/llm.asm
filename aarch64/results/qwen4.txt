@@ -695,3 +695,17 @@
 # builds, 24 tokens after 886, ports 3487 ms (145.3 ms a token) against the 512-byte prefetch 3409 ms (142.0), the
 # experts' down 310.5 -> 260.3 ms, the head 401.5 -> 388.9, the rest within 1%; the tokens and logits the same.
 
+# Window 95 / 95b (21 December, CM3588): keep the confirmed token on speculative rejection.
+# A (ports before 52bbf3a) and B (52bbf3a), separate loads, stock frequencies, four A76,
+# Q4_K_S with PLE, -c 2048 --npu --npu-mem 0 --mtp ... --mtp-spec --mtp-stats --mtp-pq ...
+# --mtp-draft 3 --serve. Two rounds of code, ru, sky (window 61), SoC <=66 C before each
+# request. B deferred at 67 C and loaded in a separate window after cooling. Hottest sensor
+# 85 C in both. Min available memory ~7.8/8.1 GB. Three monitoring-tool allocation failures in each
+# window, no others, no OOM or new IOVA lines. All 604 generated token IDs matched.
+# Decode tok/s (sum of n_gen - 1 over requests divided by total decode seconds):
+#          A1      A2      B1      B2      A -> B
+# code   12.721  12.910  12.780  13.009   12.815 -> 12.893
+# ru      9.381   9.494   9.992   9.995    9.437 ->  9.993
+# sky     9.558   9.841   9.849   9.832    9.698 ->  9.840
+# pooled (598 timed tokens)                10.676 -> 11.020 (+3.2%)
+# Small sample with A first throughout. The clearest gain is on ru (+5.9%).
