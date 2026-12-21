@@ -730,3 +730,15 @@
 # Overall, 598 timed tokens per build: 10.995 -> 10.857 (-1.25%). B's second round was
 # close to A. With just two rounds in fixed order there is no clear end-to-end benefit
 # from the shorter prefetch. Restore 1024 B for the paired Q5_K kernel.
+# Window 97, CM3588, 21 December. Full Qwen4-35B-A3B, window 95 prompts and MTP
+# settings. B (moe-chunk97 c35715a) first, then A (ports a269f33). B halves the
+# IQ4_XS gate/up chunk to 64 rows for two tokens sharing at most four experts.
+# Both runs held 2304 MHz on all four A76, peak 85.8 C. SoC <=66 C per request,
+# 72 s cooling before loading A. Two monitoring-tool allocation failures, none from other
+# processes, no OOM or new IOVA lines. All 604 token IDs matched the reference.
+# Decode tok/s, two rounds, pooled by total decode time (598 timed tokens):
+#           A1      A2      B1      B2      pooled A -> B
+# code    12.861  12.967  12.930  12.889    12.914 -> 12.909
+# ru       9.944   9.972   9.904   9.934     9.958 ->  9.919
+# sky      9.884   9.821   9.670   9.819     9.853 ->  9.744
+# Overall 11.011 -> 10.968 (-0.38%). No demonstrated gain. Keep ports unchanged.
