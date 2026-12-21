@@ -254,3 +254,13 @@
 # R median 8.361 s vs pooled B1+B2 8.6645 s (-3.5%, including first requests). H 8.549 vs W 8.375 s.
 # All 17 requests matched the reference logits checksum and returned the same eight tokens. No layer checks
 # in this window. Peak temperature 82 C, least MemAvailable 8360 MB.
+#
+# 25. Window 91 (21 December). Same prompt and settings as window 90, one --serve process. Experimental H
+# with HALVES_ATTN_ONLY: DeltaNet always runs whole passes. W forces whole passes everywhere (bit 10),
+# A splits attention passes only. Prompt seconds after a W warm-up (8.821 s), in order:
+#   A 8.575   W 8.500   W 8.638   A 8.682   A 8.644   W 8.627   W 8.683   A 8.588
+# Median A 8.616 s vs W 8.6325 s (-0.19%). Each won two adjacent pairs. No consistent gain.
+# Attention GPU submissions: A 320 (146.10-146.21 ms busy), W 160 (143.35-143.88 ms).
+# All nine requests matched the reference logits checksum and eight tokens. No layer checks.
+# Peak A76 86.7 C, SoC 83.1 C, GPU 79.4 C. Least MemAvailable 6556 MB. Four monitoring-tool page
+# allocation failures in the kernel log, no other allocation failures, OOM or new IOVA messages.
