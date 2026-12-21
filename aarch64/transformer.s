@@ -1224,13 +1224,15 @@ transformer_forward:
 .Lattn: // fused Q + K + V
         ADR_L   x9, tf_kvonly                   // mtp_prefill's step: K and V
         ldr     x9, [x9]                        // only (.Lkv_only: heads of
-        cbz     x9, 89f                         // 256, Q8_0 projections)
+        cbz     x9, 89f                         // 256, Q8_0 or Q5_K rows)
         ldr     x9, [sp, #F_PAIR]
         cmp     x9, #3
         b.ne    89f
         ADR_L   x9, g_wt
         ldr     w9, [x9]
         cbz     w9, .Lkv_only
+        cmp     w9, #4
+        b.eq    .Lkv_only
 89:     ldr     x0, [sp, #F_QKV]
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_Q]
@@ -1487,16 +1489,17 @@ transformer_forward:
         b       .Llayer
 // mtp_prefill's step (tf_kvonly, heads of 256): the block's entry at this
 // position is its K and V rows and its indexer's raw key, and nothing reads
-// its output: of the fused projection (Q8_0) only the K and V rows after the
+// its output: of the fused projection (Q8_0 or Q5_K) only the K and V rows after the
 // q_dim rows of Q, the same values as in the whole GEMV; K's norm and RoPE;
 // then the cache and qsa_dec as on the whole path, and the layer ends there
 .Lkv_only:
-        ldr     x0, [sp, #F_QKV]
+        mov     x0, x21
+        ADR_L   x9, g_wt
+        ldr     w1, [x9]
+        bl      moe_rowbytes
         ldr     x9, [x19, #CTX_Q_DIM]
-        lsr     x10, x21, #5                    // a Q8_0 row: dim / 32 blocks
-        mov     x11, #34                        // of 34 bytes
-        mul     x10, x10, x11
-        madd    x0, x9, x10, x0
+        ldr     x10, [sp, #F_QKV]
+        madd    x0, x9, x0, x10
         ldr     x1, [x19, #CTX_BUF_XB]
         ldr     x2, [x19, #CTX_BUF_K]
         ldr     x3, [x19, #CTX_KV_DIM]

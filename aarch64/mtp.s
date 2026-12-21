@@ -43,6 +43,7 @@
         .equ MH_FDOWN, 112
         .equ MH_FUP, 120
         .equ MH_SIZE, 128
+        .equ MH_DWT, 140                        // version 2: the type of its dense rows
         .equ MTP_HDR, 256
         .equ DESC_BYTES, 128                    // 16 u64, v6 and v7
 
@@ -63,6 +64,19 @@
         .global tf_kvonly
         .global mtp_trunk_nextn, mtp_chain, hn_tok, hn_xq, hn_xs, mtp_dr, mtp_prob, mtp_wantp
         .global mtp_csteps
+
+        .macro  MTP_WT reg                      // the kernels of the block's dense rows
+        ADR_L   x9, mtp_dwt                     // (g_wt of q, the fused projection
+        ldr     \reg, [x9]                      // and the mixers, and of o)
+        ADR_L   x9, g_wt
+        str     \reg, [x9]
+        str     \reg, [x9, #12]
+        .endm
+        .macro  MTP_WT0                         // the trunk's again (Q8_0 in v7)
+        ADR_L   x9, g_wt
+        str     wzr, [x9]
+        str     wzr, [x9, #12]
+        .endm
 
         .macro  MCHK off, ctxf                  // the header's u32 at off = the
         ldr     w9, [x20, #\off]                // model's field, else 7f
@@ -101,14 +115,23 @@ mtp_open:
         bl      sys_close
         cmn     x20, #4096
         b.hi    9f
-        ldr     w9, [x20]                       // "AMTP", version 1
+        ldr     w9, [x20]                       // "AMTP", version 1 or 2
         movz    w10, #0x4D41
         movk    w10, #0x5054, lsl #16
         cmp     w9, w10
         b.ne    7f
-        ldr     w9, [x20, #4]
+        ldr     w9, [x20, #4]                   // 1: the dense rows are Q8_0; 2:
+        mov     w10, #0                         // Q5_K as well, by the header
         cmp     w9, #1
+        b.eq    1f
+        cmp     w9, #2
         b.ne    7f
+        ldr     w10, [x20, #MH_DWT]
+        cmp     w10, #0
+        ccmp    w10, #4, #4, ne
+        b.ne    7f
+1:      ADR_L   x9, mtp_dwt
+        str     w10, [x9]
         MCHK    MH_DIM, CTX_DIM
         MCHK    MH_LR, CTX_HC_LR
         MCHK    MH_NEXP, CTX_N_EXP
@@ -329,7 +352,7 @@ mtp_rebase:
         b.ne    1b
         ret
 
-// int64 mtp_repack(void) -> 0, or -1: the block's Q8_0 matrices and experts
+// int64 mtp_repack(void) -> 0, or -1: the block's dense matrices and experts
 // repacked as the trunk's (moe_repack) into memory of their own, and their
 // entries (descriptors, table, eh_proj, head mixer) rebased so that the
 // model's mapping plus an entry plus g_mm_delta reaches the repacked rows
@@ -366,23 +389,27 @@ mtp_repack:
         lsl     x1, x1, #1
         ldr     x2, [x19, #CTX_DIM]
         add     x0, x20, #D_PROJ
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         ldr     x1, [x19, #CTX_DIM]             // O
         ldr     x2, [x19, #CTX_Q_DIM]
         add     x0, x20, #D_O
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         ldr     x1, [x19, #CTX_SH_DIM]          // the shared expert's gate/up
         lsl     x1, x1, #1
         ldr     x2, [x19, #CTX_DIM]
         add     x0, x20, #D_SHGU
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         ldr     x1, [x19, #CTX_DIM]             // its down
         ldr     x2, [x19, #CTX_SH_DIM]
         add     x0, x20, #D_SHD
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         ldr     x9, [x19, #CTX_DESC7]           // both mixers' down and up
         add     x20, x9, x28, lsl #7
@@ -392,13 +419,15 @@ mtp_repack:
         ldr     x2, [x19, #CTX_DIM]
         lsl     x2, x2, #2
         add     x0, x20, #8
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         ldr     x1, [x19, #CTX_DIM]
         lsl     x1, x1, #2
         ldr     x2, [x19, #CTX_HC_LR]
         add     x0, x20, #16
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         add     x20, x20, #(D7_FNORM - D7_ANORM)
         add     x28, x28, #1
@@ -426,19 +455,22 @@ mtp_repack:
         ldr     x1, [x19, #CTX_DIM]             // and up
         lsl     x2, x1, #1
         add     x0, x20, #MS_EH
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         ldr     x1, [x19, #CTX_HC_LR]
         ldr     x2, [x19, #CTX_DIM]
         lsl     x2, x2, #2
         add     x0, x20, #(MS_FIN + 8)
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         ldr     x1, [x19, #CTX_DIM]
         lsl     x1, x1, #2
         ldr     x2, [x19, #CTX_HC_LR]
         add     x0, x20, #(MS_FIN + 16)
-        mov     w3, #0
+        ADR_L   x9, mtp_dwt
+        ldr     w3, [x9]
         bl      mtp_rp
         mov     x0, #2
         ADR_L   x1, mtp_msg_1
@@ -514,6 +546,7 @@ mtp_step:
         mov     x21, x1
         mov     x22, x2
         ldr     x23, [x19, #CTX_DIM]
+        MTP_WT  w10
         ldr     x0, [x19, #CTX_BUF_HN]          // hnorm: one RMS norm over the
         ldr     x1, [x19, #CTX_BUF_H]           // four streams
         ADR_L   x9, mtp_st
@@ -561,7 +594,7 @@ mtp_step:
         ldr     x1, [x19, #CTX_BUF_H]
         mov     x2, x23
         lsl     x3, x23, #1
-        mov     x4, #0                          // (Q8_0: g_wt[0] in v7)
+        mov     x4, #0                          // (g_wt[0]: MTP_WT)
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -593,6 +626,7 @@ mtp_step:
         str     xzr, [x10]
         ADR_L   x10, tf_fin
         str     xzr, [x10]
+        MTP_WT0
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -685,7 +719,8 @@ mtp_kv_batch:
         bl      sys_mmap_anon
         ADR_L   x9, mpb_h
         str     x0, [x9]
-1:      mov     x24, #0                         // position i
+1:      MTP_WT  w10
+        mov     x24, #0                         // position i
 2:      ldr     x0, [x19, #CTX_BUF_HN]          // hnorm of the trunk's streams
         ldr     x1, [x19, #CTX_BUF_MH]          // of s + i
         add     x9, x21, x24
@@ -744,7 +779,7 @@ mtp_kv_batch:
         ldr     x1, [x1]
         mov     x2, x23
         lsl     x3, x23, #1
-        mov     x4, #0                          // (Q8_0: g_wt[0] in v7)
+        mov     x4, #0                          // (g_wt[0]: MTP_WT)
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -769,14 +804,15 @@ mtp_kv_batch:
         ldr     x9, [x19, #CTX_LAYER_STRIDE]
         ldr     x10, [x19, #CTX_LAYERS_PTR]
         madd    x28, x27, x9, x10               // the layer's descriptor
-        ldr     x0, [x28, #D_PROJ]
+        mov     x0, x23
+        ADR_L   x9, mtp_dwt
+        ldr     w1, [x9]
+        bl      moe_rowbytes
+        ldr     x9, [x19, #CTX_Q_DIM]           // the rows after those of Q
+        ldr     x10, [x28, #D_PROJ]
+        madd    x0, x9, x0, x10
         ldr     x10, [x19, #CTX_MMAP_BASE]
         add     x0, x0, x10
-        ldr     x9, [x19, #CTX_Q_DIM]
-        lsr     x10, x23, #5                    // a Q8_0 row: dim / 32 blocks
-        mov     x11, #34                        // of 34 bytes
-        mul     x10, x10, x11
-        madd    x0, x9, x10, x0
         ADR_L   x1, mpb_h
         ldr     x1, [x1]
         mov     x9, #(MPB * HC * 4)
@@ -846,7 +882,8 @@ mtp_kv_batch:
         mov     x1, x22
         mov     x2, x21
         bl      qsa_pf
-7:      ldp     x27, x28, [sp, #80]
+7:      MTP_WT0
+        ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -2623,6 +2660,8 @@ pq_msg_wr:     .asciz "[asm-llm] mtp    : cannot write the --mtp-xrms file\n"
         .bss
         .balign 8
 g_mtp_path: .skip 8                     // --mtp: the MTP file
+mtp_dwt:    .skip 8                     // the type of the block's dense rows: 0
+                                        // Q8_0, 4 Q5_K (g_wt's numbers)
 mtp_on:     .skip 8                     // 1: the block is layer n_layers
 mtp_st:     .skip MS_SZ
 tf_first:   .skip 8                     // transformer_forward: its first layer,
