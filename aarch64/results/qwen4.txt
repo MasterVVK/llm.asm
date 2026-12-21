@@ -742,3 +742,21 @@
 # ru       9.944   9.972   9.904   9.934     9.958 ->  9.919
 # sky      9.884   9.821   9.670   9.819     9.853 ->  9.744
 # Overall 11.011 -> 10.968 (-0.38%). No demonstrated gain. Keep ports unchanged.
+# Window 98, CM3588, 21 December. MTP with three drafts, same prompts and settings
+# as window 95. B caps each MTP chain at the remaining output count less one for
+# the trunk. A uses 587b909 with the same per-request --mtp-stats reporting.
+# B then A, each with limits 8, 128, 8, 128 (code, ru, sky each time). SoC <=66 C
+# before requests. A76 held 2304 MHz, peaks B 85.0 C / A 86.7 C. One monitoring-tool
+# allocation failure in the window, no others, no OOM or new IOVA lines.
+# All 652 IDs per build matched the reference prefixes. Decode tok/s, pooled
+# over two runs by total decode time. The first token is excluded per request.
+#                max 8 A -> B            max 128 A -> B
+# code          10.501 -> 10.491         12.866 -> 12.988
+# ru             9.956 -> 11.897          9.960 ->  9.946
+# sky            9.899 -> 10.119          9.813 ->  9.750  (EOS at 46)
+# pooled        10.112 -> 10.784         10.990 -> 11.008
+# Short requests (42 timed tokens): 4.154 -> 3.895 s, mostly from ru. Checked
+# drafts 36 -> 30, accepted 30 -> 24. Later drafting steps 221 -> 156 ms.
+# Longer requests (598 timed tokens): 54.414 -> 54.325 s, checked 434 -> 426,
+# accepted 364 -> 358, later drafting 3623 -> 3508 ms. A counted some drafts
+# beyond the requested output. No clear speed change at 128 on this small sample.

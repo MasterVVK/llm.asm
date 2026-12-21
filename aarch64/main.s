@@ -704,6 +704,17 @@ _start:
         bl      argmax_f32
         mov     x27, x0                 // next token
         bl      lk_setup                // --lookup: its drafts a pass (lk_n)
+        // Each --serve request has its own draft counts and stage timings.
+        ADR_L   x9, mtp_drafts
+        str     xzr, [x9]
+        ADR_L   x9, mtp_hits
+        str     xzr, [x9]
+        ADR_L   x9, spec_nodr
+        str     xzr, [x9]
+        ADR_L   x9, spec_t
+        stp     xzr, xzr, [x9]
+        stp     xzr, xzr, [x9, #16]
+        str     xzr, [x9, #32]
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats, --mtp-spec: the MTP
         ldr     x9, [x24, #O_MTPSPEC]   // block's entries of the prompt, then its
         orr     x0, x0, x9              // first draft (the next token's next;
@@ -720,6 +731,17 @@ _start:
         csel    x1, x1, xzr, hs         // the last request made with its own
         sub     x2, x23, #1             // next token)
         bl      mtp_prefill
+        ldr     x9, [x24, #O_MTPSPEC]
+        cbz     x9, .Lfirst_draft
+        ldr     x9, [x24, #O_MAX_TOK]
+        cmp     x9, #2                  // first token and at most one decode
+        b.hi    .Lfirst_draft
+        ADR_L   x9, spec_nd
+        str     xzr, [x9]
+        ADR_L   x9, mtp_csteps
+        str     xzr, [x9]
+        b       60f
+.Lfirst_draft:
         ldr     x0, [x25, #CTX_BUF_H]
         ldr     x1, [x25, #CTX_BUF_MH]
         ldr     x2, [x25, #CTX_DIM]
@@ -735,6 +757,8 @@ _start:
         ldr     x9, [x24, #O_MTPSPEC]
         cbz     x9, 60f
         sub     x0, x23, #1
+        ldr     x1, [x24, #O_MAX_TOK]
+        sub     x1, x1, #2              // first token and the pass's bonus
         bl      spec_chain_n
 60:     ldr     x0, [x24, #O_MTPSPEC]   // spec_mtp: the MTP block drafts in
         ADR_L   x9, mtp_on              // the spec loop. --lookup: lk_first,
@@ -1062,6 +1086,10 @@ _start:
         add     x13, x17, #1
         str     w11, [x12, x13, lsl #2]
         SPEC_T0
+        ldr     x9, [x24, #O_MAX_TOK]
+        sub     x9, x9, x28
+        cmp     x9, #1                  // one token left: decode it directly
+        b.ls    875f
         ADR_L   x9, spec_next
         ldr     x1, [x9]
         ADR_L   x9, mtp_csteps          // (the entries the last chain made
@@ -1092,6 +1120,9 @@ _start:
         str     x0, [x9]
         ADR_L   x9, spec_c
         ldr     x0, [x9]
+        ldr     x1, [x24, #O_MAX_TOK]
+        sub     x1, x1, x28
+        sub     x1, x1, #1              // one trunk token after the drafts
         bl      spec_chain_n
         ADR_L   x9, spec_c              // its entries up to c made
         ldr     x9, [x9]
@@ -1235,7 +1266,7 @@ _start:
         bl      tok_prof_print          // and the ms of each token
         .endif
         ldr     x0, [x24, #O_SERVE]
-        cbnz    x0, .Lsrv_done
+        cbnz    x0, .Lmtp_report
         mov     x0, #1
         ADR_L   x1, msg_nl
         mov     x2, #1
@@ -1281,6 +1312,7 @@ _start:
         mov     x0, #2
         ADR_L   x1, msg_close_nl
         bl      write_cstr
+.Lmtp_report:
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats
         cbz     x0, 76f
         ADR_L   x9, mtp_on
@@ -1303,9 +1335,9 @@ _start:
         mov     x0, #2
         ADR_L   x1, msg_mtp3
         bl      write_cstr
-        ADR_L   x9, spec_gate1          // --mtp-first: the passes without drafts
-        ldr     w9, [x9]
-        cbz     w9, 75f
+        ADR_L   x9, spec_nodr           // confidence gate or output budget
+        ldr     x9, [x9]
+        cbz     x9, 75f
         mov     x0, #2
         ADR_L   x1, msg_mtp1
         bl      write_cstr
@@ -1337,7 +1369,9 @@ _start:
         add     x22, x22, #1
         cmp     x22, #5
         b.lo    77b
-76:     bl      mtp_xrms_write          // --mtp-xrms
+76:     ldr     x0, [x24, #O_SERVE]
+        cbnz    x0, .Lsrv_done
+        bl      mtp_xrms_write          // --mtp-xrms
         bl      lk_report               // --lookup: its passes and drafts
         ldr     x0, [x24, #O_GPU]       // --gpu: the thread ends, the context
         cbz     x0, .Lgpu_closed        // closes
@@ -1732,8 +1766,8 @@ spec_setup:
         ldp     x29, x30, [sp], #32
         ret
 
-// void spec_chain_n(uint64 b x0): extend the first draft at b+2 within
-// the context and spec_dmax. The confirmed token at b+1 starts the pass.
+// spec_chain_n(b x0, draft budget x1 >= 1): extend the draft at b+2
+// within the output budget, context and spec_dmax.
 spec_chain_n:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, spec_gate1                  // --mtp-first: a first draft below
@@ -1750,6 +1784,8 @@ spec_chain_n:
         b       8f
 7:      ADR_L   x9, spec_dmax
         ldr     x2, [x9]
+        cmp     x2, x1
+        csel    x2, x2, x1, ls
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_MAX_SEQ]
         subs    x9, x9, x0                      // max_seq - b, or 0
@@ -2252,7 +2288,7 @@ flg_lookfirst: .asciz "--lookup-first"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
-msg_mtp6: .asciz " passes without drafts (--mtp-first)\n"
+msg_mtp6: .asciz " passes without drafts\n"
 msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
 msg_lk1:  .asciz "[asm-llm] lookup : "
 msg_lk2:  .asciz " passes with its drafts, "
@@ -2375,7 +2411,7 @@ spec_dmax: .skip 8                      // --mtp-draft (1 .. SPEC_DMAX)
 spec_gate: .skip 8                      // --mtp-gate (f32)
 spec_gate1: .skip 8                     // --mtp-first (f32; 0: off)
 spec_h2:  .skip 8                       // 1: hn_tok holds the trunk's token after the last draft
-spec_nodr: .skip 8                      // passes without drafts (--mtp-first)
+spec_nodr: .skip 8                      // passes without drafts
 spec_t0:  .skip 8                       // SPEC_T0's counter, the ticks of the
 spec_t:   .skip 40                      // parts (SPEC_T1)
 spec_mtp: .skip 8                       // 1: the MTP block drafts in the spec loop
