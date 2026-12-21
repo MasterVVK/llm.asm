@@ -709,3 +709,12 @@
 # sky     9.558   9.841   9.849   9.832    9.698 ->  9.840
 # pooled (598 timed tokens)                10.676 -> 11.020 (+3.2%)
 # Small sample with A first throughout. The clearest gain is on ru (+5.9%).
+# 21 December, CM3588, Q5_K paired expert down (matmul_q5k_4x4_pf_x2), isolated kernel.
+# Four A76, dkbench job adapted for two outputs with identical input vectors, 40 matrices
+# of 16384 x 512, 256-row chunks, fixed claims, 16 rounds. SoC <=66 C before each run.
+# PLDL1STRM distance in bytes from x11 and us/job in order, then in reverse:
+# 1024 295.44/295.51, 512 285.31/286.25, 256 280.05/281.82, 768 283.24/281.43,
+# 1280 286.24/284.87. Repeat hashing the second output: 256 286.11/280.80,
+# 1024 293.01/292.30, 768 287.76/284.17. All hashes f90bdd3aeb7ba493.
+# Mean of four runs: 294.065 -> 282.195 us (-4.0%) for 1024 -> 256. The engine binaries
+# differ only in eight PRFM offsets. This test does not measure generation speed.

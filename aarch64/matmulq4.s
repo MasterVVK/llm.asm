@@ -2026,7 +2026,7 @@ repack_q5k_4x4:
         MM4X4Q5K2 matmul_q5k_4x4_pf1, 2, PLDL2KEEP, 6144
         MM4X4Q5K2 matmul_q5k_4x4_pf2, 2, PLDL2KEEP, 3072
         MM4X4Q5K2 matmul_q5k_4x4_pf3, 2, PLDL1STRM, 1536
-        MM4X4Q5K2 matmul_q5k_4x4_pf, 2, PLDL1STRM, 1024
+        MM4X4Q5K2 matmul_q5k_4x4_pf, 2, PLDL1STRM, 256
 
 // ----------------------------------------------------------------------------
 // Batched prefill GEMM on the Q5_K repack, 4 rows x 4 tokens: MM4X4BQ4K with
