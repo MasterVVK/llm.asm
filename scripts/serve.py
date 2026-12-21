@@ -26,7 +26,10 @@ decodes in passes over the block's drafts (asm-llm --mtp-spec), the same
 tokens as without it; --mtp-pq FILE (scripts/export_head_pq.py) takes the
 drafts' tokens from the LM head's 4-bit codes; --mtp-draft N checks up to N
 drafts a pass, the later ones while the product of their probabilities is at
-least --mtp-gate (0.8).
+least --mtp-gate (0.8). --head-pq FILE (its second layer, export_head_pq.py
+--after) takes the model's own tokens from the codes too wherever their margin
+is clear: faster, and a statistical rather than a strict guarantee that they
+are the whole head's.
 The template is rendered as text, so special-token strings inside messages
 become those tokens (as with the Jinja templates of other servers; Qwen4's
 reference encoder keeps them as text).
@@ -451,6 +454,8 @@ def main():
                     "(asm-llm --mtp FILE --mtp-spec)")
     ap.add_argument("--mtp-pq", default="", help="with --mtp: the drafts' LM head by its 4-bit codes "
                     "(asm-llm --mtp-pq FILE)")
+    ap.add_argument("--head-pq", default="", help="with --mtp-pq: the model's own tokens from the codes too, with this "
+                    "second layer of them (asm-llm --head-pq FILE)")
     ap.add_argument("--mtp-draft", type=int, default=0, help="with --mtp: up to N drafts a pass, the later ones "
                     "while the product of their probabilities is at least --mtp-gate (asm-llm --mtp-draft N)")
     ap.add_argument("--mtp-gate", default="", help="with --mtp-draft: that threshold (asm-llm --mtp-gate P, 0.8)")
@@ -468,6 +473,7 @@ def main():
     argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + \
         (["--ple", cfg.ple] if cfg.ple else []) + (["--mtp", cfg.mtp, "--mtp-spec"] if cfg.mtp else []) + \
         (["--mtp-pq", cfg.mtp_pq] if cfg.mtp and cfg.mtp_pq else []) + \
+        (["--head-pq", cfg.head_pq] if cfg.mtp and cfg.mtp_pq and cfg.head_pq else []) + \
         (["--mtp-draft", str(cfg.mtp_draft)] if cfg.mtp and cfg.mtp_draft else []) + \
         (["--mtp-gate", cfg.mtp_gate] if cfg.mtp and cfg.mtp_gate else []) + cfg.engine_args
     t0 = time.time()

@@ -42,7 +42,8 @@
         .equ O_LOOKUP,  280             // v7: drafts a pass from the text so far (--lookup)
         .equ O_LOOKMIN, 288             // their shortest match (--lookup-min)
         .equ O_LOOKFIRST, 296           // 1: before the MTP block's (--lookup-first)
-        .equ O_SIZE,    304
+        .equ O_HEADPQ,  304             // the trunk head's second PQ layer (--head-pq)
+        .equ O_SIZE,    312
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
         .equ LK_NMAX,   16              // --lookup: the longest match it looks for
@@ -78,6 +79,14 @@
         b       sys_exit_group
         .endm
 
+        .macro  SURE_ON t, no           // the trunk's heads by the PQ scores
+        ADR_L   \t, pq_map              // (--head-pq: mtp_sure_heads)? else
+        ldr     \t, [\t, #8]           // to \no
+        cbz     \t, \no
+        ADR_L   \t, sure_off
+        ldr     \t, [\t]
+        cbnz    \t, \no
+        .endm
         .macro  SPEC_T0                 // --mtp-spec: the counter now (spec_t0)
         mrs     x9, cntvct_el0
         ADR_L   x10, spec_t0
@@ -182,6 +191,7 @@ _start:
         FLAG    flg_mtps, .Lopt_mtps
         FLAG    flg_mtpspec, .Lopt_mtpspec
         FLAG    flg_mtppq, .Lopt_mtppq
+        FLAG    flg_headpq, .Lopt_headpq
         FLAG    flg_mtpxrms, .Lopt_mtpxrms
         FLAG    flg_mtpdraft, .Lopt_mtpdraft
         FLAG    flg_mtpgate, .Lopt_mtpgate
@@ -338,6 +348,9 @@ _start:
 .Lopt_mtppq: NEXT_ARG x0
         str     x0, [x24, #O_MTPPQ]
         b       .Lnext
+.Lopt_headpq: NEXT_ARG x0
+        str     x0, [x24, #O_HEADPQ]
+        b       .Lnext
 .Lopt_mtpxrms: NEXT_ARG x0
         str     x0, [x24, #O_MTPXRMS]
         b       .Lnext
@@ -443,9 +456,16 @@ _start:
         ADR_L   x9, mtp_on
         ldr     x9, [x9]
         cbz     x9, 3f
+        mov     x1, #0
+        bl      mtp_pq_open
+        cbz     x0, 5f
+        ERR     msg_err_pq
+5:      ldr     x0, [x24, #O_HEADPQ]    // --head-pq: its second layer
+        cbz     x0, 3f
+        mov     x1, #1
         bl      mtp_pq_open
         cbz     x0, 3f
-        ERR     msg_err_pq
+        ERR     msg_err_hpq
 3:      ldr     x0, [x24, #O_MTPXRMS]   // --mtp-xrms
         cbz     x0, 4f
         bl      mtp_xrms_init
@@ -711,6 +731,10 @@ _start:
         str     xzr, [x9]
         ADR_L   x9, spec_nodr
         str     xzr, [x9]
+        ADR_L   x9, sure_n
+        str     xzr, [x9]
+        ADR_L   x9, sure_two
+        stp     xzr, xzr, [x9]          // (and sure_full)
         ADR_L   x9, spec_t
         stp     xzr, xzr, [x9]
         stp     xzr, xzr, [x9, #16]
@@ -947,7 +971,13 @@ _start:
         add     x0, x26, #1             // Q6_K computes all heads in one sweep
         ADR_L   x9, spec_nd
         ldr     x1, [x9]
-        cmp     x1, #1
+        SURE_ON x9, 85f                 // --head-pq: by the scores, up to the
+        add     x1, x1, #1              // first draft refused (mtp_sure_heads)
+        ADR_L   x2, mtp_dr
+        bl      mtp_sure_heads
+        mov     x9, #1
+        b       84f
+85:     cmp     x1, #1
         b.ne    82f
         ADR_L   x9, g_lmh_wt
         ldr     w9, [x9]
@@ -1150,9 +1180,15 @@ _start:
         SPEC_T0
         ldr     x9, [x25, #CTX_BUF_PROMPT]      // token at P
         ldr     w0, [x9, x26, lsl #2]           // transformer_forward (the state
-        mov     x1, x26                         // and logits of the pass bit for
-        mov     x2, #1                          // bit, at decode's speed), its
-        bl      transformer_forward             // streams into P's row of buf_mh
+        SURE_ON x9, 89f                         // and logits of the pass bit for
+        mov     x10, #1                         // bit, at decode's speed; with
+        ADR_L   x9, tf_nohead                   // --head-pq without the head), its
+        str     x10, [x9]                       // streams into P's row of buf_mh
+89:     mov     x1, x26
+        mov     x2, #1
+        bl      transformer_forward
+        ADR_L   x9, tf_nohead
+        str     xzr, [x9]
         ldr     x0, [x25, #CTX_BUF_MH]          // (the MTP block's entries)
         ldr     x2, [x25, #CTX_DIM]
         lsl     x2, x2, #4
@@ -1161,12 +1197,18 @@ _start:
         bl      mtp_copy
         SPEC_T1 0
         SPEC_T0
-        ldr     x0, [x25, #CTX_BUF_LOGITS]
+        SURE_ON x9, 891f
+        add     x0, x26, #1
+        mov     x1, #1
+        ADR_L   x2, mtp_dr
+        bl      mtp_sure_heads
+        b       892f
+891:    ldr     x0, [x25, #CTX_BUF_LOGITS]
         ldr     x1, [x25, #CTX_VOCAB_SIZE]
         bl      argmax_f32
         ADR_L   x9, hn_tok
         str     x0, [x9]
-        SPEC_T1 1
+892:    SPEC_T1 1
         ADR_L   x9, spec_nodr
         ldr     x10, [x9]
         add     x10, x10, #1
@@ -1349,6 +1391,34 @@ _start:
         bl      write_cstr
 75:     ldr     x0, [x24, #O_MTPSPEC]   // --mtp-spec: where the time went
         cbz     x0, 76f
+        ADR_L   x9, sure_n              // the trunk's heads by the PQ scores
+        ldr     x9, [x9]
+        cbz     x9, 751f
+        mov     x0, #2
+        ADR_L   x1, msg_mtp1
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, sure_n
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_sure1
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, sure_two
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_sure3
+        bl      write_cstr
+        mov     x0, #2
+        ADR_L   x1, sure_full
+        ldr     x1, [x1]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_sure2
+        bl      write_cstr
+751:
         mov     x0, #2
         ADR_L   x1, msg_mtp4
         bl      write_cstr
@@ -1394,7 +1464,8 @@ _start:
         //            (u32 each); bit 15: this request's GPU share (bits 0-7,
         //            percent, at most 100), --gpu-check (bit 8) and
         //            --gpu-attn-cpu (bit 9), else those given at start (so 0:
-        //            the text, as at start)
+        //            the text, as at start), and with bit 11 the trunk's
+        //            tokens by the whole head in spite of --head-pq
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
@@ -1493,7 +1564,11 @@ _start:
         csel    w12, w12, w14, ls
         ubfx    w13, w10, #8, #1
         ubfx    w15, w10, #9, #1
-1:      ADR_L   x11, gx_share
+1:      ubfx    w11, w10, #11, #1       // --head-pq unless bit 11 with it
+        and     w11, w11, w10, lsr #15
+        ADR_L   x14, sure_off
+        str     x11, [x14]
+        ADR_L   x11, gx_share
         str     x12, [x11]
         ADR_L   x11, gx_check
         str     x13, [x11]
@@ -2277,6 +2352,7 @@ flg_mtp: .asciz "--mtp"
 flg_mtps: .asciz "--mtp-stats"
 flg_mtpspec: .asciz "--mtp-spec"
 flg_mtppq: .asciz "--mtp-pq"
+flg_headpq: .asciz "--head-pq"
 flg_mtpxrms: .asciz "--mtp-xrms"
 flg_mtpdraft: .asciz "--mtp-draft"
 flg_mtpgate: .asciz "--mtp-gate"
@@ -2288,6 +2364,9 @@ msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
 msg_mtp6: .asciz " passes without drafts\n"
+msg_sure1: .asciz " of the trunk's heads by the PQ scores, "
+msg_sure3: .asciz " with the second layer, "
+msg_sure2: .asciz " then in full\n"
 msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
 msg_lk1:  .asciz "[asm-llm] lookup : "
 msg_lk2:  .asciz " passes with its drafts, "
@@ -2328,6 +2407,7 @@ msg_err_hold: .asciz "error: --hold: the file did not appear in 10 minutes\n"
 hold_ts: .quad 0, 20000000              // 20 ms (hold_wait)
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
+msg_err_hpq: .asciz "error: cannot use the --head-pq file (made with --after of the --mtp-pq file?)\n"
 msg_err_xrms: .asciz "error: --mtp-xrms: the model's dim is above 4096\n"
 msg_usage:
         .ascii "asm-llm (pure AArch64 NEON+SDOT Qwen3 Q8_0 / Q4_0 / Q4_K, LFM2-700M Q8_0, zero libc)\n"
@@ -2379,6 +2459,8 @@ msg_usage:
         .ascii "  --mtp-spec           With --mtp: greedy decode checking each draft in one pass with the token before it\n"
         .ascii "  --mtp-pq <file>      With --mtp: the drafts' LM head by product quantization (scripts/export_head_pq.py):\n"
         .ascii "                       scores of all rows from 4-bit codes, exact logits for the best 256 (Q6_K heads)\n"
+        .ascii "  --head-pq <file>     With --mtp-spec and --mtp-pq: the trunk's tokens from these scores and a second layer of\n"
+        .ascii "                       them (scripts/export_head_pq.py --after), by the whole head only without a clear margin\n"
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"

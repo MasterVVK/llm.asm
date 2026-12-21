@@ -22,11 +22,21 @@ Layout (little-endian):
   64 + 64 dim   per block of 16 rows, per pair of subspaces (2p, 2p + 1), 16
        bytes: byte r = row r's code of subspace 2p | its code of 2p + 1 << 4
 
+With --after FIRST.pq the file holds a second layer for asm-llm --head-pq: the
+same codes, but of what FIRST's leave of each row, so that both together give
+a row's score about 1.7 times closer; the engine then takes the trunk's own
+tokens from the scores too, when their margin over the rows left out vouches
+for them. The layout is the same with "APQ2", at 24 u32 512 (rows named at the
+end), at 28 the u32 sum of FIRST's centroids as u32 words, and after the codes
+the 512 rows (u32, ascending) whose weighted residual is the largest: the
+engine always computes their logits exactly.
+
 The k-means is deterministic (fixed seeds, distances without BLAS), so the
 same GGUF and RMS files give the same file.
 
   asm-llm -m MODEL.asmbin --ple TABLE.gguf --mtp MODEL.mtp --mtp-stats --mtp-xrms xrms.f32 -p "..."
   python3 scripts/export_head_pq.py MODEL.gguf OUT.pq xrms.f32 [more RMS files]
+  python3 scripts/export_head_pq.py MODEL.gguf OUT.pq2 xrms.f32 [the same files] --after OUT.pq
 """
 import argparse
 import importlib.util
@@ -50,6 +60,8 @@ def load(name):
 q4 = load("export_gguf_q4")
 
 MAGIC = 0x31515041                      # "APQ1"
+MAGIC2 = 0x32515041                     # "APQ2"
+KEEP = 512                              # the second layer's rows named at the end
 HEADER = 64
 D = 4                                   # dimensions a subspace
 NC = 16                                 # centroids a subspace
@@ -109,6 +121,22 @@ def kmeans(task):
     return s0, C, codes, err
 
 
+def subtract(path, V, K):
+    """W less the rows that the codes of the file at path give -> the u32 sum of its centroids"""
+    f = np.memmap(path, np.uint8, "r")
+    head = struct.unpack("<6I", f[:24].tobytes())
+    if head != (MAGIC, V, K, D, NC, RB) or f.size != HEADER + 64 * K + V * K // 8:
+        raise SystemExit(f"{path}: not a first layer of this head")
+    cent = f[HEADER:HEADER + 64 * K]
+    C = np.frombuffer(cent.tobytes(), "<f4").reshape(K // D, D, NC).transpose(0, 2, 1)
+    P = f[HEADER + 64 * K:].reshape(V // RB, K // 8, RB)
+    for p in range(K // 8):
+        c = np.asarray(P[:, p]).reshape(V)
+        W[:, 8 * p:8 * p + 4] -= C[2 * p][c & 15]
+        W[:, 8 * p + 4:8 * p + 8] -= C[2 * p + 1][c >> 4]
+    return int(np.frombuffer(cent.tobytes(), "<u4").sum(dtype=np.uint64)) & 0xffffffff
+
+
 def main():
     global W, WD
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -116,6 +144,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("xrms", nargs="+", help="asm-llm --mtp-xrms files (f32 [dim]); their mean square")
     ap.add_argument("--tensor", default="output.weight")
+    ap.add_argument("--after", help="a first layer (the output without this option): the second one's file for --head-pq")
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     a = ap.parse_args()
@@ -141,6 +170,7 @@ def main():
         W[r:r + min(step, V - r)] = q4.dequant(g, a.tensor, (r, r + min(step, V - r)))
     print(f"{a.tensor}: {V} x {K}, read in {time.time() - t0:.0f} s; weights from {len(a.xrms)} RMS file(s), "
           f"largest/median {WD.max() / np.median(WD):.1f}", flush=True)
+    check = subtract(a.after, V, K) if a.after else 0
     S = K // D
     tasks = [(s, min(BATCH, S - s), a.iters) for s in range(0, S, BATCH)]
     C = np.empty((S, NC, D), np.float32)
@@ -157,9 +187,17 @@ def main():
     cb = codes.reshape(V // RB, RB, S // 2, 2)
     packed = (cb[..., 0] | (cb[..., 1] << 4)).astype(np.uint8).transpose(0, 2, 1)
     with open(a.out, "wb") as f:
-        f.write(struct.pack("<6I", MAGIC, V, K, D, NC, RB).ljust(HEADER, b"\0"))
+        head = (MAGIC2, V, K, D, NC, RB, KEEP, check) if a.after else (MAGIC, V, K, D, NC, RB)
+        f.write(struct.pack(f"<{len(head)}I", *head).ljust(HEADER, b"\0"))
         f.write(np.ascontiguousarray(C.transpose(0, 2, 1)).astype("<f4").tobytes())
         f.write(np.ascontiguousarray(packed).tobytes())
+        if a.after:
+            left = np.zeros(V)
+            for s in range(S):
+                d = (W[:, s * D:(s + 1) * D] - C[s][codes[:, s]]) * WD[s * D:(s + 1) * D]
+                left += (d.astype(np.float64) ** 2).sum(axis=1)
+            keep = np.sort(np.argsort(-left, kind="stable")[:KEEP]).astype("<u4")
+            f.write(keep.tobytes())
     print(f"{a.out}: {os.path.getsize(a.out)} bytes ({os.path.getsize(a.out) / 2**20:.1f} MiB)")
 
 

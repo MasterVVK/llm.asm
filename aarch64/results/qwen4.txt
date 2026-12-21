@@ -775,3 +775,35 @@
 # adaptive   12.974   9.867   9.771   10.966    358/430      12/14
 # Fourth drafts with adaptive occurred only on code. The higher fraction of
 # fourths accepted gave no pooled speed gain. Keep the three-draft server setting.
+# The trunk's tokens from two layers of PQ scores (--head-pq, --mtp-spec). 21 December.
+# Instead of the whole LM head (Q6_K, 417 MB a sweep) for every token: the scores of the
+# --mtp-pq file (60 MB), the exact logits of the groups of 4 rows of the 1024 best rows and
+# of 512 fixed rows (those the codes fit worst), and a margin: how far, in deviations of the
+# error seen in those groups, a row left out would have to be off to win. Below SURE_Z the
+# scores of a second file (61 MB, the same codes of what the first leaves) are added and the
+# margin is taken again, below it once more the whole head runs. This is a statistical
+# argument, not a proof, so the default stays the whole head.
+# How large the errors get: a numpy reference over the head's inputs of 16 greedy answers of
+# the full model (6 Russian, 4 English, 4 code, 1 Chinese, 1 mathematics; 10092 tokens) and of
+# 880 positions of raw text. Largest error of any row left out, in deviations:
+#                          median   99 %   99.9 %   max    margin below 13 / 16 (not vouched)
+# answers, first layer      5.23    7.43    8.60    9.79      13.1 % / 29.1 %
+#   Russian only            5.31    7.34    8.50    9.79      26.6 % / 49.3 %
+# answers, both layers      4.99    6.74    7.92    9.57       1.2 % /  5.2 %
+#   Russian only            5.08    6.64    7.64    9.57       3.1 % / 12.6 %
+# raw text, first layer     5.13    7.93    9.37   10.82      54.7 % / 71.9 %
+# raw text, both layers     4.84    6.73    7.22    7.77      10.8 % / 31.0 %
+# No row left out was ever the argmax, whatever the margin (0 of 10972), so no threshold in
+# 12 .. 16 gave a wrong token. SURE_Z is 13: beyond their 99th percentile the errors fall by e
+# every 0.5 deviations on the answers (0.85 on raw text, first layer), which puts an error of
+# 13 at about 1e-7 a token (2e-5), and it must also meet a margin that small. The margin and
+# the error of a token are not correlated on the answers (-0.08 .. 0.05).
+# Window 101, CM3588, SURE_Z 16: prompts and settings of window 95, three drafts, one server,
+# the head chosen per request, SoC <=66 C before requests, four A76 at 2304 MHz, peak 83.1 C.
+# Decode tok/s, whole head -> --head-pq, and the ms in the trunk's heads:
+# code    12.768        -> 14.077           1041 -> 381
+# ru       9.923, 9.941 -> 10.175, 10.479   1320 -> 784
+# sky      9.784        -> 10.803            483 -> 182     (EOS at 46)
+# All token IDs are the same. A build that also ran the whole head after each of the 302
+# heads found no difference; 71 of them took the second layer (66 of 127 on ru), 3 the whole
+# head. No OOM or new IOVA lines, min available 8170 MB.
