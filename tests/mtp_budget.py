@@ -15,7 +15,7 @@ def read(stream, fmt):
     return struct.unpack(fmt, stream.read(struct.calcsize(fmt)))
 
 
-def generate(proc, limit):
+def generate(proc, limit, stop=1):
     # One Qwen4 im_start ID. Bit 16 selects the token-ID input protocol.
     proc.stdin.write(struct.pack("<4s4I", b"REQ1", 4, limit, 1 << 16, 248045))
     proc.stdin.flush()
@@ -24,7 +24,8 @@ def generate(proc, limit):
         token, size = read(proc.stdout, "<II")
         if token == 0xFFFFFFFF:
             prompt, count, *_ = read(proc.stdout, "<IIQQII")
-            assert (size, prompt, count, len(ids)) == (1, 1, limit, limit)
+            assert (size, prompt, count) == (stop, 1, len(ids)), (size, prompt, count)
+            assert stop == 2 or count == limit, (count, limit)
             return ids
         assert token < 248320, (token, size)
         ids.append(token)
@@ -58,7 +59,28 @@ def check(command):
         print(n, "tokens,", drafts, "drafts,", hits, "accepted")
 
 
+def check_context(command, context=12):
+    # A full context (stop 2) ends generation after its last position's
+    # token, with drafts as without.
+    draft = ["--mtp-spec", "--mtp-gate", "0", "--mtp-first", "0", "--mtp-draft"]
+    outputs = []
+    for args in [], draft + ["1"], draft + ["3"], draft + ["4"]:
+        with subprocess.Popen(command + ["-c", str(context), "--serve"] + args,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                read(proc.stdout, "<6I")
+                outputs.append(generate(proc, 4 * context, stop=2))
+            finally:
+                proc.stdin.close()
+        assert proc.returncode == 0
+        assert len(outputs[-1]) == context, (args, len(outputs[-1]))
+        assert outputs[-1] == outputs[0], args
+    print("context of", context, "filled:", context, "tokens in each mode")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     check(sys.argv[1:])
+    check_context(sys.argv[1:])

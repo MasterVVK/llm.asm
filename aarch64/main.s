@@ -874,11 +874,10 @@ _start:
         mov     x21, #1
         cmp     x28, x0
         b.hs    8f
-        add     x11, x26, #1
-        add     x9, x11, #1
-        ldr     x12, [x25, #CTX_MAX_SEQ]
+        add     x11, x26, #1            // the context full (its last position
+        ldr     x12, [x25, #CTX_MAX_SEQ] // takes a pass without drafts)
         mov     x21, #2
-        cmp     x9, x12
+        cmp     x11, x12
         b.hi    8f
         ADR_L   x13, spec_nd            // drafts past the context dropped
         ldr     x14, [x13]
