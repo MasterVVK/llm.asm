@@ -274,3 +274,15 @@
 # Each won two adjacent pairs. All nine requests matched the reference logits checksum and tokens.
 # The SoC read 66 C before each timed request after 2-44 s of cooling. Peaks: SoC 83.1 C,
 # A76 86.7 C, GPU 79.4 C. Least MemAvailable 6887 MiB on retry, no allocation failures or OOM.
+#
+# 27. Window 93 (21 December). Qwen4-35B-A3B, 886 tokens then 8, --npu --npu-mem 0 --gpu,
+# share 75%, GPU 1000 MHz and DDR 2400 MHz for each prompt. One --serve process per build,
+# A then B, each starting with --gpu-check (121 equal, 0 different). Timed prompts in seconds:
+#   A ringchunk (e91dafa)                      8.431 8.586 8.491 8.602   median 8.5385
+#   B K=2048 tile store prefetch (6cbd47b)     8.516 8.524 8.555 8.506   median 8.5200
+# All ten requests matched the reference logits checksum and eight tokens. Across layers 8-39,
+# median summed tile worker time fell from 4137.5 to 4086.4 ms, but the GPU thread's time in gx_par
+# rose from 1471.9 to 1486.8 ms. The 0.22% prompt difference is within run-to-run variation.
+# SoC read 66 C before each timed prompt (A waited 1-13 s, B 40-52 s). Peaks: SoC 83.1 C,
+# A76 87.6 C, GPU 79.4 C. Least MemAvailable 7835 MiB. Two monitoring-tool allocation failures
+# during A, none during B. No OOM or new IOVA messages.
