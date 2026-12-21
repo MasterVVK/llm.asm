@@ -760,3 +760,18 @@
 # Longer requests (598 timed tokens): 54.414 -> 54.325 s, checked 434 -> 426,
 # accepted 364 -> 358, later drafting 3623 -> 3508 ms. A counted some drafts
 # beyond the requested output. No clear speed change at 128 on this small sample.
+# Window 99, CM3588, 21 December. One instrumented build of mtp-adapt99 (306b78c)
+# switching per request between 3 drafts, 4 drafts, and 4 with --mtp-adaptive.
+# Adaptive permits the fourth at >=8 checked MTP drafts and >=87.5% accepted
+# since the start of the request. All modes retain the probability gates.
+# Window 95 prompts (code, ru, sky), 128 token limit. Order 3 4 adaptive adaptive 4 3.
+# SoC <=66 C before requests, up to 68 s cooling. Four A76 held 2304 MHz, peak
+# 85.8 C. Min available 8176 MiB. One monitoring-tool allocation failure, no others,
+# no OOM or new IOVA lines. All 1812 token IDs matched the reference.
+# Decode tok/s from 598 timed tokens per mode, draft counts accepted / checked:
+# mode       code     ru      sky     pooled   all drafts    fourths
+# 3          13.026   9.982   9.743   11.037    358/426       0/0
+# 4          13.133   9.497   9.556   10.774    364/454      26/40
+# adaptive   12.974   9.867   9.771   10.966    358/430      12/14
+# Fourth drafts with adaptive occurred only on code. The higher fraction of
+# fourths accepted gave no pooled speed gain. Keep the three-draft server setting.
