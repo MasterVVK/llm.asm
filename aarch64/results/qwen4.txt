@@ -718,3 +718,15 @@
 # 1024 293.01/292.30, 768 287.76/284.17. All hashes f90bdd3aeb7ba493.
 # Mean of four runs: 294.065 -> 282.195 us (-4.0%) for 1024 -> 256. The engine binaries
 # differ only in eight PRFM offsets. This test does not measure generation speed.
+# Window 96 (21 December, CM3588): full engine with window 95 settings and prompts.
+# B (d9784a5, 256 B) first, then A (1024 B), two rounds per build, <=66 C per request.
+# Four A76 at 2304 MHz throughout, peak 85.0 C for B and 86.7 C for A. No OOM or new IOVA
+# lines. Two monitoring-tool page allocation failures in the window, none from other processes.
+# All 604 token IDs matched each other and the window 95 reference. Decode tok/s:
+#           A1      A2      B1      B2      pooled A -> B
+# code    12.721  12.935  12.631  12.999    12.827 -> 12.812
+# ru       9.990   9.966   9.585   9.980     9.978 ->  9.779
+# sky      9.881   9.827   9.580   9.817     9.854 ->  9.697
+# Overall, 598 timed tokens per build: 10.995 -> 10.857 (-1.25%). B's second round was
+# close to A. With just two rounds in fixed order there is no clear end-to-end benefit
+# from the shorter prefetch. Restore 1024 B for the paired Q5_K kernel.
