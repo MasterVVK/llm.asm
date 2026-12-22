@@ -44,7 +44,8 @@
         .equ O_LOOKFIRST, 296           // 1: before the MTP block's (--lookup-first)
         .equ O_HEADPQ,  304             // the trunk head's second PQ layer (--head-pq)
         .equ O_HEADLOG, 312             // the heads' inputs out (--head-log)
-        .equ O_SIZE,    320
+        .equ O_NPUMIN,  320             // v6, v7: shorter prompts on the CPU (--npu-min)
+        .equ O_SIZE,    336
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
         .equ LK_NMAX,   16              // --lookup: the longest match it looks for
@@ -139,6 +140,8 @@ _start:
         str     x0, [x24, #O_PROMPT]
         mov     x0, #128
         str     x0, [x24, #O_MAX_TOK]
+        mov     x0, #NPU_MIN_HYB
+        str     x0, [x24, #O_NPUMIN]
         movz    w0, #(SPEC_FIRST_DEF & 0xffff)
         movk    w0, #(SPEC_FIRST_DEF >> 16), lsl #16
         str     x0, [x24, #O_MTPFIRST]
@@ -172,6 +175,7 @@ _start:
         FLAG    flg_npu, .Lopt_npu
         FLAG    flg_npuany, .Lopt_npuany
         FLAG    flg_npumem, .Lopt_npumem
+        FLAG    flg_npumin, .Lopt_npumin
         FLAG    flg_gpu, .Lopt_gpu
         FLAG    flg_gpushare, .Lopt_gpushare
         FLAG    flg_gpucpu, .Lopt_gpucpu
@@ -262,6 +266,10 @@ _start:
         add     x0, x0, #1
         ADR_L   x1, npu_mem_cap
         str     x0, [x1]
+        b       .Lnext
+.Lopt_npumin: NEXT_ARG x0
+        bl      parse_u64
+        str     x0, [x24, #O_NPUMIN]
         b       .Lnext
 .Lopt_gpu:
         mov     x0, #1
@@ -558,7 +566,14 @@ _start:
         mov     x0, #MAX_BATCH
         str     x0, [x24, #O_BATCH]
         b       34f
-37:     ldr     x0, [x24, #O_BATCH]     // --npu: the prompt's matmuls on the NPU,
+37:     ldr     x0, [x25, #CTX_IS_HYB]  // --npu: v6 and v7, a prompt shorter than
+        cbz     x0, 371f                // --npu-min runs on the CPU
+        ldr     x0, [x24, #O_NPUANY]
+        cbnz    x0, 371f
+        ldr     x0, [x24, #O_NPUMIN]
+        cmp     x23, x0
+        b.lo    32b
+371:    ldr     x0, [x24, #O_BATCH]     // --npu: the prompt's matmuls on the NPU,
         cmp     x0, #0                  // NPU_BATCH tokens per pass by default;
         mov     x1, #NPU_BATCH          // its largest pass sets how finely K is
         csel    x0, x1, x0, eq          // split (npu_init): the first of the
@@ -1517,7 +1532,8 @@ _start:
         //            percent, at most 100), --gpu-check (bit 8) and
         //            --gpu-attn-cpu (bit 9), else those given at start (so 0:
         //            the text, as at start), and with bit 11 the trunk's
-        //            tokens by the whole head in spite of --head-pq
+        //            tokens by the whole head in spite of --head-pq; bit 12:
+        //            v6 and v7, the prompt on the CPU in spite of --npu
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
@@ -1672,7 +1688,18 @@ _start:
         str     x1, [x24, #O_MERGE]     // CPU, one that outgrew the NPU's
         ldp     x0, x1, [x9, #16]       // slots kept its attention on the
         str     x0, [x24, #O_CAP]       // threads)
-        ADR_L   x9, g_npu_on
+        ldr     x9, [x25, #CTX_IS_HYB]  // v6, v7: less than --npu-min tokens to
+        cbz     x9, 1f                  // run, or flags bit 12: on the CPU
+        ldr     x9, [x24, #O_START]
+        sub     x9, x23, x9
+        ldr     x10, [x24, #O_NPUMIN]
+        cmp     x9, x10
+        csel    x1, xzr, x1, lo
+        ADR_L   x9, srv_hdr
+        ldr     w9, [x9, #12]
+        tst     w9, #(1 << 12)
+        csel    x1, xzr, x1, ne
+1:      ADR_L   x9, g_npu_on
         str     x1, [x9]
         cbz     x1, .Lprefill
         bl      npu_prompt_reset
@@ -2366,6 +2393,7 @@ flg_kv: .asciz "--kv"
 flg_npu: .asciz "--npu"
 flg_npuany: .asciz "--npu-any"
 flg_npumem: .asciz "--npu-mem"
+flg_npumin: .asciz "--npu-min"
 flg_gpu: .asciz "--gpu"
 flg_gpushare: .asciz "--gpu-share"
 flg_gpucpu: .asciz "--gpu-cpu"
@@ -2475,6 +2503,7 @@ msg_usage:
         .ascii "  --npu-any            NPU layout for any prompt up to the KV length (as --serve)\n"
         .ascii "  --npu-mem <MiB>      Qwen3.6/Qwen4: at most this much fp16 weights pinned for the NPU (default 2048, at least\n"
         .ascii "                       two layers); the other layers take turns in two buffers, converted again for each prompt\n"
+        .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 36)\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default 50)\n"

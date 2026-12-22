@@ -1020,7 +1020,8 @@ dn_slot_bytes:
 // residual and the post-attention norm into buf_mbxb; the shared expert of
 // the pass. Then the layer's experts for all tokens (moe_layer_batch). The
 // DeltaNet states and histories end as after n transformer_forward calls;
-// the logits of the last token when asked. With the NPU (g_npu_on, n >=
+// the logits of the last token when asked. The passes are of equal size. With
+// the NPU (g_npu_on, n >=
 // NPU_MIN_B) passes of equal size, at most `pass` tokens (the split of K in
 // npu_init assumes those), whose fused projection, output projection and
 // shared expert run there in fp16 (npu_norm_item writes the norms into the
@@ -1058,6 +1059,7 @@ dn_slot_bytes:
         .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU
         .equ QF_START,    152             // the first position
         .equ QF_SAVE_N,   160             // the attention's items (across gpux_amode)
+        .equ QF_CPUP,     168             // the CPU's tokens per pass
         .equ QF_SZ,       176
 q35_prefill:
         stp     x29, x30, [sp, #-QF_SZ]!
@@ -1090,6 +1092,13 @@ q35_prefill:
         ldr     x3, [sp, #QF_PASS]
         ldr     x4, [sp, #QF_START]
         sub     x11, x20, x4                    // the tokens to run
+        add     x9, x11, #(MAX_BATCH - 1)       // the CPU: passes of up to
+        mov     x10, #MAX_BATCH                 // MAX_BATCH tokens, equal too (a
+        udiv    x9, x9, x10                     // small last one would stream
+        add     x10, x11, x9                    // the weights for a few tokens)
+        sub     x10, x10, #1
+        udiv    x9, x10, x9
+        str     x9, [sp, #QF_CPUP]
         mov     x9, #0                          // the NPU: passes of equal size
         ADR_L   x10, g_npu_on                   // up to `pass` tokens
         ldr     x10, [x10]
@@ -1252,7 +1261,7 @@ q35_prefill:
         sub     x26, x20, x25
         ldr     x9, [sp, #QF_PASS]
         cmp     x9, #0
-        mov     x10, #MAX_BATCH
+        ldr     x10, [sp, #QF_CPUP]
         csel    x9, x9, x10, ne
         cmp     x26, x9
         csel    x26, x26, x9, ls                // B
