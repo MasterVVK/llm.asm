@@ -473,7 +473,7 @@ def main():
     argv = [cfg.engine, "-m", cfg.model, "-c", str(cfg.ctx), "--serve"] + (["--npu"] if cfg.npu else []) + \
         (["--ple", cfg.ple] if cfg.ple else []) + (["--mtp", cfg.mtp, "--mtp-spec"] if cfg.mtp else []) + \
         (["--mtp-pq", cfg.mtp_pq] if cfg.mtp and cfg.mtp_pq else []) + \
-        (["--head-pq", cfg.head_pq] if cfg.mtp and cfg.mtp_pq and cfg.head_pq else []) + \
+        (["--head-pq", cfg.head_pq] if cfg.mtp and cfg.head_pq else []) + \
         (["--mtp-draft", str(cfg.mtp_draft)] if cfg.mtp and cfg.mtp_draft else []) + \
         (["--mtp-gate", cfg.mtp_gate] if cfg.mtp and cfg.mtp_gate else []) + cfg.engine_args
     t0 = time.time()

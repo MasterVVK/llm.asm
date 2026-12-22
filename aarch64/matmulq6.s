@@ -31,7 +31,7 @@
         .text
         .global repack_q6k_4x4
         .global matmul_q6k_4x4_a55, matmul_q6k_4x4_pf1, matmul_q6k_4x4_pf2
-        .global matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf, matmul_q6k_4x4b_none
+        .global matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf, matmul_q6k_4x4b_none, matmul_q6k_4x4_x
         .global matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
         .global matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf, q6h2
         .global matmul_q6k_h3_a55, matmul_q6k_h3_pf1, matmul_q6k_h3_pf2, matmul_q6k_h3_pf3
@@ -192,8 +192,10 @@ repack_q6k_4x4:
         lsr     x4, x4, #2              // groups
         mov     x9, #72
         mul     x9, x9, x5              // the headers' bytes in a group
+        .ifnc   \xq, x14               // (or given there)
         ADR_L   x14, \xq
         ADR_L   x15, \xs
+        .endif
         movi    v25.16b, #0x0F
         movi    v26.16b, #0x30
         movi    v29.16b, #32
@@ -267,6 +269,7 @@ repack_q6k_4x4:
         MM4X4Q6K matmul_q6k_4x4_pf2, PLDL2KEEP, 3072
         MM4X4Q6K matmul_q6k_4x4_pf3, PLDL1STRM, 1536
         MM4X4Q6K matmul_q6k_4x4_pf, PLDL1STRM, PF4
+        MM4X4Q6K matmul_q6k_4x4_x, PLDL1KEEP, 512, x14, x15    // heads.s
 
 // Q6PAIR2: Q6PAIR with a second x (\ya, \yb, its sums \accc, \accd): each code
 // unpacked once (Q6C4). v25 = 0x0F, v26 = 0x30, v29 = 32; clobbers v3-v6.

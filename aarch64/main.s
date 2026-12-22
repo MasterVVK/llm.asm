@@ -80,8 +80,8 @@
         .endm
 
         .macro  SURE_ON t, no           // the trunk's heads by the PQ scores
-        ADR_L   \t, pq_map              // (--head-pq: mtp_sure_heads)? else
-        ldr     \t, [\t, #8]           // to \no
+        ADR_L   \t, sure_on             // (--head-pq: mtp_sure_heads)? else
+        ldr     \t, [\t]               // to \no
         cbz     \t, \no
         ADR_L   \t, sure_off
         ldr     \t, [\t]
@@ -459,17 +459,17 @@ _start:
         cbnz    x0, 2f                  // weights for --tokenize)
         bl      q4_ple_bf16
         bl      q4_rows_bf16            // the routers', the indexer's
-2:      ldr     x0, [x24, #O_MTPPQ]     // --mtp-pq: the draft head's PQ file
-        cbz     x0, 3f                  // (with the MTP block only)
-        ADR_L   x9, mtp_on
+2:      ADR_L   x9, mtp_on              // with the MTP block only:
         ldr     x9, [x9]
         cbz     x9, 3f
+        ldr     x0, [x24, #O_MTPPQ]     // --mtp-pq: the draft head's PQ file
+        cbz     x0, 5f
         mov     x1, #0
         bl      mtp_pq_open
         cbz     x0, 5f
         ERR     msg_err_pq
-5:      ldr     x0, [x24, #O_HEADPQ]    // --head-pq: its second layer
-        cbz     x0, 3f
+5:      ldr     x0, [x24, #O_HEADPQ]    // --head-pq: its second layer, or the
+        cbz     x0, 3f                  // file for both heads
         mov     x1, #1
         bl      mtp_pq_open
         cbz     x0, 3f
@@ -743,6 +743,9 @@ _start:
         str     xzr, [x9]
         ADR_L   x9, sure_two
         stp     xzr, xzr, [x9]          // (and sure_full)
+        ADR_L   x9, hq_nx
+        stp     xzr, xzr, [x9]          // (and hq_nr, hq_ng, hq_nw)
+        stp     xzr, xzr, [x9, #16]
         ADR_L   x9, spec_t
         stp     xzr, xzr, [x9]
         stp     xzr, xzr, [x9, #16]
@@ -1438,7 +1441,26 @@ _start:
         mov     x0, #2
         ADR_L   x1, msg_sure2
         bl      write_cstr
-751:
+751:    ADR_L   x9, hq_nx               // both heads by the short codes
+        ldr     x9, [x9]
+        cbz     x9, 753f
+        mov     x0, #2
+        ADR_L   x1, msg_mtp1
+        bl      write_cstr
+        mov     x22, #0
+752:    mov     x0, #2                  // hq_nx, hq_nr, hq_ng, hq_nw
+        ADR_L   x1, hq_nx
+        ldr     x1, [x1, x22, lsl #3]
+        bl      write_u64
+        ADR_L   x1, msg_hq
+        ldrsw   x9, [x1, x22, lsl #2]
+        add     x1, x1, x9
+        mov     x0, #2
+        bl      write_cstr
+        add     x22, x22, #1
+        cmp     x22, #4
+        b.lo    752b
+753:
         mov     x0, #2
         ADR_L   x1, msg_mtp4
         bl      write_cstr
@@ -2411,7 +2433,13 @@ hold_ts: .quad 0, 20000000              // 20 ms (hold_wait)
 msg_err_ovl: .asciz "error: cannot use the --overlay file: not readable, or not made from this model file (scripts/make_overlay.py)\n"
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
-msg_err_hpq: .asciz "error: cannot use the --head-pq file (made with --after of the --mtp-pq file?)\n"
+msg_err_hpq: .asciz "error: cannot use the --head-pq file (a second layer: made with --after of the --mtp-pq file?)\n"
+msg_hq1:    .asciz " heads by the short codes: "
+msg_hq2:    .asciz " rows scored in full, "
+msg_hq3:    .asciz " groups of 4 exact, "
+msg_hq4:    .asciz " whole heads\n"
+        .balign 4
+msg_hq:     .word msg_hq1 - msg_hq, msg_hq2 - msg_hq, msg_hq3 - msg_hq, msg_hq4 - msg_hq
 msg_err_xrms: .asciz "error: --mtp-xrms: the model's dim is above 4096\n"
 msg_usage:
         .ascii "asm-llm (pure AArch64 NEON+SDOT Qwen3 Q8_0 / Q4_0 / Q4_K, LFM2-700M Q8_0, zero libc)\n"
@@ -2466,6 +2494,8 @@ msg_usage:
         .ascii "                       scores of all rows from 4-bit codes, exact logits for the best 256 (Q6_K heads)\n"
         .ascii "  --head-pq <file>     With --mtp-spec and --mtp-pq: the trunk's tokens from these scores and a second layer of\n"
         .ascii "                       them (scripts/export_head_pq.py --after), by the whole head only without a clear margin\n"
+        .ascii "                       A file of scripts/export_head_fast.py: both the trunk's tokens and the drafts, no\n"
+        .ascii "                       --mtp-pq; one token in about 50 thousand is not the whole head's\n"
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
