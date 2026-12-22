@@ -858,8 +858,8 @@ gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3,
         .quad   matmul_q6_0_4x4_pf3, matmul_q6_0_4x4_pf     // g_ktab = 240: Q6_0 (v7's dense rows)
         .global batch_kernels
 batch_kernels:                          // the same for the batched prefill GEMM
-        .quad   matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1, matmul_q8_0_4x4b_pf2
-        .quad   matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
+        .quad   matmul_q8_0_4x4b_a55, matmul_q8_0_4x4n_pf1, matmul_q8_0_4x4n_pf2
+        .quad   matmul_q8_0_4x4n_pf3, matmul_q8_0_4x4n_pf
         .quad   matmul_q4_0_4x4b_a55, matmul_q4_0_4x4b_u1, matmul_q4_0_4x4b_u2
         .quad   matmul_q4_0_4x4b_u3, matmul_q4_0_4x4b_u
         .quad   matmul_q4k_4x4b_a55, matmul_q4k_4x4b_u1, matmul_q4k_4x4b_u2

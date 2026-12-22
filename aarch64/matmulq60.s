@@ -28,6 +28,8 @@
         .global matmul_q6_0_4x4_pf3, matmul_q6_0_4x4_pf
         .global matmul_q6_0_4x4b_a55, matmul_q6_0_4x4b_pf1, matmul_q6_0_4x4b_pf2
         .global matmul_q6_0_4x4b_pf3, matmul_q6_0_4x4b_pf
+        .global matmul_q8_0_4x4n_pf1, matmul_q8_0_4x4n_pf2, matmul_q8_0_4x4n_pf3
+        .global matmul_q8_0_4x4n_pf
 
 // void repack_q6_0_4x4(const void *src x0, void *dst x1, uint64 M x2, uint64 K x3)
 // src: Q8_0 rows with codes in [-32, 31]; M % 4 == 0, K % 64 == 0. In place
@@ -419,11 +421,24 @@ fits_q6_0:
         MM4X4BQ60 matmul_q6_0_4x4b_pf2, PLDL2KEEP, 3072
         MM4X4BQ60 matmul_q6_0_4x4b_pf3, PLDL1STRM, 1536
         MM4X4BQ60 matmul_q6_0_4x4b_pf, PLDL1STRM, PF4
+        // the same passes over Q8_0 rows (batch_kernels), for the few tokens of
+        // a --mtp-spec pass: the outputs of MM4X4B, but one pass over a group's
+        // weights for up to 4 tokens and the GEMV's prefetch. Measured on four
+        // A76: 12288 x 2048 with 2 / 3 / 4 / 5 tokens 1100 / 1112 / 1142 / 1512
+        // -> 1040 / 1056 / 1077-1109 / 1242-1266 us, 8192 x 256 102-123 -> 90-100
+        MM4X4BQ60 matmul_q8_0_4x4n_pf1, PLDL2KEEP, 6144, 1, matmul_q8_0_4x4b_pf1
+        MM4X4BQ60 matmul_q8_0_4x4n_pf2, PLDL2KEEP, 3072, 1, matmul_q8_0_4x4b_pf2
+        MM4X4BQ60 matmul_q8_0_4x4n_pf3, PLDL1STRM, 1536, 1, matmul_q8_0_4x4b_pf3
+        MM4X4BQ60 matmul_q8_0_4x4n_pf, PLDL1STRM, PF4, 1, matmul_q8_0_4x4b_pf
         .ifdef DKBENCH                  // other prefetches, for dkbench6
         .global dk_q60_k3k, dk_q60_s1k, dk_q60b_k3k, dk_q60b_s1k, dk_q60b_k1k
+        .global dk_q8n_k3k, dk_q8n_s1k, dk_q8n_k1k
         MM4X4Q60 dk_q60_k3k, PLDL2KEEP, 3072
         MM4X4Q60 dk_q60_s1k, PLDL1STRM, 1024
         MM4X4BQ60 dk_q60b_k3k, PLDL2KEEP, 3072
         MM4X4BQ60 dk_q60b_s1k, PLDL1STRM, 1024
         MM4X4BQ60 dk_q60b_k1k, PLDL2KEEP, 1024
+        MM4X4BQ60 dk_q8n_k3k, PLDL2KEEP, 3072, 1
+        MM4X4BQ60 dk_q8n_s1k, PLDL1STRM, 1024, 1
+        MM4X4BQ60 dk_q8n_k1k, PLDL2KEEP, 1024, 1
         .endif
