@@ -827,3 +827,20 @@
 # a pass: the scan of the first layer's codes 5.28 (2.9 with one x, 6.8 with four), exact groups
 # 1.61, picking the candidates 0.81, second layer 0.59, mixers and tables 0.53, their loops 0.16;
 # 9.0 in all.
+# Dense matrices in 6 bits, and a Q8_0 kernel for a few tokens. 22 December, CM3588.
+# Decode reads all of the trunk's dense matrices (1861 MB in Q8_0) in every pass, at the
+# memory's ceiling of about 25 GB/s. matmulq60.s holds rows whose codes all lie in [-32, 31]
+# (flag 16 of the file, which itself stays Q8_0) in 6 bits: 208 bytes instead of 272 for 4
+# rows of 64 weights, the scales in fp16 as before; the products are those of the Q8_0
+# kernels on the same values, bit for bit. The same passes over plain Q8_0 rows (4x4n) replace
+# the prompt's kernel (4x4b) for the 2-5 tokens of a --mtp-spec pass: the group is read once for
+# up to 4 tokens, with the prefetch of the one-token kernel.
+# A bench of the kernels alone on four A76 at 2304 MHz (windows 103 and 104, SoC <=60 C),
+# weights from memory, us a job, tokens a pass 1 / 2 / 3 / 4 / 5 (the mean of the runs):
+# rows x K           Q8_0 4x4b (1: GEMV)              Q8_0 4x4n                  6 bits
+# 12288 x 2048       1035  1102  1122  1155  1505     1040  1056  1093  1254     789  835  835  926 1288
+# 2048 x 4096         374   388   392   386   457      386   389   387   417     275  273  277  298  436
+# 260 x 8192           90    95   100   106   126       89    90    93   100      68   71   72   80  109
+# 8192 x 256           91   115   102   103   125       91    91    97   100      78   75   80   88  114
+# (6 bits with 4 tokens at 260 x 8192: a run of 107 left out.) With 6 bits 5 tokens are bound by
+# the cores: 6.5 GB/s of codes a core from L1 with 4 tokens, 13.7 with one (Q8_0: 33.3).
