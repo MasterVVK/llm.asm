@@ -12,25 +12,30 @@
 //   [16 B: fp16 scales of rows 0..3 of the first block, then of the second]
 //   [4 quads x 48 B: k-groups 4q .. 4q + 3 (4 weights each) of rows 0..3]
 // The four code vectors c0..c3 of a quad (each rows 0..3 x 4 codes, as a
-// k-group of repack_q8_0_4x4) are three vectors: the 6 bits of c0, c1, c2 at
-// bits 0-5 of p0, p1, p2, and c3's bits 4-5, 2-3, 0-1 at their bits 6-7. A
-// group is K / 64 pairs, 13 K / 4 bytes, the groups one after the other.
-//
-// The kernels use 4 c: SHL #2 of p0..p2 leaves 4 c0..4 c2, signed; two SRI
-// and an AND gather 4 c3 from the top bits: 6 operations for 64 codes, none of
-// them a subtraction of an offset. The int32 sums are then 4 times those of
-// the Q8_0 kernels, and SCVTF #2 converts them exactly.
+// k-group of repack_q8_0_4x4) are three vectors: c0, c1, c2 in bits 2-7 of p0,
+// p1, p2, and c3's bits 4-5, 2-3, 0-1 in their bits 0-1. A group is K / 64
+// pairs, 13 K / 4 bytes, the groups one after the other.
 //
 // repack_q5_0_4x4, 176 bytes per 4 rows and 64 weights (11 K / 4 a group):
 //   [16 B: the 8 scales, as above] [2 blocks x 80 B]
-// The eight code vectors c0..c7 of a block (32 weights) are five vectors: the
-// 5 bits of c0..c4 at bits 0-4 of p0..p4; at their bits 5-7 c5's bits 2-4 (p0)
-// and 0-1 (p1, bits 6-7), c6's 2-4 (p2) and 0-1 (p3, bits 6-7), c7's 2-4 (p4),
-// 1 (p1, bit 5) and 0 (p3, bit 5). The kernels use 8 c: SHL #3 for c0..c4, and
-// SRI from vector to vector for the others, 14 operations for 128 codes; the
-// sums are 8 times those of the Q8_0 kernels (SCVTF #3).
+// The eight code vectors c0..c7 of a block (32 weights) are five vectors:
+// c0..c4 in bits 3-7 of p0..p4; in their bits 0-2 c5's bits 2-4 (p0) and 0-1
+// (p1, bits 0-1), c6's 2-4 (p2) and 0-1 (p3, bits 0-1), c7's 2-4 (p4), 1 (p1,
+// bit 2) and 0 (p3, bit 2).
+//
+// The A76 shifts vectors on one of its two pipes (V1) and converts int32 to
+// float on the other alone, 4 lanes in 2 cycles (Arm's guide for the Neoverse
+// N1, the same core), while AND, ADD, FSUB and SDOT run on both. So the codes
+// sit at the top of the bytes: an AND leaves 4 c (6 bits) or 8 c (5 bits),
+// signed, and only the codes in the low bits take shifts (3 for 64 codes, 5
+// for 128). And no SCVTF: the int32 sums start at MAGIC, the bits of the float
+// 1.5 x 2^23, so with a sum n added (|n| < 2^22: at most 32 x 128 x 127) they
+// are the bits of the float 1.5 x 2^23 + n, and an FSUB leaves n, exactly. The
+// accumulators are 4 (6 bits) or 8 times those of the Q8_0 kernels, every
+// rounding with them, until a last FMUL by the power of two.
 // ============================================================================
         .include "constants.s"
+        .equ MAGIC,             0x4B400000      // 1.5 x 2^23
 
         .text
         .global repack_q6_0_4x4, fits_q6_0, repack_q5_0_4x4, fits_q5_0
@@ -52,7 +57,6 @@ repack_q6_0_4x4:
         add     x5, x3, x3, lsr #4      // row_stride of the Q8_0 rows
         lsr     x6, x3, #4              // quads per row
         lsr     x2, x2, #2              // groups
-        movi    v31.16b, #0x3F
 1:      cbz     x2, 4f
         add     x7, x0, x5              // row 1
         add     x9, x7, x5              // row 2
@@ -86,11 +90,15 @@ repack_q6_0_4x4:
         trn1    v21.2d, v17.2d, v19.2d
         trn2    v22.2d, v16.2d, v18.2d
         trn2    v23.2d, v17.2d, v19.2d
-        ushr    v24.16b, v23.16b, #4    // c3's bits 4-5 (and copies above)
-        ushr    v25.16b, v23.16b, #2    // 2-3
-        sli     v20.16b, v24.16b, #6    // over bits 6-7 of c0 .. c2
-        sli     v21.16b, v25.16b, #6
-        sli     v22.16b, v23.16b, #6
+        shl     v20.16b, v20.16b, #2
+        shl     v21.16b, v21.16b, #2
+        shl     v22.16b, v22.16b, #2
+        shl     v24.16b, v23.16b, #2    // c3's bits 4-5 on top
+        shl     v25.16b, v23.16b, #4    // 2-3
+        shl     v26.16b, v23.16b, #6    // 0-1
+        sri     v20.16b, v24.16b, #6    // into bits 0-1 of the others
+        sri     v21.16b, v25.16b, #6
+        sri     v22.16b, v26.16b, #6
         stp     q20, q21, [x1], #32
         str     q22, [x1], #16
         add     x13, x13, #1
@@ -106,7 +114,6 @@ repack_q5_0_4x4:
         add     x5, x3, x3, lsr #4      // row_stride of the Q8_0 rows
         lsr     x6, x3, #5              // blocks per row
         lsr     x2, x2, #2              // groups
-        movi    v31.16b, #0x1F
 1:      cbz     x2, 4f
         add     x7, x0, x5              // rows 1 .. 3
         add     x9, x7, x5
@@ -149,24 +156,24 @@ repack_q5_0_4x4:
         trn2    v27.2d, v5.2d, v7.2d
         .endif
         .endr
-        and     v21.16b, v21.16b, v31.16b
-        and     v23.16b, v23.16b, v31.16b
-        ushr    v0.16b, v25.16b, #2     // c5: bits 2-4, 0-1
-        sli     v20.16b, v0.16b, #5
-        sli     v21.16b, v25.16b, #6
-        ushr    v0.16b, v26.16b, #2     // c6
-        sli     v22.16b, v0.16b, #5
-        sli     v23.16b, v26.16b, #6
-        ushr    v0.16b, v27.16b, #2     // c7
-        sli     v24.16b, v0.16b, #5
-        movi    v2.16b, #1
-        ushr    v0.16b, v27.16b, #1
-        and     v0.16b, v0.16b, v2.16b  // bit 1
-        and     v1.16b, v27.16b, v2.16b // bit 0
-        shl     v0.16b, v0.16b, #5
-        shl     v1.16b, v1.16b, #5
-        orr     v21.16b, v21.16b, v0.16b
-        orr     v23.16b, v23.16b, v1.16b
+        shl     v20.16b, v20.16b, #3    // c0 .. c4 on top
+        shl     v21.16b, v21.16b, #3
+        shl     v22.16b, v22.16b, #3
+        shl     v23.16b, v23.16b, #3
+        shl     v24.16b, v24.16b, #3
+        shl     v0.16b, v25.16b, #3     // c5's bits 2-4 on top: into bits 0-2
+        sri     v20.16b, v0.16b, #5
+        shl     v1.16b, v25.16b, #5     // c7's bit 1 above c5's 0-1
+        ushr    v2.16b, v27.16b, #1
+        sli     v1.16b, v2.16b, #7
+        sri     v21.16b, v1.16b, #5
+        shl     v0.16b, v26.16b, #3     // c6's 2-4
+        sri     v22.16b, v0.16b, #5
+        shl     v1.16b, v26.16b, #5     // c7's bit 0 above c6's 0-1
+        sli     v1.16b, v27.16b, #7
+        sri     v23.16b, v1.16b, #5
+        shl     v0.16b, v27.16b, #3     // c7's 2-4
+        sri     v24.16b, v0.16b, #5
         stp     q20, q21, [x1], #32
         stp     q22, q23, [x1], #32
         str     q24, [x1], #16
@@ -206,7 +213,7 @@ fits_q6_0:
         ret
 
 // Q60Q off, nx, q8: one quad (its packed vectors at x11 + off) times 16 values of
-// nx x: v3, v4, v5, v0 = 4 c0 .. 4 c3 (v0-v2 the packed ones, v31 = 0xFC),
+// nx x: v3, v4, v5, v2 = 4 c0 .. 4 c3 (v0-v2 the packed ones, v31 = 0xFC),
 // x in v8-v11, the sums v16-v19; with one x two chains, v16 and v17. With q8
 // the quad is 64 bytes of a Q8_0 pair (repack_q8_0_4x4), the codes themselves.
         .macro  Q60Q off, nx, q8=0
@@ -220,7 +227,7 @@ fits_q6_0:
         ldr     q9, [x23], #16
         .endif
         .if \q8
-        ldp     q5, q0, [x11, #(\off + 32)]
+        ldp     q5, q2, [x11, #(\off + 32)]
         .else
         ldr     q2, [x11, #(\off + 32)]
         .endif
@@ -228,15 +235,16 @@ fits_q6_0:
         ldr     q10, [x24], #16
         .endif
         .ifeq \q8
-        shl     v3.16b, v0.16b, #2
-        sri     v0.16b, v1.16b, #2      // c3's bits 4-5, 2-3
+        and     v3.16b, v0.16b, v31.16b
         .endif
         .if \nx > 3
         ldr     q11, [x25], #16
         .endif
         .ifeq \q8
-        shl     v4.16b, v1.16b, #2
-        sri     v0.16b, v2.16b, #4      // and 0-1
+        and     v4.16b, v1.16b, v31.16b
+        and     v5.16b, v2.16b, v31.16b
+        shl     v2.16b, v2.16b, #2      // 4 c3: its bits 0-1, 2-3 and 4-5
+        sli     v2.16b, v1.16b, #4
         .endif
         sdot    v16.4s, v3.16b, v8.4b[0]
         .if \nx > 1
@@ -249,13 +257,12 @@ fits_q6_0:
         sdot    v19.4s, v3.16b, v11.4b[0]
         .endif
         .ifeq \q8
-        shl     v5.16b, v2.16b, #2
-        and     v0.16b, v0.16b, v31.16b
+        sli     v2.16b, v0.16b, #6
         .endif
         .if \nx == 1
         sdot    v17.4s, v4.16b, v8.4b[1]
         sdot    v16.4s, v5.16b, v8.4b[2]
-        sdot    v17.4s, v0.16b, v8.4b[3]
+        sdot    v17.4s, v2.16b, v8.4b[3]
         .else
         sdot    v16.4s, v4.16b, v8.4b[1]
         sdot    v17.4s, v4.16b, v9.4b[1]
@@ -273,13 +280,13 @@ fits_q6_0:
         .if \nx > 3
         sdot    v19.4s, v5.16b, v11.4b[2]
         .endif
-        sdot    v16.4s, v0.16b, v8.4b[3]
-        sdot    v17.4s, v0.16b, v9.4b[3]
+        sdot    v16.4s, v2.16b, v8.4b[3]
+        sdot    v17.4s, v2.16b, v9.4b[3]
         .if \nx > 2
-        sdot    v18.4s, v0.16b, v10.4b[3]
+        sdot    v18.4s, v2.16b, v10.4b[3]
         .endif
         .if \nx > 3
-        sdot    v19.4s, v0.16b, v11.4b[3]
+        sdot    v19.4s, v2.16b, v11.4b[3]
         .endif
         .endif
         .endm
@@ -319,58 +326,51 @@ fits_q6_0:
         .endm
 
 // Q50O off, nx: a block of 32 in 5 bits at x11 + off (v0-v3, v13 packed,
-// v31 = 0xF8), into v16-v19 as Q60Q
+// v31 = 0xF8, v15 = 4), into v16-v19 as Q60Q
         .macro  Q50O off, nx
         ldp     q0, q1, [x11, #\off]
         Q50X    \nx
         ldp     q2, q3, [x11, #(\off + 32)]
-        shl     v4.16b, v0.16b, #3      // c0, c1
-        shl     v5.16b, v1.16b, #3
+        and     v4.16b, v0.16b, v31.16b // c0, c1
+        and     v5.16b, v1.16b, v31.16b
         Q50D    v4, 0, \nx
         Q50D    v5, 1, \nx
-        shl     v4.16b, v2.16b, #3      // c2, c3
-        shl     v5.16b, v3.16b, #3
+        and     v4.16b, v2.16b, v31.16b // c2, c3
+        and     v5.16b, v3.16b, v31.16b
         Q50D    v4, 2, \nx
         ldr     q13, [x11, #(\off + 64)]
         Q50D    v5, 3, \nx
         Q50X    \nx
-        shl     v4.16b, v13.16b, #3     // c4
-        sri     v0.16b, v1.16b, #3      // c5
-        shl     v1.16b, v1.16b, #2      // (c7's bit 1 on top)
+        and     v4.16b, v13.16b, v31.16b // c4
+        shl     v5.16b, v1.16b, #3      // c5: p1's bits 0-1, p0's 0-2
+        add     v1.16b, v1.16b, v1.16b  // (p1's bit 2, c7's bit 1, at 3)
         Q50D    v4, 0, \nx
-        and     v0.16b, v0.16b, v31.16b
-        sri     v2.16b, v3.16b, #3      // c6
-        shl     v3.16b, v3.16b, #2      // (c7's bit 0 on top)
-        sri     v13.16b, v1.16b, #3     // c7
-        Q50D    v0, 1, \nx
-        and     v2.16b, v2.16b, v31.16b
-        sri     v13.16b, v3.16b, #4
-        Q50D    v2, 2, \nx
-        and     v13.16b, v13.16b, v31.16b
-        Q50D    v13, 3, \nx
-        .endm
-
-        .macro  Q60CVT r, q8            // the int32 sums (4 times them in 6 bits,
-        .if \q8 == 2                    // 8 times in 5)
-        scvtf   \r\().4s, \r\().4s, #3
-        .elseif \q8 == 1
-        scvtf   \r\().4s, \r\().4s
-        .else
-        scvtf   \r\().4s, \r\().4s, #2
-        .endif
+        sli     v5.16b, v0.16b, #5
+        shl     v4.16b, v3.16b, #3      // c6: p3's bits 0-1, p2's 0-2
+        bit     v1.16b, v3.16b, v15.16b // (p3's bit 2, c7's bit 0, at 2)
+        Q50D    v5, 1, \nx
+        sli     v4.16b, v2.16b, #5
+        add     v1.16b, v1.16b, v1.16b  // c7's bits 0-1 at 3-4
+        and     v1.16b, v1.16b, v31.16b
+        Q50D    v4, 2, \nx
+        sli     v1.16b, v13.16b, #5     // and 2-4
+        Q50D    v1, 3, \nx
         .endm
 
 // Q60B off, nx, a0..a3, half, q8: a block of 32 (two quads at x11 + off, or
 // Q50O's with q8 = 2), its w scales the lower or upper half of v29 (fp16), into
-// the accumulators
+// the accumulators (v14 = MAGIC as floats)
         .macro  Q60B off, nx, a0, a1, a2, a3, half, q8=0
-        movi    v16.4s, #0
+        .if \nx == 1                    // the sums from MAGIC (x12: two vectors)
+        ldr     q16, [x12]
         movi    v17.4s, #0
-        .if \nx > 2
-        movi    v18.4s, #0
+        .else
+        ldp     q16, q17, [x12]
         .endif
-        .if \nx > 3
-        movi    v19.4s, #0
+        .if \nx == 3
+        ldr     q18, [x12]
+        .elseif \nx > 3
+        ldp     q18, q19, [x12]
         .endif
         .if \q8 == 2
         Q50O    \off, \nx
@@ -390,10 +390,10 @@ fits_q6_0:
         .if \nx > 1
         ldr     s6, [x26], #4
         .endif
-        Q60CVT  v16, \q8
+        fsub    v16.4s, v16.4s, v14.4s
         fmul    v30.4s, v28.4s, v30.s[0]
         .if \nx > 1
-        Q60CVT  v17, \q8
+        fsub    v17.4s, v17.4s, v14.4s
         fmul    v6.4s, v28.4s, v6.s[0]
         .endif
         .if \nx > 2
@@ -407,12 +407,12 @@ fits_q6_0:
         ldr     s12, [x28], #4
         .endif
         .if \nx > 2
-        Q60CVT  v18, \q8
+        fsub    v18.4s, v18.4s, v14.4s
         fmul    v7.4s, v28.4s, v7.s[0]
         fmla    \a2\().4s, v18.4s, v7.4s
         .endif
         .if \nx > 3
-        Q60CVT  v19, \q8
+        fsub    v19.4s, v19.4s, v14.4s
         fmul    v12.4s, v28.4s, v12.s[0]
         fmla    \a3\().4s, v19.4s, v12.4s
         .endif
@@ -456,14 +456,31 @@ fits_q6_0:
         subs    x17, x17, #1
         b.ne    31b
         fadd    v20.4s, v20.4s, v24.4s
+        .if \q8 == 2                    // the codes' factor out
+        fmov    v29.4s, #0.125
+        .elseif \q8 == 0
+        fmov    v29.4s, #0.25
+        .endif
+        .if \q8 != 1
+        fmul    v20.4s, v20.4s, v29.4s
+        .endif
         .if \nx > 1
         fadd    v21.4s, v21.4s, v25.4s
+        .if \q8 != 1
+        fmul    v21.4s, v21.4s, v29.4s
+        .endif
         .endif
         .if \nx > 2
         fadd    v22.4s, v22.4s, v26.4s
+        .if \q8 != 1
+        fmul    v22.4s, v22.4s, v29.4s
+        .endif
         .endif
         .if \nx > 3
         fadd    v23.4s, v23.4s, v27.4s
+        .if \q8 != 1
+        fmul    v23.4s, v23.4s, v29.4s
+        .endif
         .endif
         .endm
 
@@ -491,9 +508,12 @@ fits_q6_0:
         ADR_L   x15, q8_xs
         .if \q8 == 2
         movi    v31.16b, #0xF8
+        movi    v15.16b, #4
         .else
         movi    v31.16b, #0xFC
         .endif
+        ADR_L   x12, q60_magic
+        ldr     q14, [x12]
 1:      mov     x13, x14
         mov     x16, x15
         Q60P    1, \pfop, \pfdist, \q8
@@ -544,9 +564,12 @@ fits_q6_0:
         ldr     x20, [x20]
         .if \q8 == 2
         movi    v31.16b, #0xF8
+        movi    v15.16b, #4
         .else
         movi    v31.16b, #0xFC
         .endif
+        ADR_L   x12, q60_magic
+        ldr     q14, [x12]
 1:      ADR_L   x14, q8b_xq             // token A's slots
         ADR_L   x15, q8b_xs
         mov     x21, x1                 // out of token A
@@ -604,6 +627,13 @@ fits_q6_0:
         ldp     x19, x20, [sp], #80
 9:      ret
         .endm
+
+        .section .rodata
+        .balign 32
+q60_magic: .rept 8
+        .word   MAGIC
+        .endr
+        .text
 
         MM4X4Q60 matmul_q6_0_4x4_a55, PLDL2KEEP, 6144
         MM4X4Q60 matmul_q6_0_4x4_pf1, PLDL2KEEP, 6144
