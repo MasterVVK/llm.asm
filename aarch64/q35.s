@@ -95,8 +95,8 @@
 
 // uint32 q35_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the fields of an .asmbin v6 after moe_validate: the shapes the kernels
-// below assume (key and value head dims 128, 4 taps, value heads a multiple
-// of the key heads, value heads x 128 = n_heads x head_dim, the rotary dims
+// below assume (key and value head dims 128, 4 taps, value heads even and a
+// multiple of the key heads, x 128 = n_heads x head_dim, the rotary dims
 // a multiple of 8 up to head_dim, the shared expert a multiple of 32 within
 // the MLP buffers), each layer's descriptor (kind 0 or 1, its tensors
 // 64-byte aligned and inside the file); into g_ctx (CTX_IS_HYB = 1), the
@@ -117,6 +117,7 @@ q35_validate:
         ldr     w3, [x0, #HDR6_NVH]
         cbz     w2, 9f
         cbz     w3, 9f
+        tbnz    w3, #0, 9f                      // (b/a: 4 rows an item, 2 a head)
         cmp     w3, #64
         b.hi    9f
         udiv    w4, w3, w2
