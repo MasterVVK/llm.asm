@@ -1459,24 +1459,15 @@ q4_mv_item:
         ret
 5:      lsl     x20, x19, #1                    // BF16: a row's bytes
         lsl     x10, x0, #6
-        madd    x21, x10, x20, x21
-        ldr     x22, [x9, #MV_O]
-        add     x22, x22, x10, lsl #2
-        mov     x23, #16
-6:      ADR_L   x0, q4_mvp
-        ldr     x0, [x0, #MV_X]
-        mov     x1, x21
-        add     x2, x1, x20
-        add     x3, x2, x20
-        add     x4, x3, x20
-        mov     x5, x19
-        mov     x6, x22
-        mov     x7, #4
-        bl      moe_dot4_bf16
-        add     x21, x21, x20, lsl #2
-        add     x22, x22, #16
-        subs    x23, x23, #1
-        b.ne    6b
+        madd    x0, x10, x20, x21
+        ldp     x1, x2, [x9, #MV_X]
+        add     x2, x2, x10, lsl #2
+        mov     x3, x19
+        mov     x4, #64
+        mov     x5, #1
+        mov     x6, #0
+        mov     x7, #0
+        bl      bf16_rows                       // moe_dot4's bits
         b       9b
 
 // void q4_repack_layer(uint64 layer x0, int64 delta x1): the Q8_0 rows of
@@ -2706,7 +2697,25 @@ q4_bmm:
         ret
 
 q4_bmm_item:
-        stp     x29, x30, [sp, #-80]!
+        ADR_L   x9, q4pp
+        ldr     x5, [x9, #PP_B]                 // few tokens (--mtp-spec) and BF16
+        ldr     x10, [x9, #PP_W16]              // rows: each row once for all of
+        cbz     x10, 1f                         // them (bf16_rows, the same bits)
+        cmp     x5, #SPEC_BMAX
+        b.hi    1f
+        ldr     x3, [x9, #PP_K]
+        lsl     x11, x0, #5                     // first row
+        mul     x12, x11, x3
+        add     x0, x10, x12, lsl #1
+        ldr     x1, [x9, #PP_X]
+        ldr     x2, [x9, #PP_O]
+        add     x2, x2, x11, lsl #2
+        mov     x4, #32
+        lsl     x6, x3, #2
+        ldr     x7, [x9, #PP_M]
+        lsl     x7, x7, #2
+        b       bf16_rows
+1:      stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]

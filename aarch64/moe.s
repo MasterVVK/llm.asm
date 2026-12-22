@@ -550,6 +550,10 @@ moe_few:
         str     x9, [x24, #MF_G]
         ADR_L   x0, mf_rdot_item                // each token's logits, 8 experts
         mul     x1, x9, x22                     // an item
+        ADR_L   x11, mf_rdotb_item              // BF16 rows: of all the tokens in
+        cmp     x10, #0                         // an item
+        csel    x0, x11, x0, ne
+        csel    x1, x9, x1, ne
         bl      tp_for
         ldr     x25, [x19, #CTX_N_USED]         // each token's choices and their
         str     x25, [x24, #MF_NU]              // weights as moe_ffn's
@@ -740,6 +744,31 @@ mf_chunks:
         udiv    x10, x10, x11
         str     x10, [x9, #MF_CPE]
         ret
+
+// void mf_rdotb_item(uint64 i x0): the logits (mf_lg) of experts 8 i ..
+// 8 i + 7 for every token's row of buf_mbxb, by the router's BF16 rows, each
+// read once (bf16_rows: moe_dot's bits)
+mf_rdotb_item:
+        ADR_L   x9, g_ctx
+        lsl     x10, x0, #3                     // expert
+        ldr     x11, [x9, #CTX_N_EXP]
+        sub     x4, x11, x10
+        cmp     x4, #8
+        mov     x11, #8
+        csel    x4, x4, x11, lo                 // rows
+        ldr     x3, [x9, #CTX_DIM]
+        ldr     x1, [x9, #CTX_BUF_MBXB]
+        lsl     x6, x3, #2
+        ADR_L   x11, mrd
+        ldr     x11, [x11, #8]
+        mul     x12, x10, x3
+        add     x0, x11, x12, lsl #1
+        ADR_L   x2, mf_lg
+        add     x2, x2, x10, lsl #2
+        ADR_L   x5, mf_st
+        ldr     x5, [x5, #MF_B]
+        mov     x7, #(MF_EXP * 4)
+        b       bf16_rows
 
 // void mf_rdot_item(uint64 i x0): moe_rdot_item for token i / MF_G's row of
 // buf_mbxb, experts 8 (i mod MF_G) .. + 7, into its logits (mf_lg)
@@ -1733,21 +1762,17 @@ moe_rdot_item:
         cmp     x20, x21
         b.lo    1b
         b       9f
-2:      ldr     x5, [x19, #CTX_DIM]             // BF16 rows: four experts a
-        mul     x9, x20, x5                     // moe_dot4_bf16, bit for bit
-        add     x1, x22, x9, lsl #1             // moe_dot of each (experts a
-        lsl     x9, x5, #1                      // multiple of 4, q4_rows_bf16)
-        add     x2, x1, x9
-        add     x3, x2, x9
-        add     x4, x3, x9
-        ldr     x0, [x19, #CTX_BUF_XB]
-        ldr     x6, [x19, #CTX_BUF_MOE]
-        add     x6, x6, x20, lsl #2
-        mov     x7, #4
-        bl      moe_dot4_bf16
-        add     x20, x20, #4
-        cmp     x20, x21
-        b.lo    2b
+2:      ldr     x3, [x19, #CTX_DIM]             // BF16 rows: bf16_rows, bit for
+        mul     x9, x20, x3                     // bit moe_dot of each
+        add     x0, x22, x9, lsl #1
+        ldr     x1, [x19, #CTX_BUF_XB]
+        ldr     x2, [x19, #CTX_BUF_MOE]
+        add     x2, x2, x20, lsl #2
+        sub     x4, x21, x20
+        mov     x5, #1
+        mov     x6, #0
+        mov     x7, #0
+        bl      bf16_rows
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
