@@ -36,6 +36,7 @@
         .equ PROT_RW,           3
         .equ MAP_PRIVATE,       2
         .equ MAP_PRIV_ANON,     0x22
+        .equ MAP_FIXED,         0x10
         .equ MADV_HUGEPAGE,     14
         .equ MADV_DONTNEED,     4
         .equ MADV_RANDOM,       1

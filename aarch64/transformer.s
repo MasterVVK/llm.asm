@@ -16,7 +16,7 @@
         .global fb_t0
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, g_lmh_wt, emb_row, g_emb_rs
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
-        .global msg_npu_err
+        .global msg_npu_err, g_ovl_path
 
         .macro ALIGN64 reg
         add     \reg, \reg, #63
@@ -127,6 +127,14 @@ model_init:
         bl      sys_close
         cmn     x23, #4096
         b.hi    .Lerr_mmap
+        ADR_L   x9, g_ovl_path          // --overlay: its pages over the file's
+        ldr     x0, [x9]
+        cbz     x0, 42f
+        mov     x1, x23
+        mov     x2, x21
+        bl      ovl_map
+        cbnz    x0, .Lerr_ovl
+42:
         // header checks: ALF2 (LFM2-700M, fixed layout, fp16 scales) or
         // .asmbin version 2 with fp16 scales
         cmp     x21, #128
@@ -580,6 +588,9 @@ model_init:
 .Lerr_hdr:
         mov     x0, #-3
         b       .Lret
+.Lerr_ovl:
+        mov     x0, #-5
+        b       .Lret
 .Lerr_arena:
         mov     x0, #-4
 .Lret:  ldr     x25, [sp, #64]
@@ -587,6 +598,126 @@ model_init:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #80
+        ret
+
+// int64 ovl_map(const char *path x0, uint8 *base x1, uint64 size x2) -> 0, or
+// -1: the pages of an overlay (scripts/make_overlay.py) mapped over those of
+// the model file of size bytes at base, so everything after it reads the other
+// file they make. Its header: "ASMOVL1\0", the size, n, 0; then n entries of an
+// offset, bytes (whole pages) and the 16 bytes that the model file has there;
+// from the next whole page on, the entries' pages one after the other. All
+// entries are checked before the first page is mapped.
+ovl_map:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        str     x27, [sp, #80]
+        mov     x19, x1                 // base
+        mov     x20, x2                 // the model file's size
+        bl      sys_open_ro
+        cmp     x0, #0
+        b.lt    8f
+        mov     x21, x0                 // fd
+        bl      sys_fstat_size
+        mov     x22, x0                 // the overlay's size
+        cmp     x22, #4096
+        b.lt    7f
+        mov     x1, x21
+        bl      sys_mmap_file
+        cmn     x0, #4096
+        b.hi    7f
+        mov     x23, x0                 // its header and entries
+        ldr     x9, [x23]
+        ldr     x10, =0x00314c564f4d5341 // "ASMOVL1\0"
+        cmp     x9, x10
+        b.ne    7f
+        ldp     x9, x24, [x23, #8]      // n entries
+        cmp     x9, x20
+        b.ne    7f
+        sub     x9, x24, #1
+        lsr     x9, x9, #15             // 1 .. 32768 (mappings a process has)
+        cbnz    x9, 7f
+        lsl     x25, x24, #5
+        add     x25, x25, #32
+        add     x25, x25, #4095
+        and     x25, x25, #~4095        // the first entry's pages
+        cmp     x25, x22
+        b.hi    7f
+        add     x11, x20, #4095
+        and     x11, x11, #~4095        // the end of the model's mapping
+        add     x9, x23, #32
+        mov     x10, x24
+        mov     x12, x25
+        mov     x13, #0                 // the end of the entry before
+1:      ldp     x14, x15, [x9]          // offset, bytes
+        orr     x16, x14, x15
+        tst     x16, #4095
+        b.ne    7f
+        cbz     x15, 7f
+        cmp     x14, x13
+        b.lo    7f
+        cmp     x14, x11
+        b.hs    7f
+        sub     x16, x11, x14
+        cmp     x15, x16
+        b.hi    7f
+        add     x13, x14, x15
+        sub     x16, x22, x12           // (x12 <= x22)
+        cmp     x15, x16
+        b.hi    7f
+        add     x12, x12, x15
+        add     x16, x19, x14           // made from this file?
+        ldp     x16, x17, [x16]
+        ldp     x14, x15, [x9, #16]
+        cmp     x16, x14
+        ccmp    x17, x15, #0, eq
+        b.ne    7f
+        add     x9, x9, #32
+        subs    x10, x10, #1
+        b.ne    1b
+        add     x26, x23, #32
+        mov     x27, x24
+2:      ldp     x0, x1, [x26], #32
+        add     x0, x19, x0
+        mov     x2, #PROT_READ
+        mov     x3, #(MAP_PRIVATE | MAP_FIXED)
+        mov     x4, x21
+        mov     x5, x25
+        add     x25, x25, x1
+        mov     x8, #SYS_mmap
+        svc     #0
+        cmn     x0, #4096
+        b.hi    7f
+        subs    x27, x27, #1
+        b.ne    2b
+        mov     x0, x23
+        mov     x1, x22
+        bl      sys_munmap
+        mov     x0, x21
+        bl      sys_close
+        mov     x0, #2
+        ADR_L   x1, msg_ovl
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x25
+        lsr     x1, x1, #20
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_ovl2
+        bl      write_cstr
+        mov     x0, #0
+        b       9f
+7:      mov     x0, x21
+        bl      sys_close
+8:      mov     x0, #-1
+9:      ldr     x27, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
         ret
 
 // uint32 layer_layout(const void *hdr x0): offsets of the seven projections in
@@ -6445,6 +6576,8 @@ ap3_scores4_h_pf:                       // decode, f16 cache (as ap_scores_h_pf)
         .endm
         .section .rodata
 msg_npu_err: .asciz "error: the NPU job failed\n"
+msg_ovl:  .asciz "[asm-llm] overlay: "
+msg_ovl2: .asciz " MiB of pages over the model file's\n"
 proj_dims:                              // CTX offsets of M and K of q .. down
         .byte   CTX_Q_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM
         .byte   CTX_DIM, CTX_Q_DIM, CTX_HIDDEN_DIM, CTX_DIM, CTX_HIDDEN_DIM, CTX_DIM
@@ -6495,6 +6628,7 @@ g_kv_off: .skip 8 * MAX_LAYERS          // KV cache byte offset of each layer
 g_proj_off: .skip 8 * 7                 // q, k, v, o, gate, up, down: offset in a layer
 g_router_off: .skip 8                   // experts (.asmbin v5): the router's offset
 g_emb_rs: .skip 8                       // row stride of the embedding
+g_ovl_path: .skip 8                     // --overlay: the file, set before model_init
 g_wt:     .skip 4 * 7                   // their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
 g_kv16:   .skip 8                       // 1: K/V cache in f16 (--kv f16), set before model_init
 g_emb_wt: .skip 4                       // the embedding's

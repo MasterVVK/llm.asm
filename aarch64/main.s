@@ -187,6 +187,7 @@ _start:
         FLAG    flg_hold, .Lopt_hold
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
+        FLAG    flg_ovl, .Lopt_ovl
         FLAG    flg_mtp, .Lopt_mtp
         FLAG    flg_mtps, .Lopt_mtps
         FLAG    flg_mtpspec, .Lopt_mtpspec
@@ -334,6 +335,10 @@ _start:
 .Lopt_ple: NEXT_ARG x0
         str     x0, [x24, #O_PLE]
         b       .Lnext
+.Lopt_ovl: NEXT_ARG x0                  // model_init: ovl_map
+        ADR_L   x1, g_ovl_path
+        str     x0, [x1]
+        b       .Lnext
 .Lopt_mtp: NEXT_ARG x0
         str     x0, [x24, #O_MTP]
         b       .Lnext
@@ -437,7 +442,10 @@ _start:
 2:      bl      model_init
         cmp     x0, #0
         b.ge    1f
-        ERR     msg_err_model
+        cmn     x0, #5
+        b.ne    11f
+        ERR     msg_err_ovl
+11:     ERR     msg_err_model
 1:      ADR_L   x9, g_ctx               // v7 with PLE: its n-gram table
         ldr     x9, [x9, #CTX_Q4F]
         tbz     x9, #1, 2f              // Q4F_PLE
@@ -2342,6 +2350,7 @@ flg_gpuple: .asciz "--gpu-ple"
 flg_hold: .asciz "--hold"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
+flg_ovl: .asciz "--overlay"
 flg_mtp: .asciz "--mtp"
 flg_mtps: .asciz "--mtp-stats"
 flg_mtpspec: .asciz "--mtp-spec"
@@ -2399,6 +2408,7 @@ msg_hold_nl: .asciz "\n"
 msg_err_hold: .asciz "error: --hold: the file did not appear in 10 minutes\n"
         .balign 8
 hold_ts: .quad 0, 20000000              // 20 ms (hold_wait)
+msg_err_ovl: .asciz "error: cannot use the --overlay file: not readable, or not made from this model file (scripts/make_overlay.py)\n"
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
 msg_err_hpq: .asciz "error: cannot use the --head-pq file (made with --after of the --mtp-pq file?)\n"
@@ -2447,6 +2457,7 @@ msg_usage:
         .ascii "                       chunks of <n> tokens (default 32, at most 64; 0: on the CPU)\n"
         .ascii "  --hold <file>        Before the prompt (after the load), wait until <file> exists (at most 10 minutes)\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
+        .ascii "  --overlay <file>     Pages over the model file's, e.g. its dense weights in 6 bits (scripts/make_overlay.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"
         .ascii "  --mtp-stats          With --mtp: draft each next token's next and count the drafts the trunk confirms\n"
