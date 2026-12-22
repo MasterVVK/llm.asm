@@ -94,7 +94,7 @@
 
         .text
         .global gx_dinit, gx_dbegin, gx_dheads, gx_dlend, gx_dend, gx_dq_drain
-        .global gx_dsave
+        .global gx_dsave, gx_dsync
         .global gx_dnh
 
 // void gx_dinit(void): gpux_init, after gx_rinit: when the model's DeltaNet
@@ -708,27 +708,23 @@ gx_dzero:
         ldp     x29, x30, [sp], #32
         ret
 
-// void gx_dlend(uint64 l x0): q35_prefill, after layer l's passes (before its
-// experts): when the GPU ran its heads, their state back into the layer's
-// slots (gx_dback_item, from what the last pass wrote; not with --gpu-check,
-// where the pool's are the run's), the layer's counts into the prompt's, its
-// line with --gpu-layers, its --gpu-check line
-gx_dlend:
+// void gx_dsync(uint64 l x0): after a pass of layer l: when the GPU ran its
+// heads, their state back into the layer's slots (gx_dback_item, from what
+// the last pass wrote; not with --gpu-check, where the pool's are the run's).
+// The GPU's next pass goes on from its own.
+gx_dsync:
         stp     x29, x30, [sp, #-32]!
-        stp     x19, x20, [sp, #16]
-        mov     x19, x0
+        str     x20, [sp, #16]
         ADR_L   x9, gx_dact
         ldr     x9, [x9]
         cbz     x9, 9f
         ADR_L   x9, gx_dl
-        ldr     x10, [x9]
-        cmp     x10, x19
+        ldr     x9, [x9]
+        cmp     x9, x0
         b.ne    9f
-        mov     x10, #-2                        // done
-        str     x10, [x9]
         ADR_L   x9, gx_check
         ldr     x9, [x9]
-        cbnz    x9, 1f
+        cbnz    x9, 9f
         bl      sys_clock_ns
         mov     x20, x0
         ADR_L   x9, gx_dlast
@@ -746,7 +742,30 @@ gx_dlend:
         ldr     x10, [x9, #GXDC_COPY]
         add     x10, x10, x0
         str     x10, [x9, #GXDC_COPY]
-1:      bl      gx_dfold                        // into the prompt's counts
+9:      ldr     x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void gx_dlend(uint64 l x0): q35_prefill, after layer l's passes (before its
+// experts): when the GPU ran its heads, their state back (gx_dsync), the
+// layer's counts into the prompt's, its line with --gpu-layers, its
+// --gpu-check line
+gx_dlend:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        ADR_L   x9, gx_dact
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        ADR_L   x9, gx_dl
+        ldr     x10, [x9]
+        cmp     x10, x19
+        b.ne    9f
+        bl      gx_dsync                        // (x0 = l)
+        mov     x10, #-2                        // done
+        ADR_L   x9, gx_dl
+        str     x10, [x9]
+        bl      gx_dfold                        // into the prompt's counts
         ADR_L   x9, gx_verbose
         ldr     x9, [x9]
         cbz     x9, 3f

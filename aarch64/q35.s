@@ -56,7 +56,7 @@
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
-        .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots
+        .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
 
@@ -1020,9 +1020,12 @@ dn_slot_bytes:
 // residual and the post-attention norm into buf_mbxb; the shared expert of
 // the pass. Then the layer's experts for all tokens (moe_layer_batch). The
 // DeltaNet states and histories end as after n transformer_forward calls;
-// the logits of the last token when asked. The passes are of equal size. With
-// the NPU (g_npu_on, n >=
-// NPU_MIN_B) passes of equal size, at most `pass` tokens (the split of K in
+// the logits of the last token when asked. The passes are of equal size; with
+// a snapshot's position inside the prompt (q35_cut, --serve) one of them ends
+// there, those before it and those after it are of equal size, and between
+// them each layer leaves its part of the snapshot (q35_snap_layer). With the
+// NPU (g_npu_on, n >=
+// NPU_MIN_B) passes of at most `pass` tokens (the split of K in
 // npu_init assumes those), whose fused projection, output projection and
 // shared expert run there in fp16 (npu_norm_item writes the norms into the
 // input of the next matmul, q35_rows_item its outputs into buf_dnb,
@@ -1056,11 +1059,13 @@ dn_slot_bytes:
         .equ QF_SAVE_BXB, 120
         .equ QF_SAVE_Q,   128
         .equ QF_SAVE_ATT, 136
-        .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU
-        .equ QF_START,    152             // the first position
-        .equ QF_SAVE_N,   160             // the attention's items (across gpux_amode)
-        .equ QF_CPUP,     168             // the CPU's tokens per pass
-        .equ QF_SZ,       176
+        .equ QF_PASS,     144             // NPU: tokens per pass; 0: the CPU;
+        .equ QF_CPUP,     152             // the CPU's tokens per pass; then both
+        .equ QF_PASS2,    160             // for the passes from QF_CUT on
+        .equ QF_START,    176             // the first position
+        .equ QF_SAVE_N,   184             // the attention's items (across gpux_amode)
+        .equ QF_CUT,      192             // a snapshot's position (q35_cut), or n
+        .equ QF_SZ,       208
 q35_prefill:
         stp     x29, x30, [sp, #-QF_SZ]!
         stp     x19, x20, [sp, #16]
@@ -1091,31 +1096,36 @@ q35_prefill:
         ldr     x2, [sp, #QF_LOGITS]
         ldr     x3, [sp, #QF_PASS]
         ldr     x4, [sp, #QF_START]
-        sub     x11, x20, x4                    // the tokens to run
-        add     x9, x11, #(MAX_BATCH - 1)       // the CPU: passes of up to
-        mov     x10, #MAX_BATCH                 // MAX_BATCH tokens, equal too (a
-        udiv    x9, x9, x10                     // small last one would stream
-        add     x10, x11, x9                    // the weights for a few tokens)
-        sub     x10, x10, #1
-        udiv    x9, x10, x9
-        str     x9, [sp, #QF_CPUP]
-        mov     x9, #0                          // the NPU: passes of equal size
-        ADR_L   x10, g_npu_on                   // up to `pass` tokens
-        ldr     x10, [x10]
-        cbz     x10, 1f
-        cmp     x11, #NPU_MIN_B
-        b.lo    1f
-        mov     x10, #NPU_BATCH
-        cmp     x3, x10
+        ADR_L   x9, q35_cut                     // a snapshot inside: start <
+        ldp     x9, x10, [x9]                   // q35_cut < n, and its buffer
+        cmp     x10, #0
+        ccmp    x9, x4, #0, ne
+        ccmp    x9, x20, #2, hi
+        csel    x23, x9, x20, lo
+        str     x23, [sp, #QF_CUT]
+        mov     x10, #NPU_BATCH                 // the NPU: passes of up to `pass`
+        cmp     x3, x10                         // tokens
         csel    x3, x3, x10, ls
-        cbz     x3, 1f
-        add     x9, x11, x3
-        sub     x9, x9, #1
-        udiv    x9, x9, x3                      // passes
-        add     x10, x11, x9
-        sub     x10, x10, #1
-        udiv    x9, x10, x9                     // tokens of each
-1:      str     x9, [sp, #QF_PASS]
+        ADR_L   x10, g_npu_on
+        ldr     x10, [x10]
+        sub     x11, x20, x4                    // the tokens to run
+        cmp     x10, #0
+        ccmp    x11, #NPU_MIN_B, #0, ne
+        csel    x24, x3, xzr, hs
+        sub     x0, x23, x4
+        mov     x1, x24
+        bl      qp_even
+        str     x0, [sp, #QF_PASS]
+        sub     x0, x20, x23
+        bl      qp_even
+        str     x0, [sp, #QF_PASS2]
+        mov     x1, #MAX_BATCH                  // the CPU: of up to MAX_BATCH,
+        sub     x0, x23, x4                     // equal too (a small last one
+        bl      qp_even                         // would stream the weights for a
+        str     x0, [sp, #QF_CPUP]              // few tokens)
+        sub     x0, x20, x23
+        bl      qp_even
+        str     x0, [sp, #(QF_PASS2 + 8)]
         ldr     x21, [x19, #CTX_DIM]
         ldr     x22, [x19, #CTX_MMAP_BASE]
         ADR_L   x28, qp
@@ -1261,10 +1271,20 @@ q35_prefill:
 .Lqp_pass:
         cmp     x25, x20
         b.hs    .Lqp_experts
-        sub     x26, x20, x25
-        ldr     x9, [sp, #QF_PASS]
+        ldr     x9, [sp, #QF_CUT]               // at a snapshot's position: what
+        cmp     x25, x9                         // the layer carries past it
+        b.ne    80f
+        mov     x0, x24
+        bl      q35_snap_layer
+80:     ldr     x9, [sp, #QF_CUT]               // the passes before it, or after
+        add     x10, sp, #QF_PASS
+        add     x11, sp, #QF_PASS2
+        cmp     x25, x9
+        csel    x10, x11, x10, hs
+        csel    x26, x20, x9, hs
+        sub     x26, x26, x25                   // the tokens left there
+        ldp     x9, x10, [x10]
         cmp     x9, #0
-        ldr     x10, [sp, #QF_CPUP]
         csel    x9, x9, x10, ne
         cmp     x26, x9
         csel    x26, x26, x9, ls                // B
@@ -1929,6 +1949,22 @@ q35_prefill:
         mov     x0, #1
         b       sys_exit_group
 
+// uint64 qp_even(uint64 n x0, uint64 most x1) -> x0: the tokens of a pass when
+// n tokens run in passes of equal size, up to `most` (n or `most` 0: 0). Leaf,
+// x9.
+qp_even:
+        cbz     x1, 1f
+        cbz     x0, 2f
+        add     x9, x0, x1
+        sub     x9, x9, #1
+        udiv    x9, x9, x1                      // passes
+        add     x0, x0, x9
+        sub     x0, x0, #1
+        udiv    x0, x0, x9
+        ret
+1:      mov     x0, #0
+2:      ret
+
 // void q35_shift(int64 rows x0): the prompt's per-token buffers that the
 // experts, q4_pf_streams and q4_pf_hy index from token 0 (buf_mbx, buf_mbxb,
 // buf_my, buf_msel, buf_mq8, buf_mh, buf_injf) moved by that many rows, so
@@ -2040,16 +2076,82 @@ q35_snap:
         ret
 9:      mov     x2, x20                         // x1 bytes (a multiple of 32)
         add     x20, x20, x1                    // between x0 and the snapshot
-        cbz     x19, 10f
+        cbz     x19, snp_copy
         mov     x3, x0                          // restore: snapshot -> x0
         mov     x0, x2
         mov     x2, x3
-10:     cbz     x1, 12f
+snp_copy:                                       // x1 bytes from x0 to x2 (both on)
+        cbz     x1, 12f
 11:     ldp     q0, q1, [x0], #32
         stp     q0, q1, [x2], #32
         subs    x1, x1, #32
         b.hi    11b
 12:     ret
+
+// void q35_snap_layer(uint64 l x0): q35_prefill between two passes of layer l,
+// at q35_cut: what the layer carries over from the tokens before it into
+// q35_cut's snapshot, where q35_snap puts it: a DeltaNet layer's slot (its
+// heads on the GPU into it first: gx_dsync), the QSA ring; on PLE's layer,
+// before its next tokens, PLE's ring and context.
+q35_snap_layer:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        ADR_L   x9, q35_cut
+        ldr     x20, [x9, #8]                   // the snapshot
+        ADR_L   x21, g_ctx
+        ldr     x9, [x21, #CTX_LAYERS_PTR]
+        add     x9, x9, x19, lsl #7
+        ldr     x9, [x9, #D_KIND]
+        cbnz    x9, 1f
+        bl      gx_dsync
+        bl      dn_slot_bytes
+        ADR_L   x9, g_dn_off
+        ldr     x10, [x9, x19, lsl #3]
+        ldr     x11, [x21, #CTX_BUF_DN]
+        add     x11, x11, x10
+        add     x12, x20, x10
+        ADR_L   x9, snp                         // (q35_snap_item)
+        stp     x11, x12, [x9]
+        stp     x0, xzr, [x9, #16]
+        add     x1, x0, #(SNP_CHUNK - 4096)
+        add     x1, x1, #4095
+        lsr     x1, x1, #SNP_SHIFT
+        ADR_L   x0, q35_snap_item
+        bl      tp_for
+1:      ldr     x9, [x21, #CTX_IS_Q4]
+        cbz     x9, 9f
+        ADR_L   x9, g_dn_bytes
+        ldr     x9, [x9]
+        add     x20, x20, x9
+        ADR_L   x9, qsa_ring
+        ldr     x0, [x9]
+        cbz     x0, 2f                          // no indexer
+        lsl     x9, x19, #12
+        add     x0, x0, x9
+        add     x2, x20, x9
+        mov     x1, #4096
+        bl      snp_copy
+2:      ldr     x9, [x21, #CTX_Q4F]             // (Q4F_PLE)
+        tbz     x9, #1, 9f
+        ldr     x9, [x21, #CTX_MMAP_BASE]
+        ldr     w9, [x9, #HDR7_PLE]
+        cmp     x9, x19
+        b.ne    9f
+        ldr     x9, [x21, #CTX_N_LAYERS]
+        add     x2, x20, x9, lsl #12
+        ldr     x0, [x21, #CTX_BUF_RING]
+        ldr     x1, [x21, #CTX_DIM]
+        mov     x9, #(PLE_RING * HC * 4)
+        mul     x1, x1, x9
+        bl      snp_copy
+        ldr     x9, [x21, #CTX_PLE_CTX]
+        str     x9, [x2]
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
 
 // void q35_snap_slots(const void *snap x0, uint64 first x1, uint64 last x2):
 // the rings' slots of positions first .. last back from a snapshot of
@@ -3473,6 +3575,8 @@ dn_beta:  .skip 4 * 64
 dn_decay: .skip 4 * 64
 dn_par:   .skip 64                              // the heads' job (dn_head_item)
 snp:      .skip 32                              // q35_snap_item's slots, snapshot, bytes, restore
+q35_cut:  .skip 16                              // --serve: a snapshot inside the prompt: its
+                                                // position, its buffer (0: none)
 qp:       .skip 192                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
 qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),

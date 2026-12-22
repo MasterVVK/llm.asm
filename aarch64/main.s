@@ -702,7 +702,14 @@ _start:
         b       40b
 4:      cmp     x26, x23
         b.hs    5f
-        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        ADR_L   x9, q35_cut             // --serve: a snapshot inside the prompt
+        ldp     x9, x1, [x9]
+        cbz     x1, 45f
+        cmp     x9, x26
+        b.ne    45f
+        mov     x0, #0
+        bl      q35_snap
+45:     ldr     x0, [x25, #CTX_BUF_PROMPT]
         ldr     w0, [x0, x26, lsl #2]
         mov     x1, x26
         add     x2, x26, #1
@@ -758,19 +765,7 @@ _start:
         cbz     x0, 58f                 // prompt leaves for the positions after
         ldr     x0, [x25, #CTX_IS_HYB]  // it, and its tokens (srv_snapshot)
         cbz     x0, 58f
-        ADR_L   x9, srv_want            // only its first part: the state there
-        ldr     x10, [x9]               // into its slot, then the rest
-        cbz     x10, 57f
-        str     xzr, [x9]
-        str     x10, [x24, #O_START]
-        ADR_L   x9, srv_wslot
-        ldr     x0, [x9]
-        mov     x1, x10
-        bl      srv_save_slot
-        ADR_L   x9, srv_full
-        ldr     x23, [x9]
-        b       .Lsrv_part
-57:     bl      srv_snapshot
+        bl      srv_snapshot
 58:     ADR_L   x9, pr_how              // the first token by the codes
         ldr     x9, [x9]
         cbz     x9, 581f
@@ -1746,17 +1741,10 @@ _start:
         str     xzr, [x9]
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
-        bl      srv_reuse               // O_START: the tokens that need no run
-        ldr     x0, [x24, #O_START]
+        bl      srv_reuse               // O_START: the tokens that need no run,
+        ldr     x0, [x24, #O_START]     // q35_cut: a snapshot inside the prompt
         ADR_L   x9, srv_kept
         str     x0, [x9]
-        ADR_L   x9, srv_full
-        str     x23, [x9]
-        ADR_L   x9, srv_want            // up to a snapshot's position first?
-        ldr     x9, [x9]
-        cmp     x9, #0
-        csel    x23, x9, x23, ne
-.Lsrv_part:
         ADR_L   x9, srv_save            // the state after start: the passes, the
         ldp     x0, x1, [x9]            // NPU and its attention (a prompt with
         str     x0, [x24, #O_BATCH]     // outputs beyond fp16 ran on the CPU,
@@ -1870,12 +1858,12 @@ _start:
 //   SLOT_PREV, before the last prompt;
 //   SLOT_SYS, before the first turn of a user.
 // Snapshots after more tokens are gone. A prompt that starts from none of them
-// or from SLOT_SYS or SLOT_PREV may run in two parts, with a snapshot between
-// (srv_want): before its first turn of a user into SLOT_SYS (the next chat's
-// start), or, when it leaves the tokens in common SRV_SNAP_MIN or more after the
-// start, at the last multiple of 16 of them into SLOT_PREV (prompts of one
-// beginning). Flags bit 14: from position 0, and no snapshots. x23-x25 as in
-// main.
+// or from SLOT_SYS or SLOT_PREV may leave one on its way (q35_cut, its slot in
+// srv_wslot; srv_snapshot counts it when the prompt is done): before its first
+// turn of a user into SLOT_SYS (the next chat's start), or, when it leaves the
+// tokens in common SRV_SNAP_MIN or more after the start, at the last multiple of
+// 16 of them into SLOT_PREV (prompts of one beginning). Flags bit 14: from
+// position 0, and no snapshots. x23-x25 as in main.
 srv_reuse:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1883,8 +1871,8 @@ srv_reuse:
         mov     x20, #0                 // the start
         ADR_L   x9, mtp_from
         str     xzr, [x9]
-        ADR_L   x9, srv_want
-        str     xzr, [x9]
+        ADR_L   x9, q35_cut
+        stp     xzr, xzr, [x9]
         ADR_L   x9, srv_live_n          // (the state in place is this prompt's
         ldr     x15, [x9]               // from now on)
         str     xzr, [x9]
@@ -1988,10 +1976,14 @@ srv_reuse:
         cmp     x15, x13
         ccmp    x23, x19, #0, hs
         b.ls    9f
-81:     ADR_L   x9, srv_want
-        str     x15, [x9]
-        ADR_L   x9, srv_wslot
+81:     ADR_L   x9, srv_wslot
         str     x16, [x9]
+        ADR_L   x9, srv_slot
+        add     x9, x9, x16, lsl #4
+        str     xzr, [x9, #8]           // (none there while it is written)
+        ldr     x10, [x9]
+        ADR_L   x9, q35_cut
+        stp     x15, x10, [x9]
 9:      str     x20, [x24, #O_START]
         ldr     x21, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -2143,22 +2135,18 @@ srv_live:
 // uint64 pr_nologits(void) -> x0: whether the prompt runs without logits, and
 // pr_how: 1 when its next token comes from the codes of --head-pq (v7 with
 // --mtp-spec; not with --dump-logits or --head-log, nor for a request that
-// asks for the whole head), or when its part ends at a snapshot (srv_want).
-// Leaf, x9, x10. x24, x25 as in main.
+// asks for the whole head). Leaf, x9, x10. x24, x25 as in main.
 pr_nologits:
         mov     x0, #0
         ldr     x9, [x25, #CTX_IS_Q4]
         cbz     x9, 2f
-        ADR_L   x9, srv_want
-        ldr     x9, [x9]
-        cbnz    x9, 1f
         SURE_ON x9, 2f
         ldr     x9, [x24, #O_DUMP]
         ADR_L   x10, g_hlog_fd
         ldr     x10, [x10]
         orr     x9, x9, x10
         cbnz    x9, 2f
-1:      mov     x0, #1
+        mov     x0, #1
 2:      ADR_L   x9, pr_how
         str     x0, [x9]
         ret
@@ -2567,13 +2555,23 @@ parse_dec:
         ret
 
 // void srv_snapshot(void): --serve, v6 and v7: the state after a prompt (x23
-// tokens) into SLOT_LAST, its tokens into srv_toks
+// tokens) into SLOT_LAST, its tokens into srv_toks; the snapshot that it left on
+// its way (q35_cut) is one from now on
 srv_snapshot:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, srv_toks
         ldr     x9, [x9]
         cbz     x9, 9f
-        mov     x0, #SLOT_LAST
+        ADR_L   x9, q35_cut
+        ldp     x10, x11, [x9]
+        cbz     x11, 2f
+        str     xzr, [x9, #8]
+        ADR_L   x9, srv_wslot
+        ldr     x11, [x9]
+        ADR_L   x9, srv_slot
+        add     x9, x9, x11, lsl #4
+        str     x10, [x9, #8]
+2:      mov     x0, #SLOT_LAST
         mov     x1, x23
         bl      srv_save_slot
         ADR_L   x9, srv_toks
@@ -3024,9 +3022,7 @@ srv_live_n: .skip 8                     // srv_live: the tokens of the state in
 srv_all_n: .skip 8                      // place (0: none), all of srv_toks; the
 srv_mfrom: .skip 8                      // first entry the MTP block lacks
 srv_keep: .skip 8                       // flags bit 13
-srv_full: .skip 8                       // the prompt's tokens, and up to where it
-srv_want: .skip 8                       // runs first (0: at once), for a snapshot
-srv_wslot: .skip 8                      // there into this slot
+srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
 srv_kept: .skip 8                       // the tokens at its start not run
 mtp_from: .skip 8                       // the first MTP entry a prompt makes
 pr_how:   .skip 8                       // 1: the prompt ran without logits
