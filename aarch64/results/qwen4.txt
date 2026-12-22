@@ -844,3 +844,41 @@
 # 8192 x 256           91   115   102   103   125       91    91    97   100      78   75   80   88  114
 # (6 bits with 4 tokens at 260 x 8192: a run of 107 left out.) With 6 bits 5 tokens are bound by
 # the cores: 6.5 GB/s of codes a core from L1 with 4 tokens, 13.7 with one (Q8_0: 33.3).
+# The 4x4n kernel in decode (window 105): three drafts, --head-pq, the MTP block in Q5_K, prompts
+# and settings of window 95, a server a build, SoC <=66 C before requests. All token IDs are the
+# same; hottest sensor 85 C, min available 8095 MB. Decode tok/s, 4x4b -> 4x4n (one run each):
+# code 13.754 -> 13.996; ru 10.450 -> 10.515; sky 9.870 -> 10.186 (EOS at 46). A profile build
+# of 4x4n: ru 10.847, code 13.977.
+# ms a pass of several tokens in that profile, ru (57 passes) / code (33.5): the mixers' inputs and
+# q, k, v 44.6 / 52.4 (one matrix); O 19.7 / 22.9; the streams' gates down 8.5 / 10.1 and up 9.7 /
+# 11.8; the shared expert 6.7 / 8.0; the routers 5.2 / 7.5; experts gate and up 31.3 / 51.2, down
+# 20.3 / 33.0; DeltaNet's heads 9.8 / 12.5; waits for the n-gram table's rows 0.1 / 8.9 (code's
+# rows were not in the page cache). The main thread waits 137-181 ms for the others in a request.
+# The routers and the n-gram step's keys and values are BF16 rows, 82 MB a pass, read four rows
+# at a time for one token after the other. bf16_rows (bf16.s) reads one row at a time, once for up
+# to 4 tokens, the same bits. The kernels alone (window 106, as 103 and 104), us a matrix for 1 / 2
+# / 3 / 4 tokens; before: the mean of two runs, after: one run of each prefetch distance
+#                      before                    512 bytes               1 KiB (first of two runs)
+# 256 x 2048             69    71   103   108      40    42    51    55     43    47    50    57
+# 8192 x 2048          1826  2251  2822  3485    1503  1558  1569  1753   1524  1655  1642  1844
+# (before, 8192 x 2048 with 2 tokens: another run of 4506 left out.) 2 KiB and PLDL1KEEP at 3 KiB
+# were no better; the engine uses 512 bytes.
+# A pass with drafts reads and writes less (window 107): the build of window 105 (4x4n) against the
+# next one, which reads BF16 rows once a pass, asks for the n-gram rows of a draft when it is
+# chosen (before, at the start of the pass) and writes DeltaNet's states once a pass (before,
+# after the confirmed token and again after the drafts). Settings of window 105, a server a build,
+# SoC <=66 C before requests, four A76 at 2304 MHz, hottest sensor 86.7 C, min available 8141 MB,
+# no OOM or new IOVA lines, one monitoring-tool allocation failure. All token IDs are the same.
+# "cold": the table's file dropped from the page cache before the request (posix_fadvise), its rows
+# then come from the eMMC. Decode tok/s, one run each, in the order run:
+#               before    after
+# code, cold    13.964    15.251
+# code          14.347    15.241
+# ru, cold      10.535    11.518
+# ru            10.918    11.532     (a profile build: 11.555)
+# So decode is 6 % faster with the rows in memory and 9 % without, and a cold table no longer costs
+# anything there. ms a pass of several tokens on ru, the profile builds of windows 105 and 107 (the
+# same 57 passes): DeltaNet's heads 9.8 -> 5.8, the routers 5.2 -> 2.2, the n-gram step's keys,
+# values and sums 4.1 -> 2.1, O (after the heads in a layer) 19.7 -> 18.9, the mixers' down and
+# up 18.2 -> 17.1; q, k, v as before (44.6), experts down as before (20.3), gate and up 31.3 -> 30.5.
+# Undoing refused drafts: 41 ms -> 0 in the request.
