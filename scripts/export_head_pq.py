@@ -148,6 +148,14 @@ def heaviest(C, count, n):
     return np.sort(np.argsort(-var, kind="stable")[:n]).astype("<u2")
 
 
+def write(out, *parts):
+    """the parts as the file out, whole or not at all"""
+    with open(out + ".part", "wb") as f:
+        for p in parts:
+            f.write(p)
+    os.replace(out + ".part", out)
+
+
 def add_list(path, out, n):
     """the file at path with a list of n subspaces for the drafts, as out"""
     f, V, K, end = first_layer(path)
@@ -162,9 +170,7 @@ def add_list(path, out, n):
         count[2 * p + 1] = np.bincount(c >> 4, minlength=NC)
     head = bytearray(f[:end].tobytes())
     head[24:28] = struct.pack("<I", n)
-    with open(out, "wb") as g:
-        g.write(head)
-        g.write(heaviest(C, count, n).tobytes())
+    write(out, head, heaviest(C, count, n).tobytes())
 
 
 def subtract(path, V, K):
@@ -198,6 +204,10 @@ def main():
     t0 = time.time()
     if a.draft < 0 or a.draft % 8:
         raise SystemExit("--draft: a multiple of 8")
+    if os.path.exists(a.out):
+        with open(a.out, "rb") as f:
+            if f.read(4) not in (b"", b"APQ1", b"APQ2"):
+                raise SystemExit(f"{a.out} exists and is not such a file: not overwritten")
     sq = []
     for f in a.xrms:
         x = np.fromfile(f, dtype="<f4")
@@ -209,6 +219,8 @@ def main():
     with open(a.gguf, "rb") as f:
         listed = f.read(4) == struct.pack("<I", MAGIC)
     if listed:
+        if a.after:
+            raise SystemExit("--after needs the GGUF, not a file without a second layer")
         add_list(a.gguf, a.out, a.draft)
         print(f"{a.out}: {os.path.getsize(a.out)} bytes, the drafts by {a.draft} subspaces")
         return
@@ -219,8 +231,10 @@ def main():
     K, V = dims[0], int(np.prod(dims[1:]))
     if K % 32 or V % RB:
         raise SystemExit(f"{a.tensor} is {V} x {K}: dim must be a multiple of 32, vocab of {RB}")
-    if WD.size != K or a.draft > K // D:
-        raise SystemExit(f"{a.tensor} has {K} dimensions: not as many in the RMS files, or fewer than --draft's")
+    if WD.size != K:
+        raise SystemExit(f"{a.tensor} has {K} dimensions: not as many in the RMS files")
+    if not a.after and a.draft > K // D:
+        raise SystemExit(f"{a.tensor} has {K // D} subspaces: fewer than --draft's")
     W = np.empty((V, K), np.float32)
     step = 16384
     for r in range(0, V, step):
@@ -243,18 +257,16 @@ def main():
           flush=True)
     cb = codes.reshape(V // RB, RB, S // 2, 2)
     packed = (cb[..., 0] | (cb[..., 1] << 4)).astype(np.uint8).transpose(0, 2, 1)
-    with open(a.out, "wb") as f:
-        head = (MAGIC2, V, K, D, NC, RB, KEEP, check) if a.after else (MAGIC, V, K, D, NC, RB)
-        f.write(struct.pack(f"<{len(head)}I", *head).ljust(HEADER, b"\0"))
-        f.write(np.ascontiguousarray(C.transpose(0, 2, 1)).astype("<f4").tobytes())
-        f.write(np.ascontiguousarray(packed).tobytes())
-        if a.after:
-            left = np.zeros(V)
-            for s in range(S):
-                d = (W[:, s * D:(s + 1) * D] - C[s][codes[:, s]]) * WD[s * D:(s + 1) * D]
-                left += (d.astype(np.float64) ** 2).sum(axis=1)
-            keep = np.sort(np.argsort(-left, kind="stable")[:KEEP]).astype("<u4")
-            f.write(keep.tobytes())
+    head = (MAGIC2, V, K, D, NC, RB, KEEP, check) if a.after else (MAGIC, V, K, D, NC, RB)
+    parts = [struct.pack(f"<{len(head)}I", *head).ljust(HEADER, b"\0"),
+             np.ascontiguousarray(C.transpose(0, 2, 1)).astype("<f4").tobytes(), np.ascontiguousarray(packed).tobytes()]
+    if a.after:
+        left = np.zeros(V)
+        for s in range(S):
+            d = (W[:, s * D:(s + 1) * D] - C[s][codes[:, s]]) * WD[s * D:(s + 1) * D]
+            left += (d.astype(np.float64) ** 2).sum(axis=1)
+        parts.append(np.sort(np.argsort(-left, kind="stable")[:KEEP]).astype("<u4").tobytes())
+    write(a.out, *parts)
     if a.draft and not a.after:
         add_list(a.out, a.out, a.draft)
     print(f"{a.out}: {os.path.getsize(a.out)} bytes ({os.path.getsize(a.out) / 2**20:.1f} MiB)")
