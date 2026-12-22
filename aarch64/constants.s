@@ -234,6 +234,8 @@
         .equ NPU_BATCH,         256             // with --npu (npu.s): the fp16 tiles of
                                                 // the NPU need passes of a few hundred
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
+        .equ GPU_MIN_HYB,       128             // v6, v7 with --gpu: prompts of less without
+                                                // the GPU (--gpu-min)
         .equ NPU_MIN_HYB,       36              // v6, v7: and prompts of less (--npu-min):
                                                 // the CPU's are faster up to about 40
         // Tokens per pass unless --batch (tp_init, main.s): 24 on one or four

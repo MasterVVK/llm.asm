@@ -1203,6 +1203,9 @@ q35_prefill:
         neg     x0, x0
         bl      q35_shift
 7:      MPROF   15
+        ldr     x9, [sp, #QF_START]             // --gpu: a short prompt without it
+        sub     x9, x20, x9
+        bl      gpux_hold
         ldr     x0, [sp, #QF_START]             // the router's logits of the
         mov     x1, x20                         // prompt on the GPU? (gpux.s)
         bl      gpux_rbegin
@@ -1675,6 +1678,7 @@ q35_prefill:
         bl      gpux_rend                       // (and PLE's)
         bl      gpux_aend
         bl      gx_dend
+        bl      gpux_free
         ldr     x0, [sp, #QF_SAVE_BX]
         str     x0, [x19, #CTX_BUF_BX]
         ldr     x0, [sp, #QF_SAVE_BXB]

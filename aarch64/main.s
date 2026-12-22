@@ -184,6 +184,7 @@ _start:
         FLAG    flg_npumin, .Lopt_npumin
         FLAG    flg_gpu, .Lopt_gpu
         FLAG    flg_gpushare, .Lopt_gpushare
+        FLAG    flg_gpumin, .Lopt_gpumin
         FLAG    flg_gpucpu, .Lopt_gpucpu
         FLAG    flg_gpucpus, .Lopt_gpucpus
         FLAG    flg_gpuswcpu, .Lopt_gpuswcpu
@@ -286,6 +287,11 @@ _start:
         cmp     x0, #100
         b.hi    .Lusage
         ADR_L   x1, gx_share
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_gpumin: NEXT_ARG x0                // gpux.s: shorter prompts without it
+        bl      parse_u64
+        ADR_L   x1, gx_min
         str     x0, [x1]
         b       .Lnext
 .Lopt_gpucpu:                           // gpux.s: the GPU thread's CPU, or
@@ -1557,7 +1563,8 @@ _start:
         //            percent, at most 100), --gpu-check (bit 8) and
         //            --gpu-attn-cpu (bit 9), else those given at start (so 0:
         //            the text, as at start), and with bit 11 the trunk's
-        //            tokens by the whole head in spite of --head-pq; bit 12:
+        //            tokens by the whole head in spite of --head-pq; bit 10:
+        //            v6 and v7, without the GPU in spite of --gpu; bit 12:
         //            v6 and v7, the prompt on the CPU in spite of --npu;
         //            bit 13: v6 and v7, the text begins with a u32 k: the
         //            prompt is the first k tokens of the last prompt and its
@@ -1674,7 +1681,10 @@ _start:
         csel    w12, w12, w14, ls
         ubfx    w13, w10, #8, #1
         ubfx    w15, w10, #9, #1
-1:      ubfx    w11, w10, #11, #1       // --head-pq unless bit 11 with it
+1:      ubfx    w11, w10, #10, #1       // the prompt without the GPU
+        ADR_L   x14, gx_none
+        str     x11, [x14]
+        ubfx    w11, w10, #11, #1       // --head-pq unless bit 11 with it
         and     w11, w11, w10, lsr #15
         ADR_L   x14, sure_off
         str     x11, [x14]
@@ -2811,6 +2821,7 @@ flg_npumem: .asciz "--npu-mem"
 flg_npumin: .asciz "--npu-min"
 flg_gpu: .asciz "--gpu"
 flg_gpushare: .asciz "--gpu-share"
+flg_gpumin: .asciz "--gpu-min"
 flg_gpucpu: .asciz "--gpu-cpu"
 flg_gpucpus: .asciz "--gpu-cpus"
 flg_gpuswcpu: .asciz "--gpu-swiglu-cpu"
@@ -2922,6 +2933,7 @@ msg_usage:
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default 50)\n"
+        .ascii "  --gpu-min <n>        With --gpu: Qwen3.6/Qwen4 prompts of fewer tokens without the GPU (default 128)\n"
         .ascii "  --gpu-cpus <list>    With --gpu: the CPUs of the GPU thread (the first) and of its helpers, which make the\n"
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"
         .ascii "                       that the threads leave, else the first CPU they leave); --gpu-cpu <n> is one CPU\n"

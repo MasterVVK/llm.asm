@@ -331,6 +331,7 @@
         .global gpux_init, gpux_select, gpux_wait, gpux_report, gpux_close
         .global gpux_pbegin, gpux_pple, gpux_pcheck, gpux_pfin, gx_pchunk
         .global gx_on, gx_share, gx_sel, gx_kdir, gx_verbose, gx_parse_cpus
+        .global gx_min, gx_none, gpux_hold, gpux_free
         .global gpux_check, gx_check, gx_nosw, gx_nosc, gx_warm_ms
         .global gpux_rbegin, gpux_rpost, gpux_rwait, gpux_rcheck, gpux_rend
         .global gx_ract, gx_rlog
@@ -4361,6 +4362,36 @@ gx_b16t:
         mov     x1, x15
         b       gpu_cache_clean
 
+// void gpux_hold(uint64 n x9): q35_prefill, before the GPU's parts are asked: a
+// prompt of fewer than gx_min tokens to run (--gpu-min), or of a request
+// without the GPU (gx_none, --serve's flags bit 10), leaves it out: gx_on is 0
+// until gpux_free, at its end (its experts one by one: mx_open). Leaves,
+// x9-x11.
+gpux_hold:
+        ADR_L   x10, gx_on
+        ldr     x11, [x10]
+        cbz     x11, 9f
+        ADR_L   x11, gx_min
+        ldr     x11, [x11]
+        cmp     x9, x11
+        b.lo    1f
+        ADR_L   x11, gx_none
+        ldr     x11, [x11]
+        cbz     x11, 9f
+1:      str     xzr, [x10]
+        ADR_L   x10, gx_held
+        mov     x11, #1
+        str     x11, [x10]
+9:      ret
+gpux_free:
+        ADR_L   x10, gx_held
+        ldr     x11, [x10]
+        cbz     x11, 9f
+        str     xzr, [x10]
+        ADR_L   x10, gx_on
+        str     x11, [x10]
+9:      ret
+
 // void gpux_rbegin(uint64 start x0, uint64 n x1): q35_prefill, before its
 // layers: whether the router's logits of this prompt's tokens start .. n - 1
 // go to the GPU (gx_ract): with the router there (gx_rk, gx_on), from
@@ -7563,6 +7594,7 @@ gx_mib:         .double 1048576.0
         .data
         .balign 8
 gx_share:       .quad GX_SHARE_DEF              // --gpu-share
+gx_min:         .quad GPU_MIN_HYB               // --gpu-min
 gx_pchunk:      .quad GX_PCHUNK_DEF             // --gpu-ple: tokens a chunk (0: PLE on the CPU)
 gx_kdir:        .quad gxs_kdir_def              // --gpu-kernels
 gx_freq_fd:     .quad -1                        // devfreq's cur_freq, read-only
@@ -7570,6 +7602,8 @@ gx_freq_fd:     .quad -1                        // devfreq's cur_freq, read-only
         .bss
         .balign 8
 gx_on:          .skip 8                         // 1: the GPU takes experts of the prompt
+gx_held:        .skip 8                         // 1: but not of this one (gpux_hold)
+gx_none:        .skip 8                         // 1: nor of any of this request
 gx_up:          .skip 8                         // 1: the threads and the context are up
 gx_kernel:      .skip 8                         // 1: the kernels are loaded
 gx_verbose:     .skip 8                         // 1: a line per layer (--gpu-layers)

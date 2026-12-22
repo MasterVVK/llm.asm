@@ -1504,8 +1504,8 @@ moe_layer_batch:
 // its (token, choice) pairs on one thread, up to MX_G of them at a time, by
 // matmulxn.s's kernels for up to four x at once, and writes each output to
 // buf_my[t][j]. A prompt of a few dozen tokens reads each expert for one to a
-// few of them, and a job per expert and step (some 500 a layer) costs as much
-// as the work in it. Every value is moe_ffn's bit for bit.
+// few of them, and a job per expert and step (several hundred a layer) costs
+// as much as the work in it. Every value is moe_ffn's bit for bit.
         .equ MX_NMAX,   128                     // tokens of a prompt at most
         .equ MX_G,      16                      // pairs at a time, a multiple of 4
         .equ MX_LV,     64                      // mx_order: counts told apart
