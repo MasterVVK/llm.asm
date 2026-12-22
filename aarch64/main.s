@@ -2929,7 +2929,7 @@ msg_usage:
         .ascii "  --npu-any            NPU layout for any prompt up to the KV length (as --serve)\n"
         .ascii "  --npu-mem <MiB>      Qwen3.6/Qwen4: at most this much fp16 weights pinned for the NPU (default 2048, at least\n"
         .ascii "                       two layers); the other layers take turns in two buffers, converted again for each prompt\n"
-        .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 36)\n"
+        .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 42)\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default 50)\n"

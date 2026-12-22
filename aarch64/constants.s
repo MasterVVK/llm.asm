@@ -225,7 +225,7 @@
 // --- Limits ---
         .equ MAX_THREADS,       64
         .equ MAX_LAYERS,        64              // size of the per-layer KV offset table
-        .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* / q4k_4x4b_u* keep a 68 / 80 KiB group on it
+        .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* keep a 68 KiB group on it, matmulgn.s up to 88 KiB
         .equ MAX_PROMPT_TOKENS, 262144          // the token buffer of a prompt (1 MB)
         .equ NPU_MAX_PROMPT,    8192            // the longest prompt whose attention the NPU runs
         .equ MAX_GEN_TOKENS,    8192
@@ -236,8 +236,8 @@
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
         .equ GPU_MIN_HYB,       128             // v6, v7 with --gpu: prompts of less without
                                                 // the GPU (--gpu-min)
-        .equ NPU_MIN_HYB,       36              // v6, v7: and prompts of less (--npu-min):
-                                                // the CPU's are faster up to about 40
+        .equ NPU_MIN_HYB,       42              // v6, v7: and prompts of less (--npu-min):
+                                                // the CPU's are faster up to about 45
         // Tokens per pass unless --batch (tp_init, main.s): 24 on one or four
         // A76, 2-6% faster there than 16, which stays best on the A55 and on
         // two or three A76; and a last pass of up to BATCH_MERGE tokens joins

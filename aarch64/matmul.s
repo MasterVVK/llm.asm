@@ -14,9 +14,7 @@
         .global dot_f32, dot_f16, saxpy_f32, q8_xq, q8_xs
         .global repack_q8_0_4x4, matmul_q8_0_4x4_a55, matmul_q8_0_4x4_pf1
         .global matmul_q8_0_4x4_pf2, matmul_q8_0_4x4_pf3, matmul_q8_0_4x4_pf
-        .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pf1
-        .global matmul_q8_0_4x4b_pf2, matmul_q8_0_4x4b_pf3, matmul_q8_0_4x4b_pf
-        .global matmul_q8_0_4x4b_pfx
+        .global quantize_x_batch, quantize_x_slot, matmul_q8_0_4x4b_a55, matmul_q8_0_4x4b_pfx
         .global g_mm_b, g_mm_m4, q8b_xq, q8b_xs, q8_xf, g_q4k_on, quantize_core
 
 // void quantize_x_q8_0(const float *x x0, uint64 K x1)
@@ -530,22 +528,23 @@ repack_q8_0_4x4:
 // Kernel alone, data in L1, cycles per row, token and block: A76 1.73 (1.86
 // with LD1R for the x scales, 1.92 for the previous 4 x 2 tile); the A55 copy
 // loads in 64-bit halves (BLKD, d64): 3.6-3.9 against 6.0 for BLK4 (8.1 for
-// the 4 x 2 tile). As for the GEMV, the A76 copies differ only in prefetch
-// (two L2 prefetches per block, pfdist bytes ahead), by the number of A76
-// threads: the first pass over a row group waits for its weights from DRAM
-// otherwise (prefill +19% on one A76 with 12 KB against L1 prefetch 1 KB
-// ahead, +2-4% on four with 3 KB); no prefetch on the A55
-// (results/prefill-prefetch.txt). The fp16 scales of a block pair
-// precede its quants: the loop prologue loads those of pair 0, the second
-// block those of the next pair just before its first k-groups. With tbl the
-// kernel converts the scales of a 4-row group to fp32 once per call into an
-// 8 KiB table on the stack, for all its passes of 4 tokens, and loads a
-// pair's from there (LDP) instead of an FCVTL per block and pass: 1.62-1.74
-// cycles instead of 1.66-1.77 with 16 tokens, 1.75-1.93 instead of 1.80-1.96
-// on the Q4_0 copy. Only the copy of matmul_q4_0_4x4b_u* (pfx), which is in
-// L1 or L2, takes it: in place, Qwen3-1.7B Q8_0 and LFM2-700M prefilled 2%
-// slower with it on four A76, probably as the walk that builds the table
-// waits for a group still in DRAM (results/q8-scale-table.txt).
+// the 4 x 2 tile). The A76's own matmul_q8_0_4x4b_pf* are in matmulgn.s;
+// here it runs the copy for matmul_q4_0_4x4b_u* (pfx). The distances of
+// matmulgn.s for a call's first group come from this tile (two L2 prefetches
+// per block, pfdist bytes ahead, by the number of A76 threads): the first
+// pass over a row group waits for its weights from DRAM otherwise (prefill
+// +19% on one A76 with 12 KB against L1 prefetch 1 KB ahead, +2-4% on four
+// with 3 KB); no prefetch on the A55 (results/prefill-prefetch.txt). The fp16
+// scales of a block pair precede its quants: the loop prologue loads those of
+// pair 0, the second block those of the next pair just before its first
+// k-groups. With tbl it converts the scales of a 4-row group to fp32 once per
+// call into an 8 KiB table on the stack, for all its passes of 4 tokens, and
+// loads a pair's from there (LDP) instead of an FCVTL per block and pass:
+// 1.62-1.74 cycles instead of 1.66-1.77 with 16 tokens, 1.75-1.93 instead of
+// 1.80-1.96 on the Q4_0 copy. Only the copy of matmul_q4_0_4x4b_u* (pfx),
+// which is in L1 or L2, takes it: in place, Qwen3-1.7B Q8_0 and LFM2-700M
+// prefilled 2% slower with it on four A76, probably as the walk that builds
+// the table waits for a group still in DRAM (results/q8-scale-table.txt).
 //   v0-7 weights   v8-15 x of tokens A-D   v16-19 int sums   v20-23 / v24-27
 //   acc of even / odd blocks   v28 w scales   v29 fp16 w scales (tbl: v28 / v29
 //   the fp32 w scales of blocks A / B)   v30-31 x scales
@@ -944,10 +943,7 @@ repack_q8_0_4x4:
         MM4X4B matmul_q8_0_4x4t_nopf, 0, 0, 0
         MM4X4B matmul_q8_0_4x4t_pf, 2, PLDL2KEEP, 3072, 1
         .endif
-        MM4X4B matmul_q8_0_4x4b_pf1, 2, PLDL2KEEP, 12288
-        MM4X4B matmul_q8_0_4x4b_pf2, 2, PLDL2KEEP, 6144
-        MM4X4B matmul_q8_0_4x4b_pf3, 2, PLDL2KEEP, 4096
-        MM4X4B matmul_q8_0_4x4b_pf, 2, PLDL2KEEP, 3072
+        // matmul_q8_0_4x4b_pf*, those of the A76: matmulgn.s
         // for matmul_q4_0_4x4b_u*, which run it on a group unpacked into
         // their stack frame (already in L1/L2): no prefetch along the copy,
         // as prefetches past its end walked the page tables for stack pages

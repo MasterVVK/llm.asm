@@ -825,7 +825,7 @@ curl -s 127.0.0.1:8095/v1/chat/completions -d '{"messages":[{"role":"user","cont
 python3 scripts/export_lfm2.py --model-dir <LFM2-700M 检查点> --out models/lfm2-q8.bin
 taskset -c 4-7 build/asm-llm-arm64 -m models/lfm2-q8.bin -p "..." -n 64
 aarch64/bench_cores.sh build/asm-llm-arm64 <model.asmbin> <llama-bench> <model.gguf> 3 out.csv
-(cd aarch64 && as -o ../build/kbench.o kbench.s && ld -static -o ../build/kbench ../build/kbench.o ../build/aarch64/matmul.o)
+(cd aarch64 && as -o ../build/kbench.o kbench.s && ld -static -o ../build/kbench ../build/kbench.o ../build/aarch64/{matmul,matmulgn,matmulq4,matmuliq}.o)
 taskset -c 4 python3 aarch64/kbench.py build/kbench 1   # A76 上的内核周期数；A55 用 cpu0 和 0
 (cd aarch64 && as -o ../build/kbench_q4.o kbench_q4.s && ld -static -o ../build/kbench_q4 ../build/kbench_q4.o ../build/aarch64/matmul.o ../build/aarch64/matmulq4.o)
 taskset -c 4 python3 aarch64/kbench.py build/kbench_q4 1   # Q4_0 内核的同样测量

@@ -526,13 +526,15 @@ fits_q6_0:
 // void matmul_q6_0_4x4b_{a55,pf1,pf2,pf3,pf}(same arguments): the batched one,
 // g_mm_b tokens from the q8b slots, token t's outputs at out + t * g_mm_m4:
 // passes of 4 tokens over a group, the last with the tokens left (each of the
-// four codes its own), so passes of --mtp-spec cost what they compute
+// four codes its own), so passes of --mtp-spec cost what they compute. On the
+// A76 more than 4 tokens go to matmulgn.s (many), whose kernels take a group
+// apart once for all of them
         .macro  MM4X4BQ60 name, pfop, pfdist, q8=0, many
 \name:
-        .ifnb \many                     // more tokens: the prompt's kernel
+        .ifnb \many
         ADR_L   x6, g_mm_b
         ldr     x6, [x6]
-        cmp     x6, #SPEC_BMAX
+        cmp     x6, #4
         b.hi    \many
         .endif
         cmp     x4, x3
@@ -641,25 +643,25 @@ q60_magic: .rept 8
         MM4X4Q60 matmul_q6_0_4x4_pf3, PLDL1STRM, 1536
         MM4X4Q60 matmul_q6_0_4x4_pf, PLDL1STRM, PF4
         MM4X4BQ60 matmul_q6_0_4x4b_a55, PLDL2KEEP, 6144
-        MM4X4BQ60 matmul_q6_0_4x4b_pf1, PLDL2KEEP, 6144
-        MM4X4BQ60 matmul_q6_0_4x4b_pf2, PLDL2KEEP, 3072
-        MM4X4BQ60 matmul_q6_0_4x4b_pf3, PLDL1STRM, 1536
-        MM4X4BQ60 matmul_q6_0_4x4b_pf, PLDL1STRM, PF4
+        MM4X4BQ60 matmul_q6_0_4x4b_pf1, PLDL2KEEP, 6144, 0, matmul_q6_0_4x4m_pf1
+        MM4X4BQ60 matmul_q6_0_4x4b_pf2, PLDL2KEEP, 3072, 0, matmul_q6_0_4x4m_pf2
+        MM4X4BQ60 matmul_q6_0_4x4b_pf3, PLDL1STRM, 1536, 0, matmul_q6_0_4x4m_pf3
+        MM4X4BQ60 matmul_q6_0_4x4b_pf, PLDL1STRM, PF4, 0, matmul_q6_0_4x4m_pf
         MM4X4Q60 matmul_q5_0_4x4_a55, PLDL2KEEP, 6144, 2
         MM4X4Q60 matmul_q5_0_4x4_pf1, PLDL2KEEP, 6144, 2
         MM4X4Q60 matmul_q5_0_4x4_pf2, PLDL2KEEP, 3072, 2
         MM4X4Q60 matmul_q5_0_4x4_pf3, PLDL1STRM, 1536, 2
         MM4X4Q60 matmul_q5_0_4x4_pf, PLDL1STRM, PF4, 2
         MM4X4BQ60 matmul_q5_0_4x4b_a55, PLDL2KEEP, 6144, 2
-        MM4X4BQ60 matmul_q5_0_4x4b_pf1, PLDL2KEEP, 6144, 2
-        MM4X4BQ60 matmul_q5_0_4x4b_pf2, PLDL2KEEP, 3072, 2
-        MM4X4BQ60 matmul_q5_0_4x4b_pf3, PLDL1STRM, 1536, 2
-        MM4X4BQ60 matmul_q5_0_4x4b_pf, PLDL1STRM, PF4, 2
+        MM4X4BQ60 matmul_q5_0_4x4b_pf1, PLDL2KEEP, 6144, 2, matmul_q5_0_4x4m_pf1
+        MM4X4BQ60 matmul_q5_0_4x4b_pf2, PLDL2KEEP, 3072, 2, matmul_q5_0_4x4m_pf2
+        MM4X4BQ60 matmul_q5_0_4x4b_pf3, PLDL1STRM, 1536, 2, matmul_q5_0_4x4m_pf3
+        MM4X4BQ60 matmul_q5_0_4x4b_pf, PLDL1STRM, PF4, 2, matmul_q5_0_4x4m_pf
         // the same passes over Q8_0 rows (batch_kernels), for the few tokens of
         // a --mtp-spec pass: the outputs of MM4X4B, but one pass over a group's
         // weights for up to 4 tokens and the GEMV's prefetch. Measured on four
-        // A76: 12288 x 2048 with 2 / 3 / 4 / 5 tokens 1100 / 1112 / 1142 / 1512
-        // -> 1040 / 1056 / 1077-1109 / 1242-1266 us, 8192 x 256 102-123 -> 90-100
+        // A76: 12288 x 2048 with 2 / 3 / 4 tokens 1100 / 1112 / 1142 -> 1040 /
+        // 1056 / 1077-1109 us, 8192 x 256 102-123 -> 90-100
         MM4X4BQ60 matmul_q8_0_4x4n_pf1, PLDL2KEEP, 6144, 1, matmul_q8_0_4x4b_pf1
         MM4X4BQ60 matmul_q8_0_4x4n_pf2, PLDL2KEEP, 3072, 1, matmul_q8_0_4x4b_pf2
         MM4X4BQ60 matmul_q8_0_4x4n_pf3, PLDL1STRM, 1536, 1, matmul_q8_0_4x4b_pf3
