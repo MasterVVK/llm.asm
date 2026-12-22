@@ -807,3 +807,23 @@
 # All token IDs are the same. A build that also ran the whole head after each of the 302
 # heads found no difference; 71 of them took the second layer (66 of 127 on ru), 3 the whole
 # head. No OOM or new IOVA lines, min available 8170 MB.
+# Window 102, CM3588, 22 December. The MTP block's dense matrices in the GGUF's Q5_K (file
+# version 2, 569 MiB; a draft reads 19 MB less) against the same requantized to Q8_0 (version
+# 1, 587 MiB): one build, --head-pq with SURE_Z 13, prompts and settings of window 95, three
+# drafts, a server for each file, A (Q8_0) then D (Q5_K). SoC <=66 C before requests, four A76
+# at 2304 MHz, peak 82.2 C SoC, 87.6 C A76. Min available 8074 MB, no OOM or new IOVA lines, one
+# monitoring-tool allocation failure. All token IDs are the same. Decode tok/s, in the order run:
+#          A (Q8_0)                      D (Q5_K)
+# code     13.686, 14.041                14.087, 14.126
+# ru       10.264, 10.648                10.734, 10.763
+# sky      10.436                        10.279              (EOS at 46)
+# ms in the drafts: code 753, 702 -> 673, 662; ru 1071, 796 -> 765, 756; sky 337 -> 264. The
+# first requests of A were slow in the drafts. Between the second requests the drafts take 5-6 %
+# less, decode is 0.6 % (code) and 1.1 % (ru) faster. sky made 37 drafts with 26 taken instead of
+# 35 with 27: the block's weights differ a little, so some drafts do too.
+# SURE_Z 13 instead of 16 (window 101): on ru 21 of 127 heads took the second layer instead of
+# 66, none the whole head, and the heads took 545 ms instead of 784; code and sky as before.
+# The parts of the trunk's heads (a test build, ru and code, 102 passes of 2.7 x on average), ms
+# a pass: the scan of the first layer's codes 5.28 (2.9 with one x, 6.8 with four), exact groups
+# 1.61, picking the candidates 0.81, second layer 0.59, mixers and tables 0.53, their loops 0.16;
+# 9.0 in all.
