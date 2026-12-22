@@ -61,7 +61,8 @@
         .global mtp_copy, mtp_trunk_next, mtp_draft_from, mtp_trunk_next2
         .global mtp_draft_tok, mtp_pq_open, mtp_xrms_init, mtp_xrms_write, tf_nohead
         .global mtp_sure_heads, sure_n, sure_two, sure_full, sure_off, sure_on
-        .global pq_scan, pq_range, pq_fill, mtp_full_head, mtp_copy
+        .global pq_scan, pq_range, pq_fill, mtp_full_head, mtp_log_open, mtp_log
+        .global g_hlog_fd
         .global tf_kvonly
         .global mtp_trunk_nextn, mtp_chain, hn_tok, hn_xq, hn_xs, mtp_dr, mtp_prob, mtp_wantp
         .global mtp_csteps
@@ -1659,7 +1660,8 @@ pq_touch:
 // at pos (mtp_step) and its draft of the token at pos + 2: with --mtp-pq by
 // mtp_pq_head (the block's forward without the LM head: tf_nohead), else the
 // argmax of the head's logits. With --mtp-xrms the head's input adds to the
-// sums of squares (mtp_xrms_add). mtp_prob: the draft's probability (the
+// sums of squares (mtp_xrms_add), with --head-log it goes to its file
+// (mtp_log). mtp_prob: the draft's probability (the
 // softmax of the candidates' logits with --mtp-pq; else of all the logits
 // when mtp_wantp, 1 otherwise).
 mtp_draft_tok:
@@ -1675,12 +1677,16 @@ mtp_draft_tok:
         ADR_L   x9, tf_nohead
         str     xzr, [x9]
         bl      mtp_xrms_add
+        mov     x0, #1
+        bl      mtp_log
         bl      mtp_pq_head
         ldp     x29, x30, [sp], #16
         ret
 1:      mov     x2, #1
         bl      mtp_step
         bl      mtp_xrms_add
+        mov     x0, #1
+        bl      mtp_log
         ADR_L   x9, g_ctx
         ldr     x0, [x9, #CTX_BUF_LOGITS]
         ldr     x1, [x9, #CTX_VOCAB_SIZE]
@@ -2792,6 +2798,45 @@ mtp_full_head:
         ldp     x29, x30, [sp], #16
         ret
 
+// int64 mtp_log_open(const char *path x0) -> 0, or -1 (not Qwen4 with its MTP
+// block, no such file): --head-log, the file that mtp_log writes to
+mtp_log_open:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, mtp_on
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        bl      sys_open_wr
+        cmp     x0, #0
+        b.lt    1f
+        ADR_L   x9, g_hlog_fd
+        str     x0, [x9]
+        mov     x0, #0
+        b       2f
+1:      mov     x0, #-1
+2:      ldp     x29, x30, [sp], #16
+        ret
+
+// void mtp_log(uint64 kind x0): with --head-log, kind (u32; 0: the trunk's, 1:
+// a draft's) and the head's input, buf_x, to its file
+mtp_log:
+        ADR_L   x9, g_hlog_fd
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x9, [sp, #16]
+        mov     x0, x9
+        add     x1, sp, #16
+        mov     x2, #4
+        bl      sys_write_all
+        ldr     x0, [sp, #24]
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_BUF_X]
+        ldr     x2, [x9, #CTX_DIM]
+        lsl     x2, x2, #2
+        bl      sys_write_all
+        ldp     x29, x30, [sp], #32
+1:      ret
+
 // int64 mtp_xrms_init(const char *path x0) -> 0, or -1 (dim above PQ_DMAX):
 // --mtp-xrms: the drafts' head inputs summed up for their RMS at the end
 mtp_xrms_init:
@@ -2929,6 +2974,7 @@ pq_cent:    .skip 16                    // its centroids and codes, each then
 pq_codes:   .skip 16                    // --head-pq's; the rows' scores (u16) and
 pq_sc:      .skip 8                     // the tables' largest entry (f32)
 pq_qmax:    .skip 8
+g_hlog_fd:  .skip 8                     // --head-log: its file (0: none)
 g_xrms_path: .skip 8                    // --mtp-xrms: its file, the drafts
 pq_xn:      .skip 8                     // summed up
 mtp_drafts: .skip 8                     // --mtp-stats: drafts checked, and how

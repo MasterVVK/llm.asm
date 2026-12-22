@@ -1674,6 +1674,8 @@ transformer_forward:
         bl      q4_mix
         b       69f
 70:     bl      q4_final
+        mov     x0, #0                  // --head-log
+        bl      mtp_log
         b       69f
 68:     ldr     x0, [x19, #CTX_BUF_X]   // final RMSNorm + LM head
         mov     x1, x0

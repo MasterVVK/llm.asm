@@ -1648,8 +1648,20 @@ q35_prefill:
         ldr     x0, [sp, #QF_LOGITS]
         cbz     x0, 13f
         ldr     x0, [x19, #CTX_IS_Q4]           // v7: the final mixer of the last
-        cbz     x0, 17f                         // token's streams
-        mov     x0, x20
+        cbz     x0, 17f                         // token's streams (--head-log:
+        ADR_L   x9, g_hlog_fd                   // of each one's)
+        ldr     x9, [x9]
+        ldr     x24, [sp, #QF_START]
+        cmp     x9, #0
+        csel    x24, x24, x20, ne
+        add     x24, x24, #1
+20:     cmp     x24, x20
+        b.hs    21f
+        mov     x0, x24
+        bl      q4_pf_final
+        add     x24, x24, #1
+        b       20b
+21:     mov     x0, x20
         bl      q4_pf_final
         b       18f
 17:     sub     x1, x20, #1                     // final norm of the last token,

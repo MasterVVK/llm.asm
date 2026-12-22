@@ -2350,7 +2350,7 @@ q4_hadd_item:
         ret
 
 // void q4_pf_final(uint64 n x0): the final mixer of token n - 1's streams
-// into buf_x (q4_final)
+// into buf_x (q4_final): the head's input (mtp_log)
 q4_pf_final:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, g_ctx
@@ -2366,6 +2366,8 @@ q4_pf_final:
         subs    x3, x3, #32
         b.ne    1b
         bl      q4_final
+        mov     x0, #0
+        bl      mtp_log
         ldp     x29, x30, [sp], #16
         ret
 

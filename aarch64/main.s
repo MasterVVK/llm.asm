@@ -43,7 +43,8 @@
         .equ O_LOOKMIN, 288             // their shortest match (--lookup-min)
         .equ O_LOOKFIRST, 296           // 1: before the MTP block's (--lookup-first)
         .equ O_HEADPQ,  304             // the trunk head's second PQ layer (--head-pq)
-        .equ O_SIZE,    312
+        .equ O_HEADLOG, 312             // the heads' inputs out (--head-log)
+        .equ O_SIZE,    320
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
         .equ LK_NMAX,   16              // --lookup: the longest match it looks for
@@ -194,6 +195,7 @@ _start:
         FLAG    flg_mtppq, .Lopt_mtppq
         FLAG    flg_headpq, .Lopt_headpq
         FLAG    flg_mtpxrms, .Lopt_mtpxrms
+        FLAG    flg_headlog, .Lopt_headlog
         FLAG    flg_mtpdraft, .Lopt_mtpdraft
         FLAG    flg_mtpgate, .Lopt_mtpgate
         FLAG    flg_mtpfirst, .Lopt_mtpfirst
@@ -359,6 +361,9 @@ _start:
 .Lopt_mtpxrms: NEXT_ARG x0
         str     x0, [x24, #O_MTPXRMS]
         b       .Lnext
+.Lopt_headlog: NEXT_ARG x0
+        str     x0, [x24, #O_HEADLOG]
+        b       .Lnext
 .Lopt_mtpdraft: NEXT_ARG x0
         bl      parse_u64
         str     x0, [x24, #O_MTPDRAFT]
@@ -475,10 +480,15 @@ _start:
         cbz     x0, 3f
         ERR     msg_err_hpq
 3:      ldr     x0, [x24, #O_MTPXRMS]   // --mtp-xrms
-        cbz     x0, 4f
+        cbz     x0, 6f
         bl      mtp_xrms_init
-        cbz     x0, 4f
+        cbz     x0, 6f
         ERR     msg_err_xrms
+6:      ldr     x0, [x24, #O_HEADLOG]   // --head-log
+        cbz     x0, 4f
+        bl      mtp_log_open
+        cbz     x0, 4f
+        ERR     msg_err_hlog
 4:      bl      sys_clock_ns
         ldr     x1, [x24, #O_T0]
         sub     x0, x0, x1
@@ -2379,6 +2389,7 @@ flg_mtpspec: .asciz "--mtp-spec"
 flg_mtppq: .asciz "--mtp-pq"
 flg_headpq: .asciz "--head-pq"
 flg_mtpxrms: .asciz "--mtp-xrms"
+flg_headlog: .asciz "--head-log"
 flg_mtpdraft: .asciz "--mtp-draft"
 flg_mtpgate: .asciz "--mtp-gate"
 flg_mtpfirst: .asciz "--mtp-first"
@@ -2441,6 +2452,7 @@ msg_hq4:    .asciz " whole heads\n"
         .balign 4
 msg_hq:     .word msg_hq1 - msg_hq, msg_hq2 - msg_hq, msg_hq3 - msg_hq, msg_hq4 - msg_hq
 msg_err_xrms: .asciz "error: --mtp-xrms: the model's dim is above 4096\n"
+msg_err_hlog: .asciz "error: cannot write the --head-log file, or not a Qwen4 model with its MTP block (--mtp)\n"
 msg_usage:
         .ascii "asm-llm (pure AArch64 NEON+SDOT Qwen3 Q8_0 / Q4_0 / Q4_K, LFM2-700M Q8_0, zero libc)\n"
         .ascii "Usage: asm-llm -m <model.asmbin or LFM2 ALF2 .bin> [options]\n"
@@ -2497,6 +2509,8 @@ msg_usage:
         .ascii "                       A file of scripts/export_head_fast.py: both the trunk's tokens and the drafts, no\n"
         .ascii "                       --mtp-pq; one token in about 50 thousand is not the whole head's\n"
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
+        .ascii "  --head-log <file>    With --mtp: the LM head's inputs, after each token of a prompt and of each head in decode,\n"
+        .ascii "                       for scripts/export_head_fast.py: a u32 (0: the trunk's, 1: a draft's), then dim f32\n"
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
         .ascii "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0.4; 0: always drafts)\n"
