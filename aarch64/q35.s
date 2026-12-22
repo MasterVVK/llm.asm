@@ -73,8 +73,13 @@
         add     x0, x0, x22             // buf_bxb (dnb_ba_item), and the gates
         str     x0, [x28, #QP_DTA]      // from them (dnb_gates_item): the
         ADR_L   x0, dnb_ba_item         // steps of the layer that need not
-        mov     x1, x26                 // the fused projection
-        bl      tp_for
+        mov     x1, x26                 // the fused projection; few tokens
+        cmp     x26, #MOE_SMALL         // (--mtp-spec): 4 rows an item
+        b.hi    98f
+        ADR_L   x0, dnb_bas_item
+        ldr     x1, [x19, #CTX_NVH]
+        lsr     x1, x1, #1
+98:     bl      tp_for
         ADR_L   x0, dnb_gates_item
         mov     x1, x26
         bl      tp_for
@@ -1529,7 +1534,7 @@ q35_prefill:
         mov     x0, x26                         // = 0 for the MLP's sum)
         mov     x1, x25
         ldr     x2, [x19, #CTX_BUF_BINJ]
-        bl      q4_pf_hadd
+        bl      q4_pf_hadd_lz                   // (made by that mixer's norms)
         MPROF   11
         ldr     x0, [x19, #CTX_DESC7]
         add     x0, x0, x24, lsl #7
@@ -1612,7 +1617,20 @@ q35_prefill:
         cbz     x0, 16f                         // streams
         ldr     x9, [sp, #QF_START]
         sub     x0, x20, x9
-        bl      q4_pf_hy
+        ldr     x10, [sp, #QF_PASS]             // one pass on the CPU, a layer
+        cbnz    x10, 19f                        // after this one, and that not
+        cmp     x0, #MOE_SMALL                  // PLE's: with its mixer's norms
+        b.hi    19f
+        add     x11, x24, #1
+        ldr     x10, [x19, #CTX_N_LAYERS]
+        cmp     x11, x10
+        b.hs    19f
+        ldr     w10, [x22, #HDR7_PLE]
+        cmp     x11, x10
+        b.eq    19f
+        bl      q4_pf_hy_lz
+        b       16f
+19:     bl      q4_pf_hy
 16:     ldr     x0, [sp, #QF_START]
         neg     x0, x0
         bl      q35_shift
@@ -2414,6 +2432,52 @@ dnb_ba_item:
 93:     ldp     \src, \dst, [sp], #16
         .endm
 
+// void dnb_bas_item(uint64 i x0): dnb_ba_item's rows 4 i .. 4 i + 3 for every
+// token of the pass: the rows read from memory once for a few tokens, by all
+// the cores, and not once a token by its core.
+dnb_bas_item:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x9, g_ctx
+        ldr     x21, [x9, #CTX_DIM]
+        ldr     x19, [x9, #CTX_BUF_BXB]
+        ADR_L   x20, qp_ba
+        add     x20, x20, x0, lsl #4
+        ADR_L   x9, qp
+        ldr     x22, [x9, #QP_B]
+        lsl     x24, x21, #2                    // a row's bytes
+        ldr     x23, [x9, #QP_BA]
+        ldr     x10, [x9, #QP_BA16]
+        cbz     x10, 1f
+        mov     x23, x10
+        lsr     x24, x24, #1
+1:      lsl     x11, x24, #2
+        madd    x23, x0, x11, x23               // row 4 i
+2:      mov     x0, x19
+        mov     x1, x23
+        add     x2, x1, x24
+        add     x3, x2, x24
+        add     x4, x3, x24
+        mov     x5, x21
+        mov     x6, x20
+        mov     x7, #4
+        cmp     x24, x21, lsl #2
+        b.ne    3f
+        bl      moe_dot4
+        b       4f
+3:      bl      moe_dot4_bf16
+4:      add     x19, x19, x21, lsl #2           // the next token
+        add     x20, x20, #512
+        subs    x22, x22, #1
+        b.ne    2b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
 // void dnb_conv_item(uint64 i x0): the convolution of channels 128 i ..
 // 128 i + 127 for the pass's tokens in turn (their rows of buf_dnb). With
 // dn_delta (--mtp-spec), first the trunk's history from the set of the last
@@ -2439,6 +2503,19 @@ dnb_conv_item:
         add     x21, x21, x10, lsl #16          // the history
         add     x21, x21, x20
         mov     x25, x21                        // (the trunk's)
+        ADR_L   x9, qp                          // 512 bytes of each of 7 planes:
+        ldr     x9, [x9, #QP_CONV]              // too short for the core's own
+        add     x9, x9, x20                     // prefetches
+        mov     x11, x21
+        mov     x10, #7
+5:      cmp     x10, #4
+        csel    x11, x9, x11, eq                // after the history, the taps
+        .irp    o, 0, 64, 128, 192, 256, 320, 384, 448
+        prfm    pldl1keep, [x11, #\o]
+        .endr
+        add     x11, x11, x19
+        subs    x10, x10, #1
+        b.ne    5b
         ADR_L   x9, dn_delta
         ldr     x9, [x9]
         ADR_L   x10, dn_hsrc

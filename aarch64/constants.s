@@ -128,6 +128,8 @@
         .equ WTI_SH,            2               // the mixers, the shared expert, O
         .equ WTI_O,             3
         .equ HC,                4               // streams of the residual
+        .equ MOE_SMALL,         5               // tokens of a pass whose experts run
+                                                // as decode's (moe_few; --mtp-spec)
         .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
         .equ SPEC_DMAX,         4               // --mtp-spec: drafts of a pass, at most
         .equ SPEC_BMAX,         5               // its tokens with more than one draft
