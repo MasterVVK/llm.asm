@@ -22,6 +22,14 @@ Layout (little-endian):
   64 + 64 dim   per block of 16 rows, per pair of subspaces (2p, 2p + 1), 16
        bytes: byte r = row r's code of subspace 2p | its code of 2p + 1 << 4
 
+At 24, u32 N (--draft N, 256 unless given; 0: none): the file ends in N of the
+subspaces (u16, ascending), those whose table entries vary the most over the
+rows, by the RMS files. The engine scores the drafts' rows by them alone, from
+a copy of their codes: half the memory a draft reads at 256 of 512, and of 303
+recorded drafts all are still among its 1024 candidates (with 192, 300). In
+place of the GGUF a file without a second layer gets such a list, its codes as
+they are.
+
 With --after FIRST.pq the file holds a second layer for asm-llm --head-pq: the
 same codes, but of what FIRST's leave of each row, so that both together give
 a row's score about 1.7 times closer; the engine then takes the trunk's own
@@ -121,15 +129,52 @@ def kmeans(task):
     return s0, C, codes, err
 
 
+def first_layer(path):
+    """a file without a second layer, mapped -> it, vocab, dim, the bytes before its list"""
+    f = np.memmap(path, np.uint8, "r")
+    magic, V, K, d, nc, rb, n = struct.unpack("<7I", f[:28].tobytes())
+    end = HEADER + 64 * K + V * K // 8
+    if (magic, d, nc, rb) != (MAGIC, D, NC, RB) or f.size != end + 2 * n:
+        raise SystemExit(f"{path}: not a first layer")
+    return f, V, K, end
+
+
+def heaviest(C, count, n):
+    """the n subspaces (ascending) whose centroids' weighted variance over the rows is the largest:
+    C [S][16][D], count [S][16] the rows of each"""
+    p = count / count.sum(axis=1, keepdims=True)
+    mean = (p[:, :, None] * C).sum(axis=1)
+    var = ((p[:, :, None] * (C - mean[:, None]) ** 2).sum(axis=1) * WD.reshape(-1, D).astype(np.float64) ** 2).sum(axis=1)
+    return np.sort(np.argsort(-var, kind="stable")[:n]).astype("<u2")
+
+
+def add_list(path, out, n):
+    """the file at path with a list of n subspaces for the drafts, as out"""
+    f, V, K, end = first_layer(path)
+    if WD.size != K or n > K // D:
+        raise SystemExit(f"{path} has {K} dimensions: not as many in the RMS files, or fewer than --draft's")
+    C = np.frombuffer(f[HEADER:HEADER + 64 * K].tobytes(), "<f4").reshape(K // D, D, NC).transpose(0, 2, 1)
+    P = np.asarray(f[HEADER + 64 * K:end]).reshape(V // RB, K // 8, RB)
+    count = np.empty((K // D, NC))
+    for p in range(K // 8):
+        c = P[:, p].reshape(V)
+        count[2 * p] = np.bincount(c & 15, minlength=NC)
+        count[2 * p + 1] = np.bincount(c >> 4, minlength=NC)
+    head = bytearray(f[:end].tobytes())
+    head[24:28] = struct.pack("<I", n)
+    with open(out, "wb") as g:
+        g.write(head)
+        g.write(heaviest(C, count, n).tobytes())
+
+
 def subtract(path, V, K):
     """W less the rows that the codes of the file at path give -> the u32 sum of its centroids"""
-    f = np.memmap(path, np.uint8, "r")
-    head = struct.unpack("<6I", f[:24].tobytes())
-    if head != (MAGIC, V, K, D, NC, RB) or f.size != HEADER + 64 * K + V * K // 8:
+    f, v, k, end = first_layer(path)
+    if (v, k) != (V, K):
         raise SystemExit(f"{path}: not a first layer of this head")
     cent = f[HEADER:HEADER + 64 * K]
     C = np.frombuffer(cent.tobytes(), "<f4").reshape(K // D, D, NC).transpose(0, 2, 1)
-    P = f[HEADER + 64 * K:].reshape(V // RB, K // 8, RB)
+    P = f[HEADER + 64 * K:end].reshape(V // RB, K // 8, RB)
     for p in range(K // 8):
         c = np.asarray(P[:, p]).reshape(V)
         W[:, 8 * p:8 * p + 4] -= C[2 * p][c & 15]
@@ -140,15 +185,33 @@ def subtract(path, V, K):
 def main():
     global W, WD
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("gguf")
+    ap.add_argument("gguf", help="the model, or a file without a second layer to give a list of --draft subspaces")
     ap.add_argument("out")
     ap.add_argument("xrms", nargs="+", help="asm-llm --mtp-xrms files (f32 [dim]); their mean square")
     ap.add_argument("--tensor", default="output.weight")
     ap.add_argument("--after", help="a first layer (the output without this option): the second one's file for --head-pq")
+    ap.add_argument("--draft", type=int, default=256, help="subspaces that the drafts are scored by, a multiple of 8 "
+                    "(0: all; not with --after)")
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     a = ap.parse_args()
     t0 = time.time()
+    if a.draft < 0 or a.draft % 8:
+        raise SystemExit("--draft: a multiple of 8")
+    sq = []
+    for f in a.xrms:
+        x = np.fromfile(f, dtype="<f4")
+        if not x.size or (sq and x.size != sq[0].size) or not np.isfinite(x).all():
+            raise SystemExit(f"{f}: not finite f32 values, as many as the others")
+        sq.append(x.astype(np.float64) ** 2)
+    wd = np.sqrt(np.mean(sq, axis=0))
+    WD = np.maximum(wd, wd.max() * 1e-6).astype(np.float32)
+    with open(a.gguf, "rb") as f:
+        listed = f.read(4) == struct.pack("<I", MAGIC)
+    if listed:
+        add_list(a.gguf, a.out, a.draft)
+        print(f"{a.out}: {os.path.getsize(a.out)} bytes, the drafts by {a.draft} subspaces")
+        return
     g = q4.em.GGUF(a.gguf)
     if a.tensor not in g.tensors:
         raise SystemExit(f"no {a.tensor} in the GGUF")
@@ -156,14 +219,8 @@ def main():
     K, V = dims[0], int(np.prod(dims[1:]))
     if K % 32 or V % RB:
         raise SystemExit(f"{a.tensor} is {V} x {K}: dim must be a multiple of 32, vocab of {RB}")
-    sq = []
-    for f in a.xrms:
-        x = np.fromfile(f, dtype="<f4")
-        if x.size != K or not np.isfinite(x).all():
-            raise SystemExit(f"{f}: not {K} finite f32 values")
-        sq.append(x.astype(np.float64) ** 2)
-    wd = np.sqrt(np.mean(sq, axis=0))
-    WD = np.maximum(wd, wd.max() * 1e-6).astype(np.float32)
+    if WD.size != K or a.draft > K // D:
+        raise SystemExit(f"{a.tensor} has {K} dimensions: not as many in the RMS files, or fewer than --draft's")
     W = np.empty((V, K), np.float32)
     step = 16384
     for r in range(0, V, step):
@@ -198,6 +255,8 @@ def main():
                 left += (d.astype(np.float64) ** 2).sum(axis=1)
             keep = np.sort(np.argsort(-left, kind="stable")[:KEEP]).astype("<u4")
             f.write(keep.tobytes())
+    if a.draft and not a.after:
+        add_list(a.out, a.out, a.draft)
     print(f"{a.out}: {os.path.getsize(a.out)} bytes ({os.path.getsize(a.out) / 2**20:.1f} MiB)")
 
 
