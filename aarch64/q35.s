@@ -60,9 +60,9 @@
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
 
-        .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
-        ADR_L   x9, g_wt
-        ldr     w10, [x9]
+        .macro  SET_KTAB0 idx           // the kernels of a dense matrix (WTI_*: g_wt,
+        ADR_L   x9, g_wt                // all 0, Q8_0, in v6)
+        ldr     w10, [x9, #(4 * \idx)]
         mov     x9, #40
         mul     x10, x10, x9
         ADR_L   x9, g_ktab
@@ -327,7 +327,7 @@ dn_step:
         add     x3, x3, x24, lsr #8
         lsl     x3, x3, #7
         ldr     x4, [x19, #CTX_DIM]
-        SET_KTAB0
+        SET_KTAB0 WTI_PROJ
         bl      tp_matmul
         MPROF   25                              // decode: the fused projection
         // b and a: 2 nvh rows of dim (F32, or BF16 from q4_rows_bf16), four
@@ -942,7 +942,7 @@ q35_shared:
         ldr     x2, [x19, #CTX_BUF_GATE]
         lsl     x3, x22, #1
         ldr     x4, [x19, #CTX_DIM]
-        SET_KTAB0
+        SET_KTAB0 WTI_SH
         bl      tp_matmul
         ldr     x0, [x19, #CTX_BUF_GATE]
         add     x1, x0, x22, lsl #2
@@ -954,7 +954,7 @@ q35_shared:
         ldr     x2, [x19, #CTX_BUF_ATT_OUT]
         ldr     x3, [x19, #CTX_DIM]
         mov     x4, x22
-        SET_KTAB0
+        SET_KTAB0 WTI_SH
         bl      tp_matmul
         ldr     x0, [x20, #D_SHG]
         add     x0, x0, x21
@@ -1314,7 +1314,7 @@ q35_prefill:
         ldr     x1, [x28, #QP_DNB]
         ldr     x2, [x28, #QP_M]
         mov     x3, x21
-        mov     x4, #0
+        mov     x4, #WTI_PROJ
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -1516,7 +1516,7 @@ q35_prefill:
         ldr     x1, [x19, #CTX_BUF_BXB]
         mov     x2, x21
         ldr     x3, [x19, #CTX_Q_DIM]
-        mov     x4, #0
+        mov     x4, #WTI_O
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -1566,7 +1566,7 @@ q35_prefill:
         ldr     x2, [x19, #CTX_SH_DIM]
         lsl     x2, x2, #1
         mov     x3, x21
-        mov     x4, #0
+        mov     x4, #WTI_SH
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item
@@ -1581,7 +1581,7 @@ q35_prefill:
         ldr     x1, [x19, #CTX_BUF_BATT]
         mov     x2, x21
         ldr     x3, [x19, #CTX_SH_DIM]
-        mov     x4, #0
+        mov     x4, #WTI_SH
         bl      fb_mm
         mov     x1, x0
         ADR_L   x0, mm_item

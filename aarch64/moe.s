@@ -206,8 +206,8 @@ moe_repack:
         mov     x22, x3                         // K
         mov     w23, w4                         // type
         mov     x0, x3
-        cmp     w4, #WT_Q6_0                    // (6-bit codes: Q8_0 rows in the
-        csel    w1, w4, wzr, ne                 // file)
+        cmp     w4, #WT_Q6_0                    // (6- and 5-bit codes: Q8_0 rows in
+        csel    w1, w4, wzr, lo                 // the file)
         bl      moe_rowbytes
         mul     x24, x21, x0                    // bytes of the source rows
         mov     x0, x19
@@ -222,6 +222,7 @@ moe_repack:
         b.eq    4f
         cmp     w23, #WT_Q6_0
         b.eq    6f
+        b.hi    5f
         bl      repack_q8_0_4x4
         b       2f
 6:      mov     x1, x21                         // the flag's promise, checked: a
@@ -233,6 +234,16 @@ moe_repack:
         mov     x2, x21
         mov     x3, x22
         bl      repack_q6_0_4x4
+        b       2f
+5:      mov     x1, x21
+        mov     x2, x22
+        bl      fits_q5_0
+        cbz     x0, 7f
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        mov     x3, x22
+        bl      repack_q5_0_4x4
         b       2f
 7:      mov     x0, #2
         ADR_L   x1, msg_not6
@@ -992,8 +1003,8 @@ mf_sq_item:
         ret
 
         .section .rodata
-msg_not6: .ascii "[asm-llm] the file's 6-bit flag (16 at offset 236) is wrong: a dense"
-        .asciz  " row has a code outside [-32, 31]\n"
+msg_not6: .ascii "[asm-llm] the file's flags of 6- or 5-bit dense rows (16 to 256 at offset"
+        .asciz  " 236) are wrong: a row has a larger code\n"
         .balign 8
         .balign 8
 q4k_x_kernels:                          // mf_gu_item, by kernel variant
@@ -1788,12 +1799,13 @@ moe_outputs:
 
 // uint64 moe_rowbytes(uint64 K x0, uint32 type w1) -> bytes of a row: Q4_K
 // and IQ4_XS K/2 + K/16, Q5_K K/2 + K/16 + K/8, Q8_0 K + K/16, Q6_0 (in the
-// repacked copy) K/2 + K/4 + K/16. Leaf.
+// repacked copy) K/2 + K/4 + K/16, Q5_0 (the same) K/2 + K/8 + K/16. Leaf.
 moe_rowbytes:
         lsr     x2, x0, #4
         cmp     w1, #WT_Q6_0
         b.eq    3f
-        cmp     w1, #4                          // Q5_K: K/2 + K/16 + K/8
+        cmp     w1, #WT_Q5_0
+        ccmp    w1, #4, #4, ne                  // Q5_K: K/2 + K/16 + K/8
         b.eq    2f
         cmp     w1, #2                          // Q4_K and IQ4_XS: K/2 + K/16
         ccmp    w1, #3, #4, ne

@@ -117,7 +117,16 @@
         .equ Q4F_LMH6,          8               // the LM head (offset 112) in asm Q6_K rows
         .equ Q4F_D6,            16              // every code of the dense Q8_0 rows is in
                                                 // [-32, 31]: 6 bits in the repacked copy
-        .equ WT_Q6_0,           6               // their type in g_wt (matmulq60.s)
+        .equ Q4F_D5P,           32              // those of the fused projections in
+        .equ Q4F_D5O,           64              // [-16, 15]: 5 bits; of O, the mixers and
+        .equ Q4F_D5M,           128             // the shared experts
+        .equ Q4F_D5S,           256
+        .equ WT_Q6_0,           6               // their types in g_wt (matmulq60.s)
+        .equ WT_Q5_0,           7
+        .equ WTI_PROJ,          0               // g_wt's entries of a v6 or v7 file's
+        .equ WTI_MIX,           1               // dense matrices: the fused projection,
+        .equ WTI_SH,            2               // the mixers, the shared expert, O
+        .equ WTI_O,             3
         .equ HC,                4               // streams of the residual
         .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
         .equ SPEC_DMAX,         4               // --mtp-spec: drafts of a pass, at most
