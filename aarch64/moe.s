@@ -515,7 +515,8 @@ moe_ffn:
         .equ MF_CPE,    72                      //   chunks per expert
         .equ MF_KT,     80                      //   the kernels by variant
         .equ MF_KT2,    88                      //   the two-x kernels of gate/up, or 0
-        .equ MF_SZ,     96
+        .equ MF_KTN,    96                      //   matmulxn.s's for 1 to 4 x
+        .equ MF_SZ,     112
 moe_few:
         stp     x29, x30, [sp, #-96]!
         mov     x29, sp
@@ -608,6 +609,16 @@ moe_few:
         ADR_L   x5, mf_xf
         add     x5, x5, x10, lsr #3
         bl      quantize_core
+        mov     x10, #MF_KMAX
+        mul     x10, x26, x10
+        ADR_L   x0, mf_xs
+        add     x0, x0, x10, lsr #3
+        ADR_L   x1, mf_xf
+        add     x1, x1, x10, lsr #3
+        ADR_L   x2, mf_xz
+        add     x2, x2, x10, lsr #2
+        ldr     x3, [x19, #CTX_DIM]
+        bl      mf_zip
         add     x26, x26, #1
         b       1b
 4:      mov     x26, #0                         // the union: per expert its slots
@@ -678,6 +689,10 @@ moe_few:
         ADR_L   x12, iq4xs_x2_kernels
         csel    x11, x11, x12, eq
         str     x11, [x24, #MF_KT2]
+        ADR_L   x11, q4k_xn_kernels
+        ADR_L   x12, iq4xs_xn_kernels
+        csel    x11, x11, x12, eq
+        str     x11, [x24, #MF_KTN]
         ADR_L   x0, mf_gu_item
         ldr     x1, [x24, #MF_CPE]
         mul     x1, x1, x27
@@ -865,6 +880,8 @@ mf_rdot_item:
 // mf_down_item: the same for down, on the slot's own x (mf_dq, mf_ds, mf_df)
 // into its row of mf_o.
 mf_gu_item:
+        cmp     x1, #4                          // four A76
+        b.eq    mf_gu_xn
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
@@ -874,6 +891,8 @@ mf_gu_item:
         mov     x26, #0                         // gate/up
         b       1f
 mf_down_item:
+        cmp     x1, #4
+        b.eq    mf_down_xn
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
@@ -986,6 +1005,108 @@ mf_down_item:
         ldp     x29, x30, [sp], #96
         ret
 
+// The same items on four A76: the chunk's rows for up to four of the expert's
+// slots at once, the weights read and taken apart once for them (matmulxn.s:
+// each output the one-x kernel's bit for bit). Its table: 24 bytes a slot, the
+// int8 x, its scales and sums (mf_zip), the output.
+mf_down_xn:
+        stp     x29, x30, [sp, #-192]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        str     x28, [sp, #80]
+        mov     x28, #2
+        ADR_L   x19, mf_st
+        ADR_L   x26, q5k_xn_kernels
+        ADR_L   x12, mf_dq                      // by slot
+        ADR_L   x13, mf_dz
+        ADR_L   x14, mf_o
+        mov     x15, #MD_KMAX
+        mov     x16, #(MF_KMAX * 4)
+        mov     x17, #0
+        b       1f
+mf_gu_xn:
+        stp     x29, x30, [sp, #-192]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        str     x28, [sp, #80]
+        mov     x28, #2
+        ADR_L   x19, mf_st
+        ldr     x26, [x19, #MF_KTN]
+        ADR_L   x12, mf_xq                      // by token (slot / 16), the
+        ADR_L   x13, mf_xz                      // output by slot
+        ADR_L   x14, mf_g
+        mov     x15, #MF_KMAX
+        mov     x16, #MF_GS
+        mov     x17, #4
+1:      ldr     x9, [x19, #MF_CPE]
+        udiv    x20, x0, x9                     // u
+        msub    x10, x20, x9, x0
+        ldr     x11, [x19, #MF_CH]
+        mul     x21, x10, x11                   // r0
+        add     x22, x21, x11
+        ldr     x9, [x19, #MF_ROWS]
+        cmp     x22, x9
+        csel    x22, x22, x9, lo                // r1
+        ADR_L   x9, mf_ue
+        ldr     w9, [x9, x20, lsl #2]           // e
+        ldr     x10, [x19, #MF_EB]
+        ldr     x23, [x19, #MF_W]
+        madd    x23, x9, x10, x23               // its rows
+        ADR_L   x9, mf_un
+        ldr     w25, [x9, x20, lsl #2]          // its slots
+        ADR_L   x24, mf_us
+        add     x24, x24, x20, lsl #5
+        add     x29, sp, #96                    // the table
+        cmp     x25, #4
+        mov     x18, #4
+        csel    x18, x25, x18, lo               // slots now
+        mov     x9, #0
+2:      ldr     w10, [x24], #4                  // slot s
+        madd    x11, x10, x16, x14              // its output
+        lsr     x10, x10, x17
+        mul     x10, x10, x15
+        add     x0, x12, x10                    // its x
+        lsr     x10, x10, x28
+        add     x1, x13, x10
+        mov     x2, #24
+        madd    x2, x9, x2, x29
+        stp     x0, x1, [x2]
+        str     x11, [x2, #16]
+        add     x9, x9, #1
+        cmp     x9, x18
+        b.lo    2b
+        mov     x0, x23
+        mov     x1, x29
+        ldr     x2, [x19, #MF_K]
+        mov     x3, x21
+        mov     x4, x22
+        sub     x25, x25, x18
+        add     x9, x26, x18, lsl #3
+        ldur    x9, [x9, #-8]
+        cbnz    x25, 3f
+        blr     x9
+        ldr     x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #192
+        ret
+3:      stp     x12, x13, [sp, #-48]!           // a fifth token's slot
+        stp     x14, x15, [sp, #16]
+        stp     x16, x17, [sp, #32]
+        blr     x9
+        ldp     x14, x15, [sp, #16]
+        ldp     x16, x17, [sp, #32]
+        ldp     x12, x13, [sp], #48
+        mov     x18, x25
+        mov     x9, #0
+        b       2b
+
 // void mf_sq_item(uint64 i x0): slot (t = i / NU, j = i mod NU)'s SwiGLU (gate
 // = silu(gate) * up in its rows of mf_g) and that x quantized for down into
 // mf_dq, mf_ds, mf_df, as moe_sq_item
@@ -1017,8 +1138,32 @@ mf_sq_item:
         ADR_L   x5, mf_df
         add     x5, x5, x10, lsr #3
         bl      quantize_core
+        mov     x10, #MD_KMAX
+        mul     x10, x19, x10
+        ADR_L   x0, mf_ds
+        add     x0, x0, x10, lsr #3
+        ADR_L   x1, mf_df
+        add     x1, x1, x10, lsr #3
+        ADR_L   x2, mf_dz
+        add     x2, x2, x10, lsr #2
+        ADR_L   x9, g_ctx
+        ldr     x3, [x9, #CTX_EXP_DIM]
+        bl      mf_zip
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
+        ret
+
+// mf_zip: x2[2 b] = x0[b], x2[2 b + 1] = x1[b] for the x3 / 32 blocks of an
+// x (a multiple of 4): its scales and scaled sums as matmulxn.s takes them.
+// Leaf, x0-x3, v0-v3.
+mf_zip:
+        ldr     q0, [x0], #16
+        ldr     q1, [x1], #16
+        zip1    v2.4s, v0.4s, v1.4s
+        zip2    v3.4s, v0.4s, v1.4s
+        stp     q2, q3, [x2], #32
+        subs    x3, x3, #128
+        b.ne    mf_zip
         ret
 
         .section .rodata
@@ -1029,6 +1174,12 @@ msg_not6: .ascii "[asm-llm] the file's flags of 6- or 5-bit dense rows (16 to 25
 q4k_x_kernels:                          // mf_gu_item, by kernel variant
         .quad   matmul_q4k_4x4_a55_x, matmul_q4k_4x4_pf1_x, matmul_q4k_4x4_pf2_x
         .quad   matmul_q4k_4x4_pf3_x, matmul_q4k_4x4_pf_x
+q4k_xn_kernels:                         // mf_gu_xn and mf_down_xn, by slots
+        .quad   matmul_q4k_4x4_x1, matmul_q4k_4x4_x2, matmul_q4k_4x4_x3, matmul_q4k_4x4_x4
+iq4xs_xn_kernels:
+        .quad   matmul_iq4xs_4x4_x1, matmul_iq4xs_4x4_x2, matmul_iq4xs_4x4_x3, matmul_iq4xs_4x4_x4
+q5k_xn_kernels:
+        .quad   matmul_q5k_4x4_x1, matmul_q5k_4x4_x2, matmul_q5k_4x4_x3, matmul_q5k_4x4_x4
 q4k_x2_kernels:                         // the same for two slots (0: none)
         .quad   0, matmul_q4k_4x4_pf1_x2, matmul_q4k_4x4_pf2_x2
         .quad   matmul_q4k_4x4_pf3_x2, matmul_q4k_4x4_pf_x2
@@ -2191,10 +2342,12 @@ mf_us:     .skip MF_SLOTS * 32
 mf_xq:     .skip MOE_SMALL * MF_KMAX            // each token's x for gate/up
 mf_xs:     .skip MOE_SMALL * MF_KMAX / 8
 mf_xf:     .skip MOE_SMALL * MF_KMAX / 8
+mf_xz:     .skip MOE_SMALL * MF_KMAX / 4                // both, interleaved
         .balign 64
 mf_dq:     .skip MF_SLOTS * MD_KMAX             // each slot's x for down
 mf_ds:     .skip MF_SLOTS * MD_KMAX / 8
 mf_df:     .skip MF_SLOTS * MD_KMAX / 8
+mf_dz:     .skip MF_SLOTS * MD_KMAX / 4
         .balign 64
 mf_g:      .skip MF_SLOTS * MF_GS               // each slot's gate/up rows
 mf_o:      .skip MF_SLOTS * MF_KMAX * 4         // and down output
