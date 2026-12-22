@@ -2851,6 +2851,12 @@ dnp_head_item:
         add     x8, x24, x7, lsl #7
         add     x14, sp, #DHF_BLK
         DNH_UPD copy=1
+        add     x8, x24, x7, lsl #7             // the block's dirty lines start for
+        add     x9, x8, #16384                  // the memory now, while the drafts
+31:     dc      cvac, x8                        // run in the L1 cache on the copy:
+        add     x8, x8, #64                     // 2 MiB a layer would else leave the
+        cmp     x8, x9                          // caches during the matrices after
+        b.lo    31b                             // it, which need the whole bandwidth
         sub     x28, x22, #1                    // drafts left
         ldr     x15, [x25, #16]
         ldr     x9, [x25]
