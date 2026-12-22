@@ -36,7 +36,7 @@
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
         .global q4_pf_ple_prefetch
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm, q4_ple_bf16
-        .global q4_rows_bf16, q4_r16, q4_mix, q4_ple_ctx
+        .global q4_rows_bf16, q4_r16, q4_mix, q4_ple_ctx, q4_ple_ask
         .global q4_e, q4_e_rows, q4_ctx_at, q4_pkv16
 
         .equ    Q4BF_MAX, 2 + 2 * Q4R16_MAX     // q4_bf16's pairs at most: PLE's,
@@ -821,6 +821,16 @@ q4_e_rows:
 // random reads of the n-gram table run while the first layers do instead of
 // one after the other inside q4_row.
 q4_ple_prefetch:
+        ADR_L   x9, g_ctx
+        add     x9, x9, #CTX_PLE_CTX            // the context of this token
+        ldp     w1, w2, [x9]
+
+// void q4_ple_ask(uint32 token w0, uint32 before w1, uint32 before2 w2): the
+// same for a token after those two (before2 is cut when the token before is
+// eos): --mtp-spec asks for the rows of a pass's tokens as each is known,
+// while the MTP block makes the drafts after it (the PLE layer is the second:
+// asked for at the pass's start, reads from the eMMC are waited for there).
+q4_ple_ask:
         stp     x29, x30, [sp, #-176]!
         stp     x19, x20, [sp, #16]
         ADR_L   x19, g_ctx
@@ -828,8 +838,10 @@ q4_ple_prefetch:
         tbz     x9, #1, 9f                      // Q4F_PLE
         ldr     x9, [x19, #CTX_PLE_TAB]
         cbz     x9, 9f
-        add     x9, x19, #CTX_PLE_CTX           // the context of this token
-        ldp     w1, w2, [x9]
+        ldr     x9, [x19, #CTX_MMAP_BASE]
+        ldr     w9, [x9, #(HDR7_PLE + 16)]      // eos
+        cmp     w1, w9
+        csel    w2, w9, w2, eq
         add     x3, sp, #32
         bl      q4_e_rows
         mov     x20, #0

@@ -773,6 +773,16 @@ _start:
         sub     x9, x23, #1
         madd    x1, x9, x2, x1
         bl      mtp_copy
+        ldr     x9, [x25, #CTX_BUF_PROMPT]      // the first token at n_prompt
+        add     x9, x9, x23, lsl #2             // (as the loop below stores it),
+        str     w27, [x9]                       // its n-gram rows asked for
+        ldur    w1, [x9, #-4]
+        mov     w2, w1
+        cmp     x23, #2
+        b.lo    601f
+        ldur    w2, [x9, #-8]
+601:    mov     w0, w27
+        bl      q4_ple_ask
         mov     w0, w27
         sub     x1, x23, #1
         bl      mtp_draft_tok
@@ -1115,6 +1125,16 @@ _start:
         add     x13, x17, #1
         str     w11, [x12, x13, lsl #2]
         SPEC_T0
+        add     x12, x12, x17, lsl #2   // its n-gram rows asked for now, before
+        ldp     w1, w0, [x12]           // the drafts after it (c is not the
+        mov     w2, w1                  // first token)
+        cbz     x17, 877f
+        ldur    w2, [x12, #-4]
+877:    bl      q4_ple_ask
+        ADR_L   x9, spec_c
+        ldr     x17, [x9]
+        ADR_L   x9, spec_a
+        ldr     x16, [x9]
         ldr     x9, [x24, #O_MAX_TOK]
         sub     x9, x9, x28
         cmp     x9, #1                  // one token left: decode it directly

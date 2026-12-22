@@ -1265,10 +1265,11 @@ mtp_hn_item:
 // Russian and code against 27/36, 62/84 and 91/97 with them remade); the
 // others are remade from the trunk's streams (mtp_draft_from).
 mtp_chain:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
         mov     x19, x0                         // b
         mov     x20, x1                         // n
         fmov    w23, s0                         // theta
@@ -1281,6 +1282,15 @@ mtp_chain:
         mov     x21, #1                         // drafts
         ADR_L   x9, mtp_csteps
         str     xzr, [x9]
+        ADR_L   x9, g_ctx                       // the tokens at b and b + 1,
+        ldr     x9, [x9, #CTX_BUF_PROMPT]       // the context of the drafts'
+        add     x9, x9, x19, lsl #2             // n-gram rows
+        ldp     w25, w26, [x9]
+        ADR_L   x9, mtp_dr
+        ldr     w0, [x9]
+        mov     w1, w26
+        mov     w2, w25
+        bl      q4_ple_ask                      // the first draft's
 1:      cmp     x21, x20
         b.hs    9f
         mov     w24, w23                        // the threshold of this draft:
@@ -1314,14 +1324,22 @@ mtp_chain:
         b.lt    9f
         fmov    w22, s0
         ADR_L   x9, mtp_dr
-        str     x0, [x9, x21, lsl #3]
-        add     x21, x21, #1
+        add     x9, x9, x21, lsl #3
+        str     x0, [x9]
+        ldur    x1, [x9, #-8]                   // its n-gram rows, after the
+        mov     w2, w26                         // draft before
+        cmp     x21, #1
+        b.eq    12f
+        ldur    x2, [x9, #-16]
+12:     add     x21, x21, #1
+        bl      q4_ple_ask
         b       1b
 9:      mov     x0, x21
+        ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #80
         ret
 
 // uint32 mtp_draft_from(const uint32 *toks x0, uint64 a x1, uint64 b x2) ->
