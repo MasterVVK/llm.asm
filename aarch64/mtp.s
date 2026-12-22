@@ -72,10 +72,12 @@
         str     \reg, [x9]
         str     \reg, [x9, #12]
         .endm
-        .macro  MTP_WT0                         // the trunk's again (Q8_0 in v7)
+        .macro  MTP_WT0                         // the trunk's again (Q8_0, or in
+        ADR_L   x9, g_dense_wt                  // 6 bits with Q4F_D6)
+        ldr     w10, [x9]
         ADR_L   x9, g_wt
-        str     wzr, [x9]
-        str     wzr, [x9, #12]
+        str     w10, [x9]
+        str     w10, [x9, #12]
         .endm
 
         .macro  MCHK off, ctxf                  // the header's u32 at off = the

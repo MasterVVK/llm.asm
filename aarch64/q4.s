@@ -224,6 +224,15 @@ q4_validate:
         str     x10, [x9, #CTX_IS_Q4]
         str     x15, [x9, #CTX_HC_LR]
         str     x11, [x9, #CTX_Q4F]
+        mov     w10, #WT_Q6_0                   // the dense rows' type: Q8_0, or with
+        tst     w11, #Q4F_D6                    // 6-bit codes in the repacked copy
+        csel    w10, w10, wzr, ne
+        ADR_L   x9, g_dense_wt
+        str     w10, [x9]
+        ADR_L   x9, g_wt
+        str     w10, [x9]                       // (the fused projection, the shared
+        str     w10, [x9, #12]                  // expert, the mixers; O)
+        ADR_L   x9, g_ctx
         ldr     x10, [x0, #HDR7_DESC]
         add     x10, x10, x0
         str     x10, [x9, #CTX_DESC7]
@@ -1472,7 +1481,7 @@ q4_mv_item:
 
 // void q4_repack_layer(uint64 layer x0, int64 delta x1): the Q8_0 rows of
 // the layer's two mixers into the repacked copy (moe_repack, as the v6
-// matrices of the descriptor)
+// matrices of the descriptor; 6-bit with Q4F_D6: g_wt)
 q4_repack_layer:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1491,7 +1500,8 @@ q4_repack_layer:
         add     x2, x2, #HC
         ldr     x3, [x19, #CTX_DIM]
         lsl     x3, x3, #2
-        mov     w4, #0
+        ADR_L   x9, g_wt
+        ldr     w4, [x9]
         bl      moe_repack
         add     x9, x20, x22
         ldr     x0, [x9, #(D7_ANORM + 16)]      // up: HC dim rows of lr
@@ -1501,7 +1511,8 @@ q4_repack_layer:
         ldr     x2, [x19, #CTX_DIM]
         lsl     x2, x2, #2
         ldr     x3, [x19, #CTX_HC_LR]
-        mov     w4, #0
+        ADR_L   x9, g_wt
+        ldr     w4, [x9]
         bl      moe_repack
         add     x22, x22, #(D7_FNORM - D7_ANORM)
         cmp     x22, #(2 * (D7_FNORM - D7_ANORM))
@@ -1524,7 +1535,8 @@ q4_repack_final:
         ldr     x2, [x19, #CTX_HC_LR]
         ldr     x3, [x19, #CTX_DIM]
         lsl     x3, x3, #2
-        mov     w4, #0
+        ADR_L   x9, g_wt
+        ldr     w4, [x9]
         bl      moe_repack
         ldr     x9, [x19, #CTX_MMAP_BASE]
         ldr     x0, [x9, #(HDR7_FIN + 16)]
@@ -1533,7 +1545,8 @@ q4_repack_final:
         ldr     x2, [x19, #CTX_DIM]
         lsl     x2, x2, #2
         ldr     x3, [x19, #CTX_HC_LR]
-        mov     w4, #0
+        ADR_L   x9, g_wt
+        ldr     w4, [x9]
         bl      moe_repack
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
@@ -2763,6 +2776,9 @@ q4r16_msg4: .asciz "; "
         .balign 16
 q4_sigt_lanes: .word 0, 1, 2, 3
         .bss
+        .balign 8
+        .global g_dense_wt
+g_dense_wt: .skip 8                     // v7: g_wt's number of the trunk's dense rows
         .balign 64
 q4_sigt:        .skip   65536 * 4               // sigmoid of every fp16 pattern (q4_sigt_fill)
 q4_sigt_ok:     .skip   8

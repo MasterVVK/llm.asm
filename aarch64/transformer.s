@@ -927,14 +927,16 @@ repack_model:
         add     x0, x0, x24
         add     x1, x0, x20
         mov     x3, x21
-        mov     w4, #0                  // Q8_0; the file's pages out after
+        ADR_L   x9, g_wt                // Q8_0, or in 6 bits (Q4F_D6); the
+        ldr     w4, [x9]                // file's pages out after
         bl      moe_repack
         ldr     x0, [x25, #D_O]         // the output projection, K = q_dim
         add     x0, x0, x24
         add     x1, x0, x20
         mov     x2, x21
         ldr     x3, [x19, #CTX_Q_DIM]
-        mov     w4, #0                  // Q8_0; the file's pages out after
+        ADR_L   x9, g_wt                // Q8_0, or in 6 bits (Q4F_D6); the
+        ldr     w4, [x9]                // file's pages out after
         bl      moe_repack
         ldr     x0, [x25, #D_SHGU]      // the shared expert: gate + up
         add     x0, x0, x24
@@ -942,14 +944,16 @@ repack_model:
         ldr     x2, [x19, #CTX_SH_DIM]
         lsl     x2, x2, #1
         mov     x3, x21
-        mov     w4, #0                  // Q8_0; the file's pages out after
+        ADR_L   x9, g_wt                // Q8_0, or in 6 bits (Q4F_D6); the
+        ldr     w4, [x9]                // file's pages out after
         bl      moe_repack
         ldr     x0, [x25, #D_SHD]       // its down
         add     x0, x0, x24
         add     x1, x0, x20
         mov     x2, x21
         ldr     x3, [x19, #CTX_SH_DIM]
-        mov     w4, #0                  // Q8_0; the file's pages out after
+        ADR_L   x9, g_wt                // Q8_0, or in 6 bits (Q4F_D6); the
+        ldr     w4, [x9]                // file's pages out after
         bl      moe_repack
         mov     x0, x23
         mov     x1, x20

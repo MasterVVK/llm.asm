@@ -1,0 +1,429 @@
+// ============================================================================
+// matmulq60.s — "Q6_0" rows on the 4-row layout: Q8_0 rows (blocks of 32, one
+// fp16 scale) whose int8 codes all lie in [-32, 31], kept as 6 bits, AArch64
+//
+// The file has them as Q8_0 rows; only the repacked copy is 6-bit: 208 bytes
+// per 4 rows and 64 weights instead of 272, a stream 24% shorter for the same
+// values. Every output is that of the Q8_0 kernels on the same rows, bit for
+// bit (the same int32 sums and float steps).
+//
+// repack_q6_0_4x4, per group of 4 rows and per pair of blocks (64 weights):
+//   [16 B: fp16 scales of rows 0..3 of the first block, then of the second]
+//   [4 quads x 48 B: k-groups 4q .. 4q + 3 (4 weights each) of rows 0..3]
+// The four code vectors c0..c3 of a quad (each rows 0..3 x 4 codes, as a
+// k-group of repack_q8_0_4x4) are three vectors: the 6 bits of c0, c1, c2 at
+// bits 0-5 of p0, p1, p2, and c3's bits 4-5, 2-3, 0-1 at their bits 6-7. A
+// group is K / 64 pairs, 13 K / 4 bytes, the groups one after the other.
+//
+// The kernels use 4 c: SHL #2 of p0..p2 leaves 4 c0..4 c2, signed; two SRI
+// and an AND gather 4 c3 from the top bits: 6 operations for 64 codes, none of
+// them a subtraction of an offset. The int32 sums are then 4 times those of
+// the Q8_0 kernels, and SCVTF #2 converts them exactly.
+// ============================================================================
+        .include "constants.s"
+
+        .text
+        .global repack_q6_0_4x4, fits_q6_0
+        .global matmul_q6_0_4x4_a55, matmul_q6_0_4x4_pf1, matmul_q6_0_4x4_pf2
+        .global matmul_q6_0_4x4_pf3, matmul_q6_0_4x4_pf
+        .global matmul_q6_0_4x4b_a55, matmul_q6_0_4x4b_pf1, matmul_q6_0_4x4b_pf2
+        .global matmul_q6_0_4x4b_pf3, matmul_q6_0_4x4b_pf
+
+// void repack_q6_0_4x4(const void *src x0, void *dst x1, uint64 M x2, uint64 K x3)
+// src: Q8_0 rows with codes in [-32, 31]; M % 4 == 0, K % 64 == 0. In place
+// (src == dst) is not supported.
+repack_q6_0_4x4:
+        add     x5, x3, x3, lsr #4      // row_stride of the Q8_0 rows
+        lsr     x6, x3, #4              // quads per row
+        lsr     x2, x2, #2              // groups
+        movi    v31.16b, #0x3F
+1:      cbz     x2, 4f
+        add     x7, x0, x5              // row 1
+        add     x9, x7, x5              // row 2
+        add     x10, x9, x5             // row 3
+        mov     x13, #0                 // quad
+        add     x14, x3, #0             // the scales' offset in a row
+2:      cmp     x13, x6
+        b.hs    3f
+        tst     x13, #3                 // a pair's first quad: the 8 scales
+        b.ne    21f
+        ldr     s0, [x0, x14]           // rows 0..3 x blocks b, b + 1
+        ldr     s1, [x7, x14]
+        ldr     s2, [x9, x14]
+        ldr     s3, [x10, x14]
+        zip1    v0.4h, v0.4h, v1.4h     // b: r0 r1, b + 1: r0 r1
+        zip1    v2.4h, v2.4h, v3.4h
+        zip1    v4.2s, v0.2s, v2.2s     // block b, rows 0..3
+        zip2    v5.2s, v0.2s, v2.2s
+        stp     d4, d5, [x1], #16
+        add     x14, x14, #4
+21:     lsl     x15, x13, #4
+        ldr     q0, [x0, x15]           // 16 weights of rows 0..3
+        ldr     q1, [x7, x15]
+        ldr     q2, [x9, x15]
+        ldr     q3, [x10, x15]
+        trn1    v16.4s, v0.4s, v1.4s
+        trn2    v17.4s, v0.4s, v1.4s
+        trn1    v18.4s, v2.4s, v3.4s
+        trn2    v19.4s, v2.4s, v3.4s
+        trn1    v20.2d, v16.2d, v18.2d  // c0 .. c3
+        trn1    v21.2d, v17.2d, v19.2d
+        trn2    v22.2d, v16.2d, v18.2d
+        trn2    v23.2d, v17.2d, v19.2d
+        ushr    v24.16b, v23.16b, #4    // c3's bits 4-5 (and copies above)
+        ushr    v25.16b, v23.16b, #2    // 2-3
+        sli     v20.16b, v24.16b, #6    // over bits 6-7 of c0 .. c2
+        sli     v21.16b, v25.16b, #6
+        sli     v22.16b, v23.16b, #6
+        stp     q20, q21, [x1], #32
+        str     q22, [x1], #16
+        add     x13, x13, #1
+        b       2b
+3:      add     x0, x0, x5, lsl #2
+        sub     x2, x2, #1
+        b       1b
+4:      ret
+
+// uint64 fits_q6_0(const void *src x0, uint64 M x1, uint64 K x2) -> 1 when
+// every code of the M Q8_0 rows is in [-32, 31]
+fits_q6_0:
+        movi    v3.16b, #0
+        movi    v4.16b, #32
+1:      cbz     x1, 3f
+        mov     x3, x2
+2:      ldp     q0, q1, [x0], #32
+        add     v0.16b, v0.16b, v4.16b  // 0 .. 63 when it fits
+        add     v1.16b, v1.16b, v4.16b
+        orr     v3.16b, v3.16b, v0.16b
+        orr     v3.16b, v3.16b, v1.16b
+        subs    x3, x3, #32
+        b.ne    2b
+        add     x0, x0, x2, lsr #4      // past the row's scales
+        sub     x1, x1, #1
+        b       1b
+3:      umaxv   b0, v3.16b
+        umov    w0, v0.b[0]
+        cmp     w0, #64
+        cset    x0, lo
+        ret
+
+// Q60Q off, nx, q8: one quad (its packed vectors at x11 + off) times 16 values of
+// nx x: v3, v4, v5, v0 = 4 c0 .. 4 c3 (v0-v2 the packed ones, v31 = 0xFC),
+// x in v8-v11, the sums v16-v19; with one x two chains, v16 and v17. With q8
+// the quad is 64 bytes of a Q8_0 pair (repack_q8_0_4x4), the codes themselves.
+        .macro  Q60Q off, nx, q8=0
+        ldr     q8, [x13], #16
+        .if \q8
+        ldp     q3, q4, [x11, #\off]    // Q8_0: the codes themselves
+        .else
+        ldp     q0, q1, [x11, #\off]
+        .endif
+        .if \nx > 1
+        ldr     q9, [x23], #16
+        .endif
+        .if \q8
+        ldp     q5, q0, [x11, #(\off + 32)]
+        .else
+        ldr     q2, [x11, #(\off + 32)]
+        .endif
+        .if \nx > 2
+        ldr     q10, [x24], #16
+        .endif
+        .ifeq \q8
+        shl     v3.16b, v0.16b, #2
+        sri     v0.16b, v1.16b, #2      // c3's bits 4-5, 2-3
+        .endif
+        .if \nx > 3
+        ldr     q11, [x25], #16
+        .endif
+        .ifeq \q8
+        shl     v4.16b, v1.16b, #2
+        sri     v0.16b, v2.16b, #4      // and 0-1
+        .endif
+        sdot    v16.4s, v3.16b, v8.4b[0]
+        .if \nx > 1
+        sdot    v17.4s, v3.16b, v9.4b[0]
+        .endif
+        .if \nx > 2
+        sdot    v18.4s, v3.16b, v10.4b[0]
+        .endif
+        .if \nx > 3
+        sdot    v19.4s, v3.16b, v11.4b[0]
+        .endif
+        .ifeq \q8
+        shl     v5.16b, v2.16b, #2
+        and     v0.16b, v0.16b, v31.16b
+        .endif
+        .if \nx == 1
+        sdot    v17.4s, v4.16b, v8.4b[1]
+        sdot    v16.4s, v5.16b, v8.4b[2]
+        sdot    v17.4s, v0.16b, v8.4b[3]
+        .else
+        sdot    v16.4s, v4.16b, v8.4b[1]
+        sdot    v17.4s, v4.16b, v9.4b[1]
+        .if \nx > 2
+        sdot    v18.4s, v4.16b, v10.4b[1]
+        .endif
+        .if \nx > 3
+        sdot    v19.4s, v4.16b, v11.4b[1]
+        .endif
+        sdot    v16.4s, v5.16b, v8.4b[2]
+        sdot    v17.4s, v5.16b, v9.4b[2]
+        .if \nx > 2
+        sdot    v18.4s, v5.16b, v10.4b[2]
+        .endif
+        .if \nx > 3
+        sdot    v19.4s, v5.16b, v11.4b[2]
+        .endif
+        sdot    v16.4s, v0.16b, v8.4b[3]
+        sdot    v17.4s, v0.16b, v9.4b[3]
+        .if \nx > 2
+        sdot    v18.4s, v0.16b, v10.4b[3]
+        .endif
+        .if \nx > 3
+        sdot    v19.4s, v0.16b, v11.4b[3]
+        .endif
+        .endif
+        .endm
+
+        .macro  Q60CVT r, q8            // the int32 sums (4 times them in 6 bits)
+        .if \q8
+        scvtf   \r\().4s, \r\().4s
+        .else
+        scvtf   \r\().4s, \r\().4s, #2
+        .endif
+        .endm
+
+// Q60B off, nx, a0..a3, half: a block of 32 (two quads at x11 + off), its w
+// scales the lower or upper half of v29 (fp16), into the accumulators
+        .macro  Q60B off, nx, a0, a1, a2, a3, half, q8=0
+        movi    v16.4s, #0
+        movi    v17.4s, #0
+        .if \nx > 2
+        movi    v18.4s, #0
+        .endif
+        .if \nx > 3
+        movi    v19.4s, #0
+        .endif
+        Q60Q    \off, \nx, \q8
+        Q60Q    (\off + 48 + 16 * \q8), \nx, \q8
+        .if \half
+        fcvtl2  v28.4s, v29.8h
+        .else
+        fcvtl   v28.4s, v29.4h
+        .endif
+        .if \nx == 1
+        add     v16.4s, v16.4s, v17.4s
+        .endif
+        ldr     s30, [x16], #4
+        .if \nx > 1
+        ldr     s6, [x26], #4
+        .endif
+        Q60CVT  v16, \q8
+        fmul    v30.4s, v28.4s, v30.s[0]
+        .if \nx > 1
+        Q60CVT  v17, \q8
+        fmul    v6.4s, v28.4s, v6.s[0]
+        .endif
+        .if \nx > 2
+        ldr     s7, [x27], #4
+        .endif
+        fmla    \a0\().4s, v16.4s, v30.4s
+        .if \nx > 1
+        fmla    \a1\().4s, v17.4s, v6.4s
+        .endif
+        .if \nx > 3
+        ldr     s12, [x28], #4
+        .endif
+        .if \nx > 2
+        Q60CVT  v18, \q8
+        fmul    v7.4s, v28.4s, v7.s[0]
+        fmla    \a2\().4s, v18.4s, v7.4s
+        .endif
+        .if \nx > 3
+        Q60CVT  v19, \q8
+        fmul    v12.4s, v28.4s, v12.s[0]
+        fmla    \a3\().4s, v19.4s, v12.4s
+        .endif
+        .endm
+
+// Q60P nx, pfop, pfdist: a group of 4 rows (at x11, x9 block pairs) times nx
+// x (x13, x23, x24, x25, their scales x16, x26, x27, x28) -> v20 .. v23
+        .macro  Q60P nx, pfop, pfdist, q8=0
+        movi    v20.4s, #0
+        movi    v24.4s, #0
+        .if \nx > 1
+        movi    v21.4s, #0
+        movi    v25.4s, #0
+        .endif
+        .if \nx > 2
+        movi    v22.4s, #0
+        movi    v26.4s, #0
+        .endif
+        .if \nx > 3
+        movi    v23.4s, #0
+        movi    v27.4s, #0
+        .endif
+        mov     x17, x9
+31:     ldr     q29, [x11]              // fp16 scales of the pair
+        prfm    \pfop, [x11, #\pfdist]
+        prfm    \pfop, [x11, #(\pfdist + 64)]
+        Q60B    16, \nx, v20, v21, v22, v23, 0, \q8
+        prfm    \pfop, [x11, #(\pfdist + 128)]
+        prfm    \pfop, [x11, #(\pfdist + 192)]
+        Q60B    (112 + 32 * \q8), \nx, v24, v25, v26, v27, 1, \q8
+        add     x11, x11, #(208 + 64 * \q8)
+        subs    x17, x17, #1
+        b.ne    31b
+        fadd    v20.4s, v20.4s, v24.4s
+        .if \nx > 1
+        fadd    v21.4s, v21.4s, v25.4s
+        .endif
+        .if \nx > 2
+        fadd    v22.4s, v22.4s, v26.4s
+        .endif
+        .if \nx > 3
+        fadd    v23.4s, v23.4s, v27.4s
+        .endif
+        .endm
+
+// void matmul_q6_0_4x4_{a55,pf1,pf2,pf3,pf}(const void *Wr x0, float *out x1,
+//                            uint64 K x2, uint64 r0 x3, uint64 r1 x4)
+// The GEMV (x: q8_xq, q8_xs), rows r0 .. r1 - 1, multiples of 4: MM4X4's
+        .macro  MM4X4Q60 name, pfop, pfdist
+\name:
+        cmp     x4, x3
+        b.ls    9f
+        add     x6, x2, x2, lsl #1      // group stride 13 K / 4
+        add     x6, x6, x2, lsr #2
+        lsr     x7, x3, #2
+        madd    x11, x7, x6, x0         // first group (the groups follow one
+        add     x1, x1, x3, lsl #2      // another: x11 runs through)
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        lsr     x9, x2, #6              // block pairs
+        ADR_L   x14, q8_xq
+        ADR_L   x15, q8_xs
+        movi    v31.16b, #0xFC
+1:      mov     x13, x14
+        mov     x16, x15
+        Q60P    1, \pfop, \pfdist
+        str     q20, [x1], #16          // rows 4g .. 4g + 3
+        subs    x4, x4, #1
+        b.ne    1b
+9:      ret
+        .endm
+
+// void matmul_q6_0_4x4b_{a55,pf1,pf2,pf3,pf}(same arguments): the batched one,
+// g_mm_b tokens from the q8b slots, token t's outputs at out + t * g_mm_m4:
+// passes of 4 tokens over a group, the last with the tokens left (each of the
+// four codes its own), so passes of --mtp-spec cost what they compute
+        .macro  MM4X4BQ60 name, pfop, pfdist, q8=0, many
+\name:
+        .ifnb \many                     // more tokens: the prompt's kernel
+        ADR_L   x6, g_mm_b
+        ldr     x6, [x6]
+        cmp     x6, #SPEC_BMAX
+        b.hi    \many
+        .endif
+        cmp     x4, x3
+        b.ls    9f
+        stp     x19, x20, [sp, #-80]!
+        stp     x21, x22, [sp, #16]
+        stp     x23, x24, [sp, #32]
+        stp     x25, x26, [sp, #48]
+        stp     x27, x28, [sp, #64]
+        .if \q8
+        lsl     x6, x2, #2              // group stride 17 K / 4
+        add     x6, x6, x2, lsr #2
+        .else
+        add     x6, x2, x2, lsl #1      // group stride 13 K / 4
+        add     x6, x6, x2, lsr #2
+        .endif
+        lsr     x7, x3, #2
+        madd    x10, x7, x6, x0         // first group
+        add     x1, x1, x3, lsl #2      // out of token 0, first row
+        sub     x4, x4, x3
+        lsr     x4, x4, #2              // groups
+        lsr     x9, x2, #6              // block pairs
+        ADR_L   x19, g_mm_b
+        ldr     x19, [x19]
+        ADR_L   x20, g_mm_m4
+        ldr     x20, [x20]
+        movi    v31.16b, #0xFC
+1:      ADR_L   x14, q8b_xq             // token A's slots
+        ADR_L   x15, q8b_xs
+        mov     x21, x1                 // out of token A
+        mov     x22, x19                // tokens left
+2:      mov     x7, #XQ_STRIDE          // the slots of tokens A .. D
+        mov     x8, #XS_STRIDE
+        mov     x13, x14
+        add     x23, x14, x7
+        add     x24, x23, x7
+        add     x25, x24, x7
+        mov     x16, x15
+        add     x26, x15, x8
+        add     x27, x26, x8
+        add     x28, x27, x8
+        mov     x11, x10
+        cmp     x22, #2
+        b.lo    51f
+        b.eq    52f
+        cmp     x22, #4
+        b.lo    53f
+        Q60P    4, \pfop, \pfdist, \q8
+        add     x7, x21, x20, lsl #1
+        str     q20, [x21]
+        str     q21, [x21, x20]
+        str     q22, [x7]
+        str     q23, [x7, x20]
+        add     x21, x21, x20, lsl #2   // the next four tokens
+        mov     x7, #XQ_STRIDE
+        add     x14, x14, x7, lsl #2
+        mov     x8, #XS_STRIDE
+        add     x15, x15, x8, lsl #2
+        subs    x22, x22, #4
+        b.ne    2b
+        b       6f
+53:     Q60P    3, \pfop, \pfdist, \q8
+        str     q20, [x21]
+        str     q21, [x21, x20]
+        add     x7, x21, x20, lsl #1
+        str     q22, [x7]
+        b       6f
+52:     Q60P    2, \pfop, \pfdist, \q8
+        str     q20, [x21]
+        str     q21, [x21, x20]
+        b       6f
+51:     Q60P    1, \pfop, \pfdist, \q8
+        str     q20, [x21]
+6:      add     x1, x1, #16
+        add     x10, x10, x6
+        subs    x4, x4, #1
+        b.ne    1b
+        ldp     x27, x28, [sp, #64]
+        ldp     x25, x26, [sp, #48]
+        ldp     x23, x24, [sp, #32]
+        ldp     x21, x22, [sp, #16]
+        ldp     x19, x20, [sp], #80
+9:      ret
+        .endm
+
+        MM4X4Q60 matmul_q6_0_4x4_a55, PLDL2KEEP, 6144
+        MM4X4Q60 matmul_q6_0_4x4_pf1, PLDL2KEEP, 6144
+        MM4X4Q60 matmul_q6_0_4x4_pf2, PLDL2KEEP, 3072
+        MM4X4Q60 matmul_q6_0_4x4_pf3, PLDL1STRM, 1536
+        MM4X4Q60 matmul_q6_0_4x4_pf, PLDL1STRM, PF4
+        MM4X4BQ60 matmul_q6_0_4x4b_a55, PLDL2KEEP, 6144
+        MM4X4BQ60 matmul_q6_0_4x4b_pf1, PLDL2KEEP, 6144
+        MM4X4BQ60 matmul_q6_0_4x4b_pf2, PLDL2KEEP, 3072
+        MM4X4BQ60 matmul_q6_0_4x4b_pf3, PLDL1STRM, 1536
+        MM4X4BQ60 matmul_q6_0_4x4b_pf, PLDL1STRM, PF4
+        .ifdef DKBENCH                  // other prefetches, for dkbench6
+        .global dk_q60_k3k, dk_q60_s1k, dk_q60b_k3k, dk_q60b_s1k, dk_q60b_k1k
+        MM4X4Q60 dk_q60_k3k, PLDL2KEEP, 3072
+        MM4X4Q60 dk_q60_s1k, PLDL1STRM, 1024
+        MM4X4BQ60 dk_q60b_k3k, PLDL2KEEP, 3072
+        MM4X4BQ60 dk_q60b_s1k, PLDL1STRM, 1024
+        MM4X4BQ60 dk_q60b_k1k, PLDL2KEEP, 1024
+        .endif

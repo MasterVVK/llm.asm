@@ -206,7 +206,8 @@ moe_repack:
         mov     x22, x3                         // K
         mov     w23, w4                         // type
         mov     x0, x3
-        mov     w1, w4
+        cmp     w4, #WT_Q6_0                    // (6-bit codes: Q8_0 rows in the
+        csel    w1, w4, wzr, ne                 // file)
         bl      moe_rowbytes
         mul     x24, x21, x0                    // bytes of the source rows
         mov     x0, x19
@@ -219,8 +220,25 @@ moe_repack:
         b.eq    3f
         cmp     w23, #4
         b.eq    4f
+        cmp     w23, #WT_Q6_0
+        b.eq    6f
         bl      repack_q8_0_4x4
         b       2f
+6:      mov     x1, x21                         // the flag's promise, checked: a
+        mov     x2, x22                         // code out of 6 bits would become
+        bl      fits_q6_0                       // another one
+        cbz     x0, 7f
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        mov     x3, x22
+        bl      repack_q6_0_4x4
+        b       2f
+7:      mov     x0, #2
+        ADR_L   x1, msg_not6
+        bl      write_cstr
+        mov     x0, #1
+        b       sys_exit_group
 4:      bl      repack_q5k_4x4
         b       2f
 3:      bl      repack_iq4xs_4x4
@@ -945,6 +963,9 @@ mf_sq_item:
         ret
 
         .section .rodata
+msg_not6: .ascii "[asm-llm] the file's 6-bit flag (16 at offset 236) is wrong: a dense"
+        .asciz  " row has a code outside [-32, 31]\n"
+        .balign 8
         .balign 8
 q4k_x_kernels:                          // mf_gu_item, by kernel variant
         .quad   matmul_q4k_4x4_a55_x, matmul_q4k_4x4_pf1_x, matmul_q4k_4x4_pf2_x
@@ -1741,9 +1762,12 @@ moe_outputs:
         ret
 
 // uint64 moe_rowbytes(uint64 K x0, uint32 type w1) -> bytes of a row: Q4_K
-// and IQ4_XS K/2 + K/16, Q5_K K/2 + K/16 + K/8, Q8_0 K + K/16. Leaf.
+// and IQ4_XS K/2 + K/16, Q5_K K/2 + K/16 + K/8, Q8_0 K + K/16, Q6_0 (in the
+// repacked copy) K/2 + K/4 + K/16. Leaf.
 moe_rowbytes:
         lsr     x2, x0, #4
+        cmp     w1, #WT_Q6_0
+        b.eq    3f
         cmp     w1, #4                          // Q5_K: K/2 + K/16 + K/8
         b.eq    2f
         cmp     w1, #2                          // Q4_K and IQ4_XS: K/2 + K/16
@@ -1754,6 +1778,9 @@ moe_rowbytes:
 1:      add     x0, x2, x0, lsr #1
         ret
 2:      add     x2, x2, x0, lsr #3
+        add     x0, x2, x0, lsr #1
+        ret
+3:      add     x2, x2, x0, lsr #2
         add     x0, x2, x0, lsr #1
         ret
 

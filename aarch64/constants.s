@@ -114,6 +114,9 @@
         .equ Q4F_PLE,           2
         .equ Q4F_QSA,           4
         .equ Q4F_LMH6,          8               // the LM head (offset 112) in asm Q6_K rows
+        .equ Q4F_D6,            16              // every code of the dense Q8_0 rows is in
+                                                // [-32, 31]: 6 bits in the repacked copy
+        .equ WT_Q6_0,           6               // their type in g_wt (matmulq60.s)
         .equ HC,                4               // streams of the residual
         .equ PLE_RING,          10              // PLE convolution history (taps at -9 .. 0)
         .equ SPEC_DMAX,         4               // --mtp-spec: drafts of a pass, at most
