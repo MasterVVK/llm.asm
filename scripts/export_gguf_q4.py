@@ -23,6 +23,9 @@ The MTP layer of the GGUF is not converted.
 Weights:
   - Q8_0 tensors (projections, shared expert, hyper-connections) are
     repacked into the asm Q8_0 rows byte for byte;
+    if every code of theirs is in [-32, 31] (a GGUF whose dense tensors were
+    quantized to 6 bits in Q8_0 blocks), flag 16: the engine then holds them
+    in 6 bits (aarch64/matmulq60.s), the file is the same;
   - Q4_K expert matrices are repacked into the asm Q4_K rows byte for byte;
   - IQ4_NL tensors (the embedding) become Q8_0 rows with the same scales and
     the int8 values of the IQ4_NL grid: exactly the same weights;
@@ -45,7 +48,8 @@ Layout (v7): the v6 layout (scripts/export_gguf_q35.py) with version 7, its
 descriptors' input and post-attention norms 0, a 512-byte header and:
   header 228  u32 hyper-connection streams (4), u32 their low rank (256),
               u32 flags (1: sigmoid DeltaNet gate, 2: PLE, 4: QSA indexer,
-              8: the LM head at 112 in asm Q6_K rows)
+              8: the LM head at 112 in asm Q6_K rows, 16: every code of the
+              dense Q8_0 rows is in [-32, 31])
          240  u64 offset of the v7 descriptors (16 u64 per layer)
          248  u64 0
          256  u64 offsets of the final mixer: its norm (F32 [streams x dim]),
@@ -111,7 +115,7 @@ KVALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53,
 VERSION_V7 = 7
 HEADER_V7 = 512
 DESC = 16
-F7_SIGMOID_GATE, F7_PLE, F7_QSA, F7_LMH_Q6K = 1, 2, 4, 8
+F7_SIGMOID_GATE, F7_PLE, F7_QSA, F7_LMH_Q6K, F7_DENSE_6BIT = 1, 2, 4, 8, 16
 TOKF_MARKS, TOKF_NO_NFC, TOKF_IGNORE_MERGES = 1, 2, 4
 
 
@@ -509,7 +513,17 @@ def main():
         off_desc7 = ew.pad64(out)
         out.write(b"\0" * (8 * DESC * n_layers))
         descs, descs7 = [], []
-        flags7 = F7_SIGMOID_GATE | F7_PLE
+        flags7 = F7_SIGMOID_GATE | F7_PLE | F7_DENSE_6BIT
+
+        def dense(name, perm=None):
+            nonlocal flags7
+            data = q8_rows(g, name, perm)
+            K = g.tensors[name][0][0]
+            codes = np.frombuffer(data, np.int8).reshape(-1, K + K // 16)[:, :K]
+            if codes.min() < -32 or codes.max() > 31:
+                flags7 &= ~F7_DENSE_6BIT
+            return data
+
         for l in range(n_layers):
             b = f"blk.{l}."
             attn = not recurrent[l]
@@ -527,11 +541,11 @@ def main():
                 put(d, 3, f32(g, b + "attn_q_norm.weight"))
                 put(d, 4, f32(g, b + "attn_k_norm.weight"))
                 d[5] = ew.pad64(out)
-                out.write(q8_rows(g, b + "attn_q.weight", q_rows))
-                out.write(q8_rows(g, b + "attn_k.weight"))
-                out.write(q8_rows(g, b + "attn_v.weight"))
-                out.write(q8_rows(g, b + "attn_q.weight", gate_rows))
-                put(d, 8, q8_rows(g, b + "attn_output.weight"))
+                out.write(dense(b + "attn_q.weight", q_rows))
+                out.write(dense(b + "attn_k.weight"))
+                out.write(dense(b + "attn_v.weight"))
+                out.write(dense(b + "attn_q.weight", gate_rows))
+                put(d, 8, dense(b + "attn_output.weight"))
                 if b + "indexer.q_proj.weight" in g.tensors:
                     flags7 |= F7_QSA
                     put(d7, 12, f32(g, b + "indexer.q_proj.weight"))
@@ -540,23 +554,23 @@ def main():
                     put(d7, 15, f32(g, b + "indexer.k_norm.weight"))
             else:
                 put(d, 3, f32(g, b + "ssm_norm.weight"))
-                put(d, 5, q8_rows(g, b + "attn_qkv_gate.weight"))
+                put(d, 5, dense(b + "attn_qkv_gate.weight"))
                 put(d, 6, f32(g, b + "ssm_beta_alpha.weight"))
                 put(d, 7, f32(g, b + "ssm_conv1d.weight").reshape(conv_ch, conv_k).T)
-                put(d, 8, q8_rows(g, b + "ssm_out.weight"))
+                put(d, 8, dense(b + "ssm_out.weight"))
                 d[9] = ew.pad64(out)
                 out.write(f32(g, b + "ssm_dt.bias").tobytes())
                 out.write(f32(g, b + "ssm_a").tobytes())
             put(d, 10, f32(g, b + "ffn_gate_inp.weight"))
             d[11] = ew.pad64(out)
-            out.write(q8_rows(g, b + "ffn_gate_shexp.weight"))
-            out.write(q8_rows(g, b + "ffn_up_shexp.weight"))
-            put(d, 12, q8_rows(g, b + "ffn_down_shexp.weight"))
+            out.write(dense(b + "ffn_gate_shexp.weight"))
+            out.write(dense(b + "ffn_up_shexp.weight"))
+            put(d, 12, dense(b + "ffn_down_shexp.weight"))
             put(d, 13, f32(g, b + "ffn_gate_inp_shexp.weight"))
             for k, part in ((0, "attn"), (3, "ffn")):
                 put(d7, k, f32(g, b + f"hc_{part}_norm.weight"))
-                put(d7, k + 1, q8_rows(g, b + f"hc_{part}_down_inject.weight"))
-                put(d7, k + 2, q8_rows(g, b + f"hc_{part}_up.weight"))
+                put(d7, k + 1, dense(b + f"hc_{part}_down_inject.weight"))
+                put(d7, k + 2, dense(b + f"hc_{part}_up.weight"))
             if l == ple_layer:
                 put(d7, 6, f32(g, b + "ple_key.weight"))
                 put(d7, 7, f32(g, b + "ple_value.weight"))
@@ -572,7 +586,7 @@ def main():
         off_fin = []
         for n in ("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"):
             off_fin.append(ew.pad64(out))
-            out.write(f32(g, n).tobytes() if n.endswith("norm.weight") else q8_rows(g, n))
+            out.write(f32(g, n).tobytes() if n.endswith("norm.weight") else dense(n))
         table = []
         for l in range(n_layers):
             b = f"blk.{l}."
@@ -607,6 +621,7 @@ def main():
         else:
             print(f"LM head {vocab} x {dim}: Q8_0", flush=True)
             out.write(q8_rows(g, "output.weight"))
+        print(f"dense rows: {'6-bit codes' if flags7 & F7_DENSE_6BIT else 'Q8_0'}", flush=True)
         eat("output.weight", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")
         size = ew.pad64(out)
         out.seek(off_desc)
