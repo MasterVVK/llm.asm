@@ -331,7 +331,7 @@ gx_dload:
 // void gx_dbegin(uint64 start x0, uint64 n x1): q35_prefill, before its
 // layers: whether the GPU takes the heads j0..31 of this prompt's passes
 // (gx_dact): with the kernel (gx_dk) and the GPU on, from GXD_MIN tokens, and
-// not for --mtp-spec's or --lookup's passes (dn_delta, dn_rkeep, qp_g1: their
+// not for --mtp-spec's or --lookup's passes (dn_delta, qp_g1: their
 // heads keep their own slots). The prompt's counts from zero. Leaf.
 gx_dbegin:
         ADR_L   x9, gx_dact
@@ -346,9 +346,6 @@ gx_dbegin:
         cmp     x10, #GXD_MIN
         b.lo    9f
         ADR_L   x9, dn_delta
-        ldr     x9, [x9]
-        cbnz    x9, 9f
-        ADR_L   x9, dn_rkeep
         ldr     x9, [x9]
         cbnz    x9, 9f
         ADR_L   x9, qp_g1

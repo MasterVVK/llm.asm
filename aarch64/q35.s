@@ -57,7 +57,7 @@
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots
-        .global dn_sdelta, dn_rkeep, dn_rbuf, q35_replay, dnr_bytes, qp_g1
+        .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
 
         .macro  SET_KTAB0               // the Q8_0 kernels (g_wt[0] = 0 in v6)
@@ -303,6 +303,8 @@ dn_step:
         lsl     x24, x24, #9                    // bytes of q (= of k): nkh 128 f32
         ldr     x25, [x19, #CTX_NVH]            // value heads
         ldr     x26, [x19, #CTX_BUF_Q]          // q | k | v | z
+        mov     x0, x20                         // what --mtp-spec's last pass
+        bl      dnp_layer                       // left to do
         ADR_L   x9, tp_pos
         ldr     x9, [x9]
         cbnz    x9, 2f
@@ -606,44 +608,14 @@ dn_l2norm:
         b       1b
 3:      ret
 
-// void dn_head_item(uint64 j x0, uint64 variant x1, uint64 n x2): value
-// head j of dn_par's layer (tp_for item): its state, the output of the head
-// (S^T q of the updated state), RMSNorm of it by the gated norm's weight
-// times silu(z) into out[j]. See the top of the file.
-dn_head_item:
-        ADR_L   x9, dn_par
-        ldr     x10, [x9, #DP_NKH]
-        udiv    x11, x0, x10
-        msub    x11, x11, x10, x0               // key head j mod nkh
-        ldr     x2, [x9, #DP_Q]
-        add     x2, x2, x11, lsl #9             // q
-        ldr     x3, [x9, #DP_K]
-        add     x3, x3, x11, lsl #9             // k
-        ldr     x4, [x9, #DP_V]
-        add     x4, x4, x0, lsl #9              // v
-        ldr     x5, [x9, #DP_S]
-        add     x5, x5, x0, lsl #16             // S (64 KiB, see dn_head_core)
-        ldr     x6, [x9, #DP_OUT]
-        add     x6, x6, x0, lsl #9              // o
-        ldr     x12, [x9, #DP_Z]
-        add     x12, x12, x0, lsl #9            // z
-        ldr     x13, [x9, #DP_NW]               // the gated norm's weight
-        ADR_L   x10, dn_decay
-        ldr     s26, [x10, x0, lsl #2]
-        ADR_L   x10, dn_beta
-        ldr     s27, [x10, x0, lsl #2]
-// dn_head_core: one value head for one token. x2 = q, x3 = k (128 f32 each),
-// x4 = v, x5 = S: four blocks of 32 columns one after the other, each its 128
-// rows of 32 f32 (16 KiB), so a block is read as one stream (rows of 128
-// columns read a block's 128 bytes of each 512-byte row, every fourth pair of
-// cache lines), x6 = o (out), x12 = z, x13 = the gated norm's
-// weight, s26 = decay, s27 = beta. Leaf, clobbers x7-x11, v0-v31.
-dn_head_core:
-        // k . q
+// The steps of a value head for one token on a block of 32 columns of S (128
+// rows of 32 f32 at x8; x7 = the columns' first byte): x2 = q, x3 = k, x4 =
+// v, x6 = o, s26 = decay, s27 = beta.
+        .macro  DNH_KQ                          // s28 = k . q
         movi    v0.4s, #0
         movi    v1.4s, #0
         mov     x10, #0
-1:      ldr     q16, [x3, x10]
+70:     ldr     q16, [x3, x10]
         ldr     q17, [x2, x10]
         fmla    v0.4s, v16.4s, v17.4s
         add     x10, x10, #16
@@ -652,18 +624,30 @@ dn_head_core:
         fmla    v1.4s, v16.4s, v17.4s
         add     x10, x10, #16
         cmp     x10, #512
-        b.lo    1b
+        b.lo    70b
         fadd    v0.4s, v0.4s, v1.4s
         faddp   v0.4s, v0.4s, v0.4s
-        faddp   s28, v0.2s                      // k . q
-        mov     x7, #0                          // column block (bytes)
-2:      // pass 1: S^T k (v0-v7) and S^T q (v8-v15) of the 32 columns
-        .irp    r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-        movi    v\r\().4s, #0
-        .endr
-        add     x8, x5, x7, lsl #7              // row 0 of the block
+        faddp   s28, v0.2s
+        .endm
+        .macro  DNH_IN                          // S^T k (v0-v7), S^T q (v8-v15)
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        movi    v2.4s, #0
+        movi    v3.4s, #0
+        movi    v4.4s, #0
+        movi    v5.4s, #0
+        movi    v6.4s, #0
+        movi    v7.4s, #0
+        movi    v8.4s, #0
+        movi    v9.4s, #0
+        movi    v10.4s, #0
+        movi    v11.4s, #0
+        movi    v12.4s, #0
+        movi    v13.4s, #0
+        movi    v14.4s, #0
+        movi    v15.4s, #0
         mov     x10, #0                         // key dim i (bytes)
-3:      ldr     q24, [x3, x10]                  // k[i .. i+3]
+71:     ldr     q24, [x3, x10]                  // k[i .. i+3]
         ldr     q25, [x2, x10]                  // q[i .. i+3]
         .irp    lane, 0, 1, 2, 3
         ldp     q16, q17, [x8]
@@ -690,7 +674,9 @@ dn_head_core:
         .endr
         add     x10, x10, #16
         cmp     x10, #512
-        b.lo    3b
+        b.lo    71b
+        .endm
+        .macro  DNH_DELTA                       // v0-v7 = delta; o of the columns
         // delta = (v - decay S^T k) beta; o = decay S^T q + delta (k . q)
         add     x8, x4, x7
         ldp     q16, q17, [x8]
@@ -734,10 +720,11 @@ dn_head_core:
         stp     q10, q11, [x8, #32]
         stp     q12, q13, [x8, #64]
         stp     q14, q15, [x8, #96]
-        // pass 2: S = decay S + k delta^T on the block
-        add     x8, x5, x7, lsl #7
+        .endm
+        .macro  DNH_UPD copy=0                  // S = decay S + k delta^T (with
+                                                // copy also into the block at x14)
         mov     x10, #0
-4:      ldr     q24, [x3, x10]
+72:     ldr     q24, [x3, x10]
         .irp    lane, 0, 1, 2, 3
         ldp     q16, q17, [x8]
         ldp     q18, q19, [x8, #32]
@@ -764,10 +751,59 @@ dn_head_core:
         stp     q20, q21, [x8, #64]
         stp     q22, q23, [x8, #96]
         add     x8, x8, #128
+        .if     \copy
+        stp     q16, q17, [x14]
+        stp     q18, q19, [x14, #32]
+        stp     q20, q21, [x14, #64]
+        stp     q22, q23, [x14, #96]
+        add     x14, x14, #128
+        .endif
         .endr
         add     x10, x10, #16
         cmp     x10, #512
-        b.lo    4b
+        b.lo    72b
+        .endm
+
+// void dn_head_item(uint64 j x0, uint64 variant x1, uint64 n x2): value
+// head j of dn_par's layer (tp_for item): its state, the output of the head
+// (S^T q of the updated state), RMSNorm of it by the gated norm's weight
+// times silu(z) into out[j]. See the top of the file.
+dn_head_item:
+        ADR_L   x9, dn_par
+        ldr     x10, [x9, #DP_NKH]
+        udiv    x11, x0, x10
+        msub    x11, x11, x10, x0               // key head j mod nkh
+        ldr     x2, [x9, #DP_Q]
+        add     x2, x2, x11, lsl #9             // q
+        ldr     x3, [x9, #DP_K]
+        add     x3, x3, x11, lsl #9             // k
+        ldr     x4, [x9, #DP_V]
+        add     x4, x4, x0, lsl #9              // v
+        ldr     x5, [x9, #DP_S]
+        add     x5, x5, x0, lsl #16             // S (64 KiB, see dn_head_core)
+        ldr     x6, [x9, #DP_OUT]
+        add     x6, x6, x0, lsl #9              // o
+        ldr     x12, [x9, #DP_Z]
+        add     x12, x12, x0, lsl #9            // z
+        ldr     x13, [x9, #DP_NW]               // the gated norm's weight
+        ADR_L   x10, dn_decay
+        ldr     s26, [x10, x0, lsl #2]
+        ADR_L   x10, dn_beta
+        ldr     s27, [x10, x0, lsl #2]
+// dn_head_core: one value head for one token. x2 = q, x3 = k (128 f32 each),
+// x4 = v, x5 = S: four blocks of 32 columns one after the other, each its 128
+// rows of 32 f32 (16 KiB), so a block is read as one stream (rows of 128
+// columns read a block's 128 bytes of each 512-byte row, every fourth pair of
+// cache lines), x6 = o (out), x12 = z, x13 = the gated norm's
+// weight, s26 = decay, s27 = beta. Leaf, clobbers x7-x11, v0-v31.
+dn_head_core:
+        DNH_KQ
+        mov     x7, #0                          // column block (bytes)
+2:      add     x8, x5, x7, lsl #7              // row 0 of the block
+        DNH_IN
+        DNH_DELTA
+        add     x8, x5, x7, lsl #7
+        DNH_UPD
         add     x7, x7, #128
         cmp     x7, #512
         b.lo    2b
@@ -1300,14 +1336,18 @@ q35_prefill:
         mov     x1, x26
         bl      tp_for
         MPROF   17
-        mov     x0, x24                         // the heads: the pool's alone, or
+        ADR_L   x9, dn_delta                    // --mtp-spec: the drafts'
+        ldr     x9, [x9]                        // records of the layer
+        cbz     x9, 4f
+        mov     x0, x24
+        bl      dnr_layer
+4:      mov     x0, x24                         // the heads: the pool's alone, or
         mov     x1, x26                         // with the GPU's (gxdnh.s)
         bl      gx_dheads
-        ADR_L   x9, dn_rkeep                    // --mtp-spec with more drafts:
-        ldr     x9, [x9]                        // the tokens' inputs of the
-        cbz     x9, 3f                          // heads kept (q35_replay)
-        mov     x0, x24
-        mov     x1, x26
+        ADR_L   x9, dn_delta
+        ldr     x9, [x9]
+        cbz     x9, 3f
+        mov     x0, x26
         bl      dnr_save
 3:      MPROF   18
         b       .Lqp_out
@@ -2376,8 +2416,9 @@ dnb_ba_item:
 
 // void dnb_conv_item(uint64 i x0): the convolution of channels 128 i ..
 // 128 i + 127 for the pass's tokens in turn (their rows of buf_dnb). With
-// With dn_delta, update the trunk for the confirmed token and fork the
-// history before each draft into its own set of slots (dn_dlt).
+// dn_delta (--mtp-spec), first the trunk's history from the set of the last
+// pass's last draft taken (dn_hsrc), then the confirmed token's update of the
+// trunk's and before each draft a copy into its own set of slots (dn_dlt).
 dnb_conv_item:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -2398,6 +2439,17 @@ dnb_conv_item:
         add     x21, x21, x10, lsl #16          // the history
         add     x21, x21, x20
         mov     x25, x21                        // (the trunk's)
+        ADR_L   x9, dn_delta
+        ldr     x9, [x9]
+        ADR_L   x10, dn_hsrc
+        ldr     x10, [x10]
+        cmp     x9, #0
+        ccmp    x10, #0, #4, ne
+        b.eq    4f
+        add     x21, x25, x10
+        mov     x13, x25
+        bl      dnb_hist
+        mov     x21, x25
 4:      ADR_L   x9, qp
         ldr     x22, [x9, #QP_CONV]
         add     x22, x22, x20
@@ -2475,12 +2527,12 @@ dnb_norm_item:
         ret
 
 // void dnb_head_item(uint64 j x0): value head j over the pass's tokens in
-// turn (dn_head_core), the outputs into the tokens' rows of buf_batt. With
-// --mtp-spec (dn_delta), advance S in place for the confirmed token,
-// then update the last draft's slots (dn_sdelta) for all drafts. The state
-// after an earlier draft, when the later ones are refused, comes from
-// q35_replay on the inputs dnr_save keeps.
+// turn (dn_head_core), the outputs into the tokens' rows of buf_batt; with
+// --mtp-spec (dn_delta) dnp_head_item.
 dnb_head_item:
+        ADR_L   x9, dn_delta
+        ldr     x9, [x9]
+        cbnz    x9, dnp_head_item
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
@@ -2520,19 +2572,6 @@ dnb_head_item:
         ldr     s27, [x27]                      // beta
         ldr     s26, [x27, #256]                // decay
         bl      dn_head_core
-        // Keep the confirmed token in the trunk. Fork S once, before draft 1.
-        ldr     x9, [x20, #QP_B]
-        cmp     x23, x9
-        b.ne    3f
-        ADR_L   x10, dn_delta
-        ldr     x10, [x10]
-        cbz     x10, 3f
-        ADR_L   x10, dn_sdelta
-        ldr     x10, [x10]
-        add     x11, x24, x10
-        DN_COPY x24, x11, 65536, x12
-        mov     x24, x11
-3:
         ldr     x9, [x20, #QP_ROW]
         add     x22, x22, x9
         add     x25, x25, x26
@@ -2547,158 +2586,341 @@ dnb_head_item:
         ldp     x29, x30, [sp], #96
         ret
 
-// uint64 dnr_bytes(void) -> x0: bytes a token's record of dnr_save takes:
-// its q, k (key heads) and v (value heads) rows of 512 bytes, then its row of
-// qp_gates (beta at 4 j, decay at 256 + 4 j). Leaf, x9, x10.
+// ---------------------------------------------------------------------------
+// --mtp-spec: S of a value head in a pass of a confirmed token and drafts.
+// The trunk's S (64 KiB a head, 60 MB in all for Qwen4) goes through memory
+// once a pass, read and written: S after the confirmed token stays there, the
+// drafts work on a copy of each block of 32 columns (16 KiB) that does not
+// leave the core's L1 cache, and what the last pass's drafts taken still owe
+// the trunk's S (dn_pend of them) is done when the next pass has the block in
+// hand: their updates S = decay S + k delta^T, from the records the pass kept
+// (dn_rbuf), are the same operations on the same values as in a pass of these
+// tokens, bit for bit. The convolution's history likewise from the set of the
+// last draft taken (dn_hsrc, dnb_conv_item). dnp_layer and q35_dn_flush do
+// the same for a layer alone or all (a token without drafts, dn_step; the end
+// of the loop).
+// A record (draft t of a layer, t = 1 .. SPEC_BMAX - 1): k [nkh][128], delta
+// [nvh][128], a row of qp_gates (decay at 256 + 4 j).
+// ---------------------------------------------------------------------------
+
+// uint64 dnr_bytes(void) -> x0: a record's bytes. Leaf, x9, x10.
 dnr_bytes:
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_NKH]
         ldr     x0, [x9, #CTX_NVH]
-        add     x0, x0, x10, lsl #1
+        add     x0, x0, x10
         add     x0, x0, #1
         lsl     x0, x0, #9
         ret
 
-// void dnr_save(uint64 layer x0, uint64 B x1): the pass's tokens' inputs of
-// the heads of a DeltaNet layer (their q, k, v rows of buf_dnb after the
-// convolution and the norms, their gates) into dn_rbuf's records of the
-// layer (SPEC_BMAX a layer)
-dnr_save:
-        stp     x29, x30, [sp, #-48]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        mov     x19, x0
-        mov     x20, x1
+// void dnr_layer(uint64 layer x0): dnr_p for the layer: its first draft's
+// record, a record's bytes, the offsets in it of delta and of the decays
+dnr_layer:
+        stp     x29, x30, [sp, #-16]!
+        mov     x11, x0
         bl      dnr_bytes
-        mov     x21, x0                         // a record's bytes
-        mov     x22, #1                         // skip confirmed token
-1:      cmp     x22, x20
-        b.hs    9f
         mov     x9, #SPEC_BMAX
-        madd    x9, x19, x9, x22
+        madd    x9, x11, x9, xzr
+        add     x9, x9, #1                      // (record 0 is not used)
         ADR_L   x10, dn_rbuf
         ldr     x10, [x10]
-        madd    x2, x9, x21, x10                // the record
+        madd    x9, x9, x0, x10
+        ADR_L   x11, dnr_p
+        stp     x9, x0, [x11]
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_NKH]
+        lsl     x10, x10, #9
+        sub     x9, x0, #256
+        stp     x10, x9, [x11, #16]
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void dnr_save(uint64 B x0): after the heads of a layer (dnr_layer): k and
+// the gates of the pass's drafts into their records (delta is there)
+dnr_save:
+        ADR_L   x9, dnr_p
+        ldp     x2, x3, [x9]                    // record, its bytes
+        ldp     x4, x5, [x9, #16]               // k's bytes, the decays
         ADR_L   x9, qp
-        ldr     x10, [x9, #QP_DNB]
-        ldr     x11, [x9, #QP_ROW]
-        madd    x1, x22, x11, x10               // the token's row
-        sub     x3, x21, #512                   // its q, k, v
-2:      ldp     q0, q1, [x1], #32
-        stp     q0, q1, [x2], #32
-        subs    x3, x3, #32
-        b.ne    2b
-        ADR_L   x1, qp_gates
-        add     x1, x1, x22, lsl #9
-        mov     x3, #512
-3:      ldp     q0, q1, [x1], #32
-        stp     q0, q1, [x2], #32
-        subs    x3, x3, #32
+        ldr     x6, [x9, #QP_DNB]
+        ldr     x7, [x9, #QP_ROW]
+        add     x6, x6, x4                      // k of the token's row
+        ADR_L   x8, qp_gates
+1:      subs    x0, x0, #1
+        b.eq    9f
+        add     x6, x6, x7                      // the next token: a draft
+        add     x8, x8, #512
+        mov     x9, #0
+2:      add     x10, x6, x9
+        ldp     q0, q1, [x10]
+        ldp     q2, q3, [x10, #32]
+        add     x10, x2, x9
+        stp     q0, q1, [x10]
+        stp     q2, q3, [x10, #32]
+        add     x9, x9, #64
+        cmp     x9, x4
+        b.lo    2b
+        add     x10, x2, x5
+        add     x11, x8, #256
+        mov     x9, #256
+3:      ldp     q0, q1, [x11], #32
+        stp     q0, q1, [x10], #32
+        subs    x9, x9, #32
         b.ne    3b
-        add     x22, x22, #1
+        add     x2, x2, x3
         b       1b
-9:      ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
-        ret
+9:      ret
 
-// void q35_replay(uint64 n x0, int64 delta x1): --mtp-spec, a pass that keeps
-// its first n drafts only: S of every DeltaNet layer after them into the
-// slots delta bytes from the trunk's (the set of the last draft taken): the
-// trunk's S copied there and the n tokens' updates run again on the inputs
-// dnr_save kept (dn_head_core, bit for bit the pass's own steps; their
-// outputs thrown away). The convolution's history of that set the pass kept
-// itself (dnb_conv_item).
-q35_replay:
-        stp     x29, x30, [sp, #-48]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        ADR_L   x19, g_ctx
-        ADR_L   x9, dnr_p
-        stp     x0, x1, [x9]                    // n, delta
-        bl      dnr_bytes
-        ADR_L   x9, dnr_p
-        str     x0, [x9, #24]                   // a record's bytes
-        mov     x20, #0                         // layer
-1:      ldr     x9, [x19, #CTX_N_LAYERS]
-        cmp     x20, x9
-        b.hs    9f
-        ldr     x10, [x19, #CTX_LAYERS_PTR]
-        add     x10, x10, x20, lsl #7
-        ldr     x10, [x10, #D_KIND]
-        cbnz    x10, 2f                         // attention: no state
-        ADR_L   x9, g_dn_off
-        ldr     x10, [x9, x20, lsl #3]
-        ldr     x11, [x19, #CTX_BUF_DN]
-        add     x10, x10, x11                   // the layer's S (the trunk's)
-        ADR_L   x9, dnr_p
-        str     x10, [x9, #16]
-        ldr     x11, [x9, #24]
-        mov     x12, #SPEC_BMAX
-        mul     x12, x12, x11
-        ADR_L   x13, dn_rbuf
-        ldr     x13, [x13]
-        madd    x13, x20, x12, x13              // its records
-        add     x13, x13, x11                   // first draft
-        str     x13, [x9, #32]
-        ADR_L   x0, dnr_head_item
-        ldr     x1, [x19, #CTX_NVH]
-        bl      tp_for
-2:      add     x20, x20, #1
-        b       1b
-9:      ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
-        ret
+// DNP_OWED: the updates that the last pass's drafts taken (x23 > 0 of them)
+// owe the block x7 of head j's S (x24): x21 = its key head, x19 = j, x25 =
+// dnr_p. Clobbers x3, x8-x12, v0-v7, v16-v24, v26.
+        .macro  DNP_OWED
+        ldp     x11, x12, [x25]                 // the first draft's record
+        mov     x9, x23
+73:     add     x3, x11, x21, lsl #9            // its k
+        ldr     x10, [x25, #16]
+        add     x10, x11, x10
+        add     x10, x10, x19, lsl #9
+        add     x10, x10, x7                    // delta of the block's columns
+        ldp     q0, q1, [x10]
+        ldp     q2, q3, [x10, #32]
+        ldp     q4, q5, [x10, #64]
+        ldp     q6, q7, [x10, #96]
+        ldr     x10, [x25, #24]
+        add     x10, x11, x10
+        ldr     s26, [x10, x19, lsl #2]         // decay
+        add     x8, x24, x7, lsl #7
+        DNH_UPD
+        add     x11, x11, x12
+        subs    x9, x9, #1
+        b.ne    73b
+        .endm
 
-// void dnr_head_item(uint64 j x0): q35_replay's value head j of a layer
-dnr_head_item:
-        stp     x29, x30, [sp, #-80]!
+// void dnp_head_item(uint64 j x0): value head j over a --mtp-spec pass's
+// tokens (from dnb_head_item): block by block of S what the last pass owes,
+// the confirmed token's update in place, the drafts on the copy, their deltas
+// into the records; then the gated norms of the outputs.
+        .equ    DHF_T, 0                        // per token: q, k, v, o, decay
+        .equ    DHF_TSZ, 64                     // and beta, k . q, z
+        .equ    DHF_BLK, ((DHF_T + SPEC_BMAX * DHF_TSZ + 63) & ~63)
+        .equ    DHF_SZ, (DHF_BLK + 16384)
+dnp_head_item:
+        stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
-        sub     sp, sp, #512                    // o (thrown away)
+        stp     x27, x28, [sp, #80]
+        mov     x29, sp
+        sub     x9, sp, #(DHF_SZ & ~4095)
+        sub     x9, x9, #(DHF_SZ & 4095)
+        and     sp, x9, #~63
         mov     x19, x0                         // j
-        ADR_L   x9, g_ctx
-        ldr     x20, [x9, #CTX_NKH]
-        ldr     x21, [x9, #CTX_NVH]
-        udiv    x10, x19, x20
-        msub    x22, x10, x20, x19              // its key head
-        ADR_L   x9, dnr_p
-        ldp     x23, x10, [x9]                  // n, delta
-        ldr     x24, [x9, #16]
-        add     x24, x24, x19, lsl #16          // S of head j (the trunk's)
-        add     x11, x24, x10                   // into the set's slots
-        DN_COPY x24, x11, 65536, x12
-        mov     x24, x11
-        ldr     x25, [x9, #32]                  // first draft's record
-        ldr     x26, [x9, #24]
-1:      cbz     x23, 9f
-        add     x2, x25, x22, lsl #9            // q
-        add     x9, x22, x20
-        add     x3, x25, x9, lsl #9             // k
-        add     x9, x19, x20, lsl #1
-        add     x4, x25, x9, lsl #9             // v
-        mov     x5, x24
-        mov     x6, sp                          // o (thrown away)
-        mov     x12, x4                         // z, the norm's weight: any
-        mov     x13, x4                         // rows (only o reads them)
-        add     x9, x21, x20, lsl #1
-        add     x9, x25, x9, lsl #9             // the gates' row
-        add     x9, x9, x19, lsl #2
-        ldr     s27, [x9]                       // beta
-        ldr     s26, [x9, #256]                 // decay
-        bl      dn_head_core
-        add     x25, x25, x26
-        sub     x23, x23, #1
-        b       1b
-9:      add     sp, sp, #512
+        ADR_L   x20, qp
+        ldr     x26, [x20, #QP_NKH]
+        udiv    x10, x19, x26
+        msub    x21, x10, x26, x19              // its key head
+        ldr     x24, [x20, #QP_S]
+        add     x24, x24, x19, lsl #16          // S of head j
+        ADR_L   x25, dnr_p
+        ADR_L   x9, dn_pend
+        ldr     x23, [x9]
+        ldr     x22, [x20, #QP_B]
+        // each token's inputs
+        add     x27, sp, #DHF_T
+        ldr     x9, [x20, #QP_DNB]              // the token's row
+        ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_BUF_BATT]
+        add     x11, x11, x19, lsl #9           // o
+        ldr     x12, [x10, #CTX_Q_DIM]
+        ldr     x13, [x10, #CTX_NVH]
+        add     x13, x13, x26, lsl #1
+        add     x13, x13, x19                   // z's row
+        ADR_L   x14, qp_gates
+        add     x14, x14, x19, lsl #2
+        mov     x15, x22
+1:      add     x2, x9, x21, lsl #9             // q
+        add     x3, x2, x26, lsl #9             // k
+        add     x4, x9, x26, lsl #10
+        add     x4, x4, x19, lsl #9             // v
+        stp     x2, x3, [x27]
+        stp     x4, x11, [x27, #16]
+        ldr     s27, [x14]                      // beta
+        ldr     s26, [x14, #256]                // decay
+        DNH_KQ
+        stp     s26, s27, [x27, #32]
+        str     s28, [x27, #40]
+        add     x10, x9, x13, lsl #9
+        str     x10, [x27, #48]                 // z
+        ldr     x10, [x20, #QP_ROW]
+        add     x9, x9, x10
+        add     x11, x11, x12, lsl #2
+        add     x14, x14, #512
+        add     x27, x27, #DHF_TSZ
+        subs    x15, x15, #1
+        b.ne    1b
+        mov     x7, #0                          // the block's first column (bytes)
+2:      cbz     x23, 3f
+        DNP_OWED
+3:      add     x27, sp, #DHF_T                 // the confirmed token
+        ldp     x2, x3, [x27]
+        ldp     x4, x6, [x27, #16]
+        ldp     s26, s27, [x27, #32]
+        ldr     s28, [x27, #40]
+        add     x8, x24, x7, lsl #7
+        DNH_IN
+        DNH_DELTA
+        add     x8, x24, x7, lsl #7
+        add     x14, sp, #DHF_BLK
+        DNH_UPD copy=1
+        sub     x28, x22, #1                    // drafts left
+        ldr     x15, [x25, #16]
+        ldr     x9, [x25]
+        add     x15, x15, x9
+        add     x15, x15, x19, lsl #9
+        add     x15, x15, x7                    // the draft's delta
+        cbz     x28, 5f
+4:      add     x27, x27, #DHF_TSZ
+        ldp     x2, x3, [x27]
+        ldp     x4, x6, [x27, #16]
+        ldp     s26, s27, [x27, #32]
+        ldr     s28, [x27, #40]
+        add     x8, sp, #DHF_BLK
+        DNH_IN
+        DNH_DELTA
+        stp     q0, q1, [x15]
+        stp     q2, q3, [x15, #32]
+        stp     q4, q5, [x15, #64]
+        stp     q6, q7, [x15, #96]
+        ldr     x9, [x25, #8]
+        add     x15, x15, x9
+        subs    x28, x28, #1
+        b.eq    5f                              // the last one's update: owed
+        add     x8, sp, #DHF_BLK
+        DNH_UPD
+        b       4b
+5:      add     x7, x7, #128
+        cmp     x7, #512
+        b.lo    2b
+        add     x27, sp, #DHF_T                 // the gated norms
+6:      ldr     x6, [x27, #24]
+        ldr     x12, [x27, #48]
+        ldr     x13, [x20, #QP_QN]
+        bl      dn_gnorm
+        add     x27, x27, #DHF_TSZ
+        subs    x22, x22, #1
+        b.ne    6b
+        mov     sp, x29
+        ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
+        ldp     x29, x30, [sp], #96
+        ret
+
+// void dnp_item(uint64 j x0): what the last pass owes head j's S of the layer
+// at dnp_s; item nvh: the layer's convolution history from the set at dn_hsrc
+dnp_item:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_NVH]
+        cmp     x0, x10
+        b.lo    1f
+        ADR_L   x11, dnp_s
+        ldr     x11, [x11]
+        add     x11, x11, x10, lsl #16          // the trunk's
+        ADR_L   x12, dn_hsrc
+        ldr     x12, [x12]
+        add     x12, x11, x12
+        ldr     x9, [x9, #CTX_NKH]
+        add     x10, x10, x9, lsl #1
+        add     x10, x10, x10, lsl #1           // 3 planes of the channels
+2:      mov     x9, #512
+3:      ldp     q0, q1, [x12], #32
+        stp     q0, q1, [x11], #32
+        subs    x9, x9, #32
+        b.ne    3b
+        subs    x10, x10, #1
+        b.ne    2b
+        ret
+1:      stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        str     x25, [sp, #-16]!
+        mov     x19, x0
+        ldr     x10, [x9, #CTX_NKH]
+        udiv    x11, x19, x10
+        msub    x21, x11, x10, x19
+        ADR_L   x9, dnp_s
+        ldr     x24, [x9]
+        add     x24, x24, x19, lsl #16
+        ADR_L   x9, dn_pend
+        ldr     x23, [x9]
+        ADR_L   x25, dnr_p
+        mov     x7, #0
+4:      DNP_OWED
+        add     x7, x7, #128
+        cmp     x7, #512
+        b.lo    4b
+        ldr     x25, [sp], #16
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void dnp_layer(uint64 layer x0): the trunk's state of a DeltaNet layer with
+// what the last pass owes it (nothing with dn_pend = 0); dn_pend stays for
+// the other layers
+dnp_layer:
+        ADR_L   x9, dn_pend
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, g_dn_off
+        ldr     x10, [x9, x0, lsl #3]
+        ADR_L   x9, g_ctx
+        ldr     x11, [x9, #CTX_BUF_DN]
+        add     x10, x10, x11
+        ADR_L   x9, dnp_s
+        str     x10, [x9]
+        bl      dnr_layer
+        ADR_L   x0, dnp_item
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_NVH]
+        add     x1, x1, #1
+        bl      tp_for
+        ldp     x29, x30, [sp], #16
+9:      ret
+
+// void q35_dn_flush(void): the trunk's DeltaNet states with all that the last
+// --mtp-spec pass owes them
+q35_dn_flush:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        ADR_L   x9, dn_pend
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        mov     x19, #0
+1:      ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_N_LAYERS]
+        cmp     x19, x10
+        b.hs    2f
+        ldr     x10, [x9, #CTX_LAYERS_PTR]
+        add     x10, x10, x19, lsl #7
+        ldr     x10, [x10, #D_KIND]
+        cbnz    x10, 3f                         // attention: no state
+        mov     x0, x19
+        bl      dnp_layer
+3:      add     x19, x19, #1
+        b       1b
+2:      ADR_L   x9, dn_pend
+        str     xzr, [x9]
+        ADR_L   x9, dn_hsrc
+        str     xzr, [x9]
+9:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // void qa_item(uint64 t x0): token t of an attention pass: QK-norm of its q
@@ -3095,16 +3317,20 @@ qp_ring3: .asciz " ms of them before a matmul (not while the NPU ran)\n"
         .p2align 6
 g_dn_off: .skip 8 * MAX_LAYERS                  // DeltaNet slot of layer l (bytes)
 g_dn_bytes: .skip 8                             // the bytes of all slots
-dn_sdelta: .skip 8                              // --mtp-spec: S's set of slots
-dn_rkeep: .skip 8                               // 1: dnr_save after the heads
+dn_pend:  .skip 8                               // --mtp-spec: the drafts taken whose
+                                                // updates the trunk's S lacks
+dn_hsrc:  .skip 8                               // the last one's set of slots minus
+                                                // the trunk's (its history)
 qp_g1:    .skip 8                               // 1: a pass of --mtp-spec (QSA's
                                                 // groups of one token)
-dn_rbuf:  .skip 8                               // its records [layer][SPEC_BMAX]
-dnr_p:    .skip 40                              // q35_replay: n, delta, S, record bytes, records
+dn_rbuf:  .skip 8                               // the drafts' records [layer][SPEC_BMAX]
+dnr_p:    .skip 32                              // a layer's: the first, a record's
+                                                // bytes, delta's and the decays' offsets
+dnp_s:    .skip 8                               // dnp_layer: the layer's slot
 dn_dlt:   .skip 8 * SPEC_DMAX                   // --mtp-spec: the sets of slots of a
-dn_delta: .skip 8                               // --mtp-spec: the slots a pass
-                                                // writes minus those it reads (0:
-                                                // in place; dnb_conv/head_item)
+                                                // pass (the history after each draft)
+                                                // minus the trunk's
+dn_delta: .skip 8                               // not 0: a --mtp-spec pass of drafts
 snp_nodn: .skip 8                               // 1: q35_snap without the slots
 dn_ba:    .skip 4 * 128                         // b [nvh], a [nvh]
 dn_bap:   .skip 16                              // dn_ba_item: the layer's b, a rows, 1: BF16

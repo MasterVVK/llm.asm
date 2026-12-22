@@ -861,16 +861,15 @@ _start:
         mov     x26, x23                // pos
         // --mtp-spec: greedy decode in passes of the trunk over
         // one confirmed token at P (x26) and up to four drafts at P+1...
-        // The confirmed token advances DeltaNet in place. Only drafts use
-        // other slots (spec_dn, dn_delta: S into the last draft's set,
-        // dn_sdelta; with more drafts the convolution's history after each
-        // draft but the last into the next set, dn_dlt); the set of the last
-        // draft taken becomes the trunk's (its S, when later drafts were
-        // refused, run again from the trunk's on the kept tokens' inputs:
-        // q35_replay), so the snapshot (spec_snap, past the first set's
-        // bytes) holds only the rest of the state. Drafts refused after taken
-        // ones rewrote ring slots that the kept positions' next ones read:
-        // those come back from the snapshot (q35_snap_slots), PLE's context is
+        // The trunk's DeltaNet states end each pass after the confirmed token;
+        // the updates of the drafts taken are done in the next one, or before
+        // anything else reads the states (dn_pend: dnp_head_item, dnp_layer,
+        // q35_dn_flush), the convolution's history after each draft but the
+        // last in a set of slots of its own (spec_dn, dn_dlt, dn_hsrc). So the
+        // snapshot (spec_snap, past the first set's bytes) holds only the rest
+        // of the state. Drafts refused after taken ones rewrote ring slots that
+        // the kept positions' next ones read: those come back from the
+        // snapshot (q35_snap_slots), PLE's context is
         // set again (q4_ple_ctx). The MTP block's entries follow the kept
         // positions (spec_next: the first one not made; the chain's entries of
         // the drafts taken stay, mtp_csteps).
@@ -889,6 +888,16 @@ _start:
         ADR_L   x9, spec_snap           // the snapshot's buffer, once (--serve
         ldr     x0, [x9]                // comes here for each request)
         cbnz    x0, 79f
+        bl      dnr_bytes               // the drafts' records for DeltaNet's
+        ldr     x10, [x25, #CTX_N_LAYERS] // states
+        mul     x0, x0, x10
+        mov     x10, #SPEC_BMAX
+        mul     x0, x0, x10
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    7f
+        ADR_L   x9, dn_rbuf
+        str     x0, [x9]
         bl      q35_snap_bytes
         bl      sys_mmap_anon
         cmn     x0, #4096
@@ -940,9 +949,9 @@ _start:
         add     x15, x15, #1
         cmp     x15, x13
         b.lo    811b
-        ldr     x9, [x25, #CTX_BUF_DN]  // DeltaNet's states into other slots:
-        ADR_L   x14, spec_dn            // set i the state after the pass's
-        ADR_L   x15, dn_dlt             // draft i, the last set after all
+        ldr     x9, [x25, #CTX_BUF_DN]  // set i: the history of DeltaNet's
+        ADR_L   x14, spec_dn            // convolution after the pass's draft
+        ADR_L   x15, dn_dlt             // i + 1
         mov     x16, #0
 812:    ldr     x17, [x14, x16, lsl #3]
         sub     x17, x17, x9
@@ -952,14 +961,6 @@ _start:
         b.lo    812b
         ldr     x17, [x15]
         ADR_L   x14, dn_delta
-        str     x17, [x14]
-        sub     x16, x13, #1            // S into the last draft's set; with
-        ldr     x17, [x15, x16, lsl #3] // more drafts the tokens' inputs of
-        ADR_L   x14, dn_sdelta          // DeltaNet's heads kept for
-        str     x17, [x14]              // q35_replay
-        cmp     x13, #1
-        cset    x17, hi
-        ADR_L   x14, dn_rkeep
         str     x17, [x14]
         mov     x17, #1                 // QSA past the budget one token at a
         ADR_L   x14, qp_g1              // time, as decode
@@ -972,7 +973,9 @@ _start:
         bl      q35_prefill
         ADR_L   x9, dn_delta
         str     xzr, [x9]
-        ADR_L   x9, dn_rkeep
+        ADR_L   x9, dn_pend             // done in the pass
+        str     xzr, [x9]
+        ADR_L   x9, dn_hsrc
         str     xzr, [x9]
         ADR_L   x9, qp_g1
         str     xzr, [x9]
@@ -1071,31 +1074,15 @@ _start:
         add     x17, x26, x16           // c = P + accepted drafts
         ADR_L   x9, spec_c
         str     x17, [x9]
-        cbz     x16, .Lspec_restore_slots
-        ADR_L   x9, spec_nd
-        ldr     x13, [x9]
-        cmp     x16, x13
-        b.hs    873f
-        SPEC_T0
-        ADR_L   x9, spec_a
-        ldr     x16, [x9]
-        mov     x0, x16                 // replay accepted drafts only
+        cbz     x16, .Lspec_undo
+        ADR_L   x9, dn_pend             // the drafts taken: owed to DeltaNet's
+        str     x16, [x9]               // states, done in the next pass
         sub     x11, x16, #1
         ADR_L   x9, dn_dlt
-        ldr     x1, [x9, x11, lsl #3]
-        bl      q35_replay
-        SPEC_T1 4
-        ADR_L   x9, spec_a
-        ldr     x16, [x9]
-        ADR_L   x9, spec_c
-        ldr     x17, [x9]
-873:    sub     x11, x16, #1
-        ADR_L   x9, spec_dn
         ldr     x12, [x9, x11, lsl #3]
-        ldr     x13, [x25, #CTX_BUF_DN]
-        str     x12, [x25, #CTX_BUF_DN]
-        str     x13, [x9, x11, lsl #3]
-.Lspec_restore_slots:
+        ADR_L   x9, dn_hsrc
+        str     x12, [x9]
+.Lspec_undo:
         ADR_L   x9, spec_nd             // restore only refused drafts
         ldr     x13, [x9]               // their positions' ring slots back from
         cmp     x16, x13                // the snapshot, PLE's context as after
@@ -1208,6 +1195,10 @@ _start:
         mov     x2, #1
         bl      transformer_forward
         ADR_L   x9, tf_nohead
+        str     xzr, [x9]
+        ADR_L   x9, dn_pend                     // done in dn_step
+        str     xzr, [x9]
+        ADR_L   x9, dn_hsrc
         str     xzr, [x9]
         ldr     x0, [x25, #CTX_BUF_MH]          // (the MTP block's entries)
         ldr     x2, [x25, #CTX_DIM]
@@ -1326,7 +1317,8 @@ _start:
         bl      tp_prof_print           // the pool's jobs
         bl      tok_prof_print          // and the ms of each token
         .endif
-        ldr     x0, [x24, #O_SERVE]
+        bl      q35_dn_flush            // what --mtp-spec's last pass owes the
+        ldr     x0, [x24, #O_SERVE]     // states (--serve takes them over)
         cbnz    x0, .Lmtp_report
         mov     x0, #1
         ADR_L   x1, msg_nl
@@ -1769,7 +1761,7 @@ spec_snapshot:
 // SPEC_DMAX; 1 without a Q6_K LM head, whose two-x GEMV mtp_trunk_nextn
 // needs) and their threshold (--mtp-gate, default 0.8), the drafts'
 // probabilities without --mtp-pq when they are compared with it (mtp_wantp),
-// the sets of DeltaNet slots of the states after the first drafts (once;
+// the sets of DeltaNet slots for the histories after the first drafts (once;
 // as many as the MTP block's drafts or --lookup's, lk_n, need)
 spec_setup:
         stp     x29, x30, [sp, #-32]!
@@ -1828,25 +1820,7 @@ spec_setup:
 2:      add     x20, x20, #1
         b       1b
 4:      mov     x19, x20                        // no memory: fewer drafts
-3:      cmp     x19, #1                         // more drafts: dnr_save's
-        b.ls    5f                              // records (once)
-        ADR_L   x9, dn_rbuf
-        ldr     x0, [x9]
-        cbnz    x0, 5f
-        bl      dnr_bytes
-        ADR_L   x9, g_ctx
-        ldr     x10, [x9, #CTX_N_LAYERS]
-        mul     x0, x0, x10
-        mov     x10, #SPEC_BMAX
-        mul     x0, x0, x10
-        bl      sys_mmap_anon
-        cmn     x0, #4096
-        b.hi    6f
-        ADR_L   x9, dn_rbuf
-        str     x0, [x9]
-        b       5f
-6:      mov     x19, #1                         // no memory: one draft
-5:      ADR_L   x9, spec_dmax                   // either at most the sets
+3:      ADR_L   x9, spec_dmax                   // either at most the sets
         ldr     x10, [x9]
         cmp     x10, x19
         csel    x10, x10, x19, ls
@@ -2497,9 +2471,9 @@ msg_usage:
 opts:   .skip   O_SIZE
 spec_next: .skip 8                      // first MTP entry not made
 spec_snap: .skip 8                      // the snapshot's buffer
-spec_dn:  .skip 8                       // the DeltaNet slots a pass writes,
-spec_dn1: .skip 8                       // sets 1 .. SPEC_DMAX - 1 (more drafts:
-spec_dn2: .skip 8                       // the states after the first ones)
+spec_dn:  .skip 8                       // DeltaNet's slots for a pass's drafts,
+spec_dn1: .skip 8                       // a set each (only the history in them
+spec_dn2: .skip 8                       // is used: no memory for the rest)
 spec_dn3: .skip 8
         .if     SPEC_DMAX > 4
         .error  "spec_dn: a set per draft"
