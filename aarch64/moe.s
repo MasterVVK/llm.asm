@@ -707,28 +707,9 @@ moe_few:
         mul     x1, x1, x27
         bl      tp_for
         MPROF   12
-        mov     x26, #0                         // buf_mbx[t] += w_tj output_tj,
-10:     cmp     x26, x22                        // j in order
-        b.hs    13f
-        mov     x20, #0
-11:     ldr     x9, [x19, #CTX_DIM]
-        mul     x10, x26, x9
-        ldr     x0, [x19, #CTX_BUF_MBX]
-        add     x0, x0, x10, lsl #2
-        add     x11, x20, x26, lsl #4           // the slot
-        mov     x12, #(MF_KMAX * 4)
-        ADR_L   x1, mf_o
-        madd    x1, x11, x12, x1
-        ADR_L   x12, mf_w
-        add     x12, x12, x26, lsl #6
-        ldr     s0, [x12, x20, lsl #2]
-        mov     x2, x9
-        bl      moe_axpy
-        add     x20, x20, #1
-        cmp     x20, x25
-        b.lo    11b
-        add     x26, x26, #1
-        b       10b
+        ADR_L   x0, mf_acc_item                 // buf_mbx[t] += w_tj output_tj,
+        lsl     x1, x22, #2                     // j in order
+        bl      tp_for
 13:     MPROF   13
         mov     x0, #0
         b       99f
@@ -739,6 +720,44 @@ moe_few:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #96
+        ret
+
+// void mf_acc_item(uint64 i x0): quarter i mod 4 of token t = i / 4's row of
+// buf_mbx += w_tj times output_tj's, j in order
+mf_acc_item:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x9, g_ctx
+        lsr     x10, x0, #2                     // t
+        and     x11, x0, #3
+        ldr     x12, [x9, #CTX_DIM]
+        lsr     x20, x12, #2                    // values (dim a multiple of 32)
+        mul     x11, x11, x20                   // from
+        madd    x12, x10, x12, x11
+        ldr     x19, [x9, #CTX_BUF_MBX]
+        add     x19, x19, x12, lsl #2
+        ADR_L   x21, mf_o                       // the token's slots
+        mov     x12, #(MF_KMAX * 4 * MOE_MAX_USED)
+        madd    x21, x10, x12, x21
+        add     x21, x21, x11, lsl #2
+        ADR_L   x22, mf_w
+        add     x22, x22, x10, lsl #6
+        ADR_L   x9, mf_st
+        ldr     x23, [x9, #MF_NU]
+1:      mov     x0, x19
+        mov     x1, x21
+        ldr     s0, [x22], #4
+        mov     x2, x20
+        bl      moe_axpy
+        add     x21, x21, #(MF_KMAX * 4)
+        subs    x23, x23, #1
+        b.ne    1b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
         ret
 
 // mf_chunks: mf_st's chunk of an expert's MF_ROWS rows (an eighth, whole
