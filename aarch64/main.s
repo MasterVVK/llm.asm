@@ -983,8 +983,8 @@ _start:
         ldr     x17, [x15]
         ADR_L   x14, dn_delta
         str     x17, [x14]
-        mov     x17, #1                 // QSA past the budget one token at a
-        ADR_L   x14, qp_g1              // time, as decode
+        mov     x17, #1                 // the attention of its tokens as decode's
+        ADR_L   x14, qp_g1              // (attn_kv_pass)
         str     x17, [x14]
         mov     x0, x12
         add     x1, x11, x13            // P + 1 + nd

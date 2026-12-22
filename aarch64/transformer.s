@@ -17,6 +17,7 @@
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, g_lmh_wt, emb_row, g_emb_rs
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
         .global msg_npu_err, g_ovl_path
+        .global ap_scores4, ap_scores4_256, ap_vl4k, kv_f16_f32
 
         .macro ALIGN64 reg
         add     \reg, \reg, #63
@@ -5700,7 +5701,8 @@ ak_vl_item:
         ADR_L   x12, ap_vl4k
         cmp     x14, #256
         cset    x9, eq
-        ldr     x9, [x12, x9, lsl #3]
+        lsl     x9, x9, #4
+        ldr     x9, [x12, x9]
         str     x9, [sp, #AKV_VL4]
         ADR_L   x9, g_kv16
         ldr     x10, [x9]
@@ -5865,8 +5867,8 @@ ak_vl_item:
         fmla    v30.4s, \c\().4s, v11.s[\l]
         fmla    v31.4s, \d\().4s, v11.s[\l]
         .endm
-        .macro  AP_VALUES4 hd
-        cbz     x2, 1f
+        .macro  AV4_IN hd               // the sums of 16 outputs of 4 heads: from
+        cbz     x2, 1f                  // zero, or on from the stored ones
         movi    v16.4s, #0
         movi    v17.4s, #0
         movi    v18.4s, #0
@@ -5895,15 +5897,10 @@ ak_vl_item:
         add     x9, x9, #(4 * \hd)
         ldp     q28, q29, [x9]
         ldp     q30, q31, [x9, #32]
-2:      add     x11, x5, x0, lsl #2     // weights of position x0: head h
-        add     x12, x11, x4            // h + 1
-        add     x13, x12, x4            // h + 2
-        add     x14, x13, x4            // h + 3
-        mov     x10, x6
-        sub     x15, x1, x0
-        subs    x15, x15, #4
-        b.lo    4f
-3:      ldr     q8, [x11], #16          // positions t .. t + 3 of each head
+2:
+        .endm
+        .macro  AV4_ROWS4               // 4 rows from x10 on by the next weights
+        ldr     q8, [x11], #16          // positions t .. t + 3 of each head
         ldr     q9, [x12], #16
         ldr     q10, [x13], #16
         ldr     q11, [x14], #16
@@ -5919,12 +5916,9 @@ ak_vl_item:
         ldp     q6, q7, [x10, #(12 * AK_VS + 32)]
         AV4_POS v0, v1, v2, v3, 2
         AV4_POS v4, v5, v6, v7, 3
-        add     x10, x10, #(16 * AK_VS)
-        subs    x15, x15, #4
-        b.hs    3b
-4:      adds    x15, x15, #4
-        b.eq    6f
-5:      ldr     s8, [x11], #4           // the last positions one at a time
+        .endm
+        .macro  AV4_ROW                 // one row, x10 on to the next
+        ldr     s8, [x11], #4
         ldr     s9, [x12], #4
         ldr     s10, [x13], #4
         ldr     s11, [x14], #4
@@ -5932,9 +5926,9 @@ ak_vl_item:
         ldp     q2, q3, [x10, #32]
         AV4_POS v0, v1, v2, v3, 0
         add     x10, x10, #(4 * AK_VS)
-        subs    x15, x15, #1
-        b.ne    5b
-6:      stp     q16, q17, [x3]
+        .endm
+        .macro  AV4_OUT hd
+        stp     q16, q17, [x3]
         stp     q18, q19, [x3, #32]
         add     x9, x3, #(4 * \hd)
         stp     q20, q21, [x9]
@@ -5947,15 +5941,72 @@ ak_vl_item:
         stp     q30, q31, [x9, #32]
         ret
         .endm
+        .macro  AP_VALUES4 hd
+        AV4_IN  \hd
+        add     x11, x5, x0, lsl #2     // weights of position x0: head h
+        add     x12, x11, x4            // h + 1
+        add     x13, x12, x4            // h + 2
+        add     x14, x13, x4            // h + 3
+        mov     x10, x6
+        sub     x15, x1, x0
+        subs    x15, x15, #4
+        b.lo    4f
+3:      AV4_ROWS4
+        add     x10, x10, #(16 * AK_VS)
+        subs    x15, x15, #4
+        b.hs    3b
+4:      adds    x15, x15, #4
+        b.eq    6f
+5:      AV4_ROW                         // the last positions one at a time
+        subs    x15, x15, #1
+        b.ne    5b
+6:      AV4_OUT \hd
+        .endm
 ap_values4:
         AP_VALUES4 128
 ap_values4_256:                         // heads of 256 values
         AP_VALUES4 256
 
+// ap_values4m: ap_values4 over the rows whose bits are set in x7 (attnpass.s):
+// row r of up to 64 at x6 + r 4 AK_VS, in blocks of 4 with all or none of
+// them, but for the last block, of which the first ones. The weights of these
+// rows lie one after the other: head h's from x5 on, the others' x4 bytes
+// apart. Outputs, x2 and the order as in ap_values4. Leaf, clobbers x7,
+// x9-x15, v0-v31.
+        .macro  AP_VALUES4M hd
+        AV4_IN  \hd
+        mov     x11, x5
+        add     x12, x11, x4
+        add     x13, x12, x4
+        add     x14, x13, x4
+        cbz     x7, 6f
+3:      rbit    x9, x7
+        clz     x9, x9                  // the next block's first row
+        add     x10, x6, x9, lsl #(AK_VSH + 2)
+        lsr     x15, x7, x9
+        and     x15, x15, #15
+        cmp     x15, #15
+        b.ne    5f
+        lsl     x15, x15, x9
+        AV4_ROWS4
+        bics    x7, x7, x15
+        b.ne    3b
+        b       6f
+5:      AV4_ROW                         // the last block's
+        lsr     x15, x15, #1
+        cbnz    x15, 5b
+6:      AV4_OUT \hd
+        .endm
+ap_values4m:
+        AP_VALUES4M 128
+ap_values4m_256:
+        AP_VALUES4M 256
+
         .pushsection .rodata
         .balign 8
-ap_vl4k:                                // ap_values4 by head size: 128, 256
-        .quad   ap_values4, ap_values4_256
+ap_vl4k:                                // ap_values4, ap_values4m by head size:
+        .quad   ap_values4, ap_values4m // 128,
+        .quad   ap_values4_256, ap_values4m_256         // 256
         .popsection
 
 // void attn_tri_dec(uint64 kv head x0, uint64 variant x1) — decode attention

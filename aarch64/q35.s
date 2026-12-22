@@ -1369,13 +1369,19 @@ q35_prefill:
         bl      tp_for
         bl      gpux_apost                      // their jobs, one per head group
         MPROF   19
+        mov     x23, #0
         ldr     x0, [x19, #CTX_Q4F]             // QSA (qsa.s): the indexer of the
-        tbz     x0, #2, .Lqp_dense              // pass; with a token past its
-        mov     x0, x24                         // budget, each token alone
+        tbz     x0, #2, .Lqp_noqsa              // pass, whether a token of it is
+        mov     x0, x24                         // past the budget
         mov     x1, x26
         mov     x2, x25
         bl      qsa_pf
-        cbnz    x0, .Lqp_qsa
+        mov     x23, x0
+.Lqp_noqsa:
+        ADR_L   x9, qp_g1                       // a pass of --mtp-spec: its tokens
+        ldr     x9, [x9]                        // over their rows at once
+        cbnz    x9, .Lqp_kvp                    // (attnpass.s)
+        cbnz    x23, .Lqp_qsa
 .Lqp_dense:
         ldr     x0, [x19, #CTX_HEAD_DIM]        // heads of 128 or 256 values, an
         mov     x10, #256                       // even count per kv head: pairs
@@ -1410,6 +1416,24 @@ q35_prefill:
         ADR_L   x9, ap_qsrc
         str     xzr, [x9]
         b       .Lqp_out
+.Lqp_kvp:
+        ADR_L   x9, ap_qsrc                     // q from the rows of buf_dnb
+        ldr     x0, [x28, #QP_DNB]
+        ldr     x1, [x28, #QP_ROW]
+        stp     x0, x1, [x9]
+        mov     x0, x24
+        mov     x1, x26
+        mov     x2, x25
+        mov     x3, x23
+        bl      attn_kv_pass
+        ADR_L   x9, ap_qsrc
+        str     xzr, [x9]
+        cbnz    x0, 1f
+        cbnz    x23, .Lqp_qsa                   // (not a pass it takes)
+        b       .Lqp_dense
+1:      bl      gpux_apass_end                  // (no GPU job reaches here)
+        MPROF   20
+        b       .Lqp_out
 .Lqp_tok:
         mov     x23, #0                         // each token's attention
 9:      cmp     x23, x26
@@ -1443,12 +1467,13 @@ q35_prefill:
         ADR_L   x9, ap_qsrc                     // QSA_G tokens (tp_ab_b of them
         ldr     x0, [x28, #QP_DNB]              // from fb_t0), each over the union
         ldr     x1, [x28, #QP_ROW]              // of their rows with a mask of its
-        stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache;
-                                                // --mtp-spec (qp_g1) one token at a time:
-                                                // the union is then the token's own
-                                                // rows, in the lanes decode adds
-                                                // them, so the pass is decode's
-                                                // bit for bit past the budget too
+        stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache; a
+                                                // pass of --mtp-spec (qp_g1) that
+                                                // attn_kv_pass does not take one
+                                                // token at a time: the union is then
+                                                // the token's own rows, in the lanes
+                                                // decode adds them, so the pass is
+                                                // decode's bit for bit here too
         mov     x23, #0
 .Lqp_qsa_grp:
         cmp     x23, x26
@@ -3417,8 +3442,8 @@ dn_pend:  .skip 8                               // --mtp-spec: the drafts taken 
                                                 // updates the trunk's S lacks
 dn_hsrc:  .skip 8                               // the last one's set of slots minus
                                                 // the trunk's (its history)
-qp_g1:    .skip 8                               // 1: a pass of --mtp-spec (QSA's
-                                                // groups of one token)
+qp_g1:    .skip 8                               // 1: a pass of --mtp-spec (its
+                                                // attention: attn_kv_pass)
 dn_rbuf:  .skip 8                               // the drafts' records [layer][SPEC_BMAX]
 dnr_p:    .skip 32                              // a layer's: the first, a record's
                                                 // bytes, delta's and the decays' offsets

@@ -29,13 +29,15 @@
 // softmax's sums then take the token's own rows in other lanes than the
 // token-by-token path, so the logits differ from it in the last bits: on
 // an 8-layer Qwen4 copy after 4181 tokens a cosine of 0.99991 between the
-// two, each 0.99914-0.99919 from the float64 reference.
+// two, each 0.99914-0.99919 from the float64 reference. A pass of --mtp-spec
+// lists the union of its tokens' blocks (qsa_pass), and attn_kv_pass
+// (attnpass.s) gives each token the sums of decode, bit for bit.
 // ============================================================================
         .include "constants.s"
 
         .text
         .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
-        .global qsa_pf_pre
+        .global qsa_pf_pre, qsa_pass
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
 // after the arena, when Q4F_QSA), as offsets first and then one mapping: the
@@ -137,6 +139,20 @@ qsa_init:
         mov     x9, #(QSA_G * 8)
         mul     x9, x9, x10
         QALLOC  qsa_mask, x9                    // [QSA_G][row words]
+        lsl     x9, x21, #2
+        QALLOC  qsa_bl, x9                      // [blocks] a pass's union
+        lsr     x10, x21, #4
+        add     x10, x10, #1
+        ADR_L   x11, aq_st
+        str     x10, [x11, #AQ_WS]
+        mov     x9, #(QSA_G * 8)
+        mul     x9, x9, x10
+        QALLOC  aq_st + AQ_BM, x9               // [QSA_G][AQ_WS] its tokens' rows
+        ADR_L   x10, aq_st
+        ldr     x10, [x10, #AQ_WS]
+        mov     x9, #(QSA_G * 4)
+        mul     x9, x9, x10
+        QALLOC  aq_st + AQ_BR, x9               // [QSA_G][AQ_WS]
         ADR_L   x26, qsa_pk                     // the blocks' keys of each layer
         mov     x12, #0                         // with an indexer (0 without)
 1:      cmp     x12, x22
@@ -155,7 +171,7 @@ qsa_init:
         cmn     x0, #4096
         b.hi    9f
         mov     x25, x0
-        .irp    sym, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask
+        .irp    sym, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR"
         QRELOC  \sym
         .endr
         ADR_L   x9, qsa_st
@@ -573,6 +589,167 @@ qsa_pf_grp:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #96
+        ret
+
+// void qsa_pass(uint64 layer x0, uint64 n x1, uint64 pos0 x2): for the n
+// tokens (at most QSA_G) of a pass of --mtp-spec at pos0, at least one of them
+// past the budget, their queries from qsa_pf, the rows each attends to as
+// decode picks them (qsa_pick): past the budget its keep blocks of the highest
+// scores and its incomplete block, else every row up to it. In aq_st for
+// attn_kv_pass: the blocks any of them needs in position order (AQ_BL, AQ_NB),
+// each token's rows of them as bits (AQ_BM, AQ_BR; of its incomplete block
+// those up to it) and their number (AQ_N). The picks and the bits of the
+// tokens run on the pool. A layer without an indexer: nothing (all rows)
+qsa_pass:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        str     x23, [sp, #48]
+        ADR_L   x9, qsa_pk
+        ldr     x9, [x9, x0, lsl #3]
+        cbz     x9, 9f
+        mov     x20, x1
+        ADR_L   x9, qsa_gp
+        stp     x0, xzr, [x9]
+        ADR_L   x9, qsa_ginfo                   // t and its visible blocks
+        mov     x10, x1
+1:      add     x11, x2, #1
+        lsr     x11, x11, #2
+        stp     x2, x11, [x9], #16
+        add     x2, x2, #1
+        subs    x10, x10, #1
+        b.ne    1b
+        sub     x21, x2, #1                     // the last token's position
+        ADR_L   x0, qsa_pick_item               // their keep blocks
+        bl      tp_for
+        ADR_L   x9, qsa_keep
+        ldr     x13, [x9]
+        ADR_L   x9, qsa_bw
+        ldr     x14, [x9]
+        ADR_L   x9, qsa_gbm
+        ldr     x9, [x9]
+        ADR_L   x10, qsa_ginfo
+        mov     x15, x20
+2:      ldp     x11, x12, [x10], #16
+        cmp     x12, x13                        // within the budget: every
+        b.hi    4f                              // visible block
+        mov     x16, x9
+        mov     x17, x12
+        mov     x0, #-1
+3:      subs    x17, x17, #64
+        b.lo    31f
+        str     x0, [x16], #8
+        b       3b
+31:     lsl     x0, x0, x12                     // (shifts are mod 64)
+        mvn     x0, x0
+        str     x0, [x16]
+4:      and     x11, x11, #(QSA_B - 1)          // its incomplete block
+        cmp     x11, #(QSA_B - 1)
+        b.eq    5f
+        lsr     x16, x12, #6
+        ldr     x0, [x9, x16, lsl #3]
+        mov     x17, #1
+        lsl     x17, x17, x12
+        orr     x0, x0, x17
+        str     x0, [x9, x16, lsl #3]
+5:      add     x9, x9, x14, lsl #3
+        subs    x15, x15, #1
+        b.ne    2b
+        ADR_L   x9, qsa_gbm                     // the blocks of any of them
+        ldr     x9, [x9]
+        ADR_L   x10, qsa_bl
+        ldr     x10, [x10]
+        mov     x22, x10
+        lsr     x21, x21, #8                    // the last word of a bitmap
+        mov     x11, #0
+6:      mov     x12, #0
+        mov     x15, x20
+        add     x16, x9, x11, lsl #3
+7:      ldr     x0, [x16]
+        orr     x12, x12, x0
+        add     x16, x16, x14, lsl #3
+        subs    x15, x15, #1
+        b.ne    7b
+        lsl     x17, x11, #6
+8:      cbz     x12, 81f
+        rbit    x15, x12
+        clz     x15, x15
+        add     x15, x15, x17
+        lsl     w15, w15, #2                    // its first row
+        str     w15, [x10], #4
+        sub     x15, x12, #1
+        and     x12, x12, x15
+        b       8b
+81:     add     x11, x11, #1
+        cmp     x11, x21
+        b.ls    6b
+        sub     x10, x10, x22
+        lsr     x10, x10, #2
+        ADR_L   x9, aq_st
+        str     x10, [x9, #AQ_NB]
+        str     x22, [x9, #AQ_BL]
+        ADR_L   x0, qsa_pass_item
+        mov     x1, x20
+        bl      tp_for
+9:      ldr     x23, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void qsa_pass_item(uint64 k x0): token k's rows of qsa_pass's union, a bit
+// each, 4 a block, and before each word of them their count so far. Leaf.
+qsa_pass_item:
+        ADR_L   x9, qsa_ginfo
+        add     x9, x9, x0, lsl #4
+        ldp     x1, x2, [x9]                    // t, its visible blocks
+        and     x1, x1, #(QSA_B - 1)
+        mov     x3, #2                          // the bits of its incomplete
+        lsl     x3, x3, x1                      // block: rows up to t
+        sub     x3, x3, #1
+        ADR_L   x9, qsa_gbm
+        ldr     x4, [x9]
+        ADR_L   x9, qsa_bw
+        ldr     x9, [x9]
+        mul     x9, x9, x0
+        add     x4, x4, x9, lsl #3              // its block bitmap
+        ADR_L   x5, aq_st
+        ldp     x6, x7, [x5, #AQ_BM]
+        ldr     x9, [x5, #AQ_WS]
+        mul     x9, x9, x0
+        add     x6, x6, x9, lsl #3              // its words
+        add     x7, x7, x9, lsl #2
+        ldr     x8, [x5, #AQ_NB]
+        ldr     x9, [x5, #AQ_BL]
+        mov     x10, #0                         // its rows so far
+1:      mov     x11, #0                         // a word: 16 blocks
+        mov     x12, #0
+2:      ldr     w13, [x9], #4
+        lsr     w13, w13, #2                    // block s
+        lsr     x14, x13, #6
+        ldr     x14, [x4, x14, lsl #3]
+        lsr     x14, x14, x13
+        tbz     x14, #0, 3f
+        mov     x15, #15
+        cmp     x13, x2
+        csel    x15, x3, x15, eq
+        lsl     x15, x15, x12
+        orr     x11, x11, x15
+3:      add     x12, x12, #4
+        subs    x8, x8, #1
+        b.eq    4f
+        cmp     x12, #64
+        b.ne    2b
+4:      str     x11, [x6], #8
+        str     w10, [x7], #4
+        fmov    d0, x11
+        cnt     v0.8b, v0.8b
+        addv    b0, v0.8b
+        umov    w13, v0.b[0]
+        add     x10, x10, x13
+        cbnz    x8, 1b
+        add     x5, x5, #AQ_N
+        str     x10, [x5, x0, lsl #3]
         ret
 
 // void qsa_rbm_set(uint64 lo x0, uint64 hi x1): bits lo .. hi of the row
@@ -1112,3 +1289,4 @@ qsa_nr:   .skip 8               // rows of the union
 qsa_gbm:  .skip 8               // [QSA_G][qsa_bw] the tokens' blocks
 qsa_mask: .skip 8               // [QSA_G][row words] the tokens' rows of the union
 qsa_ginfo: .skip (16 * QSA_G)   // t and the visible blocks of each token
+qsa_bl:   .skip 8               // [blocks] first rows of the blocks of a pass's union (qsa_pass)

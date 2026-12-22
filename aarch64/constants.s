@@ -569,6 +569,20 @@
         .endr
         .endm
 
+// aq_st (attnpass.s): the attention of a pass of --mtp-spec
+        .equ AQ_NB,     0               // blocks of 4 rows in the union of its tokens' rows
+        .equ AQ_NW,     8               // words of 16 of them
+        .equ AQ_BL,     16              // u32 [AQ_NB] their first rows (0: the cache in order)
+        .equ AQ_M,      24              // tokens
+        .equ AQ_POS,    32              // the position of the first
+        .equ AQ_RS,     40              // bytes of a head's scores
+        .equ AQ_SS,     48              // of a token's
+        .equ AQ_BM,     56              // u64 [tokens][AQ_WS] a bit per row of the union: its own
+        .equ AQ_BR,     64              // u32 [tokens][AQ_WS] how many of them before the word
+        .equ AQ_WS,     72
+        .equ AQ_N,      80              // u64 [QSA_G] rows of each token
+        .equ AQ_ST,     (AQ_N + 8 * QSA_G)
+
         .ifndef PF4                     // the prefetch distance of the GEMV copies for four or
         .equ    PF4, 512                // more A76 (bytes of weights ahead): 512 by the board's
         .endif                          // decode shapes (window 83's dkbench), 1024 before
