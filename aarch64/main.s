@@ -639,9 +639,11 @@ _start:
         b.ls    4f
         ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill
         cbz     x0, 44f
+        bl      pr_nologits             // its next token by the codes, or none?
+        cmp     x0, #0
+        cset    x2, eq                  // else the logits
         ldr     x0, [x25, #CTX_BUF_PROMPT]
         mov     x1, x23
-        mov     x2, #1
         ldr     x3, [x24, #O_BATCH]     // passes on the NPU: at most these
         ldr     x4, [x24, #O_START]     // from a snapshot's position (--serve)
         bl      q35_prefill
@@ -713,11 +715,20 @@ _start:
 46:     add     x26, x26, #1
         b       4b
 5:      ADR_L   x9, g_npu_on            // the NPU's fp16 outputs became inf
-        ldr     x9, [x9]                // (beyond 65504) when the logits are
-        cbz     x9, 59f                 // not finite: the prompt again on the
-        ldr     x0, [x25, #CTX_BUF_LOGITS] // CPU
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      npu_finite
+        ldr     x9, [x9]                // (beyond 65504) when the logits, or
+        cbz     x9, 59f                 // the last token's streams, are not
+        ldr     x0, [x25, #CTX_BUF_LOGITS] // finite: the prompt again on the
+        ldr     x1, [x25, #CTX_VOCAB_SIZE] // CPU
+        ADR_L   x9, pr_how
+        ldr     x9, [x9]
+        cbz     x9, 51f
+        ldr     x0, [x25, #CTX_BUF_MH]
+        ldr     x1, [x25, #CTX_DIM]
+        lsl     x1, x1, #2              // HC dim values
+        sub     x9, x23, #1
+        mul     x9, x9, x1
+        add     x0, x0, x9, lsl #2
+51:     bl      npu_finite
         cbnz    x0, 59f
         ADR_L   x9, g_npu_on
         str     xzr, [x9]
@@ -754,7 +765,14 @@ _start:
         ldr     x23, [x9]
         b       .Lsrv_part
 57:     bl      srv_snapshot
-58:     bl      sys_clock_ns
+58:     ADR_L   x9, pr_how              // the first token by the codes
+        ldr     x9, [x9]
+        cbz     x9, 581f
+        mov     x0, x23
+        mov     x1, #1
+        ADR_L   x2, mtp_dr
+        bl      mtp_sure_heads
+581:    bl      sys_clock_ns
         str     x0, [x24, #O_T1]
         ldr     x0, [x24, #O_GPU]       // --gpu: what the GPU took of the prompt
         cbz     x0, .Lgpu_reported
@@ -775,10 +793,17 @@ _start:
         bl      sys_write_all
         mov     x0, x27
         bl      sys_close
-6:      ldr     x0, [x25, #CTX_BUF_LOGITS]
+6:      ADR_L   x9, hn_tok
+        ldr     x0, [x9]
+        ADR_L   x9, pr_how
+        ldr     x9, [x9]
+        cbnz    x9, 64f
+        ldr     x0, [x25, #CTX_BUF_LOGITS]
         ldr     x1, [x25, #CTX_VOCAB_SIZE]
         bl      argmax_f32
-        mov     x27, x0                 // next token
+64:     mov     x27, x0                 // next token
+        mov     x28, #0                 // n_gen
+        mov     x26, x23                // pos
         bl      lk_setup                // --lookup: its drafts a pass (lk_n)
         // Each --serve request has its own draft counts and stage timings.
         ADR_L   x9, mtp_drafts
@@ -798,9 +823,35 @@ _start:
         stp     xzr, xzr, [x9]
         stp     xzr, xzr, [x9, #16]
         str     xzr, [x9, #32]
-        ADR_L   x9, spec_next           // the MTP block's entries of the prompt
-        str     x23, [x9]               // and of its last token are made below
-        ldr     x0, [x24, #O_MTPS]      // --mtp-stats, --mtp-spec: the MTP
+        ADR_L   x9, mtp_from            // the first entry the MTP block lacks
+        ldr     x10, [x9]
+        ADR_L   x9, spec_next
+        str     x10, [x9]
+        ldr     x0, [x24, #O_MTPSPEC]   // spec_mtp: the MTP block drafts in the
+        ADR_L   x9, mtp_on              // spec loop
+        ldr     x9, [x9]
+        cmp     x0, #0
+        csel    x9, x9, xzr, ne
+        ADR_L   x10, spec_mtp
+        str     x9, [x10]
+        ADR_L   x10, lk_n               // that loop (or --lookup's): the first
+        ldr     x10, [x10]              // token out now, before the block's
+        orr     x9, x9, x10             // entries of the prompt and the first
+        cbz     x9, 65f                 // drafts
+        bl      spec_bufs
+        cbz     x0, 65f
+        ADR_L   x9, g_npu_on
+        str     xzr, [x9]
+        ldr     x9, [x25, #CTX_BUF_PROMPT]
+        str     w27, [x9, x26, lsl #2]  // at n_prompt
+        bl      sys_clock_ns            // decoding's time starts here
+        str     x0, [x24, #O_T2]
+        SPEC_EMIT
+        ldr     x0, [x24, #O_MAX_TOK]   // -n 1: no drafts for it
+        mov     x21, #1
+        cmp     x28, x0
+        b.hs    8f
+65:     ldr     x0, [x24, #O_MTPS]      // --mtp-stats, --mtp-spec: the MTP
         ldr     x9, [x24, #O_MTPSPEC]   // block's entries of the prompt, then its
         orr     x0, x0, x9              // first draft (the next token's next;
         cbz     x0, 60f                 // with --mtp-draft the next drafts)
@@ -816,6 +867,8 @@ _start:
         sub     x2, x23, #1             // the last request made with its own
                                         // next token, or the first it lacks)
         bl      mtp_prefill
+        ADR_L   x9, spec_next           // (with the last token's, made below)
+        str     x23, [x9]
         ldr     x9, [x24, #O_MTPSPEC]
         cbz     x9, .Lfirst_draft
         ldr     x9, [x24, #O_MAX_TOK]
@@ -858,18 +911,13 @@ _start:
         ldr     x1, [x24, #O_MAX_TOK]
         sub     x1, x1, #2              // first token and the pass's bonus
         bl      spec_chain_n
-60:     ldr     x0, [x24, #O_MTPSPEC]   // spec_mtp: the MTP block drafts in
-        ADR_L   x9, mtp_on              // the spec loop. --lookup: lk_first,
-        ldr     x9, [x9]                // its drafts before the block's
-        cmp     x0, #0                  // (without the block, or with
-        csel    x9, x9, xzr, ne         // --lookup-first), else only where
-        ADR_L   x10, spec_mtp           // the block has none; lk_min; its
-        str     x9, [x10]               // first drafts, from the text up to
-        ADR_L   x10, lk_src             // the first token at n_prompt
-        str     xzr, [x10]              // (without the block the sets of
-        ADR_L   x10, lk_n               // slots first)
-        ldr     x10, [x10]
-        cbz     x10, 62f
+60:     ADR_L   x9, spec_mtp            // --lookup: lk_first, its drafts before
+        ldr     x9, [x9]                // the block's (without the block, or
+        ADR_L   x10, lk_src             // with --lookup-first), else only where
+        str     xzr, [x10]              // the block has none; lk_min; its first
+        ADR_L   x10, lk_n               // drafts, from the text up to the first
+        ldr     x10, [x10]              // token at n_prompt (without the block
+        cbz     x10, 62f                // the sets of slots first)
         ldr     x11, [x24, #O_LOOKFIRST]
         cmp     x9, #0
         csinc   x11, x11, xzr, ne
@@ -911,8 +959,10 @@ _start:
         ldr     x9, [x9]                // A76 and A55 the A55 threads sit it out
         ADR_L   x10, tp_little_off      // (they took each token longer than the
         str     x9, [x10]               // A76 alone)
+        cbnz    x28, .Ltimed
         bl      sys_clock_ns
         str     x0, [x24, #O_T2]
+.Ltimed:
         .ifdef MOE_PROF
         ADR_L   x9, tp_prof             // the pool's jobs of generation only
         stp     xzr, xzr, [x9]
@@ -921,8 +971,6 @@ _start:
         str     xzr, [x9]
         bl      tok_prof_mark
         .endif
-        mov     x28, #0                 // n_gen
-        mov     x26, x23                // pos
         // --mtp-spec: greedy decode in passes of the trunk over
         // one confirmed token at P (x26) and up to four drafts at P+1...
         // The trunk's DeltaNet states end each pass after the confirmed token;
@@ -943,38 +991,7 @@ _start:
         // (its first draft below --mtp-first); with --lookup-first, or without
         // the block, they come first (lk_first) and the block's entries wait
         // until it drafts again (mtp_draft_from makes them from spec_next on).
-        ADR_L   x9, spec_mtp            // --mtp-spec with the MTP block, or
-        ldr     x0, [x9]                // --lookup
-        ADR_L   x9, lk_n
-        ldr     x9, [x9]
-        orr     x0, x0, x9
-        cbz     x0, 7f
-        ADR_L   x9, spec_snap           // the snapshot's buffer, once (--serve
-        ldr     x0, [x9]                // comes here for each request)
-        cbnz    x0, 79f
-        bl      dnr_bytes               // the drafts' records for DeltaNet's
-        ldr     x10, [x25, #CTX_N_LAYERS] // states
-        mul     x0, x0, x10
-        mov     x10, #SPEC_BMAX
-        mul     x0, x0, x10
-        bl      sys_mmap_anon
-        cmn     x0, #4096
-        b.hi    7f
-        ADR_L   x9, dn_rbuf
-        str     x0, [x9]
-        bl      q35_snap_bytes
-        bl      sys_mmap_anon
-        cmn     x0, #4096
-        b.hi    7f
-        ADR_L   x9, spec_snap
-        str     x0, [x9]
-        ADR_L   x9, spec_dn             // its first g_dn_bytes: the other
-        str     x0, [x9]                // DeltaNet slots
-79:     ADR_L   x9, g_npu_on
-        str     xzr, [x9]
-        ldr     x9, [x25, #CTX_BUF_PROMPT]
-        str     w27, [x9, x26, lsl #2]  // the first token, at n_prompt
-        SPEC_EMIT
+        cbz     x28, 7f                 // (its first token is out)
 80:     ldr     x0, [x24, #O_MAX_TOK]   // -n reached: no pass after it
         mov     x21, #1
         cmp     x28, x0
@@ -1915,8 +1932,12 @@ srv_reuse:
         b.lo    4b
         bl      srv_forget
         cbz     x20, 6f
-        ADR_L   x9, mtp_from            // (the entry of its last position has
-        sub     x10, x20, #1            // the next token)
+        ADR_L   x9, srv_mfrom           // (the entry of its last position has
+        ldr     x9, [x9]                // the next token; an answer that ended
+        sub     x10, x20, #1            // with its first token left the
+        cmp     x9, x10                 // prompt's out)
+        csel    x10, x9, x10, lo
+        ADR_L   x9, mtp_from
         str     x10, [x9]
         ADR_L   x9, srv_slot
         add     x9, x9, x21, lsl #4
@@ -2107,6 +2128,60 @@ srv_live:
         b       5b
 9:      ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 pr_nologits(void) -> x0: whether the prompt runs without logits, and
+// pr_how: 1 when its next token comes from the codes of --head-pq (v7 with
+// --mtp-spec; not with --dump-logits or --head-log, nor for a request that
+// asks for the whole head), or when its part ends at a snapshot (srv_want).
+// Leaf, x9, x10. x24, x25 as in main.
+pr_nologits:
+        mov     x0, #0
+        ldr     x9, [x25, #CTX_IS_Q4]
+        cbz     x9, 2f
+        ADR_L   x9, srv_want
+        ldr     x9, [x9]
+        cbnz    x9, 1f
+        SURE_ON x9, 2f
+        ldr     x9, [x24, #O_DUMP]
+        ADR_L   x10, g_hlog_fd
+        ldr     x10, [x10]
+        orr     x9, x9, x10
+        cbnz    x9, 2f
+1:      mov     x0, #1
+2:      ADR_L   x9, pr_how
+        str     x0, [x9]
+        ret
+
+// uint64 spec_bufs(void) -> x0: the buffers of --mtp-spec's loop, once (--serve
+// comes for each request): the drafts' records for DeltaNet's states and the
+// snapshot, whose first g_dn_bytes are the other DeltaNet slots; 0: no memory
+spec_bufs:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, spec_snap
+        ldr     x0, [x9]
+        cbnz    x0, 9f
+        bl      dnr_bytes
+        ldr     x10, [x25, #CTX_N_LAYERS]
+        mul     x0, x0, x10
+        mov     x10, #SPEC_BMAX
+        mul     x0, x0, x10
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    8f
+        ADR_L   x9, dn_rbuf
+        str     x0, [x9]
+        bl      q35_snap_bytes
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    8f
+        ADR_L   x9, spec_snap
+        str     x0, [x9]
+        ADR_L   x9, spec_dn
+        str     x0, [x9]
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x29, x30, [sp], #16
         ret
 
 // void spec_settle(uint64 a x0): after a --mtp-spec pass with drafts from
@@ -2942,6 +3017,7 @@ srv_want: .skip 8                       // runs first (0: at once), for a snapsh
 srv_wslot: .skip 8                      // there into this slot
 srv_kept: .skip 8                       // the tokens at its start not run
 mtp_from: .skip 8                       // the first MTP entry a prompt makes
+pr_how:   .skip 8                       // 1: the prompt ran without logits
 spec_ph:  .skip 8                       // --mtp-spec: 0 between two passes, 1
                                         // the tokens of a pass with drafts go
                                         // out, 2 that of one without
