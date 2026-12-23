@@ -7,13 +7,14 @@ get its own answer, all of it. The ways: the connection reset (RST) or closed (F
 of the answer, while waiting for another's turn; with a stream and without; in a chat that goes on (the engine's KEEP
 flag). Then many clients at once, a third of which leave. A long answer has to end soon after its client has left, also
 where nothing is written to it for long (no stream, a call of a tool), and when the client stays connected and takes
-nothing (as one that has lost its network). Last, an engine that does not end an answer nobody wants: the server has to
-give up, not to go on."""
+nothing (as one that has lost its network). Then an engine that does not end an answer nobody wants: the server has to
+give up, not to go on. Last, how a request's tokens are to be drawn ("temperature" and its neighbours): the engine gets
+these settings with every request, and a wrong one is refused."""
 import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
-KEEP = 1 << 13
+KEEP, DRAW = 1 << 13, 1 << 17
 PROMPT_S, TOKEN_S, TOKENS = 0.12, 0.01, 12
 LONG = {b"long": (400, b" word"), b"call": (400, b" word"), b"flood": (30000, b" " + b"word" * 256)}
 CALL = b"<tool_call>\n<function=f>\n<parameter=a>\n"
@@ -42,6 +43,7 @@ def engine():
         if take(3) != b"EQ1":
             sys.exit(1)             # out of step with the client
         n, limit, flags = struct.unpack("<III", take(12))
+        draw = take(32) if flags & DRAW else b""
         text = take(n)
         if flags & KEEP:
             kept = struct.unpack("<I", text[:4])[0]
@@ -65,11 +67,11 @@ def engine():
                 time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
         had = len(text) + sent
         o.write(struct.pack("<IIIIQQII", END, why, len(text), sent, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
-        log.write("%s %d %s\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole"))
+        log.write("%s %d %s %s\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole", draw.hex() or "none"))
 
 
 class Server:
-    def __init__(self, serve, left_s=None, client_s=None):
+    def __init__(self, serve, left_s=None, client_s=None, args=()):
         self.dir = tempfile.TemporaryDirectory()
         d = self.dir.name
         with open(d + "/model", "wb") as f:
@@ -85,7 +87,7 @@ class Server:
         if client_s:
             code += "if serve.Handler.timeout: serve.Handler.timeout = %r\n" % client_s    # (none: the test finds that)
         self.p = subprocess.Popen([sys.executable, "-c", code + "serve.main()", "--engine", d + "/engine", "--model",
-                                   d + "/model", "--port", str(self.port)], stderr=self.err, cwd=os.path.dirname(serve),
+                                   d + "/model", "--port", str(self.port), *args], stderr=self.err, cwd=os.path.dirname(serve),
                                   env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1"))
         for _ in range(100):
             try:
@@ -117,6 +119,23 @@ class Server:
             return json.loads(b)["choices"][0]["message"]["content"]
         return "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "") for l in b.split("\n")
                        if l.startswith("data: {"))
+
+    def settings(self, mark, **fields):
+        """What the engine got with a request of these fields (temperature, top-p, min-p, top-k, two penalties, seed), or
+        the status of a refusal."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("POST", "/v1/chat/completions", json.dumps(dict(json.loads(self.body(mark, False)), **fields)),
+                  {"Content-Type": "application/json"})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        if r.status != 200:
+            return r.status
+        for _ in range(100):        # (the stand-in writes its line after the answer's end)
+            line = [x.split()[3] for x in open(self.log) if x.startswith(mark + " ")]
+            if line:
+                return struct.unpack("<fffIffQ", bytes.fromhex(line[0])) if line[0] != "none" else "none"
+            time.sleep(0.02)
 
     def leave(self, mark, how, after, stream=True, turns=()):
         """Asks and leaves after so many seconds: how = "rst" or "fin" ("stay": it does not, but takes nothing either)."""
@@ -220,7 +239,25 @@ def main():
         if s.p.poll() is None:
             bad.append("a deaf engine: the server goes on")
     s.close()
-    print("\n".join(bad[:40]) if bad else "serve_check: every answer went to the one who had asked")
+    # how the tokens are drawn
+    f = lambda *v: struct.unpack("<fffIffQ", struct.pack("<fffIffQ", *v))
+    s = Server(serve)
+    for n, (fields, want) in enumerate((
+            ({}, f(0, .95, 0, 20, 0, 0, 0)), ({"temperature": 0, "seed": 3}, f(0, .95, 0, 20, 0, 0, 3)),
+            (dict(temperature=.7, top_p=.8, top_k=5, min_p=.1, seed=7, presence_penalty=1, frequency_penalty=-.5), f(.7, .8, .1, 5, 1, -.5, 7)),
+            (dict(temperature=1, top_p=None, top_k=-1, min_p=None, seed=-1), f(1, .95, 0, 0, 0, 0, (1 << 64) - 1)),
+            ({"temperature": "1"}, 400), ({"temperature": -1}, 400), ({"temperature": True}, 400), ({"temperature": float("nan")}, 400),
+            ({"top_p": 2}, 400), ({"top_k": 1.5}, 400), ({"seed": 1.5}, 400), ({"presence_penalty": 3}, 400))):
+        got = s.settings("draw-%d" % n, **fields)
+        if got != want:
+            bad.append("the settings of %r: %r in place of %r" % (fields, got, want))
+    s.close()
+    s = Server(serve, args=("--temp", "0.5", "--top-k", "3"))
+    a, b, c = s.settings("own-1"), s.settings("own-2"), s.settings("own-3", temperature=0)
+    if a[:6] != f(.5, .95, 0, 3, 0, 0, 0)[:6] or a[:6] != b[:6] or a[6] == b[6] or c[0] != 0:
+        bad.append("the server's own settings: %r, %r, at temperature 0 %r" % (a, b, c))
+    s.close()
+    print("\n".join(bad[:40]) if bad else "serve_check: every answer went to the one who had asked, and as asked")
     sys.exit(1 if bad else 0)
 
 

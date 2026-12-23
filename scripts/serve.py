@@ -14,8 +14,12 @@ client goes away or a stop string comes out.
       --model models/qwen3-4b-q4_k.asmbin --npu --cpus 4-7 --port 8095
 
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions and
-POST /v1/completions (prompt without template). Decoding is greedy:
-temperature, top_p, seed and the like are accepted and ignored. Thinking
+POST /v1/completions (prompt without template). Decoding is greedy unless a
+request sets "temperature" (or --temp does): then each token is drawn from the
+model's distribution, by "top_p", "top_k" and "min_p" (--top-p 0.95, --top-k
+20, what Qwen's authors advise, and --min-p 0 where a request names none) and
+by "seed", with which the same request gives the same text ("temperature": 0 is
+greedy). "presence_penalty" and "frequency_penalty" work with both. Thinking
 (the <think> block) is off unless the request sets "think": true or
 "chat_template_kwargs": {"enable_thinking": true} (or --think); its text then
 comes as "reasoning_content". Qwen4 also takes "reasoning_effort" (xhigh,
@@ -69,6 +73,7 @@ CLIENT_S = 60                   # a client that takes or sends nothing for this 
                                 # network without a word, and the others wait for its answer to end)
 BODY_MOST = 1 << 24             # bytes of a request's body
 KEEP = 1 << 13                  # request flag: the text goes on after the first tokens of the last request's
+DRAW = 1 << 17                  # request flag: before the text come the settings its tokens are drawn by (drawing)
 STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
 ERRORS = {1: "the prompt has no tokens",
           2: "the prompt does not fit the context",
@@ -132,18 +137,19 @@ class Engine:
             raise EngineGone("the engine closed its output")
         return b
 
-    def run(self, text, max_tokens, flags=0):
+    def run(self, text, max_tokens, flags=0, draw=b""):
         """Yields ("token", id, bytes) and then ("end", stats) or
         ("error", code, prompt_tokens). The caller holds self.lock. text:
         a str, or bytes as they go (with flags bit 16, u32 token IDs);
-        flags as the engine's request frame (aarch64/main.s, "--serve").
+        flags as the engine's request frame (aarch64/main.s, "--serve");
+        draw: drawing()'s settings; b"": those of the engine's own options.
         Closed before its end, it stops the engine and reads the rest of the
         answer: what stays in the pipe would be the next request's."""
         data = text if isinstance(text, bytes) else utf8(text)
         self.marks = []
         ended = False
         try:
-            self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags) + data)
+            self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0)) + draw + data)
             self.p.stdin.flush()
         except (BrokenPipeError, OSError) as e:
             raise EngineGone(str(e))
@@ -178,7 +184,7 @@ class Engine:
             return ("error", b, n_prompt)
         return ("token", a, self.read(b))
 
-    def run_chat(self, text, max_tokens):
+    def run_chat(self, text, max_tokens, draw=b""):
         """run() of a chat's text (self.lock held). When it goes on from a
         place in the last chat's (marks), the engine takes its own tokens up
         to there, and only the rest is sent."""
@@ -186,7 +192,7 @@ class Engine:
                  and text.startswith(self.said[:m[0]])]
         if marks:
             chars, tokens, _ = marks[-1]
-            it = self.run(struct.pack("<I", tokens) + utf8(text[chars:]), max_tokens, KEEP)
+            it = self.run(struct.pack("<I", tokens) + utf8(text[chars:]), max_tokens, KEEP, draw)
             try:
                 ev = next(it)
                 if ev[:2] != ("error", 4):
@@ -196,7 +202,7 @@ class Engine:
                     return
             finally:
                 it.close()
-        yield from self.run(text, max_tokens)
+        yield from self.run(text, max_tokens, draw=draw)
 
     def mark(self, text, answer, prompt_tokens, completion_tokens):
         """After run_chat: the places at the end of its text and of the answer
@@ -436,6 +442,34 @@ class Calls:
         return self.held + (left if left.strip() else ""), calls
 
 
+def drawing(req, cfg):
+    """How a request's tokens are drawn, by its fields and the server's defaults: the engine's settings (SMP_* in
+    aarch64/constants.s; at temperature 0 without penalties: greedy decode) and the words for the log. ValueError for
+    a field that is no such number."""
+    def number(name, default, low, high):
+        v = req.get(name)
+        v = default if v is None else v
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
+            raise ValueError("%s: a number from %g to %g is required" % (name, low, high))
+        return v
+
+    def whole(name, default):
+        v = req.get(name)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+            raise ValueError("%s: an integer is required" % name)
+        return default if v is None else v
+    temp = number("temperature", cfg.temp, 0, 100)
+    top_p, min_p = number("top_p", cfg.top_p, 0, 1), number("min_p", cfg.min_p, 0, 1)
+    top_k = min(max(whole("top_k", cfg.top_k), 0), 1 << 20)         # (-1, as 0: no limit but the engine's)
+    presence, frequency = number("presence_penalty", 0, -2, 2), number("frequency_penalty", 0, -2, 2)
+    seed = whole("seed", None)
+    if seed is None:
+        seed = int.from_bytes(os.urandom(4), "little") if temp else 0
+    said = (["temperature %g, top-p %g, top-k %d, min-p %g, seed %d" % (temp, top_p, top_k, min_p, seed)] if temp else []) + \
+        (["penalties %g and %g" % (presence, frequency)] if presence or frequency else [])
+    return struct.pack("<fffIffQ", temp, top_p, min_p, top_k, presence, frequency, seed & (1 << 64) - 1), "".join(", " + s for s in said)
+
+
 class Output:
     """Token bytes to text: whole UTF-8 characters, the <think> block apart,
     stop strings cut (the text is held back while it could still begin one)."""
@@ -627,9 +661,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("max_tokens: a non-negative integer is required")
         opts = req.get("stream_options") or {}
         return (chat, text, min(max_tokens, 0xFFFFFFFF), stops, bool(req.get("stream")), bool(opts.get("include_usage")),
-                inside, Calls(tools))
+                inside, Calls(tools), drawing(req, cfg))
 
-    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside, calls):
+    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside, calls, draw):
         eng, cfg = self.server.engine, self.server.cfg
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
@@ -647,8 +681,8 @@ class Handler(BaseHTTPRequestHandler):
             t_start = time.time()
             first, end, client = None, None, True
             try:
-                with contextlib.closing(eng.run_chat(text, max_tokens) if chat else
-                                        eng.run(text, max_tokens)) as events:   # (whatever goes wrong in here)
+                with contextlib.closing(eng.run_chat(text, max_tokens, draw[0]) if chat else
+                                        eng.run(text, max_tokens, draw=draw[0])) as events:     # (whatever goes wrong in here)
                     for ev in events:
                         if ev[0] == "error":
                             msg = ERRORS.get(ev[1], "engine error %d" % ev[1])
@@ -699,9 +733,9 @@ class Handler(BaseHTTPRequestHandler):
                    "predicted_per_second": round(n_dec / end["decode_s"], 2) if end["decode_s"] and n_dec else None,
                    "first_token_ms": round(((first or time.time()) - t_start) * 1e3, 2),
                    "queued_ms": round((t_start - t0) * 1e3, 2), "npu": bool(end["npu"])}
-        sys.stderr.write("%s %d+%d tokens (%d of them not run again), first token %.0f ms, %s\n" % (
+        sys.stderr.write("%s %d+%d tokens (%d of them not run again), first token %.0f ms, %s%s\n" % (
             rid, usage["prompt_tokens"], usage["completion_tokens"], end["cached_tokens"],
-            timings["first_token_ms"], finish))
+            timings["first_token_ms"], finish, draw[1]))
         if not client:
             self.close_connection = True
             return
@@ -811,12 +845,22 @@ def main():
     ap.add_argument("--mtp-draft", type=int, default=0, help="with --mtp: up to N drafts a pass, the later ones "
                     "while the product of their probabilities is at least --mtp-gate (asm-llm --mtp-draft N)")
     ap.add_argument("--mtp-gate", default="", help="with --mtp-draft: that threshold (asm-llm --mtp-gate P, 0.8)")
+    ap.add_argument("--temp", type=float, default=0, help="the temperature of the requests that name none (default 0: "
+                    "greedy decode)")
+    ap.add_argument("--top-p", type=float, default=0.95, help="with a temperature: \"top_p\" where a request names none "
+                    "(default 0.95)")
+    ap.add_argument("--top-k", type=int, default=20, help="\"top_k\" (default 20; 0: 256, the engine's most)")
+    ap.add_argument("--min-p", type=float, default=0, help="\"min_p\" (default 0)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--api-key", default=os.environ.get("ASM_LLM_API_KEY", ""),
                     help="require 'Authorization: Bearer KEY' (default: $ASM_LLM_API_KEY)")
     ap.add_argument("engine_args", nargs="*", help="more options for asm-llm after --")
     cfg = ap.parse_args()
+    try:
+        drawing({}, cfg)
+    except ValueError as e:
+        ap.error("the settings of requests that name none: %s" % e)
     cfg.name = cfg.name or os.path.splitext(os.path.basename(cfg.model))[0]
     cfg.started = int(time.time())
     with open(cfg.model, "rb") as f:

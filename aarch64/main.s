@@ -31,7 +31,7 @@
         .equ O_START,   192             // --serve, v6 and v7: the prompt runs from here
         .equ O_MTP,     200             // v7: Qwen4's MTP file (--mtp)
         .equ O_MTPS,    208             // 1: drafts of the MTP block counted (--mtp-stats)
-        .equ O_MTPSPEC, 216             // 1: greedy decode with its drafts (--mtp-spec)
+        .equ O_MTPSPEC, 216             // 1: decode with its drafts (--mtp-spec)
         .equ O_MTPPQ,   224             // the draft head's PQ file (--mtp-pq)
         .equ O_MTPXRMS, 232             // the drafts' head input RMS out (--mtp-xrms)
         .equ O_MTPDRAFT, 240            // --mtp-spec: drafts a pass at most (--mtp-draft)
@@ -46,9 +46,13 @@
         .equ O_HEADLOG, 312             // the heads' inputs out (--head-log)
         .equ O_NPUMIN,  320             // v6, v7: shorter prompts on the CPU (--npu-min)
         .equ O_SIDE,    328             // side threads (--side; < 0: by the CPUs)
-        .equ O_SIZE,    336
+        .equ O_SMP,     336             // --temp and the others: SMP_* (sample.s)
+        .equ O_SEEDED,  368             // 1: --seed was given
+        .equ O_SIZE,    376
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
+        .equ SMP_TOPK_DEF, 20           // --top-k's and --top-p's defaults (with
+        .equ SMP_TOPP_DEF, 0x3f733333   // --temp): what Qwen's authors advise, 0.95f
         .equ LK_NMAX,   16              // --lookup: the longest match it looks for
         .equ LK_MIN_DEF, 2              // --lookup-min's default (without --lookup-first)
 
@@ -83,6 +87,18 @@
         ldr     \dst, [x20, x21, lsl #3]
         .endm
 
+        .macro NEXT_DEC                 // the next one, a decimal, into s0
+        NEXT_ARG x0
+        bl      parse_dec
+        cbnz    x0, .Lbad_num
+        .endm
+
+        .macro NEXT_INT                 // the next one, digits alone, into x0
+        NEXT_ARG x0
+        bl      parse_int
+        cbnz    x1, .Lbad_num
+        .endm
+
         .macro ERR msg
         mov     x0, #2
         ADR_L   x1, \msg
@@ -93,9 +109,12 @@
 
         .macro  SURE_ON t, no           // the trunk's heads by the PQ scores
         ADR_L   \t, sure_on             // (--head-pq: mtp_sure_heads)? else
-        ldr     \t, [\t]               // to \no
-        cbz     \t, \no
+        ldr     \t, [\t]               // to \no, as when the tokens are chosen
+        cbz     \t, \no                 // in a way that needs all logits (smp_set)
         ADR_L   \t, sure_off
+        ldr     \t, [\t]
+        cbnz    \t, \no
+        ADR_L   \t, smp_whole
         ldr     \t, [\t]
         cbnz    \t, \no
         .endm
@@ -163,6 +182,11 @@ _start:
         str     x0, [x24, #O_CTX]
         mov     x0, #1
         str     x0, [x24, #O_HP]        // 2 MiB pages for the repacked weights
+        mov     w0, #SMP_TOPK_DEF
+        str     w0, [x24, #(O_SMP + SMP_TOPK)]
+        movz    w0, #(SMP_TOPP_DEF & 0xffff)
+        movk    w0, #(SMP_TOPP_DEF >> 16), lsl #16
+        str     w0, [x24, #(O_SMP + SMP_TOPP)]
         mov     x21, #1
 .Larg:  cmp     x21, x19
         b.hs    .Largs_done
@@ -220,6 +244,13 @@ _start:
         FLAG    flg_lookup, .Lopt_lookup
         FLAG    flg_lookmin, .Lopt_lookmin
         FLAG    flg_lookfirst, .Lopt_lookfirst
+        FLAG    flg_temp, .Lopt_temp
+        FLAG    flg_topk, .Lopt_topk
+        FLAG    flg_topp, .Lopt_topp
+        FLAG    flg_minp, .Lopt_minp
+        FLAG    flg_pres, .Lopt_pres
+        FLAG    flg_freq, .Lopt_freq
+        FLAG    flg_seed, .Lopt_seed
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -408,16 +439,37 @@ _start:
         bl      parse_u64
         str     x0, [x24, #O_MTPDRAFT]
         b       .Lnext
-.Lopt_mtpgate: NEXT_ARG x0
-        bl      parse_dec
+.Lopt_mtpgate: NEXT_DEC
         fmov    w0, s0
         orr     x0, x0, #(1 << 32)
         str     x0, [x24, #O_MTPGATE]
         b       .Lnext
-.Lopt_mtpfirst: NEXT_ARG x0
-        bl      parse_dec
+.Lopt_mtpfirst: NEXT_DEC
         fmov    w0, s0
         str     x0, [x24, #O_MTPFIRST]
+        b       .Lnext
+.Lopt_temp: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_TEMP)]
+        b       .Lnext
+.Lopt_topk: NEXT_INT
+        str     w0, [x24, #(O_SMP + SMP_TOPK)]
+        b       .Lnext
+.Lopt_topp: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_TOPP)]
+        b       .Lnext
+.Lopt_minp: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_MINP)]
+        b       .Lnext
+.Lopt_pres: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_PRES)]
+        b       .Lnext
+.Lopt_freq: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_FREQ)]
+        b       .Lnext
+.Lopt_seed: NEXT_INT
+        str     x0, [x24, #(O_SMP + SMP_SEED)]
+        mov     x0, #1
+        str     x0, [x24, #O_SEEDED]
         b       .Lnext
 .Lopt_lookup: NEXT_ARG x0
         bl      parse_u64
@@ -465,12 +517,24 @@ _start:
         mov     x0, #2
         b       sys_exit_group
 
+.Lbad_num:                              // the argument at x21 is no number
+        mov     x0, #2
+        ADR_L   x1, msg_err_num
+        bl      write_cstr
+        mov     x0, #2
+        ldr     x1, [x20, x21, lsl #3]
+        bl      write_cstr
+        ERR     msg_nl0
+
 .Largs_done:
         ldr     x0, [x24, #O_MODEL]
         cbz     x0, .Lusage
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
-        ldr     x0, [x24, #O_MODEL]
+        ldr     x9, [x24, #O_SEEDED]    // no --seed: from the clock
+        cbnz    x9, 1f
+        str     x0, [x24, #(O_SMP + SMP_SEED)]
+1:      ldr     x0, [x24, #O_MODEL]
         ldr     x1, [x24, #O_CTX]
         ldr     x2, [x24, #O_HP]
         ldr     x3, [x24, #O_NOREPACK]
@@ -529,7 +593,10 @@ _start:
         bl      mtp_log_open
         cbz     x0, 4f
         ERR     msg_err_hlog
-4:      bl      sys_clock_ns
+4:      add     x0, x24, #O_SMP         // how the tokens are drawn (sample.s)
+        bl      smp_set
+        bl      smp_report
+        bl      sys_clock_ns
         ldr     x1, [x24, #O_T0]
         sub     x0, x0, x1
         ucvtf   d0, x0
@@ -832,9 +899,11 @@ _start:
         ADR_L   x9, pr_how
         ldr     x9, [x9]
         cbnz    x9, 64f
+        ADR_L   x9, smp_from            // pick_token: the answer begins here
+        str     x23, [x9]
         ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        mov     x1, x23
+        bl      pick_token
 64:     mov     x27, x0                 // next token
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
@@ -1005,7 +1074,7 @@ _start:
         str     xzr, [x9]
         bl      tok_prof_mark
         .endif
-        // --mtp-spec: greedy decode in passes of the trunk over
+        // --mtp-spec: decode in passes of the trunk over
         // one confirmed token at P (x26) and up to four drafts at P+1...
         // The trunk's DeltaNet states end each pass after the confirmed token;
         // the updates of the drafts taken are done in the next one, or before
@@ -1025,6 +1094,13 @@ _start:
         // (its first draft below --mtp-first); with --lookup-first, or without
         // the block, they come first (lk_first) and the block's entries wait
         // until it drafts again (mtp_draft_from makes them from spec_next on).
+        ldr     x9, [x25, #CTX_BUF_PROMPT] // pick_token: the answer's tokens by
+        ldr     x10, [x25, #CTX_BUF_GEN]   // position (with drafts all of the
+        sub     x10, x10, x23, lsl #2      // text's are in buf_prompt)
+        cmp     x28, #0
+        csel    x9, x9, x10, ne
+        ADR_L   x10, smp_from
+        str     x9, [x10, #8]
         cbz     x28, 7f                 // (its first token is out)
 80:     ldr     x0, [x24, #O_MAX_TOK]   // -n reached: no pass after it
         mov     x21, #1
@@ -1303,8 +1379,8 @@ _start:
         bl      mtp_sure_heads
         b       892f
 891:    ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        add     x1, x26, #1
+        bl      pick_token
         ADR_L   x9, hn_tok
         str     x0, [x9]
 892:    SPEC_T1 1
@@ -1360,8 +1436,8 @@ _start:
         bl      transformer_forward
         add     x26, x26, #1
         ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        mov     x1, x26
+        bl      pick_token
         mov     x27, x0
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats: the last draft against
         cbz     x0, 75f                 // this token, then the MTP block at
@@ -1598,7 +1674,9 @@ _start:
         //            prompt is the first k tokens of the last prompt and its
         //            answer (an end token not among them), then the text's;
         //            bit 14: v6 and v7, from position 0 whatever states are
-        //            there
+        //            there; bit 17: before the text (not in its bytes) come
+        //            SMP_SZ bytes, how its tokens are drawn (constants.s:
+        //            SMP_*), else as given at start
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
@@ -1732,6 +1810,19 @@ _start:
         ubfx    w10, w10, #16, #1       // the text as token IDs
         ADR_L   x11, srv_ids
         str     x10, [x11]
+        ldr     w0, [x9, #12]           // how its tokens are drawn
+        tbz     w0, #17, 11f
+        mov     x0, #0
+        ADR_L   x1, srv_smp
+        mov     x2, #SMP_SZ
+        bl      sys_read_all
+        cmp     x0, #SMP_SZ
+        b.ne    .Lsrv_exit
+        ADR_L   x0, srv_smp
+        b       12f
+11:     add     x0, x24, #O_SMP
+12:     bl      smp_set
+        ADR_L   x9, srv_hdr
         ldr     w0, [x9, #8]            // max tokens
         mov     x1, #MAX_GEN_TOKENS
         cmp     x0, #0
@@ -2760,29 +2851,145 @@ lk_report:
         ldp     x29, x30, [sp], #32
         ret
 
-// float parse_dec(const char *s x0) -> s0: a decimal such as 0.8, .75 or 1
-// (digits and one point; anything else ends it)
-parse_dec:
-        mov     x1, #0                          // its digits as an integer
-        mov     x2, #1                          // 10 ^ the digits after the point
-        mov     x3, #0                          // 1: past the point
+// uint64 parse_int(const char *s x0) -> x0: an integer, digits alone; x1: 0, or
+// 1 when the string is none
+parse_int:
+        mov     x2, x0
+        mov     x0, #0
         mov     x5, #10
+        ldrb    w3, [x2], #1
+1:      sub     w3, w3, #'0'
+        cmp     w3, #9
+        b.hi    2f
+        madd    x0, x0, x5, x3
+        ldrb    w3, [x2], #1
+        cbnz    w3, 1b
+        mov     x1, #0
+        ret
+2:      mov     x1, #1
+        ret
+
+// uint64 parse_dec(const char *s x0) -> s0: a decimal such as 0.8, .75, -1 or
+// 1e-3; x0: 0, or 1 when the string is none
+parse_dec:
+        mov     x1, #0                          // its first digits as an integer
+        mov     x2, #0                          // the power of ten to go with it
+        mov     x3, #0                          // 1: past the point
+        mov     x6, #0                          // the digits it has
+        mov     x5, #10
+        ldrb    w8, [x0]
+        cmp     w8, #'-'
+        cinc    x0, x0, eq
 1:      ldrb    w4, [x0], #1
         cmp     w4, #'.'
         b.ne    2f
+        cbnz    x3, 9f
         mov     x3, #1
         b       1b
-2:      sub     w4, w4, #'0'
-        cmp     w4, #9
-        b.hi    3f
-        madd    x1, x1, x5, x4
-        cbz     x3, 1b
-        mul     x2, x2, x5
+2:      sub     w9, w4, #'0'
+        cmp     w9, #9
+        b.hi    4f
+        add     x6, x6, #1
+        lsr     x10, x1, #59                    // no room for another: only its
+        cbnz    x10, 3f                         // place counts
+        madd    x1, x1, x5, x9
+        sub     x2, x2, x3
         b       1b
-3:      ucvtf   s0, x1
-        ucvtf   s1, x2
-        fdiv    s0, s0, s1
+3:      add     x2, x2, #1
+        sub     x2, x2, x3
+        b       1b
+4:      cbz     x6, 9f
+        orr     w9, w4, #0x20
+        cmp     w9, #'e'
+        b.ne    6f
+        ldrb    w7, [x0]                        // the exponent, its sign
+        cmp     w7, #'-'
+        mov     w9, #'+'
+        ccmp    w7, w9, #4, ne
+        cinc    x0, x0, eq
+        mov     x10, #0
+        ldrb    w4, [x0], #1
+        sub     w9, w4, #'0'
+        cmp     w9, #9
+        b.hi    9f
+5:      madd    x10, x10, x5, x9
+        mov     x11, #999                       // (as good as infinite)
+        cmp     x10, x11
+        csel    x10, x10, x11, lo
+        ldrb    w4, [x0], #1
+        sub     w9, w4, #'0'
+        cmp     w9, #9
+        b.ls    5b
+        cmp     w7, #'-'
+        cneg    x10, x10, eq
+        add     x2, x2, x10
+6:      cbnz    w4, 9f                          // something after it
+        ucvtf   d0, x1
+        cbz     x1, 8f
+        fmov    d1, #1.0                        // 10 ^ |x2|
+        fmov    d2, #10.0
+        cmp     x2, #0
+        cneg    x9, x2, lt
+7:      cbz     x9, 75f
+        fmul    d1, d1, d2
+        sub     x9, x9, #1
+        b       7b
+75:     fmul    d2, d0, d1
+        fdiv    d0, d0, d1
+        cmp     x2, #0
+        fcsel   d0, d2, d0, ge
+8:      fneg    d1, d0
+        cmp     w8, #'-'
+        fcsel   d0, d1, d0, eq
+        fcvt    s0, d0
+        mov     x0, #0
         ret
+9:      mov     x0, #1
+        ret
+
+// void smp_report(void): with --temp or a penalty, the settings to stderr. x24
+// as in main.
+smp_report:
+        ADR_L   x9, smp_on
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        stp     x29, x30, [sp, #-16]!
+        .macro  SMP_SAY msg, off        // the message, then the f32 at \off
+        mov     x0, #2
+        ADR_L   x1, \msg
+        bl      write_cstr
+        ldr     s0, [x24, #(O_SMP + \off)]
+        fcvt    d0, s0
+        mov     x0, #2
+        bl      write_f64_3dp
+        .endm
+        SMP_SAY msg_smp1, SMP_TEMP
+        mov     x0, #2
+        ADR_L   x1, msg_smp2
+        bl      write_cstr
+        mov     x0, #2
+        ldr     w1, [x24, #(O_SMP + SMP_TOPK)]  // (0 or more: SMP_KMAX)
+        mov     w9, #SMP_KMAX
+        sub     w10, w1, #1
+        cmp     w10, w9
+        csel    w1, w1, w9, lo
+        bl      write_u64
+        SMP_SAY msg_smp3, SMP_TOPP
+        SMP_SAY msg_smp4, SMP_MINP
+        SMP_SAY msg_smp5, SMP_PRES
+        SMP_SAY msg_smp6, SMP_FREQ
+        mov     x0, #2
+        ADR_L   x1, msg_smp7
+        bl      write_cstr
+        mov     x0, #2
+        ldr     x1, [x24, #(O_SMP + SMP_SEED)]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_nl
+        mov     x2, #1
+        bl      sys_write_all
+        ldp     x29, x30, [sp], #16
+9:      ret
 
 // void srv_snapshot(void): --serve, v6 and v7: the state after a prompt (x23
 // tokens) into SLOT_LAST, its tokens into srv_toks; the snapshot that it left on
@@ -3080,6 +3287,13 @@ flg_mtpfirst: .asciz "--mtp-first"
 flg_lookup: .asciz "--lookup"
 flg_lookmin: .asciz "--lookup-min"
 flg_lookfirst: .asciz "--lookup-first"
+flg_temp:  .asciz "--temp"
+flg_topk:  .asciz "--top-k"
+flg_topp:  .asciz "--top-p"
+flg_minp:  .asciz "--min-p"
+flg_pres:  .asciz "--presence-penalty"
+flg_freq:  .asciz "--frequency-penalty"
+flg_seed:  .asciz "--seed"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
@@ -3088,6 +3302,15 @@ msg_sure1: .asciz " of the trunk's heads by the PQ scores, "
 msg_sure3: .asciz " with the second layer, "
 msg_sure2: .asciz " then in full\n"
 msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
+msg_smp1: .asciz "[asm-llm] tokens : temperature "
+msg_err_num: .asciz "error: not a number: "
+msg_nl0:  .asciz "\n"
+msg_smp2: .asciz ", top-k "
+msg_smp3: .asciz ", top-p "
+msg_smp4: .asciz ", min-p "
+msg_smp5: .asciz ", penalties "
+msg_smp6: .asciz " and "
+msg_smp7: .asciz ", seed "
 msg_lk1:  .asciz "[asm-llm] lookup : "
 msg_lk2:  .asciz " passes with its drafts, "
 msg_lk3:  .asciz " of them the trunk's next token, "
@@ -3193,7 +3416,7 @@ msg_usage:
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"
         .ascii "  --mtp-stats          With --mtp: draft each next token's next and count the drafts the trunk confirms\n"
-        .ascii "  --mtp-spec           With --mtp: greedy decode checking each draft in one pass with the token before it\n"
+        .ascii "  --mtp-spec           With --mtp: decode that checks each draft in one pass with the token before it\n"
         .ascii "  --mtp-pq <file>      With --mtp: the drafts' LM head by product quantization (scripts/export_head_pq.py):\n"
         .ascii "                       scores of all rows from 4-bit codes, exact logits for the best 256 (Q6_K heads)\n"
         .ascii "  --head-pq <file>     With --mtp-spec and --mtp-pq: the trunk's tokens from these scores and a second layer of\n"
@@ -3206,11 +3429,19 @@ msg_usage:
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
         .ascii "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0.4; 0: always drafts)\n"
-        .ascii "  --lookup <n>         Qwen4: greedy decode checking up to n drafts a pass (1-4) from the text so far: after the\n"
+        .ascii "  --lookup <n>         Qwen4: decode that checks up to n drafts a pass (1-4) from the text so far: after the\n"
         .ascii "                       latest earlier occurrence of its last 16 tokens (or fewer, down to --lookup-min), the tokens\n"
         .ascii "                       that followed, one fewer than the match has; with --mtp-spec in the passes the MTP block\n"
         .ascii "                       leaves without drafts (its first draft below --mtp-first)\n"
         .ascii "  --lookup-first       With --lookup and --mtp-spec: its drafts first, the MTP block's where the text has no match\n"
+        .ascii "  --temp <t>           Draw the tokens from the model's distribution at temperature <t> (default 0: the largest\n"
+        .ascii "                       logit); the drafts of --mtp-spec and --lookup are checked against the tokens drawn\n"
+        .ascii "  --top-k <k>          With --temp: from the <k> largest logits (default 20; 0: 256, the most)\n"
+        .ascii "  --top-p <p>          With --temp: from the fewest of them whose probabilities add up to <p> (default 0.95; 1: all)\n"
+        .ascii "  --min-p <p>          With --temp: from those at least <p> times as likely as the likeliest (default 0)\n"
+        .ascii "  --seed <n>           With --temp: the same number draws the same text (default: from the clock)\n"
+        .ascii "  --presence-penalty <a>\n"
+        .ascii "  --frequency-penalty <a>  Off the logits of the tokens that the answer holds already: once, and each time (0)\n"
         .asciz "  --lookup-min <m>     With --lookup: the shortest match that drafts (1-16; default 2, with --lookup-first --mtp-draft + 1)\n"
 
         .bss
@@ -3269,3 +3500,5 @@ spec_ph:  .skip 8                       // --mtp-spec: 0 between two passes, 1
                                         // out, 2 that of one without
 srv_out:  .skip SRV_OUT                 // a token frame
 srv_text: .skip SRV_TEXT_MAX            // a request's text
+        .balign 8
+srv_smp:  .skip SMP_SZ                  // how its tokens are drawn (flags bit 17)

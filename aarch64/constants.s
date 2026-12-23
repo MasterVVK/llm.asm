@@ -578,6 +578,18 @@
         .endr
         .endm
 
+// smp_cfg (sample.s): how the next token is drawn; a request of --serve brings
+// the same bytes
+        .equ SMP_TEMP,  0               // f32 temperature (0: the largest logit)
+        .equ SMP_TOPP,  4               // f32 --top-p
+        .equ SMP_MINP,  8               // f32 --min-p
+        .equ SMP_TOPK,  12              // u32 --top-k (0: SMP_KMAX)
+        .equ SMP_PRES,  16              // f32 --presence-penalty
+        .equ SMP_FREQ,  20              // f32 --frequency-penalty
+        .equ SMP_SEED,  24              // u64 --seed
+        .equ SMP_SZ,    32
+        .equ SMP_KMAX,  256             // top-k at most
+
 // aq_st (attnpass.s): the attention of a pass of --mtp-spec
         .equ AQ_NB,     0               // blocks of 4 rows in the union of its tokens' rows
         .equ AQ_NW,     8               // words of 16 of them

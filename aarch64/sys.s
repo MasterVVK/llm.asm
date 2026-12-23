@@ -7,7 +7,7 @@
         .global sys_write_all, sys_clock_ns, sys_exit_group, sys_open_ro
         .global sys_open_wr, sys_close, sys_fstat_size, sys_mmap_file
         .global sys_mmap_anon, sys_munmap, sys_madvise, sys_read_all
-        .global str_len, str_eq, parse_u64, write_cstr, write_u64, write_f64_2dp
+        .global str_len, str_eq, parse_u64, write_cstr, write_u64, write_f64_2dp, write_f64_3dp
 
 // void sys_write_all(int fd x0, const void *buf x1, uint64 len x2)
 sys_write_all:
@@ -197,40 +197,52 @@ write_u64:
         ldp     x29, x30, [sp], #48
         ret
 
-// void write_f64_2dp(int fd x0, double v d0) — v >= 0, printed as %.2f
+// void write_f64_2dp(int fd x0, double v d0) — printed as %.2f; write_f64_3dp:
+// as %.3f
+write_f64_3dp:
+        mov     x9, #3
+        mov     x3, #1000
+        b       1f
 write_f64_2dp:
-        stp     x29, x30, [sp, #-48]!
-        str     x19, [sp, #16]
-        mov     x19, x0
-        ADR_L   x1, d_hundred
-        ldr     d1, [x1]
-        fmul    d0, d0, d1
-        fcvtns  x2, d0                  // round(v * 100)
+        mov     x9, #2
         mov     x3, #100
+1:      stp     x29, x30, [sp, #-48]!
+        stp     x19, x9, [sp, #16]
+        mov     x19, x0
+        ucvtf   d1, x3
+        fmul    d1, d0, d1
+        fcvtns  x2, d1                  // round(v * 100)
+        cmp     x2, #0
+        cneg    x2, x2, lt
         udiv    x4, x2, x3
-        msub    x5, x4, x3, x2          // cents
-        str     x5, [sp, #24]
+        msub    x5, x4, x3, x2          // the digits after the point
+        stp     x4, x5, [sp, #32]
+        b.ge    2f
+        ADR_L   x1, msg_minus
+        bl      write_cstr
         mov     x0, x19
-        mov     x1, x4
+2:      ldr     x1, [sp, #32]
         bl      write_u64
-        ldr     x5, [sp, #24]
-        mov     w6, #'.'
-        strb    w6, [sp, #32]
-        mov     x3, #10
-        udiv    x4, x5, x3
-        msub    x7, x4, x3, x5
-        add     w4, w4, #'0'
-        add     w7, w7, #'0'
-        strb    w4, [sp, #33]
-        strb    w7, [sp, #34]
-        mov     x0, x19
+        ldr     x2, [sp, #24]           // how many digits there are
+        ldr     x5, [sp, #40]
         add     x1, sp, #32
-        mov     x2, #3
+        mov     w6, #'.'
+        strb    w6, [x1]
+        add     x7, x1, x2
+        mov     x3, #10
+3:      udiv    x4, x5, x3
+        msub    x6, x4, x3, x5
+        add     w6, w6, #'0'
+        strb    w6, [x7], #-1
+        mov     x5, x4
+        cmp     x7, x1
+        b.hi    3b
+        mov     x0, x19
+        add     x2, x2, #1
         bl      sys_write_all
         ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
 
         .section .rodata
-        .balign 8
-d_hundred: .double 100.0
+msg_minus: .asciz "-"

@@ -12,7 +12,7 @@
 - 动态分配工作：线程用 LSE 比较并交换指令 `casal` 领取若干行一块的任务，快的核心领得更多（每块 16 行；只用 A55 或两个 A76 时为最长 256 行的均等任务块，见[自动选择线程数](#自动选择线程数与-qwen3-17b)）。结果与哪个线程计算哪一行无关。任务在其所有任务块完成时结束，而不是等每个线程都报告（见[两个程序共用同一组核心](#两个程序共用同一组核心)）。
 - 线程通过 `ldaxr` + `wfe` 等待，超过上限后在 futex 上休眠。
 - 重排后的权重默认放在 2 MiB 透明大页上（`madvise`）；`--nohugepages` 可关闭。
-- 未移植：交互式对话、采样（只支持贪心解码）、裸机操作系统和 `FAST_Q8=0`。
+- 未移植：交互式对话、裸机操作系统和 `FAST_Q8=0`。
 
 ## 正确性
 
@@ -579,7 +579,7 @@ RK3588 还带有一个三核神经网络处理器（NPU）。使用 `--npu` 时�
 
 ## 服务器
 
-程序每次运行都要加载模型，使用 `--npu` 时还要在第一个 token 之前生成 NPU 的 fp16 权重：在这块板子上，Qwen3-0.6B 需要 0.2 秒，1.7B 需要 0.4 秒，4B 需要 3.2 秒，8B 需要 7.5–8 秒，比处理几百个 token 的提示词还久。服务器只付一次这个代价。使用 `--serve` 时，程序通过管道一个接一个地接收提示词，输入关闭时退出；`scripts/serve.py`（只用 Python 标准库）在它前面提供与 OpenAI 兼容的 HTTP API：`/v1/chat/completions`（也支持流式）、`/v1/completions`、`/v1/models` 和 `/health`。它套用 Qwen3 的对话模板，让请求排队，在客户端离开或出现停止字符串时让引擎在下一个 token 后停止，并报告每个请求的时间（`timings`）。对于 Qwen4，它套用模型自带的模板，并按模板的写法描述 `tools`：模型发出的调用在其前面的文本之后，以 `tool_calls` 完整返回；`tool_choice` 只能是 `auto` 或 `none`。解码仍然是贪心的。
+程序每次运行都要加载模型，使用 `--npu` 时还要在第一个 token 之前生成 NPU 的 fp16 权重：在这块板子上，Qwen3-0.6B 需要 0.2 秒，1.7B 需要 0.4 秒，4B 需要 3.2 秒，8B 需要 7.5–8 秒，比处理几百个 token 的提示词还久。服务器只付一次这个代价。使用 `--serve` 时，程序通过管道一个接一个地接收提示词，输入关闭时退出；`scripts/serve.py`（只用 Python 标准库）在它前面提供与 OpenAI 兼容的 HTTP API：`/v1/chat/completions`（也支持流式）、`/v1/completions`、`/v1/models` 和 `/health`。它套用 Qwen3 的对话模板，让请求排队，在客户端离开或出现停止字符串时让引擎在下一个 token 后停止，并报告每个请求的时间（`timings`）。对于 Qwen4，它套用模型自带的模板，并按模板的写法描述 `tools`：模型发出的调用在其前面的文本之后，以 `tool_calls` 完整返回；`tool_choice` 只能是 `auto` 或 `none`。只要请求不设置 `temperature`，解码就是贪心的（[采样](#采样)）。
 
 服务器会收到任意长度的提示词，所以 `npu_init` 无法按第一个提示词来切分 K：它采用完整一遍 256 个 token 的切分，并为整个 KV 缓存保留 NPU 的 K 和 V（`--npu-any` 在单次运行中也这样做）；每个提示词之前，NPU 及其注意力恢复到启动后的状态。服务器生成的 token 与使用 `--npu-any` 的单次运行相同，短提示词排在长提示词之后时也是如此；这一版本的单次运行与上一版本的 logits 逐位相同（`results/serve.txt`）。完整一遍的切分会让短提示词慢约 15%（34 个 token：93 而不是 106–110 tok/s）；从 227 个 token 起没有差别。
 
@@ -595,6 +595,14 @@ Qwen3-4B Q4_K，`--npu`，四个 A76，KV 缓存 4096 个位置：服务器在 4
 包装程序运行在引擎不用的核心上，没有可测量的开销：直接通过管道与通过 HTTP 交替运行，1732 个 token 提示词之后的生成速度为 6.71 / 6.36 和 6.26 / 6.25 tok/s。
 
 Qwen3.6 和 Qwen4（`.asmbin` v6 和 v7）除了 KV 缓存之外，还在 token 之间传递一份状态：DeltaNet 的矩阵；Qwen4 另有 QSA 最后一个未满的块和 n-gram 步骤的最近几个 token，Qwen4 共约 63 MB。服务器保留每次回答之后的状态，以及它在三个位置的副本：上一个提示词之后、之前，以及用户第一轮之前。它还保留 KV 缓存中各行所属的 token，即上一个提示词及其回答的 token。新的提示词从这些位置中最靠后、且在此之前 token 都相同的那一个开始计算，因为该位置之前的 KV 缓存行和块的键仍然有效：对话的下一轮从回答的末尾开始，修改过的问题从它之前的一轮开始，指令相同的新对话从指令的末尾开始。没有重新计算的 token 数见 `usage.prompt_tokens_details.cached_tokens` 和 `timings.cache_n`。回答的文本再次切分后，得到的 token 可能与模型给出的不同，因此 `scripts/serve.py` 告诉引擎从它自己的第几个 token 之后继续，只发送其后的文本。在开发板上（`--npu --npu-mem 0`，四个 A76，对话的指令有 523 个 token；`results/qwen4.txt`，窗口 123），第二轮的提示词有 731 个 token，其中 701 个没有重新计算，用时 1.09 s；服务器只保留上一个提示词之后的状态时为 3.59 s。第三轮用时 1.37 s（原为 4.28 s），1102 个 token 的第四轮 1.12 s（原为 3.14 s），第三轮换一个问题 1.09 s（原为 16.39 s），指令相同的两个新对话 0.90 s 和 0.83 s（原为 10.36 s 和 10.28 s）。带新指令的第一个提示词在同一次计算的途中保存指令末尾的状态：556 个 token 用时 10.11 s，之后不保存时为 9.79 s（窗口 126）。在 QEMU 下、Qwen4 的 4 层切片上，两者都在 CPU 上运行时，这类提示词之后的 logits 与新进程逐位相同。`scripts/serve.py` 中 Qwen4 的模板保留之前的回答及其推理，所以对话的下一个提示词延续上一个；Qwen3.6 的模板删去之前回答的推理，所以它的对话从更早的一轮继续。使用 `--mtp-spec` 时，提示词一处理完就输出第一个 token：MTP 块对提示词的条目和第一批草稿在其后计算，计入解码时间（在开发板上，556 个 token 的提示词之后它原来要晚 0.32 s 才输出，现在只晚 0.3 ms）。
+
+## 采样
+
+不加选项时，每个 token 都取 logit 最大的那个。使用 `--temp T` 时则随机抽取：token 按 logit 排序，保留前 `--top-k` 个（20，最多 256 个）；在温度 T 下的概率从最大的开始累加，直到达到总和的 `--top-p`（0.95），其中不包括小于最大概率 `--min-p` 倍的 token（0）；再按各自的份额从中抽取一个。温度 1.0 配合 20 和 0.95，是 Qwen4 的作者在模型文件里给出的建议。`--presence-penalty` 和 `--frequency-penalty` 会降低答案中已有 token 的 logit，前者只降一次，后者每出现一次降一次；不设温度时它们同样有效。
+
+一个 token 的随机数只取决于 `--seed`（不给出时取自时钟，stderr 的 `tokens :` 一行会写出它）和该 token 在文本中的位置。所以同一个种子总是给出同样的文本，有没有草稿都一样：草稿正好等于按精确 logit 在该位置抽到的 token 时才算数。`--head-pq` 的短码在这里同样省去 LM 头的大部分读取：凡是 logit 可能比最大值低不到 T ln(100 k) 的 token（k 为 `--top-k` 向上取到 2 的幂）都会算出精确 logit，再从中抽取。低于这条界线的，就算 k 个 token 加在一起，概率也不到最可能 token 的百分之一。设了惩罚时，每次前向中的每个 token 都要读完整的 LM 头。
+
+服务器用 `temperature`、`top_p`、`top_k`、`min_p`、`seed`、`presence_penalty` 和 `frequency_penalty` 接收同样的设置；没有这些字段的请求是贪心的，或者按 `scripts/serve.py --temp` 及其相邻选项执行。`tests/sample_check.py` 用 Python 写了同样的规则并进行比较：多种设置和种子下的单个 token、带惩罚的答案逐个 token、以及有草稿与没有草稿的文本。
 
 ## Qwen3-30B-A3B 混合专家模型
 
@@ -872,6 +880,7 @@ Qwen4-35B-A3B，886 个 token 的提示词，其矩阵乘法在 NPU 上（`--npu
 aarch64/build.sh                     # 在 AArch64 Linux 机器上（GNU as + ld）
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." -n 64 -t 4
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." --npu   # 提示词在 NPU 上（rknpu 驱动）
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "..." -n 64 -t 4 --temp 1.0 --seed 7   # 随机抽取 token，种子相同则结果相同
 python3 scripts/serve.py --engine build/asm-llm-arm64 --model models/qwen3-4b-q4_k.asmbin --npu --cpus 4-7   # 服务器，127.0.0.1:8095
 curl -s 127.0.0.1:8095/v1/chat/completions -d '{"messages":[{"role":"user","content":"你好！"}],"max_tokens":64}'
 python3 scripts/export_lfm2.py --model-dir <LFM2-700M 检查点> --out models/lfm2-q8.bin
