@@ -770,8 +770,25 @@ _start:
         ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill, of a long prompt
         cbz     x0, 44f                 // the last part
 391:    bl      pr_part
-        cbnz    x0, 391b
-        bl      pr_nologits             // its next token by the codes, or none?
+        cbz     x0, 392f
+        ldr     x0, [x24, #O_SERVE]     // --serve: asked to stop between two
+        cbz     x0, 391b                // parts, it ends the prompt here: one
+        bl      srv_waits               // token more, for its logits, then
+        cbz     x0, 391b                // srv_stopped reads the byte
+        ldr     x23, [x24, #O_START]
+        add     x23, x23, #1
+        ADR_L   x9, srv_cut
+        str     x23, [x9]
+        mov     x10, #1                 // (as after a part of a question: the
+        ADR_L   x9, srv_part            // next one leaves SLOT_PREV)
+        str     x10, [x9]
+        ADR_L   x9, q35_cut             // (no snapshot after it)
+        ldr     x10, [x9]
+        cmp     x10, x23
+        b.lo    391b
+        str     xzr, [x9, #8]
+        b       391b
+392:    bl      pr_nologits             // its next token by the codes, or none?
         cmp     x0, #0
         cset    x2, eq                  // else the logits
         ldr     x0, [x25, #CTX_BUF_PROMPT]
@@ -1718,15 +1735,17 @@ _start:
         //            the flags' bits it knows (bits 8-15): once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
         //   end      0xffffffff, stop (0 end token, 1 max tokens, 2 KV
-        //            cache full, 3 stopped), prompt tokens, generated tokens,
+        //            cache full, 3 stopped, 4 stopped while the prompt was
+        //            read), prompt tokens (4: those run), generated tokens,
         //            prefill and decode ns (u64 each), NPU in the prompt, 0
         //            (u32: the tokens at its start that were not run, as a
         //            state after them was there: srv_reuse)
         //   error    0xfffffffe, code (1 no tokens, 2 more than the KV cache
         //            holds, 3 text over SRV_TEXT_MAX bytes, 4 no k tokens to go
         //            on from, 5 a flag it does not know), prompt tokens, 0
-        // A byte written to stdin during decode stops it after that token
-        // (any byte but 'R': one that comes after the end is skipped).
+        // A byte written to stdin during decode stops it after that token, one
+        // during a long prompt of v6 and v7 after the part that runs (pr_part;
+        // any byte but 'R': one that comes after the end is skipped).
 .Lsrv_init:
         mov     x0, #1
         str     x0, [x24, #O_NPUANY]
@@ -1921,6 +1940,8 @@ _start:
         ldr     x0, [x24, #O_START]     // q35_cut: a snapshot inside the prompt
         ADR_L   x9, srv_kept
         str     x0, [x9]
+        ADR_L   x9, srv_cut
+        str     xzr, [x9]
         ADR_L   x9, srv_save            // the state after start: the passes, the
         ldp     x0, x1, [x9]            // NPU and its attention (a prompt with
         str     x0, [x24, #O_BATCH]     // outputs beyond fp16 ran on the CPU,
@@ -1995,6 +2016,11 @@ _start:
         bl      sys_write_all
         b       .Lsrv_loop
 .Lsrv_done:
+        ADR_L   x9, srv_cut
+        ldr     x9, [x9]
+        mov     x10, #4
+        cmp     x9, #0
+        csel    x21, x21, x10, eq
         ADR_L   x9, srv_rec
         movn    w10, #0
         stp     w10, w21, [x9]
@@ -2311,8 +2337,12 @@ srv_live:
         sub     x12, x19, #1
 4:      ADR_L   x9, srv_mfrom
         str     x12, [x9]
-        add     x10, x23, x28           // the prompt's tokens and all that went
-        cmp     x10, #MAX_PROMPT_TOKENS // out
+        ADR_L   x9, srv_cut             // the prompt's tokens and all that went
+        ldr     x9, [x9]                // out (but the one of a stop between
+        cmp     x9, #0                  // the prompt's parts, which nobody has)
+        csel    x14, x28, xzr, eq
+        add     x10, x23, x14
+        cmp     x10, #MAX_PROMPT_TOKENS
         b.hi    9f
         cmp     x19, x10
         b.hi    9f
@@ -2325,7 +2355,7 @@ srv_live:
         add     x10, x10, x23, lsl #2
         ldr     x11, [x25, #CTX_BUF_GEN]
         mov     x12, #0
-5:      cmp     x12, x28
+5:      cmp     x12, x14
         b.hs    9f
         ldr     w13, [x11, x12, lsl #2]
         str     w13, [x10, x12, lsl #2]
@@ -2437,7 +2467,8 @@ srv_trim:
 // rows of its own. Of the ones before its start only the MTP block reads any,
 // for the entries that it makes again there (mtp_from): of the streams the rows
 // of the last block (QSA_B tokens) before each state a prompt can start from
-// stay, the one in place and the snapshots. x24, x25 as in main.
+// stay: the one in place, the snapshots, and the one that a stop between two
+// parts leaves (a token after O_START). x24, x25 as in main.
 rows_back:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -2471,6 +2502,8 @@ rows_back:
         ldp     x13, x14, [x9]
         cmp     x14, #0
         csel    x13, x13, xzr, ne
+        ldr     x14, [x24, #O_START]
+        add     x14, x14, #1
         ADR_L   x9, srv_live_n
         ldr     x10, [x9]
         ADR_L   x9, srv_slot
@@ -2482,12 +2515,15 @@ rows_back:
         ccmp    x12, x20, #2, hi
         csel    x20, x12, x20, lo
         csel    x21, x10, x21, lo
-5:      add     x11, x11, #1            // the slots', then x13
-        cmp     x11, #SRV_SLOTS
+5:      add     x11, x11, #1            // the slots', then x13 and x14
+        cmp     x11, #(SRV_SLOTS + 1)
         b.hi    6f
-        add     x12, x9, x11, lsl #4
+        mov     x10, x14
+        b.eq    4b
+        cmp     x11, #SRV_SLOTS
         mov     x10, x13
         b.eq    4b
+        add     x12, x9, x11, lsl #4
         ldr     x10, [x12, #8]
         b       4b
 6:      ldr     x0, [x25, #CTX_BUF_MH]
@@ -3130,9 +3166,8 @@ srv_emit:
         ldp     x29, x30, [sp], #16
         ret
 
-// uint64 srv_stopped(void) -> 1 when a byte came on stdin during decode (the
-// client left, or a stop string of serve.py came out), which is read; 0 else
-srv_stopped:
+// uint64 srv_waits(void) -> 1 when a byte waits on stdin, or its end; 0 else
+srv_waits:
         stp     x29, x30, [sp, #-32]!
         str     xzr, [sp, #16]          // struct pollfd: fd 0, POLLIN
         mov     w0, #1
@@ -3144,15 +3179,22 @@ srv_stopped:
         mov     x4, #0
         SYSCALL SYS_ppoll
         cmp     x0, #1
-        b.lt    8f
+        cset    x0, eq
+        ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 srv_stopped(void) -> 1 when a byte came on stdin during decode (the
+// client left, or a stop string of serve.py came out), which is read; 0 else
+srv_stopped:
+        stp     x29, x30, [sp, #-16]!
+        bl      srv_waits
+        cbz     x0, 9f
         mov     x0, #0
         ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
         mov     x2, #1
         SYSCALL SYS_read
         mov     x0, #1
-        b       9f
-8:      mov     x0, #0
-9:      ldp     x29, x30, [sp], #32
+9:      ldp     x29, x30, [sp], #16
         ret
 
 // void hold_wait(const char *path x0): --hold, after the load and every setup
@@ -3569,6 +3611,7 @@ srv_all_n: .skip 8                      // place (0: none), all of srv_toks; the
 srv_mfrom: .skip 8                      // first entry the MTP block lacks
 srv_keep: .skip 8                       // flags bit 13
 srv_part: .skip 8                       // flags bit 18 of the last prompt
+srv_cut:  .skip 8                       // stopped between its parts: its tokens
 srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
 srv_kept: .skip 8                       // the tokens at its start not run
 mtp_from: .skip 8                       // the first MTP entry a prompt makes

@@ -7,9 +7,10 @@ get its own answer, all of it. The ways: the connection reset (RST) or closed (F
 of the answer, while waiting for another's turn; with a stream and without; in a chat that goes on (the engine's KEEP
 flag). Then many clients at once, a third of which leave. A long answer has to end soon after its client has left, also
 where nothing is written to it for long (no stream, a call of a tool), and when the client stays connected and takes
-nothing (as one that has lost its network). Then an engine that does not end an answer nobody wants: the server has to
-give up, not to go on. Last, how a request's tokens are to be drawn ("temperature" and its neighbours): the engine gets
-these settings with every request, and a wrong one is refused."""
+nothing (as one that has lost its network). Who leaves while a long text is read stops that too; an engine that has to
+read such a text to its end takes its time for it, and the others get their answers after that. Then an engine that does
+not end an answer nobody wants: the server has to give up, not to go on. Last, how a request's tokens are to be drawn
+("temperature" and its neighbours): the engine gets these settings with every request, and a wrong one is refused."""
 import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +18,8 @@ READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
 KEEP, DRAW = 1 << 13, 1 << 17
 PROMPT_S, TOKEN_S, TOKENS = 0.12, 0.01, 12
 LONG = {b"long": (400, b" word"), b"call": (400, b" word"), b"flood": (30000, b" " + b"word" * 256)}
+READ_S = 30                         # of a prompt whose mark begins with "read", unless the engine is stopped on the way
+SOLID_S = 3                         # with "solid", whatever comes (as models of v1 to v5 read it)
 CALL = b"<tool_call>\n<function=f>\n<parameter=a>\n"
 TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}]
 
@@ -52,11 +55,14 @@ def engine():
                 o.write(struct.pack("<IIII", ERROR, 4, 0, 0)); o.flush()
                 continue
         mark = re.findall(rb"\[([a-z0-9-]+)\]", text)[-1]
-        time.sleep(PROMPT_S)
-        sent, why = 0, 0
+        sent, why, ran = 0, 0, len(text)
         count, word = LONG.get(mark.split(b"-")[0], (TOKENS, b" " + mark))
+        if not mark.startswith(b"read"):
+            time.sleep(SOLID_S if mark.startswith(b"solid") else PROMPT_S)
+        elif select.select([i], [], [], READ_S)[0]:
+            count, why, ran = 1, 4, 5   # (its first 5 tokens; the byte is read after the end, as with one token at most)
         while sent < min(limit or count, count):
-            if select.select([i], [], [], 0)[0] and not mark.startswith(b"deaf"):
+            if why == 0 and select.select([i], [], [], 0)[0] and not mark.startswith(b"deaf"):
                 take(1)             # (any byte is a stop)
                 why = 3
                 break
@@ -65,8 +71,8 @@ def engine():
             sent += 1
             if not mark.startswith(b"flood"):
                 time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
-        had = len(text) + sent
-        o.write(struct.pack("<IIIIQQII", END, why, len(text), sent, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
+        had = ran + sent
+        o.write(struct.pack("<IIIIQQII", END, why, ran, sent, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
         log.write("%s %d %s %s\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole", draw.hex() or "none"))
 
 
@@ -224,14 +230,27 @@ def main():
         sent = [int(l.split()[1]) for l in open(s.log) if l.startswith(m + " ")]
         if not sent or sent[0] > 200:
             bad.append("%s, stream %s, a %s answer: the engine went on, %r tokens of %d" % (how, stream, what, sent, LONG[b"long"][0]))
+    # a long text whose reader is gone; the chat with it goes on later: nothing is known of where its tokens lie
+    for n, (stream, how) in enumerate((t, h) for t in (True, False) for h in ("rst", "fin")):
+        t = time.time()
+        s.leave("read-%d" % n, how, 0.2, stream)
+        right("after a text that nobody waits for, stream %s, %s" % (stream, how), "past-%d" % n, s.ask("past-%d" % n, True, [("[read-%d]" % n, "so")]))
+        if time.time() - t > 5:
+            bad.append("%s while a text is read, stream %s: the next waited for %.0f s" % (how, stream, time.time() - t))
+        if [l.split()[2] for l in open(s.log) if l.startswith("past-%d " % n)] != ["whole"]:
+            bad.append("after a text that was not read to its end: %r" % open(s.log).read()[-200:])
     t, c = time.time(), s.leave("flood-1", "stay", PROMPT_S + 0.5)
     right("after one that takes nothing", "dry", s.ask("dry"))
     if time.time() - t > 15:
         bad.append("one that takes nothing: the next waited for %.0f s" % (time.time() - t))
     c.close()
     s.close()
-    # an engine that is deaf: the server ends, nobody gets the rest of that answer
+    # an engine that reads a text longer than the server waits for one that does not stop: the others get their answers
     s = Server(serve, left_s=1)
+    s.leave("solid-1", "rst", 0.1)
+    ts = [threading.Thread(target=lambda m=m: right("after a text that is read to its end", m, s.ask(m))) for m in ("wait-1", "wait-2")]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    # one that is deaf: the server ends, nobody gets the rest of that answer
     s.leave("deaf-1", "rst", 0.03)
     got = s.ask("after-deaf")
     if not got.startswith("no answer"):

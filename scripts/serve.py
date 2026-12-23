@@ -75,8 +75,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MAGIC_READY, MAGIC_END, MAGIC_ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
 REQ = b"REQ1"
 STOP_BYTE = b"S"
-LEFT_S = 900                    # an engine that does not stop in this time is lost (it does so after the prompt at the
-                                # earliest, and a long one takes minutes)
+LEFT_S = 900                    # an engine that says something and does not stop in this time is lost (before its first
+                                # token it may be reading a long prompt that it cannot leave: that takes what it takes)
 CLIENT_S = 60                   # a client that takes or sends nothing for this long is gone (it may have left the
                                 # network without a word, and the others wait for its answer to end)
 BODY_MOST = 1 << 24             # bytes of a request's body
@@ -91,7 +91,8 @@ ANYTHING = re.compile("")                       # after the template's last toke
 TURN_END = re.compile(r"<\|im_end\|>")          # after an answer
 WORD_END = re.compile(r" |<\|im_end\|>")        # after a word of a question: a letter more would be another word
 NO_SPACE = re.compile(r"\S")                    # before a question: a space would join the line's end in one token
-STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
+STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop", 4: "stop"}
+CUT = 4                         # of them: stopped while a long prompt was read, which ended there
 ERRORS = {1: "the prompt has no tokens",
           2: "the prompt does not fit the context",
           3: "the prompt text is too long",
@@ -150,6 +151,7 @@ class Engine:
         self.lock = threading.Lock()
         self.count = threading.Lock()   # of waiting
         self.lost = None        # stop()'s timer
+        self.asked = self.begun = False         # the request in progress: to stop; its first frame is here
         self.waiting = 0
         self.served = 0         # answers
         self.part = False       # the request in progress: a question that is still being typed
@@ -163,24 +165,28 @@ class Engine:
             raise EngineGone("the engine closed its output")
         return b
 
-    def run(self, text, max_tokens, flags=0, draw=b""):
+    def run(self, text, max_tokens, flags=0, draw=b"", client=None, marks=()):
         """Yields ("token", id, bytes) and then ("end", stats) or
         ("error", code, prompt_tokens). The caller holds self.lock. text:
         a str, or bytes as they go (with flags bit 16, u32 token IDs);
         flags as the engine's request frame (aarch64/main.s, "--serve");
-        draw: drawing()'s settings; b"": those of the engine's own options.
+        draw: drawing()'s settings; b"": those of the engine's own options;
+        client: the socket of who asks: stop() when it closes during the prompt;
+        marks: the places in the last text that this one goes on from.
         Closed before its end, it stops the engine and reads the rest of the
         answer: what stays in the pipe would be the next request's."""
         data = text if isinstance(text, bytes) else utf8(text)
-        self.marks = []
+        self.marks = list(marks)
         self.part = bool(flags & TYPING)
-        ended = False
+        self.asked = self.begun = ended = False
         try:
             self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0)) + draw + data)
             self.p.stdin.flush()
         except (BrokenPipeError, OSError) as e:
             raise EngineGone(str(e))
         try:
+            if client and self.leaves(client):
+                self.stop()
             while not ended:
                 ev = self.event()
                 ended = ev[0] != "token"
@@ -197,11 +203,24 @@ class Engine:
                 self.lost.cancel()
                 self.lost = None
 
+    def leaves(self, client):
+        """Waits for the engine's first frame. -> whether the client closed its end before that."""
+        if self.p.stdout in select.select([self.p.stdout, client], [], [])[0]:
+            return False
+        try:
+            return not client.recv(1, socket.MSG_PEEK)  # (it asks for something more: no telling from now on)
+        except OSError:
+            return True
+
     def event(self):
         """The engine's next frame, as run() yields it."""
         a, b = struct.unpack("<II", self.read(8))
+        self.begun = True
+        self.hurry()
         if a == MAGIC_END:
             n_prompt, n_gen, t_prompt, t_gen, npu, cached = struct.unpack("<IIQQII", self.read(32))
+            if b == CUT:                            # (what comes after that is not in the engine)
+                self.marks = [m for m in self.marks if m[1] <= n_prompt]
             self.served += not self.part            # (a part of a question is no answer)
             return ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
                             "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
@@ -216,26 +235,25 @@ class Engine:
         return [m for m in self.marks if len(text) > m[0] and m[2].match(text, m[0])
                 and text.startswith(self.said[:m[0]])]
 
-    def run_chat(self, text, max_tokens, draw=b"", flags=0):
+    def run_chat(self, text, max_tokens, draw=b"", flags=0, client=None):
         """run() of a chat's text (self.lock held). When it goes on from a
         place in the last chat's (marks), the engine takes its own tokens up
         to there, and only the rest is sent."""
         marks = self.known(text)
         if marks:
             chars, tokens, _ = marks[-1]
-            it = self.run(struct.pack("<I", tokens) + utf8(text[chars:]), max_tokens, KEEP | flags, draw)
+            it = self.run(struct.pack("<I", tokens) + utf8(text[chars:]), max_tokens, KEEP | flags, draw, client, marks)
             try:
                 ev = next(it)
                 if ev[:2] != ("error", 4):
-                    self.marks = marks
                     yield ev
                     yield from it
                     return
             finally:
                 it.close()
-        yield from self.run(text, max_tokens, flags, draw)
+        yield from self.run(text, max_tokens, flags, draw, client)
 
-    def read_ahead(self, text, start, who):
+    def read_ahead(self, text, start, who, client):
         """Runs the start of a question that is still being typed: text is the
         chat's up to what is typed now, which begins at start. It ends before
         a space that follows a word: up to there the tokens are the same
@@ -255,9 +273,11 @@ class Engine:
             if not ends or ends[0] > near + PART:   # (nothing new, or too much at once: a text without spaces)
                 return {"read": max(done - start, 0)}
             end = max([i for i in ends if i <= near] or ends[:1])
-            for ev in self.run_chat(text[:end], 1, flags=TYPING):
+            for ev in self.run_chat(text[:end], 1, flags=TYPING, client=client):
                 if ev[0] == "error":
                     return {"read": max(done - start, 0), "error": ERRORS.get(ev[1], "engine error %d" % ev[1])}
+            if ev[1]["stop"] == CUT:
+                return {"read": 0}                      # (the client left)
             self.mark(text[:end], None, ev[1]["prompt_tokens"], 0, NO_SPACE if end == start else WORD_END)
             self.owner = (who, time.monotonic())
             return {"read": end - start, "more": end < ends[-1], "tokens": ev[1]["prompt_tokens"],
@@ -276,18 +296,24 @@ class Engine:
             self.marks.append((len(self.said), prompt_tokens + completion_tokens, TURN_END))
 
     def stop(self):
-        """Stops the request in progress after its current token. An engine
-        that does not end it in LEFT_S is killed: then event() raises
-        EngineGone, and nobody gets what it still had to say."""
-        if not self.lost:
-            self.lost = threading.Timer(LEFT_S, self.p.kill)
-            self.lost.daemon = True
-            self.lost.start()
+        """Stops the request in progress after its current token, or after the
+        part of its prompt that runs. An engine that does not end it in LEFT_S
+        from its first frame on is killed: then event() raises EngineGone, and
+        nobody gets what it still had to say."""
+        self.asked = True
+        self.hurry()
         try:
             self.p.stdin.write(STOP_BYTE)
             self.p.stdin.flush()
         except OSError:
             self.p.kill()
+
+    def hurry(self):
+        """LEFT_S begins when the engine is asked to stop and has said something."""
+        if self.asked and self.begun and not self.lost:
+            self.lost = threading.Timer(LEFT_S, self.p.kill)
+            self.lost.daemon = True
+            self.lost.start()
 
 
 def tojson(x):
@@ -737,7 +763,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("typing: only a chat of Qwen4 whose last message is the user's")
         end = text.rindex("<|im_end|>\n<|im_start|>assistant\n<think>")
         try:
-            told = self.server.engine.read_ahead(text[:end], end - len(text_of(last.get("content"))), self.client_address[0])
+            told = self.server.engine.read_ahead(text[:end], end - len(text_of(last.get("content"))), self.client_address[0], self.connection)
         except EngineGone as e:
             sys.stderr.write("engine gone: %s\n" % e)
             os._exit(1)
@@ -765,8 +791,8 @@ class Handler(BaseHTTPRequestHandler):
             t_start = time.time()
             first, end, client = None, None, True
             try:
-                with contextlib.closing(eng.run_chat(text, max_tokens, draw[0]) if chat else
-                                        eng.run(text, max_tokens, draw=draw[0])) as events:     # (whatever goes wrong in here)
+                with contextlib.closing((eng.run_chat if chat else eng.run)(text, max_tokens, draw=draw[0], client=self.connection)
+                                        ) as events:                                            # (whatever goes wrong in here)
                     for ev in events:
                         if ev[0] == "error":
                             msg = ERRORS.get(ev[1], "engine error %d" % ev[1])
@@ -803,7 +829,7 @@ class Handler(BaseHTTPRequestHandler):
             left, made = calls.end()
             c += left
             said.append(c)
-            if chat and cfg.family == "qwen4":
+            if chat and cfg.family == "qwen4" and end["stop"] != CUT:
                 eng.mark(text, out.answer(), end["prompt_tokens"], end["completion_tokens"])
             eng.owner = (self.client_address[0], time.monotonic())
         finish = "tool_calls" if made else "stop" if out.hit else STOPS.get(end["stop"], "stop")
@@ -820,7 +846,7 @@ class Handler(BaseHTTPRequestHandler):
                    "queued_ms": round((t_start - t0) * 1e3, 2), "npu": bool(end["npu"])}
         sys.stderr.write("%s %d+%d tokens (%d of them not run again), first token %.0f ms, %s%s\n" % (
             rid, usage["prompt_tokens"], usage["completion_tokens"], end["cached_tokens"],
-            timings["first_token_ms"], finish, draw[1]))
+            timings["first_token_ms"], finish if client else "the client left", draw[1]))
         if not client:
             self.close_connection = True
             return
