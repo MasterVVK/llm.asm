@@ -2645,18 +2645,20 @@ npu_scatter4:
 
         .global npk
 
-// (x0, x1, x2, x3) npu_lines4(uint64 t0 x0): for tokens t0 .. t0 + 3 (t0 a
+// (x0, x1, x2, x3, x4) npu_lines4(uint64 t0 x0): for tokens t0 .. t0 + 3 (t0 a
 // multiple of 4, all four in the pass) the 64-byte line of plane 0 in the
 // outputs of the last matmul (npu_up) and the bytes between its planes, then
 // the same in the input of the next matmul (npk): the addresses of
 // npu_gather4 and npu_scatter4, for an item that reads and writes the planes
-// itself (q4_mean4). Leaf.
+// itself (q4_meang); and the tokens from t0 whose lines follow in both, to the
+// end of a tile. Leaf.
 npu_lines4:
         ADR_L   x9, npu_up
         ldp     x10, x11, [x9]          // output buffer, Mt
         ldr     x12, [x9, #16]          // N
         udiv    x13, x0, x11            // tile
         msub    x14, x13, x11, x0       // row in the tile (multiple of 4)
+        sub     x4, x11, x14            // tokens left in it
         mul     x15, x11, x12
         mul     x15, x15, x13
         add     x10, x10, x15, lsl #1
@@ -2671,6 +2673,9 @@ npu_lines4:
         mul     x16, x16, x14
         add     x2, x2, x16, lsl #1
         add     x2, x2, x15, lsl #4
+        sub     x14, x13, x15
+        cmp     x14, x4
+        csel    x4, x14, x4, lo
         lsl     x3, x13, #4
         mov     x0, x10
         mov     x1, x11

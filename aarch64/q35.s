@@ -50,6 +50,7 @@
         .equ    QP_GR, 168                      // q35_grp_item: 1: q35_rows_item first,
         .equ    QP_GF1, 176                     // then per token the item QP_GF1 and
         .equ    QP_GF2, 184                     // QP_GF2 (0: none)
+        .equ    QP_MI, 192                      // q35_mnp_item: its parts
         .equ    SNP_SHIFT, 18                   // q35_snap: chunks of the DeltaNet slots
         .equ    SNP_CHUNK, 1 << SNP_SHIFT       // for the pool (q35_snap_item)
 
@@ -1042,7 +1043,7 @@ dn_slot_bytes:
 // mixers' matmuls run there too (q35_mixn), their norms, silu and means on
 // the threads, the steps between two matmuls in one item per four tokens:
 // the means go into buf_bxb and the inputs of the fused projection and of
-// gate/up (q4_mean4), and the outputs of O into the streams in the MLP
+// gate/up (q4_meang), and the outputs of O into the streams in the MLP
 // mixer's first item. With the router's logits on the GPU (gpux.s:
 // gpux_rbegin) each pass's go there as a job after its MLP mixer
 // (gpux_rpost), while the pass goes on. With the attention's scores on the
@@ -2286,7 +2287,7 @@ q35_snap_item:
 // rows of buf_bhr (lr + HC values rounded up to 32, zeros past them), silu of
 // them and the streams' weights into inj (q4_lo_item), silu(r) into the
 // input of m + 1 (up). Then the gated means of the streams by its outputs
-// (the gates' logits, read in place by q4_mean4) into the blocks' inputs in
+// (the gates' logits, read in place by q4_meang) into the blocks' inputs in
 // buf_bxb and the input of matmul next (the fused projection or gate/up),
 // for the last group of fewer than four tokens through rows of buf_bhg. The
 // same operations on the same values as the steps one by one: the same bits.
@@ -2391,9 +2392,17 @@ q35_mixn:
         mov     x2, x22
         mov     x3, #0
         bl      npu_mm_in
-        ADR_L   x0, q35_mnp_item
         add     x1, x20, #3
-        lsr     x1, x1, #2
+        lsr     x1, x1, #2                      // the pass's groups of four
+        ADR_L   x9, tp_n_threads                // tokens: equal parts of up to
+        ldr     x9, [x9]                        // four of them, as many for
+        add     x10, x1, x9, lsl #2             // each thread
+        sub     x10, x10, #1
+        udiv    x10, x10, x9
+        lsr     x10, x10, #2
+        mul     x1, x10, x9
+        str     x1, [x23, #QP_MI]
+        ADR_L   x0, q35_mnp_item
         bl      tp_for
         mov     x0, #0
 9:      ldr     x27, [sp, #80]
@@ -2456,26 +2465,50 @@ q35_hn4_item:
         ldr     x1, [x9, #QP_GR]                // the MLP's mixer: O's outputs
         b       q4_hn4_g
 
-// void q35_mnp_item(uint64 g x0): q35_mixn's means of tokens 4 g .. 4 g + 3:
-// four tokens by q4_mean4 on the planes of up's outputs and of next's input,
-// the last group of fewer tokens by q35_grp_item (rows of buf_bhg,
-// q4_mean_item, rows of buf_bxb)
+// void q35_mnp_item(uint64 i x0): part i of QP_MI of q35_mixn's means: about
+// as many groups of four tokens as the others, at most four, which q4_meang
+// takes at once on the planes of up's outputs and of next's input, as far as
+// one tile of both holds them; the last group of fewer tokens by q35_grp_item
+// (rows of buf_bhg, q4_mean_item, rows of buf_bxb)
 q35_mnp_item:
-        lsl     x1, x0, #2                      // t0
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
         ADR_L   x9, tp_ab_b
         ldr     x9, [x9]
-        sub     x9, x9, x1
-        cmp     x9, #4
-        b.lo    q35_grp_item
-        stp     x29, x30, [sp, #-32]!
-        str     x19, [sp, #16]
-        mov     x19, x1
-        mov     x0, x1
+        add     x9, x9, #3
+        lsr     x9, x9, #2                      // the pass's groups
+        ADR_L   x10, qp
+        ldr     x10, [x10, #QP_MI]
+        mul     x19, x0, x9
+        add     x20, x19, x9
+        udiv    x19, x19, x10                   // the part's first group, the one
+        udiv    x20, x20, x10                   // after its last
+1:      cmp     x19, x20
+        b.hs    9f
+        lsl     x0, x19, #2                     // t0
+        ADR_L   x9, tp_ab_b
+        ldr     x9, [x9]
+        sub     x9, x9, x0
+        lsr     x9, x9, #2                      // full groups from there
+        cbz     x9, 3f
+        sub     x21, x20, x19
+        cmp     x9, x21
+        csel    x21, x9, x21, lo
         bl      npu_lines4
-        mov     x4, x19
-        bl      q4_mean4
-        ldr     x19, [sp, #16]
-        ldp     x29, x30, [sp], #32
+        lsr     x9, x4, #2                      // the groups left in the tiles
+        cmp     x9, x21
+        csel    x21, x9, x21, lo
+        lsl     x4, x19, #2
+        mov     x5, x21
+        bl      q4_meang
+        add     x19, x19, x21
+        b       1b
+3:      mov     x0, x19
+        bl      q35_grp_item
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void q35_pack_item(uint64 g x0): the rows of tokens 4 g .. 4 g + 3 of the
@@ -3679,7 +3712,7 @@ dn_par:   .skip 64                              // the heads' job (dn_head_item)
 snp:      .skip 32                              // q35_snap_item's slots, snapshot, bytes, restore
 q35_cut:  .skip 16                              // --serve: a snapshot inside the prompt: its
                                                 // position, its buffer (0: none)
-qp:       .skip 192                             // q35_prefill's layer and pass
+qp:       .skip 200                             // q35_prefill's layer and pass
 qp_ba:    .skip 512 * NPU_BATCH                 // b, a [token][128] (passes of
 qp_gates: .skip 512 * NPU_BATCH                 // NPU_BATCH tokens with the NPU),
                                                 // beta [64], decay [64] a token
