@@ -525,8 +525,10 @@ class Emulator:
 
     def _fsrc(self, w, op, i, mask):
         v = self.src32(w, op, f'src{i}', mask)
-        if op.e(f'widen{i}') != 'none':
-            raise EmuError(f'pc {op.pc}: fp16 widening of float sources not emulated')
+        how = op.e(f'widen{i}')
+        if how != 'none':                   # an fp16 half, exact in f32 (subnormals too)
+            v = (v >> np.uint32(16 * int(how[1])) & np.uint32(0xFFFF)).astype(np.uint16)
+            v = v.view(np.float16).astype(np.float32).view(np.uint32)
         if op.f.get(f'abs{i}'):
             v = v & np.uint32(0x7FFFFFFF)
         if op.f.get(f'neg{i}'):
@@ -567,6 +569,10 @@ class Emulator:
 
     def op_U32_TO_F32(self, w, op, mask, var):
         self._int_to_f32(w, op, mask, False)
+
+    def op_U8_TO_F32(self, w, op, mask, var):
+        v = self.src32(w, op, 'src0', mask) >> np.uint32(8 * int(op.e('lane0')[1])) & np.uint32(0xFF)
+        self._dest(w, op, v.astype(np.float32).view(np.uint32), mask)
 
     def _f32_to_int(self, w, op, mask, signed):
         v = self.src32(w, op, 'src0', mask)

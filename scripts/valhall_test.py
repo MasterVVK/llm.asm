@@ -70,6 +70,8 @@ LSHIFT_XOR.i32.not_result r8, r9, 0x0.b00, r10
 RSHIFT_XOR.i32 r8, r9.h1, r12.b33, r10
 LSHIFT_AND.v4i8 r7, r4.b3210, 0x07060504.b00, 0xFFFFFFFF
 RSHIFT_AND.v4i8 r7, r4, 0x07060504.b00, 0xFFFFFFFF
+RSHIFT_OR.v4i8 r8, r9, 0x07060504.b00, r10
+RSHIFT_OR.v4i8 r8, r9.b3210, r11.b22, r10.not
 MUX.i32.bit r1, r2, r3, u0.w1
 MUX.i32.neg r1, r2, r3, r4
 MKVEC.v2i16 r2, 0x0.h0, r55.h1
@@ -81,11 +83,15 @@ IDPADD.v4s8.saturate r10, r2, r3, 0x0
 FMA.f32 r20, r21, r22, r20
 FMA.f32.rtz r20, r21.neg, r22.abs, 0x3F800000
 FMA.f32.clamp_0_1 r20, r21, u3.w1, r20.neg
+FMA.f32 r20, r21, r22.h0, r20
+FMA.f32 r20, r21.neg.h1, r22.abs.h0, r23.h1
 FADD.f32 r20, r20, r21
 FADD.f32.clamp_0_inf r20, r20.abs, 0x0
 S32_TO_F32 r21, r10
 S32_TO_F32.rtz r21, r10
 U32_TO_F32 r21, r10
+U8_TO_F32 r21, r10.b0
+U8_TO_F32 r21, r10.b3
 F32_TO_S32.rtz r21, r10
 F32_TO_U32 r21, r10.abs
 V2F32_TO_V2F16 r23, r20, r21

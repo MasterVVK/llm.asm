@@ -208,7 +208,7 @@ SPECIAL_COMPUTE = {'warp_id', 'thread_local_pointer', 'workgroup_local_pointer',
 # Operand kinds: ('sw', counts) staging written, ('sr', counts) staging read,
 # ('d32',) / ('d64',) destination, ('s32', field, srcmods) / ('s64', field, srcmods)
 # source, ('imm', field, kind) immediate. srcmods: dict source modifier class ->
-# Arm field (widen, lanes, lanes0, not, neg, abs, combine).
+# Arm field (widen, widenf, lane8, lane16, lanes, lanes0, not, neg, abs, combine).
 
 WIDEN_INT = ('none', 'h0', 'h1', 'b0', 'b1', 'b2', 'b3')
 SWZ8 = ('b0123', 'b3210', 'b0101', 'b2323', 'b0000', 'b1111', 'b2222', 'b3333',
@@ -266,6 +266,7 @@ FORMS = {
     'RSHIFT_XOR.i32': _shift(('RSHIFT_XOR', 'i32')),
     'LSHIFT_AND.v4i8': _shift(('LSHIFT_AND', 'v4i8'), v4=True),
     'RSHIFT_AND.v4i8': _shift(('RSHIFT_AND', 'v4i8'), v4=True),
+    'RSHIFT_OR.v4i8': _shift(('RSHIFT_OR', 'v4i8'), v4=True),
     'MUX.i32': dict(arm=('MUX', 'i32'), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {}), ('s32', 'src2', {})],
                     mods={m: ('muxf', m) for m in ('neg', 'int_zero', 'fp_zero', 'bit')}),
     # (src0's half) | (src1's half) << 16; with src0 = 0x0.h0 it widens a BF16 half to its f32
@@ -275,13 +276,17 @@ FORMS = {
                         mods={'saturate': ('saturate', 'sat')}),
     'IDPADD.v4u8': dict(arm=('IDPADD', 'v4u8'), ops=[('d32',), ('s32', 'src0', {}), ('s32', 'src1', {}), ('s32', 'src2', {})],
                         mods={'saturate': ('saturate', 'sat')}),
-    'FMA.f32': dict(arm=('FMA', 'f32'), ops=[('d32',)] + [('s32', f'src{i}', {'neg': f'neg{i}', 'abs': f'abs{i}'}) for i in range(3)],
+    # .h0/.h1 on a source: that fp16 half, widened to f32 (exact)
+    'FMA.f32': dict(arm=('FMA', 'f32'), ops=[('d32',)] + [('s32', f'src{i}', {'neg': f'neg{i}', 'abs': f'abs{i}', 'widenf': f'widen{i}'})
+                                                          for i in range(3)],
                     mods={**_round_mods(), **{k: ('clamp', v) for k, v in CLAMP.items()}}),
     # no rounding modifiers on FADD: Mesa's syntax lists round_mode twice there, so they could not be cross-checked
     'FADD.f32': dict(arm=('FADD', 'f32'), ops=[('d32',)] + [('s32', f'src{i}', {'neg': f'neg{i}', 'abs': f'abs{i}'}) for i in range(2)],
                      mods={k: ('clamp', v) for k, v in CLAMP.items()}),
+    # Arm's description fixes the widening of S32/U32_TO_F32 at none: a byte goes through U8_TO_F32
     'S32_TO_F32': dict(arm=('S32_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {})], mods=_round_mods()),
     'U32_TO_F32': dict(arm=('U32_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {})], mods=_round_mods()),
+    'U8_TO_F32': dict(arm=('U8_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {'lane8': 'lane0'})], mods={}),
     'F32_TO_S32': dict(arm=('F32_TO_S32', ''), ops=[('d32',), ('s32', 'src0', {'neg': 'neg0', 'abs': 'abs0'})], mods=_round_mods()),
     'F32_TO_U32': dict(arm=('F32_TO_U32', ''), ops=[('d32',), ('s32', 'src0', {'neg': 'neg0', 'abs': 'abs0'})], mods=_round_mods()),
     'V2F32_TO_V2F16': dict(arm=('V2F32_TO_V2F16', ''), ops=[('d32',), ('s32', 'src0', {'neg': 'neg0', 'abs': 'abs0'}),
@@ -701,6 +706,10 @@ def encode_src(ins, src, size, field, smods, where):
             v[smods[m]] = m
         elif 'lane16' in smods and m in ('h0', 'h1'):
             v[smods['lane16']] = m
+        elif 'lane8' in smods and m in ('b0', 'b1', 'b2', 'b3'):
+            v[smods['lane8']] = m
+        elif 'widenf' in smods and m in ('h0', 'h1'):
+            v[smods['widenf']] = m
         elif 'widen' in smods and m in WIDEN_INT:
             v[smods['widen']] = m
         elif 'widen64' in smods and m in WIDEN_INT + ('w0', 'w1'):
@@ -914,9 +923,9 @@ def src_text(ins, s, size, field):
         if cls in ('neg', 'abs', 'not'):
             if val == cls:
                 t += '.' + cls
-        elif cls == 'lane16':                   # Mesa prints MKVEC's lanes always (an implied enum)
+        elif cls in ('lane8', 'lane16'):        # Mesa prints these lanes always (implied enums)
             t += '.' + (val or f.default)
-        elif cls in ('widen', 'widen64', 'lanes0', 'combine'):
+        elif cls in ('widen', 'widen64', 'widenf', 'lanes0', 'combine'):
             if val not in (None, 'none', 'b0123'):
                 t += '.' + val
         elif cls == 'lanes':

@@ -33,6 +33,8 @@ c0 7b 00 00 00 c0 10 01    IADD_IMM.i32 r0, 0x0, #0x7B
 09 0c 0a 1e 30 c8 b4 00    RSHIFT_XOR.i32 r8, r9.h1, r12.b33, r10
 04 c9 c1 10 11 c7 b6 00    LSHIFT_AND.v4i8 r7, r4.b3210, 0x7060504.b00, 0xFFFFFFFF
 04 c9 c1 10 00 c7 b6 00    RSHIFT_AND.v4i8 r7, r4, 0x7060504.b00, 0xFFFFFFFF
+09 c9 0a 11 00 c8 b6 00    RSHIFT_OR.v4i8 r8, r9, 0x7060504.b00, r10
+09 0b 0a 19 18 c8 b6 00    RSHIFT_OR.v4i8 r8, r9.b3210, r11.b22, r10.not
 02 03 81 00 03 c1 b8 00    MUX.i32.bit r1, r2, r3, u0.w1
 02 03 04 00 00 c1 b8 00    MUX.i32.neg r1, r2, r3, r4
 c0 37 05 04 00 c2 a1 00    MKVEC.v2i16 r2, 0x0.h0, r55.h1
@@ -44,11 +46,15 @@ c0 30 05 00 00 f9 a1 00    MKVEC.v2i16 r57, 0x0.h0, r48.h0
 15 16 14 00 00 d4 b2 00    FMA.f32 r20, r21, r22, r20
 15 16 d0 c0 60 d4 b2 00    FMA.f32.rtz r20, r21.neg, r22.abs, 0x3F800000
 15 87 14 00 07 d4 b2 00    FMA.f32.clamp_0_1 r20, r21, u3.w1, r20.neg
+15 16 14 04 00 d4 b2 00    FMA.f32 r20, r21, r22.h0, r20
+15 16 17 26 60 d4 b2 00    FMA.f32 r20, r21.neg.h1, r22.abs.h0, r23.h1
 14 15 00 00 00 d4 a4 00    FADD.f32 r20, r20, r21
 14 c0 00 00 81 d4 a4 00    FADD.f32.clamp_0_inf r20, r20.abs, 0x0
 0a 00 09 00 00 d5 90 00    S32_TO_F32 r21, r10
 0a 00 09 c0 00 d5 90 00    S32_TO_F32.rtz r21, r10
 0a 00 19 00 00 d5 90 00    U32_TO_F32 r21, r10
+0a 00 11 00 00 d5 90 00    U8_TO_F32 r21, r10.b0
+0a 00 11 30 00 d5 90 00    U8_TO_F32 r21, r10.b3
 0a 00 0c c0 00 d5 90 00    F32_TO_S32.rtz r21, r10
 0a 00 1c 00 80 d5 90 00    F32_TO_U32 r21, r10.abs
 14 15 04 00 00 d7 a5 00    V2F32_TO_V2F16 r23, r20, r21
