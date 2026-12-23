@@ -96,8 +96,9 @@
 //   layers again while the layer before it runs, by the side threads (the
 //   A55 that a pool on the A76 leaves) and by the pool where it waits for the
 //   NPU, the rest before its first matmul (npu_ring_open). The pinned memory
-//   drops from a block per layer to two, the cost is that conversion: its
-//   rows stay in the page cache, which generation reads too.
+//   drops from a block per layer to two, the cost is that conversion. It reads
+//   the rows in the copies that the threads use for generation (npu_conv_r4),
+//   not in the file, whose pages the model does without once it is loaded.
 // Register names follow the register map of Mesa's Rocket driver (MIT); the
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
@@ -184,6 +185,9 @@
                                                 // the parts of K, not the rows
         .equ NPU_TASK_COST, 90000               // a core's task, npu_kind_cost: 6 us
         .equ NPU_M_RT,  10                      // npu_conv_rec: the router's rows
+        .equ NPU_T_R8,  5                       // its types: Q8_0 rows in the copy of
+                                                // 4-row groups; WT_Q6_0, WT_Q5_0: in
+                                                // 6 or 5 bits (npu_conv_r4)
         .equ NPU_NK,    10                      // entries of npu_kinds, the last one
                                                 // for PLE (NPU_M_PLE)
 
@@ -1253,12 +1257,21 @@ npu_init:
         add     x12, x12, #1
         b       5b
 7:
-        // fp16 weights: every layer, every matmul, one item per 16 rows (the
-        // ring's layers too: their blocks end with the last two of them, and
-        // the page cache with the rows that each prompt converts again)
+        // fp16 weights: every layer, every matmul, one item per 16 rows; of the
+        // ring's layers the first two, one a block, or, without copies of the
+        // rows in memory, all of them: the page cache then has the rows that
+        // each prompt converts again (and the blocks the last two layers)
         mov     x22, #0                 // layer
 2:      ldr     x0, [x19, #CTX_N_LAYERS]
-        cmp     x22, x0
+        ADR_L   x9, g_mm_delta
+        ldr     x9, [x9]
+        cbz     x9, 21f
+        ADR_L   x9, npu_nres
+        ldr     x9, [x9]
+        add     x9, x9, #2
+        cmp     x9, x0
+        csel    x0, x9, x0, lo
+21:     cmp     x22, x0
         b.hs    4f
         mov     x23, #0                 // matmul
 3:      cmp     x23, #4                 // v7: 4 runs in 0's place
@@ -1297,10 +1310,10 @@ npu_init:
 4:      bl      npu_ple_conv            // PLE's rows
         ldr     x0, [x19, #CTX_IS_MOE]  // experts: the file's pages that the
         cbz     x0, 44f                 // conversion read out of this process
-        ADR_L   x9, npu_ring            // again, as after model_init (the
-        ldr     x9, [x9]                // CPU reads the repacked copies),
-        cbnz    x9, 44f                 // but with the ring, which reads them
-        ldr     x0, [x19, #CTX_MMAP_BASE] // each prompt
+        ADR_L   x9, g_mm_delta          // again, as after model_init, but
+        ldr     x9, [x9]                // without copies in memory, when the
+        cbz     x9, 44f                 // ring and the threads read them
+        ldr     x0, [x19, #CTX_MMAP_BASE]
         ldr     x1, [x19, #CTX_MMAP_SIZE]
         mov     x2, #MADV_DONTNEED
         bl      sys_madvise
@@ -1974,12 +1987,15 @@ npu_mem_avail:
 // int8, then K / 32 fp16 scales): the products q * scale are rounded once
 // to fp16 (FP16 SCVTF and FMUL), as an fp32 product rounded to fp16 would
 // be; then the group's lines are cleaned to memory, while the core still
-// has them (the ring relies on that). Q4_0 / Q4_K: npu_conv_q4.
+// has them (the ring relies on that). Q4_0 / Q4_K: npu_conv_q4. The copies
+// in memory of a v6 or v7 file's rows: npu_conv_r4.
 npu_conv_item:
         mov     x9, x1
         ldp     x1, x2, [x9]            // rows, K
         ldp     x3, x15, [x9, #16]      // fp16 block, N
         ldp     x16, x10, [x9, #32]     // K', weight type
+        cmp     x10, #NPU_T_R8
+        b.hs    npu_conv_r4
         cbnz    x10, npu_conv_q4
         add     x4, x2, x2, lsr #4      // Q8_0 row stride
         lsl     x5, x0, #4
@@ -2058,6 +2074,191 @@ npu_conv_item:
         b.ne    5b
         dsb     sy
         ret
+
+// npu_conv_r4: npu_conv_item (x9 = rec, x10 = the type) for the copies in
+// memory that the threads read, groups of 4 rows: repack_q8_0_4x4 (matmul.s),
+// repack_q6_0_4x4 and repack_q5_0_4x4 (matmulq60.s), K % 64 == 0. Their codes
+// and scales are those of the file's rows, and so is every fp16 value. The
+// code vectors c0 .. c7 of a block (4 codes of each row in one) come out of 6
+// or 5 bits as 4 c or 8 c. v4 has the fp16 number 1.5 * 2^n whose last bit is
+// worth 1, 1/4 or 1/8: such a code added to its bits gives that number + c,
+// and FSUB leaves c, exactly.
+        .macro  R4TRN d0, d1, d2, d3, c0, c1, c2, c3 // 16 weights of rows 0..3
+        trn1    v16.4s, v\c0\().4s, v\c1\().4s
+        trn2    v17.4s, v\c0\().4s, v\c1\().4s
+        trn1    v18.4s, v\c2\().4s, v\c3\().4s
+        trn2    v19.4s, v\c2\().4s, v\c3\().4s
+        trn1    v\d0\().2d, v16.2d, v18.2d
+        trn1    v\d1\().2d, v17.2d, v19.2d
+        trn2    v\d2\().2d, v16.2d, v18.2d
+        trn2    v\d3\().2d, v17.2d, v19.2d
+        .endm
+
+        .macro  R4ROW r, a, b           // row r's 32 weights of a block, a line
+        saddw   v16.8h, v4.8h, v\a\().8b // written whole: in halves, with those
+        saddw2  v17.8h, v4.8h, v\a\().16b // of other lines between, the core
+        saddw   v18.8h, v4.8h, v\b\().8b // reads each line from memory first
+        saddw2  v19.8h, v4.8h, v\b\().16b // (four A76: 8 GB/s instead of 12)
+        .irp    v, v16.8h, v17.8h, v18.8h, v19.8h
+        fsub    \v, \v, v4.8h
+        .endr
+        .irp    v, v16.8h, v17.8h, v18.8h, v19.8h
+        fmul    \v, \v, v6.h[\r]
+        .endr
+        stp     q16, q17, [x14, #(64 * \r)]
+        stp     q18, q19, [x14, #(64 * \r + 32)]
+        .endm
+
+        .macro  R4BLK name, fb          // the pairs of blocks of 4 rows: their
+\name:  ldr     d7, [x1, #8]            // 8 scales, then the first block's codes
+        ldr     d6, [x1], #16           // and the second's
+        mov     x20, #2
+2:      .if     \fb == 0
+        ldp     q24, q25, [x1], #32
+        ldp     q26, q27, [x1], #32
+        ldp     q28, q29, [x1], #32
+        ldp     q30, q31, [x1], #32
+        .elseif \fb == 2
+        ldp     q24, q25, [x1], #32     // 48 bytes: c0 .. c2 in bits 2-7, c3's
+        ldr     q26, [x1], #16          // in their bits 0-1, the high ones first
+        ldp     q28, q29, [x1], #32
+        ldr     q30, [x1], #16
+        shl     v27.16b, v24.16b, #6
+        shl     v0.16b, v25.16b, #6
+        shl     v1.16b, v26.16b, #6
+        shl     v31.16b, v28.16b, #6
+        shl     v2.16b, v29.16b, #6
+        shl     v3.16b, v30.16b, #6
+        sri     v27.16b, v0.16b, #2
+        sri     v31.16b, v2.16b, #2
+        sri     v27.16b, v1.16b, #4
+        sri     v31.16b, v3.16b, #4
+        .irp    c, v24.16b, v25.16b, v26.16b, v28.16b, v29.16b, v30.16b
+        and     \c, \c, v5.16b
+        .endr
+        .else
+        ldp     q24, q25, [x1], #32     // 80 bytes: c0 .. c4 in bits 3-7, in
+        ldp     q26, q27, [x1], #32     // their bits 0-2 those of c5 .. c7
+        ldr     q28, [x1], #16          // (repack_q5_0_4x4)
+        shl     v29.16b, v24.16b, #5
+        shl     v0.16b, v25.16b, #6
+        shl     v30.16b, v26.16b, #5
+        shl     v1.16b, v27.16b, #6
+        shl     v31.16b, v28.16b, #5
+        shl     v2.16b, v25.16b, #5
+        shl     v3.16b, v27.16b, #5
+        sri     v29.16b, v0.16b, #3
+        sri     v30.16b, v1.16b, #3
+        sri     v31.16b, v2.16b, #3
+        sri     v31.16b, v3.16b, #4
+        .irp    c, v24.16b, v25.16b, v26.16b, v27.16b, v28.16b, v31.16b
+        and     \c, \c, v5.16b
+        .endr
+        .endif
+        R4TRN   20, 21, 22, 23, 24, 25, 26, 27
+        R4TRN   24, 25, 26, 27, 28, 29, 30, 31
+        R4ROW   0, 20, 24
+        R4ROW   1, 21, 25
+        R4ROW   2, 22, 26
+        R4ROW   3, 23, 27
+        mov     v6.16b, v7.16b
+        add     x14, x14, #1024         // the next block's place
+        subs    x7, x7, #1
+        b.ne    3f
+        add     x8, x8, x15             // the next part, or the last one
+        subs    x13, x13, #1
+        mov     x14, x8
+        mov     x7, x17
+        cmp     x13, #1
+        b.ne    3f
+        sub     x14, x8, x0
+        mov     x7, x11
+3:      subs    x20, x20, #1
+        b.ne    2b
+        subs    x5, x5, #1
+        b.ne    \name
+        b       .Lnr_next
+        .endm
+
+npu_conv_r4:
+        stp     x19, x20, [sp, #-32]!
+        str     x21, [sp, #16]
+        ldp     x9, x12, [x9, #48]      // K_l; rows in the file
+        lsl     x5, x0, #4
+        sub     x19, x12, x5            // of them from this group on
+        mov     x4, #17                 // K / 4 times this: the bytes of 4 rows
+        mov     x13, #13
+        mov     x14, #11
+        cmp     x10, #WT_Q6_0
+        csel    x4, x4, x13, lo
+        csel    x4, x4, x14, ls
+        movi    v4.8h, #0x66, lsl #8    // 1.5 * 2^10
+        b.lo    1f
+        movi    v4.8h, #0x5E, lsl #8    // 1.5 * 2^8
+        movi    v5.16b, #0xFC
+        b.eq    1f
+        movi    v4.8h, #0x5A, lsl #8    // 1.5 * 2^7
+        movi    v5.16b, #0xF8
+1:      lsr     x13, x2, #2
+        mul     x4, x4, x13
+        lsl     x13, x0, #2
+        madd    x1, x13, x4, x1         // rows 16 g ..
+        mul     x12, x5, x16
+        add     x3, x3, x12, lsl #1     // group g of part 0
+        mul     x15, x15, x16
+        lsl     x15, x15, #1            // bytes of a part
+        lsr     x17, x16, #5            // blocks of a part
+        sub     x11, x16, x9
+        mul     x0, x0, x11
+        lsl     x0, x0, #5              // (npu_conv_item)
+        lsr     x11, x9, #5
+        add     x21, x2, x16
+        sub     x21, x21, #1
+        udiv    x21, x21, x16           // parts
+        mov     x6, #0                  // 4 rows of the group
+.Lnr_rows:
+        add     x8, x3, x6, lsl #8      // their 256 bytes in block 0 of part 0
+        mov     x13, x21                // parts left
+        mov     x14, x8                 // the block's place, blocks left in the
+        mov     x7, x17                 // part
+        cmp     x13, #1
+        b.ne    1f
+        sub     x14, x8, x0             // the last part
+        mov     x7, x11
+1:      lsr     x5, x2, #6              // pairs of blocks
+        cmp     x19, x6, lsl #2
+        b.le    .Lnr_zero
+        cmp     x10, #WT_Q6_0
+        b.lo    .Lnr_q8
+        b.eq    .Lnr_q6
+        R4BLK   .Lnr_q5, 3
+        R4BLK   .Lnr_q6, 2
+        R4BLK   .Lnr_q8, 0
+.Lnr_zero:                              // past the file's rows
+        movi    v0.16b, #0
+2:      .irp    o, 0, 32, 64, 96, 128, 160, 192, 224
+        stp     q0, q0, [x14, #\o]
+        .endr
+        add     x14, x14, #1024
+        subs    x7, x7, #1
+        b.ne    2b
+        add     x8, x8, x15
+        mov     x14, x8
+        mov     x7, x17
+        subs    x13, x13, #1
+        b.eq    .Lnr_next
+        cmp     x13, #1
+        b.ne    2b
+        sub     x14, x8, x0
+        mov     x7, x11
+        b       2b
+.Lnr_next:
+        add     x6, x6, #1
+        cmp     x6, #4
+        b.lo    .Lnr_rows
+        ldr     x21, [sp, #16]
+        ldp     x19, x20, [sp], #32
+        b       .Lnc_clean
 
 // void npu_conv_gitem(uint64 i x0): npu_conv_item of group i of those in npu_cv
 npu_conv_gitem:
@@ -2273,7 +2474,8 @@ npu_conv_q4:
 // (x0, x1) npu_conv_rec(uint64 layer x0, uint64 m x1, uint64 *rec x2): the
 // record of npu_conv_item for matmul m of the layer (not 4, the fused
 // projection of an attention layer in v6 and v7: 0 of such a layer is that):
-// its rows in the file, K, its fp16 place in the layer's block (npu_wbufs), N,
+// its rows (v6 and v7: their copy in memory, which the threads read, when there
+// is one, else the file's), K, its fp16 place in the layer's block (npu_wbufs), N,
 // K', type, K of the last part, rows in the file; -> x0 its groups of 16 rows,
 // x1 the first of them. m = NPU_M_RT: the router's rows in matmul 2, which
 // without them has those before; their address is that of the matmul's row 0,
@@ -2315,6 +2517,17 @@ npu_conv_rec:
         ldr     x5, [x10, #CTX_MMAP_BASE]
         add     x5, x5, x4
         mov     w6, #0
+        ADR_L   x9, g_mm_delta          // the copy that the threads read holds
+        ldr     x9, [x9]                // the same values in memory; without one
+        cbz     x9, 3f                  // the file's rows
+        add     x5, x5, x9
+        ADR_L   x9, npu_wti
+        ldrb    w4, [x9, x1]
+        ADR_L   x9, g_wt
+        ldr     w4, [x9, x4, lsl #2]    // 6 or 5 bits, or 0: Q8_0
+        mov     w6, #NPU_T_R8
+        cmp     w4, #0
+        csel    w6, w4, w6, ne
 3:      ADR_L   x9, npu_wbufs
         mov     x3, #NB_SZ
         madd    x9, x0, x3, x9
@@ -5147,6 +5360,8 @@ npu_wbanks:                             // npu_kind: weight banks for groups of
         .byte   8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8  // e 113 .. 128
 
 npu_heap_path: .asciz "/dev/dma_heap/system"
+npu_wti: .byte  WTI_PROJ, WTI_O, WTI_SH, WTI_SH, WTI_PROJ // g_wt's entry of a
+        .byte   WTI_MIX, WTI_MIX, WTI_MIX, WTI_MIX // matmul's rows (npu_conv_rec)
 
         .data
 npu_path: .asciz "/dev/dri/renderD128"
