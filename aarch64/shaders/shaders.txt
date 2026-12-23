@@ -36,6 +36,8 @@ dq5_dn              mm_dq.vasm          -DTYPE=q5k -DK=512
 dq4_dn_sc           mm_dq.vasm          -DTYPE=q4k -DK=512 -DOUT=scatter
 dq5_dn_sc           mm_dq.vasm          -DTYPE=q5k -DK=512 -DOUT=scatter
 swq8                swq8.vasm           -DE=512
+swq8_dq4            swq8.vasm           -DE=512 -DROWS=q4k
+swq8_dq5            swq8.vasm           -DE=512 -DROWS=q5k
 mvb_k2048           mvb.vasm            -DK=2048
 aqk_d256            aqk.vasm            -DD=256
 aqk_d256_r16        aqk.vasm            -DD=256 -DXCH=rot16

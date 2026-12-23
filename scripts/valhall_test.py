@@ -470,7 +470,11 @@ def test_shaders(r):
             continue
         if name.startswith('swq8'):
             import valhall_swq8 as vs
-            r.check(vs.check(defines['E'], 8, 1, verbose=False) == 0, f'{name}: kernel vs the CPU steps')
+            rows = defines.get('ROWS', 'grouped')
+            for E, slots, seed in vs.TEST_CASES[rows]:
+                E = E or defines['E']
+                r.check(vs.check(E, slots, seed, verbose=False, rows=rows) == 0,
+                        f'{name} (E {E}, {slots} slots, seed {seed}): kernel vs the CPU steps')
             continue
         if name.startswith('probe_kmix44'):
             mask, act_wrap, act_offset = 0x7FFF, 2047, 0x11000
