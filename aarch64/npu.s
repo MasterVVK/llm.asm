@@ -118,6 +118,7 @@
                                                 // IOMMU_LIMIT_IOVA_ALIGNMENT
         .equ NPU_MEM_UNCACHED,  0               // contiguous, mapped uncached
         .equ NPU_MEM_KMAP,      8               // and mapped in the kernel (task table)
+        .equ NPU_MEM_LEAST,     0x40000         // bytes of a buffer (npu_alloc)
         .equ NPU_JOB_FLAGS,     5               // PC mode | ping-pong (blocking)
         .equ NPU_TASK_OPS,      126             // 64-bit ops of a task's register list
         .equ NPU_TASK_BODY,     122             // without the 4 ops of the PC tail
@@ -412,12 +413,18 @@ npu_open:
 
 // int npu_alloc(uint64 size x0, uint32 flags x1, desc *d x2, uint32 domain x3)
 // -> 0, else an error: a driver buffer in an IOMMU domain, mapped into the
-// process, its device address < 4 GiB
+// process, its device address < 4 GiB. Of NPU_MEM_LEAST bytes at least: when a
+// buffer of up to 128 KiB is freed, the kernel keeps its device addresses in a
+// cache of the CPU (iova.c); wherever they lie, they cut the 4 GiB of the
+// domain for the processes after this one, whose large buffers may not empty
+// those caches (IOMMU_LIMIT_IOVA_ALIGNMENT: "failed to allocate IOVA")
 npu_alloc:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
-        mov     x19, x0
+        mov     x9, #NPU_MEM_LEAST
+        cmp     x0, x9
+        csel    x19, x0, x9, hs
         mov     x20, x2
         stp     xzr, xzr, [sp, #48]     // struct rknpu_mem_create
         stp     xzr, xzr, [sp, #64]
