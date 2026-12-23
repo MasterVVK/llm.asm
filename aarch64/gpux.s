@@ -159,7 +159,7 @@
         .equ GXD_FAUA,        0x640             // PLE's
         .equ GXD_FAUP,        0x680
         // the GPU's timestamps and cycle counts of a submission (STORE_STATE),
-        // in the event page after the sync object, a set per batch parity:
+        // in the event page before the sync objects, a set per batch parity:
         // u64 ticks, u64 cycles at its start, before and after gate/up,
         // SwiGLU and down (in that order), at its end
         .equ GXT_BASE,        256
@@ -240,8 +240,8 @@
         .if GXD_FAUP + 8 * GX_RFAU > 4096
         .error "PLE's FAU table is past the descriptor page"
         .endif
-        .if GXT_PBASE + GXT_SET > 4096
-        .error "PLE's timestamps are past the event page"
+        .if GXT_PBASE + GXT_SET > EVT_SYNC
+        .error "PLE's timestamps reach the sync objects"
         .endif
         // gx_bx: per expert of the batch: first slot, real slots, slots, its
         // first pair in buf_mgrp's list (u32 each)

@@ -332,7 +332,7 @@ G8 (IQ4_XS gate/up, `gx_tiles8`, above) comes from `repack_iq4xs_4x4`'s copy the
 3. the caches cleaned, the WAIT for it; the timestamp and cycle counter;
 4. SYNC_SET32 completion.
 
-The STORE_STATEs are synchronous (no wait mask) and go into the event page after the sync object, a set per batch parity; the GPU thread reads them after the batch's completion (`gx_ts_collect`).
+The STORE_STATEs are synchronous (no wait mask) and go into the event page before the sync objects (from 0xC00 on, one a job), a set per batch parity; the GPU thread reads them after the batch's completion (`gx_ts_collect`).
 
 ## Coherence
 
