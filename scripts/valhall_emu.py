@@ -169,6 +169,8 @@ class Warp:
 class Emulator:
     """Runs one dispatch. regs: 32 or 64; preload_mask: SPD word 1 (bit i = r48+i)."""
 
+    made = None                     # a list here collects the emulators (their counts)
+
     def __init__(self, code, regs=64, preload_mask=0, wg_size=(16, 1, 1), cores=4, code_va=0x8_0000_0000,
                  wls_bytes=0):
         self.ops = load_program(code)
@@ -180,6 +182,15 @@ class Emulator:
         self.wls_bytes = wls_bytes
         self.clock = 0
         self.counts = {'fma': 0, 'cvt': 0, 'sfu': 0, 'msg': 0}
+        # Loads and stores: their number, and a core's cycles for them. 'quads': the load/store
+        # unit takes a warp's lanes a quad at a time and a line of 64 bytes a cycle, so a message
+        # costs the lines that each quad touches, added up; 'warp', the model before mm_dq ran on
+        # the board: the lines of the whole warp, at least 4. 'wide': messages with a quad on
+        # more than one line. 'issue': issue slots, a 64-bit add takes two.
+        self.ls = {'load': 0, 'store': 0, 'quads': 0, 'warp': 0, 'wide': 0}
+        self.issue = 0
+        if Emulator.made is not None:
+            Emulator.made.append(self)
         bad = [48 + i for i in range(16) if preload_mask >> i & 1 and not 55 <= 48 + i <= 62]
         if bad:
             raise EmuError(f'preload of r{bad} has no meaning in a compute shader')
@@ -335,6 +346,7 @@ class Emulator:
         self.cur_pc = pc
         self.clock += 1
         self.counts[op.unit] += 1
+        self.issue += 2 if op.key[0] in ('SHADDX', 'IADD') and op.key[1] == 'u64' else 1
         next_pc = self._exec(w, op, mask)
         name = op.key[0]
         if name == 'BARRIER':
@@ -709,6 +721,16 @@ class Emulator:
                         if lo < hi2 and lo2 < hi:
                             raise PoisonError(f'pc {op.pc}: {kind} overlaps a {k} still pending on slot {slot}')
 
+    def _ls_cycles(self, kind, ranges, lanes):
+        quads = {}
+        for l, (lo, hi) in zip(lanes, ranges):
+            quads.setdefault(int(l) >> 2, set()).update(range(lo >> 6, (hi + 63) >> 6))
+        n = sum(len(q) for q in quads.values())
+        self.ls[kind] += 1
+        self.ls['quads'] += n
+        self.ls['warp'] += max(4, len(set().union(*quads.values())))
+        self.ls['wide'] += n > len(quads)
+
     def _addresses(self, w, op, mask, nbytes):
         base = self.src64(w, op, 'src0', mask)
         off = op.f['offset']
@@ -728,6 +750,7 @@ class Emulator:
         addr, lanes = self._addresses(w, op, mask, nbytes)
         ranges = [(int(addr[l]), int(addr[l]) + nbytes) for l in lanes]
         self._mem_hazard(w, op, 'load', ranges, mask)
+        self._ls_cycles('load', ranges, lanes)
         vals = np.zeros((len(regs), LANES), dtype=np.uint32)
         for l in lanes:
             vals[:, l] = self.mem.read(int(addr[l]), nbytes).view(np.uint32)
@@ -745,6 +768,7 @@ class Emulator:
         addr, lanes = self._addresses(w, op, mask, nbytes)
         ranges = [(int(addr[l]), int(addr[l]) + nbytes) for l in lanes]
         self._mem_hazard(w, op, 'store', ranges, mask)
+        self._ls_cycles('store', ranges, lanes)
         for l in lanes:
             self.mem.write(int(addr[l]), np.array([d[l] for d in data], dtype=np.uint32).view(np.uint8))
         w.mem_pending.append((op.slot, 'store', ranges))

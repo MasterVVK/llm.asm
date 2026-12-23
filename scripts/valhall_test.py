@@ -357,8 +357,8 @@ def probe_clper_expected(mix, iterations, lane, unroll=4):
     return total & M32
 
 
-def probe_ls_expected(region, mode_step, iterations, mask, lane_stride, warp_stride, gid):
-    lane, warp = gid % 16, gid >> 4
+def probe_ls_expected(region, mode_step, iterations, mask, lane_stride, warp_stride, gid, lanes=16):
+    lane, warp = gid % lanes, gid >> 4
     off = (warp * warp_stride) & mask
     total = 0
     for _ in range(iterations):
@@ -395,6 +395,9 @@ DQ_CASES = [(64, None, [5, 12, 1], 1, False, '21'), (32, 512, [6, 3], 2, True, '
             (32, 256, [9, 2], 3, True, '1'), (48, 256, [9, 2], 4, False, '2')]
 
 
+PROBE_ITERATIONS = 3
+
+
 def test_shaders(r):
     import numpy as np
     import valhall_emu as ve
@@ -412,7 +415,7 @@ def test_shaders(r):
                 'wg_size': ' '.join(map(str, prog.wg_size))}
         emu = ve.emulator_for(code, meta)
         mem = ve.Memory()
-        groups, iters = 2, 3
+        groups, iters = 2, PROBE_ITERATIONS
         n = groups * prog.wg_size[0]
         mix = defines.get('MIX')
         if name == 'hello':
@@ -499,8 +502,8 @@ def test_shaders(r):
                 raw, lay, iters, mask, ls, act_offset, g)
         elif name.startswith('probe_ls'):
             mode, width = defines['MODE'], defines.get('WIDTH', 16)
-            step = 16 * width if mode == 'coalesced' else width
-            lane_stride = {'coalesced': width, 'broadcast': 0, 'strided': 1152}[mode]
+            step = {'coalesced': 16 * width, 'quad': 256}.get(mode, width)
+            lane_stride = {'coalesced': width, 'broadcast': 0, 'strided': 1152, 'quad': 64}[mode]
             mask = 4096 - 1
             warp_stride = 8 * step
             size = mask + 1 + 15 * lane_stride + 8 * step
@@ -510,7 +513,8 @@ def test_shaders(r):
             mem.fill_u32(src_addr, region)
             fau = [out, src_addr, iters | (mask << 32), lane_stride | (warp_stride << 32)]
             emu.run((groups, 1, 1), fau, mem)
-            exp = lambda g: probe_ls_expected(region, step, iters, mask, lane_stride, warp_stride, g)  # noqa: E731
+            lanes = 4 if mode == 'quad' else 16
+            exp = lambda g, n=lanes: probe_ls_expected(region, step, iters, mask, lane_stride, warp_stride, g, n)  # noqa: E731
         else:
             emu.run((groups, 1, 1), [out, iters], mem)
             if name.startswith('probe_idpadd'):

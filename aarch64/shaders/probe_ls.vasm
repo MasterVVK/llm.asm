@@ -1,7 +1,6 @@
 ; SPDX-License-Identifier: MIT
-; probe_ls: load bandwidth of LOAD.i128 (or .i64, .i32) for the three access
-; patterns of the planned matmul kernels; the footprint (L1, L2 or DRAM) is a
-; run-time parameter.
+; probe_ls: load bandwidth of LOAD.i128 (or .i64, .i32) for the access patterns of
+; the matmul kernels; the footprint (L1, L2 or DRAM) is a run-time parameter.
 ;
 ; WIDTH (-DWIDTH=16|8|4, default 16) = bytes per lane and load (LOAD.i128, .i64,
 ; .i32); MODE (-DMODE=...), STEP = bytes between the 8 loads of an iteration:
@@ -11,8 +10,14 @@
 ;              instruction), as activations shared by all lanes would be
 ;   strided    STEP WIDTH: lane L reads its own row at +L * lane_stride, WIDTH bytes
 ;              per instruction, as weight rows of a Q4_K matmul (row = 1152 bytes)
+;   quad       STEP 256: lane L reads WIDTH bytes at +(L & 3) * lane_stride, so the four
+;              quads of a warp read the same: with WIDTH 16 one line a quad for a stride of
+;              0 (a uniform load) or 16, two for 32, four for 64. The lines of the warp are
+;              as many: the time tells whether a load costs the lines of the warp or those
+;              of each quad, added up (scripts/valhall_cost.py)
 ; Per iteration every lane issues 8 loads at
 ;   src + L * lane_stride + ((warp * warp_stride + i * 8 * STEP) & mask) + k * STEP
+; (quad: L & 3 for L)
 ; (k = 0..7, i = iteration, warp = gid >> 4), waits for them and adds their first
 ; word to a checksum: 8 loads, 7 other instructions (the 64-bit add counts twice).
 ;
@@ -25,7 +30,8 @@
 ;         u1 = src, 16-byte aligned, at least mask + 1 + 15 * lane_stride + 8 * STEP bytes
 ;         u2.w0 = iterations (>= 1), u2.w1 = mask = footprint - 1 (footprint a power of two
 ;                 and a multiple of 8 * STEP)
-;         u3.w0 = lane_stride (16 coalesced, 0 broadcast, row bytes strided; multiple of 16)
+;         u3.w0 = lane_stride (WIDTH coalesced, 0 broadcast, row bytes strided, 0 to 64
+;                 quad; a multiple of WIDTH)
 ;         u3.w1 = warp_stride (multiple of 8 * STEP; e.g. 8 * STEP spreads the warps)
 ; Check: checksum formula in scripts/valhall_test.py (probe_ls_expected).
 ; Result: bytes = WIDTH * 8 * iterations * invocations, from cache lines or DRAM per mode.
@@ -52,7 +58,11 @@
 .if MODE == "broadcast" or MODE == "strided"
 .set STEP WIDTH
 .else
-.error MODE must be coalesced, broadcast or strided
+.if MODE == "quad"
+.set STEP 256
+.else
+.error MODE must be coalesced, broadcast, strided or quad
+.endif
 .endif
 .endif
 .include "common.vinc"
@@ -62,6 +72,10 @@
 .meta loads_per_iteration 8 loads of WIDTH bytes per lane
 
     MOV.i32 r6, lane_id.w0
+.if MODE == "quad"
+    IADD_IMM.i32 r7, 0x0, #3
+    LSHIFT_AND.i32 r6, r6, 0x0.b00, r7
+.endif
     IMUL.i32 r2, r6, strides.w0         ; lane offset = lane * lane_stride
     RSHIFT_AND.i32 r7, r60, 0x07060504.b00, 0xFFFFFFFF    ; warp = gid >> 4
     IMUL.i32 r4, r7, strides.w1         ; offset = warp * warp_stride
