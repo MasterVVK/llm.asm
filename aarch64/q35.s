@@ -1089,8 +1089,12 @@ q35_prefill:
         str     x2, [sp, #QF_LOGITS]
         str     x4, [sp, #QF_START]
         str     x3, [sp, #QF_PASS]              // (set again below)
+        mov     x1, x4                          // the embedding's rows asked for
+        mov     x2, x20                         // first: the prompt waits for
+        bl      emb_ask                         // them below
+        ldr     x0, [sp, #QF_TOKS]
         mov     x1, x20                         // v7: the n-gram table's rows
-        mov     x2, x4                          // of the prompt asked for by a
+        ldr     x2, [sp, #QF_START]             // of the prompt asked for by a
         bl      q4_pf_ple_prefetch              // thread of their own
         ldr     x0, [sp, #QF_TOKS]
         ldr     x2, [sp, #QF_LOGITS]

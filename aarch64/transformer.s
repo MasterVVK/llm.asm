@@ -15,6 +15,7 @@
         .global moe_prefill, fb_mm, mm_item, fb_rows, fb_m
         .global fb_t0
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, g_lmh_wt, emb_row, g_emb_rs
+        .global emb_ask
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
         .global msg_npu_err, g_ovl_path
         .global ap_scores4, ap_scores4_256, ap_vl4k, kv_f16_f32
@@ -572,7 +573,10 @@ model_init:
         bl      mtp_repack
         cmp     x0, #0
         b.lt    .Lret
-3:      mov     x0, #0
+3:      ldr     x9, [x19, #CTX_IS_HYB]
+        cbz     x9, 1f
+        bl      emb_random
+1:      mov     x0, #0
         b       .Lret
 .Lmapped_err:
         mov     x0, x20
@@ -906,6 +910,54 @@ emb_row:
         ldr     w9, [x9]
         cbnz    w9, dequant_row_q4_0
         b       dequant_row_q8_0
+
+// void emb_ask(const uint32 *toks x0, uint64 from x1, uint64 to x2): the pages
+// of the embedding's rows of toks[from .. to - 1] asked for (MADV_WILLNEED).
+// The rows are read from the file's mapping, and those of words not used yet
+// are on the disk: asked for together they come together, while emb_row would
+// wait for one after the other.
+emb_ask:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+1:      cmp     x20, x21
+        b.hs    9f
+        ldr     w0, [x19, x20, lsl #2]
+        ADR_L   x9, g_emb_rs
+        ldr     x1, [x9]
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_EMB_PTR]
+        madd    x0, x0, x1, x9
+        add     x1, x0, x1
+        and     x0, x0, #~4095
+        sub     x1, x1, x0
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        add     x20, x20, #1
+        b       1b
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void emb_random(void): v6 and v7 read their embedding by rows only, a word's
+// here, a word's there: a row that is not in memory is read alone (4 KiB), not
+// with the 128 KiB around it.
+emb_random:
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_EMB_PTR]
+        ldr     x1, [x9, #CTX_VOCAB_SIZE]
+        ADR_L   x9, g_emb_rs
+        ldr     x9, [x9]
+        mul     x1, x1, x9
+        and     x9, x0, #4095
+        sub     x0, x0, x9
+        add     x1, x1, x9
+        mov     x2, #MADV_RANDOM
+        b       sys_madvise
 
 // int64 repack_model(int hugepages x0) — copy every matrix (Q8_0, Q4_0 or
 // Q4_K, by g_wt / g_lmh_wt) into a 4-row interleaved buffer at the same offsets
