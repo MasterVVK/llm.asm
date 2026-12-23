@@ -184,8 +184,12 @@ def main():
             open(d + "/answer", "w").write('<tool_call>\n<function=f>\n<parameter=a>\n{"x": "\\ud83d"}\n</parameter>\n</function>\n</tool_call>')
             check("half a pair in a call", json.loads(json.loads(ask(tools=[{"name": "f"}])[1])["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]),
                   {"a": {"x": "?"}})
-            c.request("POST", "/v1/chat/completions", iter([b"{}"]), KEY, encode_chunked=True)
-            a = c.getresponse()
+            c.close()                       # (all of it at once: the server does not wait for the last chunk)
+            c.connect()
+            c.sock.sendall("".join(["POST /v1/chat/completions HTTP/1.1\r\n"] + ["%s: %s\r\n" % x for x in KEY.items()] +
+                                   ["Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"]).encode())
+            a = http.client.HTTPResponse(c.sock)
+            a.begin()
             check("chunks", (a.status, a.getheader("Connection"), a.read()[:9]), (400, "close", b'{"error":'))
         finally:
             p.terminate()
