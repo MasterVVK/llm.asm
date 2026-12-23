@@ -85,13 +85,15 @@ model_init:
         cmp     w0, w1
         b.ne    41f
         ldr     w0, [sp, #HDR_VERSION]
-        cmp     w0, #ASMBIN_VERSION_V4
+        cmp     w0, #ASMBIN_VERSION_V6  // v6 and v7: repacked all the same too,
+        b.hs    43f                     // and the source's pages dropped: they
+        cmp     w0, #ASMBIN_VERSION_V4  // have to come back from the file
         ccmp    w0, #ASMBIN_VERSION_V5, #4, ne
         b.ne    41f
         ldr     w0, [sp, #HDR_FLAGS]
         tst     w0, #(HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED)
         b.eq    41f
-        add     sp, sp, #128
+43:     add     sp, sp, #128
         mov     x0, #1
         str     x0, [sp, #72]
         b       4f
