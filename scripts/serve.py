@@ -19,11 +19,13 @@ request sets "temperature" (or --temp does): then each token is drawn from the
 model's distribution, by "top_p", "top_k" and "min_p" (--top-p 0.95, --top-k
 20, what Qwen's authors advise, and --min-p 0 where a request names none) and
 by "seed", with which the same request gives the same text ("temperature": 0 is
-greedy). "presence_penalty" and "frequency_penalty" work with both. Thinking
-(the <think> block) is off unless the request sets "think": true or
-"chat_template_kwargs": {"enable_thinking": true} (or --think); its text then
-comes as "reasoning_content". Qwen4 also takes "reasoning_effort" (xhigh,
-high, low or off; thinking on is high), its template's first system line.
+greedy). "presence_penalty" and "frequency_penalty" work with both.
+--keep-script B keeps words in other letters out of answers in Cyrillic
+(aarch64/script.s). Thinking (the <think> block) is off unless the request
+sets "think": true or "chat_template_kwargs": {"enable_thinking": true} (or
+--think); its text then comes as "reasoning_content". Qwen4 also takes
+"reasoning_effort" (xhigh, high, low or off; thinking on is high), its
+template's first system line.
 Qwen4 takes "tools" too, in its template's words: a call comes back whole, as
 "tool_calls" after the text before it ("tool_choice": "auto" or "none").
 Qwen4 needs its n-gram table: --ple FILE (the GGUF it was converted with).
@@ -851,12 +853,16 @@ def main():
                     "(default 0.95)")
     ap.add_argument("--top-k", type=int, default=20, help="\"top_k\" (default 20; 0: 256, the engine's most)")
     ap.add_argument("--min-p", type=float, default=0, help="\"min_p\" (default 0)")
+    ap.add_argument("--keep-script", type=float, default=0, metavar="B", help="in answers in Cyrillic: B off the logits of "
+                    "words in other letters that the text before does not hold (asm-llm --keep-script B; default 0, off)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--api-key", default=os.environ.get("ASM_LLM_API_KEY", ""),
                     help="require 'Authorization: Bearer KEY' (default: $ASM_LLM_API_KEY)")
     ap.add_argument("engine_args", nargs="*", help="more options for asm-llm after --")
     cfg = ap.parse_args()
+    if not 0 <= cfg.keep_script < float("inf"):
+        ap.error("--keep-script: 0 or a positive number")
     try:
         drawing({}, cfg)
     except ValueError as e:
@@ -872,7 +878,8 @@ def main():
         (["--mtp-pq", cfg.mtp_pq] if cfg.mtp and cfg.mtp_pq else []) + \
         (["--head-pq", cfg.head_pq] if cfg.mtp and cfg.head_pq else []) + \
         (["--mtp-draft", str(cfg.mtp_draft)] if cfg.mtp and cfg.mtp_draft else []) + \
-        (["--mtp-gate", cfg.mtp_gate] if cfg.mtp and cfg.mtp_gate else []) + cfg.engine_args
+        (["--mtp-gate", cfg.mtp_gate] if cfg.mtp and cfg.mtp_gate else []) + \
+        (["--keep-script", "%g" % cfg.keep_script] if cfg.keep_script > 0 else []) + cfg.engine_args
     t0 = time.time()
     cpus = cpu_list(cfg.cpus) if cfg.cpus else None
     engine = Engine(argv, cpus)

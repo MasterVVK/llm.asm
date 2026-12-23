@@ -14,6 +14,9 @@
 //   4. one of those by their p and a number in [0, 1) made of --seed and the
 //      token's position in the text, nothing else
 //
+// With --keep-script (script.s) the logits of some tokens count less at some
+// positions: in step 2, and where the largest is taken.
+//
 // With the codes of --head-pq (heads.s) and no penalty the logits do not have
 // to be all there: pick_list does the same from the tokens that may be among
 // those of step 2, the ones at most smp_span below the largest.
@@ -55,9 +58,9 @@
 // void smp_set(const void *cfg x0): the settings of the tokens from now on
 // (SMP_SZ bytes). A temperature that is not above 0 is greedy decode; a top-p
 // that is not below 1 takes all, a penalty that is no number is none. smp_on:
-// whether anything but the largest logit is asked for. smp_whole: whether that
-// takes the logits of the whole vocabulary: a penalty, or no codes of heads.s
-// (hence after hq_open). smp_span: with a temperature T, how far below the
+// whether anything but the largest logit is asked for (--keep-script apart).
+// smp_whole: whether that takes the logits of the whole vocabulary: a penalty,
+// or no codes of heads.s (hence after hq_open and scr_open). smp_span: with a temperature T, how far below the
 // largest logit a token may be and still count: T ln(100 k), k the tokens that
 // top-k leaves, up to a power of two. All k together would have less than a
 // hundredth of the largest one's probability below that. Leaf.
@@ -90,8 +93,13 @@ smp_set:
         ldr     x12, [x12]
         cmp     x12, #0
         cset    x12, eq
-        cmp     x10, #1
-        csel    x12, x12, x10, eq
+        ADR_L   x11, scr_b
+        ldr     w11, [x11]
+        orr     x11, x11, x10                   // 0: greedy and nothing more
+        cmp     x11, #0
+        csel    x12, x12, xzr, ne
+        cmp     x10, #2
+        csel    x12, x12, x10, ne
         ADR_L   x11, smp_whole
         str     x12, [x11]
         ldr     w10, [x9, #SMP_TOPK]
@@ -109,6 +117,7 @@ smp_set:
         fmov    s4, w10
         fmadd   s2, s2, s3, s4
         fmul    s2, s2, s0
+        fmaxnm  s2, s2, s1                      // (0 in greedy decode)
         ADR_L   x11, smp_span
         str     s2, [x11]
         ret
@@ -121,6 +130,9 @@ pick_token:
         ADR_L   x10, g_ctx
         ldr     x2, [x10, #CTX_VOCAB_SIZE]
         cbnz    x9, 1f
+        ADR_L   x9, scr_b
+        ldr     w9, [x9]
+        cbnz    w9, 1f
         mov     x1, x2
         b       argmax_f32
 1:      stp     x29, x30, [sp, #-64]!
@@ -132,12 +144,23 @@ pick_token:
         mov     x21, x2                         // the vocabulary
         ADR_L   x22, smp_cfg
         bl      smp_penal
+        mov     x0, x20
+        bl      scr_on
         ldr     s0, [x22, #SMP_TEMP]
         fcmp    s0, #0.0
         b.gt    11f
 10:     mov     x0, x19
         mov     x1, x21
         bl      argmax_f32
+        mov     x20, x0
+        bl      scr_pen
+        cbz     x0, 12f
+        mov     x23, #1                         // counts less: the largest with
+        bl      smp_top                         // that
+        cbz     x0, 12f
+        ADR_L   x9, smp_id
+        ldr     w20, [x9]
+12:     mov     x0, x20
         b       9f
 11:     ldr     w23, [x22, #SMP_TOPK]
         SMP_K   w23, w9, w10
@@ -222,8 +245,8 @@ pick_token:
         ret
 
 // uint64 pick_list(const void *list x0, uint64 n x1, uint64 pos x2) -> x0: the
-// token at position pos, as pick_token draws it (a temperature, no penalty),
-// from a list instead of all logits: n entries of 32 bytes in any order, the
+// token at position pos, as pick_token takes it (without a penalty) after
+// scr_on, from a list instead of all logits: n entries of 32 bytes in any order, the
 // logits of four tokens (f32) and the first token / 4 (u32). An entry may be
 // there more than once. -1: no logit above -inf
 pick_list:
@@ -235,6 +258,9 @@ pick_list:
         ADR_L   x22, smp_cfg
         ldr     w23, [x22, #SMP_TOPK]
         SMP_K   w23, w9, w10
+        ldr     s0, [x22, #SMP_TEMP]
+        fcmp    s0, #0.0
+        csinc   w23, w23, wzr, gt               // (greedy: one)
         mov     x6, x0
         add     x7, x0, x1, lsl #5
         bl      smp_empty
@@ -256,11 +282,16 @@ pick_list:
         lsr     x9, x9, #4
         ldr     s1, [x21, x9, lsl #2]
         add     w9, w5, w9
-        bl      smp_ins
+        bl      smp_put
         cbnz    x8, 2b
         b       1b
-3:      cbnz    x0, .Lpk_draw
-        mov     x0, #-1
+3:      cbz     x0, 4f
+        ldr     s0, [x22, #SMP_TEMP]
+        fcmp    s0, #0.0
+        b.gt    .Lpk_draw
+        ldr     w0, [x4]
+        b       9b
+4:      mov     x0, #-1
         b       9b
 
 // The penalties (pick_token: x19 the logits, x20 the position, x21 the
@@ -343,14 +374,14 @@ smp_top:
         lsr     x9, x9, #2
         ldr     s1, [x7, x9, lsl #2]
         add     x9, x9, x5
-        bl      smp_ins
+        bl      smp_put
         cbnz    x8, 4b
         b       3b
 5:      cmp     x5, x21                         // the last ones, fewer than 16
         b.hs    6f
         ldr     s1, [x19, x5, lsl #2]
         mov     x9, x5
-        bl      smp_ins
+        bl      smp_put
         add     x5, x5, #1
         b       5b
 6:      ldp     x29, x30, [sp], #16
@@ -370,6 +401,24 @@ smp_empty:
         b.ne    1b
         mov     x0, #0
         ret
+
+// smp_put: smp_ins of a logit as it counts at this position: scr_b less where
+// scr_pen says so. x10-x14, s1, s2.
+smp_put:
+        ADR_L   x10, scr_act
+        ldr     x10, [x10]
+        cbz     x10, smp_ins
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x9, [sp, #16]
+        mov     w0, w9
+        bl      scr_pen
+        mov     x10, x0
+        ldp     x0, x9, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        cbz     x10, smp_ins
+        ADR_L   x10, scr_b
+        ldr     s2, [x10]
+        fsub    s1, s1, s2
 
 // smp_ins: token w9 with the logit s1 into its place among the x0 so far (the
 // larger logit first, of equal ones the lower token), unless it is there

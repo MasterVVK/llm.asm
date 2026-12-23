@@ -48,7 +48,8 @@
         .equ O_SIDE,    328             // side threads (--side; < 0: by the CPUs)
         .equ O_SMP,     336             // --temp and the others: SMP_* (sample.s)
         .equ O_SEEDED,  368             // 1: --seed was given
-        .equ O_SIZE,    376
+        .equ O_KEEP,    376             // f32 --keep-script (script.s; 0: off)
+        .equ O_SIZE,    384
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
         .equ SMP_TOPK_DEF, 20           // --top-k's and --top-p's defaults (with
@@ -251,6 +252,7 @@ _start:
         FLAG    flg_pres, .Lopt_pres
         FLAG    flg_freq, .Lopt_freq
         FLAG    flg_seed, .Lopt_seed
+        FLAG    flg_keep, .Lopt_keep
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -471,6 +473,11 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_SEEDED]
         b       .Lnext
+.Lopt_keep: NEXT_DEC
+        fcmp    s0, #0.0
+        b.mi    .Lbad_num
+        str     s0, [x24, #O_KEEP]
+        b       .Lnext
 .Lopt_lookup: NEXT_ARG x0
         bl      parse_u64
         str     x0, [x24, #O_LOOKUP]
@@ -593,7 +600,24 @@ _start:
         bl      mtp_log_open
         cbz     x0, 4f
         ERR     msg_err_hlog
-4:      add     x0, x24, #O_SMP         // how the tokens are drawn (sample.s)
+4:      ldr     s0, [x24, #O_KEEP]      // --keep-script
+        fcmp    s0, #0.0
+        b.le    .Lno_keep
+        bl      scr_open
+        cbz     x0, 1f
+        ERR     msg_err_keep
+1:      mov     x0, #2
+        ADR_L   x1, msg_keep1
+        bl      write_cstr
+        ldr     s0, [x24, #O_KEEP]
+        fcvt    d0, s0
+        mov     x0, #2
+        bl      write_f64_3dp
+        mov     x0, #2
+        ADR_L   x1, msg_keep2
+        bl      write_cstr
+.Lno_keep:
+        add     x0, x24, #O_SMP         // how the tokens are drawn (sample.s)
         bl      smp_set
         bl      smp_report
         bl      sys_clock_ns
@@ -866,7 +890,9 @@ _start:
         ldr     x0, [x25, #CTX_IS_HYB]  // it, and its tokens (srv_snapshot)
         cbz     x0, 58f
         bl      srv_snapshot
-58:     ADR_L   x9, pr_how              // the first token by the codes
+58:     mov     x0, x23                 // --keep-script: an answer begins
+        bl      scr_start
+        ADR_L   x9, pr_how              // the first token by the codes
         ldr     x9, [x9]
         cbz     x9, 581f
         mov     x0, x23
@@ -3294,6 +3320,7 @@ flg_minp:  .asciz "--min-p"
 flg_pres:  .asciz "--presence-penalty"
 flg_freq:  .asciz "--frequency-penalty"
 flg_seed:  .asciz "--seed"
+flg_keep:  .asciz "--keep-script"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
@@ -3311,6 +3338,8 @@ msg_smp4: .asciz ", min-p "
 msg_smp5: .asciz ", penalties "
 msg_smp6: .asciz " and "
 msg_smp7: .asciz ", seed "
+msg_keep1: .asciz "[asm-llm] script : in Cyrillic text words in other letters count "
+msg_keep2: .asciz " less\n"
 msg_lk1:  .asciz "[asm-llm] lookup : "
 msg_lk2:  .asciz " passes with its drafts, "
 msg_lk3:  .asciz " of them the trunk's next token, "
@@ -3351,6 +3380,7 @@ hold_ts: .quad 0, 20000000              // 20 ms (hold_wait)
 msg_err_ovl: .asciz "error: cannot use the --overlay file: not readable, or not made from this model file (scripts/make_overlay.py)\n"
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
+msg_err_keep: .asciz "error: no memory for --keep-script\n"
 msg_err_hpq: .asciz "error: cannot use the --head-pq file (a second layer: made with --after of the --mtp-pq file?)\n"
 msg_hq1:    .asciz " heads by the short codes: "
 msg_hq2:    .asciz " rows scored in full, "
@@ -3442,6 +3472,8 @@ msg_usage:
         .ascii "  --seed <n>           With --temp: the same number draws the same text (default: from the clock)\n"
         .ascii "  --presence-penalty <a>\n"
         .ascii "  --frequency-penalty <a>  Off the logits of the tokens that the answer holds already: once, and each time (0)\n"
+        .ascii "  --keep-script <b>    In an answer in Cyrillic: <b> off the logits of words in other letters that the text before\n"
+        .ascii "                       does not hold (names in capitals, numbers, code and formulas apart; default 0, off)\n"
         .asciz "  --lookup-min <m>     With --lookup: the shortest match that drafts (1-16; default 2, with --lookup-first --mtp-draft + 1)\n"
 
         .bss

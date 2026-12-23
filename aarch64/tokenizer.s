@@ -33,6 +33,7 @@ g_tok_flags: .word 0                    // v7: 2 = no NFC, 4 = merges ignored (q
 
         .text
         .global tok_encode_bpe, tok_build_chat_prompt, tok_write_stdout, tok_full
+        .global added_ranges
 
 // uint64 tok_encode_bpe(const uint8 *text x0, uint64 len x1, uint32 *out x2, uint64 max x3)
 // The pipeline of the model's tokenizer.json, as the Hugging Face tokenizer
