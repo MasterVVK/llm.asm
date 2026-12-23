@@ -2795,11 +2795,9 @@ q4_bmm:
 
 q4_bmm_item:
         ADR_L   x9, q4pp
-        ldr     x5, [x9, #PP_B]                 // few tokens (--mtp-spec) and BF16
-        ldr     x10, [x9, #PP_W16]              // rows: each row once for all of
-        cbz     x10, 1f                         // them (bf16_rows, the same bits)
-        cmp     x5, #SPEC_BMAX
-        b.hi    1f
+        ldr     x5, [x9, #PP_B]                 // BF16 rows: each row widened
+        ldr     x10, [x9, #PP_W16]              // once for four tokens
+        cbz     x10, 1f                         // (bf16_rows, the same bits)
         ldr     x3, [x9, #PP_K]
         lsl     x11, x0, #5                     // first row
         mul     x12, x11, x3
