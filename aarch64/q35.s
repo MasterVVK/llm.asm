@@ -1246,7 +1246,14 @@ q35_prefill:
         mov     x1, x20
         bl      gpux_abegin
         ldr     x0, [sp, #QF_START]             // DeltaNet's heads too? (gxdnh.s)
-        mov     x1, x20
+        ldr     x9, [sp, #QF_PASS]              // Passes on the NPU: only if asked
+        ldr     x10, [sp, #QF_PASS2]            // for: by key heads the threads are
+        orr     x9, x9, x10                     // as fast alone, and the GPU has the
+        ADR_L   x10, gx_dnh_set                 // experts
+        ldr     x10, [x10]
+        cmp     x9, #0
+        ccmp    x10, #0, #0, ne
+        csel    x1, x20, x0, ne
         bl      gx_dbegin
         ldr     x9, [sp, #QF_PASS]              // and PLE's keys and values from
         ldr     x10, [sp, #QF_PASS2]            // now, unless the NPU has them

@@ -96,7 +96,7 @@
         .global gx_dinit, gx_dbegin, gx_dheads, gx_dlend, gx_dend, gx_dq_drain
         .global gx_dact
         .global gx_dsave, gx_dsync
-        .global gx_dnh
+        .global gx_dnh, gx_dnh_set
 
 // void gx_dinit(void): gpux_init, after gx_rinit: when the model's DeltaNet
 // has dnh.bin's shapes (v6, v7: 16 key heads and 32 value heads, so rows of
@@ -1678,6 +1678,7 @@ gxd_mib:        .double 1048576.0
         .data
         .balign 8
 gx_dnh:         .quad GXD_HEADS_DEF             // --gpu-dnh: the GPU's heads of a pass
+gx_dnh_set:     .quad 0                         // 1: given
 
         .bss
         .balign 8

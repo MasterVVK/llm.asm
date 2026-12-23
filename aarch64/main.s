@@ -351,6 +351,9 @@ _start:
         bl      parse_u64               // pass on the GPU (0: none)
         cmp     x0, #32
         b.hi    .Lusage
+        ADR_L   x1, gx_dnh_set
+        mov     x2, #1
+        str     x2, [x1]
         ADR_L   x1, gx_dnh
         str     x0, [x1]
         b       .Lnext
@@ -2977,7 +2980,8 @@ msg_usage:
         .ascii "  --gpu-check          With --gpu: the GPU's experts again on the CPU, compared bit for bit per layer\n"
         .ascii "                       (the first difference printed); the run goes on with the CPU's\n"
         .ascii "  --gpu-dnh <n>        With --gpu: DeltaNet's last <n> value heads of each pass of the prompt on the GPU\n"
-        .ascii "                       (the dnh kernel), the others on the threads meanwhile (default 16; 0: none)\n"
+        .ascii "                       (the dnh kernel), the others on the threads meanwhile (default 16, with\n"
+        .ascii "                       --npu none; 0: none)\n"
         .ascii "  --gpu-ple <n>        With --gpu: Qwen4's PLE keys and values of the prompt on the GPU from its start, in\n"
         .ascii "                       chunks of <n> tokens (default 32, at most 64; 0: on the CPU)\n"
         .ascii "  --hold <file>        Before the prompt (after the load), wait until <file> exists (at most 10 minutes)\n"
