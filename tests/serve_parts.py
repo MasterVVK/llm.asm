@@ -36,6 +36,13 @@ class Engine:
             self.p.stdout.read(k); out.append(t)
         return out, cached, hashlib.md5(open(self.lg, "rb").read()).hexdigest()
 
+    def refused(self, flags, before=b""):
+        """-> the code that it refuses a request of such flags with (their text: 5 bytes)"""
+        self.p.stdin.write(b"REQ1" + struct.pack("<III", 5, 1, flags) + before + b"REQ1R")
+        self.p.stdin.flush()
+        t = self.u32(4)
+        return t[1] if t[0] == 0xFFFFFFFE else sys.exit(f"a request of unknown flags {flags:#x} was taken: {t}")
+
     def end(self):
         self.p.stdin.close(); rc = self.p.wait()
         if os.path.exists(self.lg): os.remove(self.lg)
@@ -54,6 +61,8 @@ def check(what, got, want, start=None):
     print(f"{what}: {'as it has to be' if ok else 'WRONG'}, {got[1]} tokens not run" + ("" if ok else f"; {got} for {want}, start {start}"), flush=True)
 
 
+codes = [eng.refused(1 << 19), eng.refused(1 << 31 | 1 << 17 | KEEP, bytes(32))]    # (what comes after them shows that it is in step)
+if codes != [5, 5]: bad += 1; print(f"WRONG: errors {codes} for flags that no engine knows yet, not 5")
 rnd = random.Random(5)
 q1 = first; w1 = ref.ask(q1, N, FROM0)
 q2 = q1 + w1[0][:N - 1] + [rnd.choice(first) for _ in range(30)]; w2 = ref.ask(q2, N, FROM0)

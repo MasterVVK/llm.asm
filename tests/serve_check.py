@@ -35,7 +35,7 @@ def engine():
                 sys.exit(0)
             b += c
         return b
-    o.write(struct.pack("<6I", READY, 248320, 2048, 0, 0, 4)); o.flush()
+    o.write(struct.pack("<6I", READY, 248320, 2048, 0, 0, (0 if "FAKE_OLD" in os.environ else 19 << 8) | 4)); o.flush()
     had = 0
     while True:
         while take(1) != b"R":      # (a stop that came after the end of its answer)
@@ -71,7 +71,7 @@ def engine():
 
 
 class Server:
-    def __init__(self, serve, left_s=None, client_s=None, args=()):
+    def __init__(self, serve, left_s=None, client_s=None, args=(), old=False):
         self.dir = tempfile.TemporaryDirectory()
         d = self.dir.name
         with open(d + "/model", "wb") as f:
@@ -88,7 +88,9 @@ class Server:
             code += "if serve.Handler.timeout: serve.Handler.timeout = %r\n" % client_s    # (none: the test finds that)
         self.p = subprocess.Popen([sys.executable, "-c", code + "serve.main()", "--engine", d + "/engine", "--model",
                                    d + "/model", "--port", str(self.port), *args], stderr=self.err, cwd=os.path.dirname(serve),
-                                  env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1"))
+                                  env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1", **({"FAKE_OLD": "1"} if old else {})))
+        if old:
+            return
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()
@@ -257,6 +259,17 @@ def main():
     if a[:6] != f(.5, .95, 0, 3, 0, 0, 0)[:6] or a[:6] != b[:6] or a[6] == b[6] or c[0] != 0:
         bad.append("the server's own settings: %r, %r, at temperature 0 %r" % (a, b, c))
     s.close()
+    # an engine that does not know the flags of its requests
+    s = Server(serve, old=True)
+    try:
+        rc = s.p.wait(20)
+    except subprocess.TimeoutExpired:
+        rc = None
+        s.p.kill()
+    s.err.seek(0)
+    said = s.err.read()
+    if rc != 1 or "older" not in said or "Traceback" in said:
+        bad.append("an engine older than the server: exit code %r, %r" % (rc, said[-200:]))
     print("\n".join(bad[:40]) if bad else "serve_check: every answer went to the one who had asked, and as asked")
     sys.exit(1 if bad else 0)
 

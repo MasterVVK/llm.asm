@@ -66,6 +66,7 @@
         .equ SRV_SNAP_MIN, 64                   // a snapshot inside a prompt saves the
                                                 // next ones at least these tokens
         .equ SRV_PART,  18                      // the flags' bit of a part of a question
+        .equ SRV_FLAGS, 19                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
         .equ RUN_TOKENS, 2048                   // pr_part: tokens of a long prompt run
@@ -1713,7 +1714,8 @@ _start:
         //            next, and the state before the question stays for one that
         //            was changed
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
-        //            attention on the NPU, threads: once, after start
+        //            attention on the NPU, threads (bits 0-7) and SRV_FLAGS,
+        //            the flags' bits it knows (bits 8-15): once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
         //   end      0xffffffff, stop (0 end token, 1 max tokens, 2 KV
         //            cache full, 3 stopped), prompt tokens, generated tokens,
@@ -1722,7 +1724,7 @@ _start:
         //            state after them was there: srv_reuse)
         //   error    0xfffffffe, code (1 no tokens, 2 more than the KV cache
         //            holds, 3 text over SRV_TEXT_MAX bytes, 4 no k tokens to go
-        //            on from), prompt tokens, 0
+        //            on from, 5 a flag it does not know), prompt tokens, 0
         // A byte written to stdin during decode stops it after that token
         // (any byte but 'R': one that comes after the end is skipped).
 .Lsrv_init:
@@ -1785,6 +1787,8 @@ _start:
         stp     w11, w12, [x9, #8]
         ADR_L   x12, tp_n_threads
         ldr     x12, [x12]
+        mov     w13, #(SRV_FLAGS << 8)
+        orr     w12, w12, w13
         stp     w0, w12, [x9, #16]
         mov     x0, #1
         mov     x1, x9
@@ -1815,6 +1819,15 @@ _start:
         b.ne    .Lsrv_exit              // out of step with the client
         ldr     w19, [x9, #4]           // text bytes
         ldr     w10, [x9, #12]          // flags
+        mov     x23, #0
+        lsr     w11, w10, #SRV_FLAGS    // one of a later client: what it asks
+        cbz     w11, 1f                 // for is not known (the settings of
+        ubfx    x11, x10, #17, #1       // bit 17 come before the text)
+        mov     x12, #SMP_SZ
+        madd    x19, x11, x12, x19
+        mov     x21, #5
+        b       .Lsrv_drain
+1:
         ADR_L   x11, srv_gpu0
         ldp     x12, x13, [x11]
         ldr     x15, [x11, #16]
@@ -1865,7 +1878,7 @@ _start:
         cmp     x0, x1
         csel    x0, x0, x1, ls
         str     x0, [x24, #O_MAX_TOK]
-        mov     x23, #0
+        mov     x21, #3
         mov     x0, #SRV_TEXT_MAX
         cmp     x19, x0
         b.hi    .Lsrv_drain
@@ -1958,8 +1971,8 @@ _start:
         add     x23, x23, x20
         mov     x1, #2
         b       .Lsrv_err
-.Lsrv_drain:                            // a text over SRV_TEXT_MAX: read and
-        mov     x2, #SRV_TEXT_MAX       // dropped
+.Lsrv_drain:                            // a text over SRV_TEXT_MAX, or of a
+        mov     x2, #SRV_TEXT_MAX       // request not known: read and dropped
         cmp     x19, x2
         csel    x20, x19, x2, lo
         sub     x19, x19, x20
@@ -1970,7 +1983,7 @@ _start:
         cmp     x0, x20
         b.ne    .Lsrv_exit
         cbnz    x19, .Lsrv_drain
-        mov     x1, #3
+        mov     x1, x21
 .Lsrv_err:
         ADR_L   x9, srv_rec
         movn    w10, #1

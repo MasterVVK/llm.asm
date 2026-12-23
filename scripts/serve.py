@@ -83,6 +83,7 @@ BODY_MOST = 1 << 24             # bytes of a request's body
 KEEP = 1 << 13                  # request flag: the text goes on after the first tokens of the last request's
 DRAW = 1 << 17                  # request flag: before the text come the settings its tokens are drawn by (drawing)
 TYPING = 1 << 18                # request flag: the start of a question that is still being typed
+FLAG_BITS = 19                  # the flags' bits that the engine has to know, from bit 0 on
 PART = 200                      # characters of one that are read at a time: a request that comes meanwhile waits for them
 TALK_S = 120                    # so long another client's chat keeps its place in the engine
 # What a text has to go on with after a place in the last one, for its tokens up to there to be the same (Engine.marks):
@@ -94,7 +95,8 @@ STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
 ERRORS = {1: "the prompt has no tokens",
           2: "the prompt does not fit the context",
           3: "the prompt text is too long",
-          4: "there is nothing to go on from"}
+          4: "there is nothing to go on from",
+          5: "the engine does not know this kind of request: it is not of serve.py's version"}
 THINK_IDS = {151936: (151667, 151668), 248320: (248068, 248069)}    # <think>, </think> by vocabulary
 EFFORTS = ("xhigh", "high", "low", "off")
 EFFORT_OF = {"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}         # the other names of OpenAI's API
@@ -141,6 +143,10 @@ class Engine:
             struct.unpack("<6I", self.read(24))
         if magic != MAGIC_READY:
             raise EngineGone("no ready frame from the engine")
+        knows, self.threads = self.threads >> 8, self.threads & 255
+        if knows < FLAG_BITS:           # (it would take the settings of a request for the start of its text)
+            self.p.stdin.close()
+            raise EngineGone("the engine is older than this serve.py: build it from the same sources")
         self.lock = threading.Lock()
         self.count = threading.Lock()   # of waiting
         self.lost = None        # stop()'s timer
@@ -957,7 +963,10 @@ def main():
         (["--keep-script", "%g" % cfg.keep_script] if cfg.keep_script > 0 else []) + cfg.engine_args
     t0 = time.time()
     cpus = cpu_list(cfg.cpus) if cfg.cpus else None
-    engine = Engine(argv, cpus)
+    try:
+        engine = Engine(argv, cpus)
+    except EngineGone as e:
+        sys.exit("serve.py: %s" % e)
     others = set(range(os.cpu_count() or 1)) - (cpus or set())
     if cpus and others:                 # this process (a few wakeups per token)
         os.sched_setaffinity(0, others) # off the engine's cores: a preempted
