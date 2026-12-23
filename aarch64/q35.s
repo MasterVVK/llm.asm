@@ -1248,10 +1248,19 @@ q35_prefill:
         ldr     x0, [sp, #QF_START]             // DeltaNet's heads too? (gxdnh.s)
         mov     x1, x20
         bl      gx_dbegin
-        ldr     x0, [sp, #QF_TOKS]              // and PLE's keys and values
-        ldr     x1, [sp, #QF_START]             // from now
+        ldr     x9, [sp, #QF_PASS]              // and PLE's keys and values from
+        ldr     x10, [sp, #QF_PASS2]            // now, unless the NPU has them
+        orr     x9, x9, x10
+        ADR_L   x10, npu_ple
+        ldr     x10, [x10]
+        cmp     x9, #0
+        ccmp    x10, #0, #4, ne
+        b.ne    72f
+        ldr     x0, [sp, #QF_TOKS]
+        ldr     x1, [sp, #QF_START]
         mov     x2, x20
         bl      gpux_pbegin
+72:
         mov     x24, #0                         // layer
 .Lqp_layer:
         ldr     x0, [x19, #CTX_N_LAYERS]
@@ -1319,7 +1328,15 @@ q35_prefill:
         ldr     x0, [sp, #QF_TOKS]
         add     x1, x25, x26
         mov     x2, x25
+        ldr     x3, [sp, #QF_PASS]              // (there too when the pass is on
+        cmp     x3, #0                          // the NPU, as below)
+        ccmp    x26, #NPU_MIN_B, #0, ne
+        ADR_L   x3, npu_ple
+        ldr     x3, [x3]
+        ccmp    x3, #0, #4, hs
+        cset    x3, ne
         bl      q4_pf_ple
+        cbnz    x0, .Lqp_npu_err
         add     x9, x25, x26                    // after the last pass, the GPU's
         cmp     x9, x20                         // share told (gpux.s)
         b.lo    81f

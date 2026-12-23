@@ -1609,6 +1609,7 @@ q4_repack_final:
         .global q4_pf_streams, q4_pf_mix, q4_pf_hadd, q4_pf_hy, q4_pf_ple, q4_pf_final
         .global q4_pf_mix_set, q4_hn_item, q4_lo_item, q4_mean_item
         .global q4_hn4, q4_meang, q4_pf_hy_pass
+        .equ    PP_NPU, 176                     // q4_pf_ple: 1: the pass on the NPU
         .equ    PP_AX, 160                      // the adds to the streams the next
         .equ    PP_AW, 168                      // mixer's norms make first (q4_pf_hadd_lz):
                                                 // the rows of x (0: none), the weights'
@@ -2686,7 +2687,8 @@ q4_pf_final:
         ldp     x29, x30, [sp], #16
         ret
 
-// void q4_pf_ple(const uint32 *toks x0, uint64 n x1, uint64 start x2): PLE on
+// int q4_pf_ple(const uint32 *toks x0, uint64 n x1, uint64 start x2, uint64
+// npu x3) -> 0, or the NPU's error (npu_mm_run): PLE on
 // the streams of tokens start .. n - 1 (start > 0: the ring and the context
 // as a snapshot at start left them, q35_snap, or a call for the tokens
 // before: q35_prefill calls it for each pass of its layer) in passes of up
@@ -2699,7 +2701,10 @@ q4_pf_final:
 // n q4_ple calls. With PLE's projections on the GPU (gpux.s: gpux_pple, the
 // bits of moe_dot4_bf16) a pass's first tokens take their keys and values
 // from there and only the others compute e, keys and values; with
-// --gpu-check all of them do, and the GPU's are compared (gpux_pcheck).
+// --gpu-check all of them do, and the GPU's are compared (gpux_pcheck). With
+// npu = 1 the tokens, a pass on the NPU, take their keys and values from one
+// matmul there (npu.s: npu_ple), in fp16 from e in fp16; its items run by four
+// tokens (q4_pes_item, q4_pgs_item).
 q4_pf_ple:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -2715,6 +2720,7 @@ q4_pf_ple:
         ldr     x23, [x19, #CTX_DIM]
         ADR_L   x24, q4pp
         str     x20, [x24, #PP_TOKS]
+        str     x3, [x24, #PP_NPU]
         ldr     x9, [x19, #CTX_DESC7]
         ldr     w10, [x22, #HDR7_PLE]
         add     x9, x9, x10, lsl #7
@@ -2729,15 +2735,38 @@ q4_pf_ple:
 2:      cmp     x25, x21
         b.hs    6f
         sub     x26, x21, x25
+        ldr     x10, [x24, #PP_NPU]
         cmp     x26, #MAX_BATCH
+        ccmp    x10, #0, #0, hi
         mov     x9, #MAX_BATCH
-        csel    x26, x26, x9, ls                // B
+        csel    x26, x26, x9, ne                // B
         str     x25, [x24, #PP_POS0]
         str     x26, [x24, #PP_B]
         ldr     x9, [x19, #CTX_BUF_MH]
-        mul     x10, x25, x23
-        add     x9, x9, x10, lsl #4
+        mul     x11, x25, x23
+        add     x9, x9, x11, lsl #4
         str     x9, [x24, #PP_HROW]
+        cbz     x10, 20f
+        str     xzr, [x24, #PP_G]               // on the NPU
+        stp     xzr, xzr, [x24, #PP_GN]
+        mov     x0, #NPU_M_PLE
+        mov     x1, x26
+        mov     x2, #NPU_L_PLE
+        mov     x3, #0
+        bl      npu_mm_in
+        ADR_L   x0, q4_pes_item                 // e of each token, into its input
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        mov     x0, #NPU_L_PLE
+        bl      npu_mm_run
+        cbnz    x0, 7f                          // the NPU's error
+        ADR_L   x0, q4_pgs_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        b       22f
+20:
         mov     x0, x25                         // the first g tokens' keys and
         mov     x1, x26                         // values on the GPU (x1: their
         bl      gpux_pple                       // rows); with --gpu-check the
@@ -2788,7 +2817,7 @@ q4_pf_ple:
 21:     ADR_L   x0, q4_pg_item
         mov     x1, x26
         bl      tp_for
-        ADR_L   x0, q4_pc_item
+22:     ADR_L   x0, q4_pc_item
         mov     x1, x26
         bl      tp_for
         cmp     x26, #PLE_RING                  // the last PLE_RING rows into
@@ -2818,7 +2847,8 @@ q4_pf_ple:
 6:      mov     x0, x20                         // the next token's context
         mov     x1, x21
         bl      q4_ple_ctx
-        ldp     x27, x28, [sp, #80]
+        mov     x0, #0
+7:      ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -2865,6 +2895,121 @@ q4_pe_item:
         bl      q4_ctx_at
         bl      q4_e
         ldp     x29, x30, [sp], #16
+        ret
+
+// void q4_pes_item(uint64 g x0): q4_pe_item of tokens 4 g .. 4 g + 3 of a pass
+// on the NPU (fewer in the last group), and their e into the matmul's input
+q4_pes_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        lsl     x19, x0, #2                     // t0
+        ADR_L   x9, q4pp
+        ldr     x20, [x9, #PP_B]
+        add     x10, x19, #4
+        cmp     x20, x10
+        csel    x20, x20, x10, lo               // the group's end
+        mov     x21, x19
+1:      mov     x0, x21
+        bl      q4_pe_item
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.lo    1b
+        ADR_L   x9, g_ctx
+        ldr     x22, [x9, #CTX_DIM]
+        ldr     x21, [x9, #CTX_BUF_BPE]
+        mul     x10, x19, x22
+        add     x21, x21, x10, lsl #2           // their rows
+        sub     x10, x20, x19
+        cmp     x10, #4
+        b.lo    2f
+        mov     x0, x19
+        mov     x1, x21
+        lsl     x2, x22, #2
+        mov     x3, #0
+        lsr     x4, x22, #3
+        bl      npu_scatter4
+        b       9f
+2:      mov     x0, x19
+        mov     x1, x21
+        mov     x2, #0
+        lsr     x3, x22, #3
+        bl      npu_scatter
+        add     x21, x21, x22, lsl #2
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.lo    2b
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void q4_pgs_item(uint64 g x0): the keys and values of tokens 4 g .. 4 g + 3
+// (fewer in the last group) from the NPU's outputs into their rows of buf_bhg
+// and buf_bpv, then q4_pg_item of each
+q4_pgs_item:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        lsl     x19, x0, #2                     // t0
+        ADR_L   x9, q4pp
+        ldr     x20, [x9, #PP_B]
+        add     x10, x19, #4
+        cmp     x20, x10
+        csel    x20, x20, x10, lo               // the group's end
+        ADR_L   x9, g_ctx
+        ldr     x22, [x9, #CTX_DIM]
+        mul     x10, x19, x22
+        ldr     x23, [x9, #CTX_BUF_BHG]
+        add     x23, x23, x10, lsl #4           // their keys (HC dim)
+        ldr     x24, [x9, #CTX_BUF_BPV]
+        add     x24, x24, x10, lsl #2           // their values (dim)
+        sub     x10, x20, x19
+        cmp     x10, #4
+        b.lo    2f
+        mov     x0, x19
+        mov     x1, #0
+        mov     x2, x22                         // (planes of 4)
+        mov     x3, x23
+        lsl     x4, x22, #4
+        mov     x5, #0
+        bl      npu_gather4
+        mov     x0, x19
+        mov     x1, x22
+        lsr     x2, x22, #2
+        mov     x3, x24
+        lsl     x4, x22, #2
+        mov     x5, #0
+        bl      npu_gather4
+        b       4f
+2:      mov     x21, x19
+3:      mov     x0, x21
+        mov     x1, #0
+        mov     x2, x22
+        mov     x3, x23
+        mov     x4, #0
+        bl      npu_gather
+        mov     x0, x21
+        mov     x1, x22
+        lsr     x2, x22, #2
+        mov     x3, x24
+        mov     x4, #0
+        bl      npu_gather
+        add     x23, x23, x22, lsl #4
+        add     x24, x24, x22, lsl #2
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.lo    3b
+4:      mov     x0, x19
+        bl      q4_pg_item
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.lo    4b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
         ret
 
 // (w0, w1, w2) q4_ctx_at(const uint32 *toks x0, uint64 p x1): q4_e's context
@@ -3206,7 +3351,7 @@ q4_sigt_ok:     .skip   8
         .p2align 3
 q4_mvp: .skip   48
 q4_mxp: .skip   24                              // q4_mix's items: the norm's weights, out; q4_add's y
-q4pp:   .skip   176
+q4pp:   .skip   184
 q4_bf16: .skip  16 * (Q4BF_MAX + 1)             // pairs of F32 rows, their BF16 copy (PLE's key and
                                                 // value, the indexer's); a zero pair ends them
 q4_r16: .skip   16 * Q4R16_MAX                  // per layer: the router's BF16 rows, b and a's (R16)
