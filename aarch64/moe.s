@@ -582,8 +582,10 @@ moe_ffn:
 // buf_mbx[t] += w_tj output_tj for j = 0, 1, .. as moe_ffn adds them. Every
 // value is moe_ffn's bit for bit. Returns x0 = 0, or -1 (nothing done) when
 // the layer's experts are not those of these kernels (repacked Q4_K or
-// IQ4_XS gate/up, Q5_K down) or the sizes exceed the buffers; the caller
-// then runs moe_ffn per token.
+// IQ4_XS gate/up, Q5_K down), the sizes exceed the buffers or a token's
+// logits are not numbers (expert 0 for every choice; the NPU's outputs may be
+// inf until main checks the prompt's logits); the caller then runs moe_ffn
+// per token.
         .equ MF_KMAX,   4096                    // dim at most
         .equ MF_EXP,    512                     // experts at most
         .equ MF_SLOTS,  MOE_SMALL * MOE_MAX_USED        // (token, choice): t MOE_MAX_USED + j
@@ -724,6 +726,8 @@ moe_few:
         b.ne    71f
         ADR_L   x14, mf_un                      // a token before chose it
         ldr     w15, [x14, x12, lsl #2]
+        cmp     w15, #8                         // (more than an entry holds: a
+        b.hs    90f                             // token took it for each choice)
         ADR_L   x16, mf_us
         add     x16, x16, x12, lsl #5           // MOE_SMALL (<= 8) u32 an entry
         str     w11, [x16, x15, lsl #2]
