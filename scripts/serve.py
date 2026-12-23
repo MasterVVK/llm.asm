@@ -20,6 +20,8 @@ temperature, top_p, seed and the like are accepted and ignored. Thinking
 "chat_template_kwargs": {"enable_thinking": true} (or --think); its text then
 comes as "reasoning_content". Qwen4 also takes "reasoning_effort" (xhigh,
 high, low or off; thinking on is high), its template's first system line.
+Qwen4 takes "tools" too, in its template's words: a call comes back whole, as
+"tool_calls" after the text before it ("tool_choice": "auto" or "none").
 Qwen4 needs its n-gram table: --ple FILE (the GGUF it was converted with).
 With --mtp FILE (Qwen4's MTP block, scripts/export_gguf_q4_mtp.py) the engine
 decodes in passes over the block's drafts (asm-llm --mtp-spec), the same
@@ -46,6 +48,7 @@ import codecs
 import contextlib
 import json
 import os
+import re
 import select
 import socket
 import struct
@@ -69,6 +72,27 @@ ERRORS = {1: "the prompt has no tokens",
           4: "there is nothing to go on from"}
 THINK_IDS = {151936: (151667, 151668), 248320: (248068, 248069)}    # <think>, </think> by vocabulary
 EFFORTS = ("xhigh", "high", "low", "off")
+# the words of Qwen4's template on tools, and the shape of a call in an answer
+TOOLS_HEAD = """# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+"""
+TOOLS_TAIL = """</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call>"""
+CALL_START = "<tool_call>"
+CALL = re.compile(r"<tool_call>\s*<function=([^>]*)>(.*?)</function>\s*</tool_call>", re.S)
+PARAM = re.compile(r"<parameter=([^>]*)>\n?(.*?)\n?</parameter>\s*(?=<parameter=|$)", re.S)
 
 
 class EngineGone(Exception):
@@ -220,13 +244,77 @@ def chat_prompt(messages, think):
     return "".join(out)
 
 
-def chat_prompt_q4(messages, effort):
-    """Qwen4's chat template without tools: the reasoning effort as the first
+def tojson(x):
+    return json.dumps(x, ensure_ascii=False)
+
+
+def tools_q4(tools):
+    """The template's text on the tools a request offers."""
+    out = [TOOLS_HEAD]
+    for t in tools:
+        if not isinstance(t, dict):
+            raise ValueError("tools: a list of function schemas is required")
+        whole = t.get("type") == "function" and "function" in t
+        out.append(tojson(t if whole else {"type": "function", "function": t.get("function", t)}) + "\n")
+    return "".join(out) + TOOLS_TAIL
+
+
+def calls_q4(calls):
+    """The calls of an earlier answer, as the template writes them (and the
+    model): strings as they are, other values as JSON."""
+    out = []
+    for call in calls:
+        f = call.get("function") if isinstance(call, dict) else None
+        f = f if isinstance(f, dict) else call
+        args = f.get("arguments") if isinstance(f, dict) else 0
+        if isinstance(args, str):
+            args = json.loads(args) if args.strip() else {}
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise ValueError("tool_calls: the arguments of a call are a JSON object")
+        out.append(f"<tool_call>\n<function={f.get('name', '')}>\n")
+        for k, v in args.items():
+            out.append(f"<parameter={k}>\n{v if isinstance(v, str) else tojson(v)}\n</parameter>\n")
+        out.append("</function>\n</tool_call>")
+    return "".join(out)
+
+
+def in_call_order(messages):
+    """The messages, each run of tool results in the order of the calls they
+    answer, when every one of them names its call and is text."""
+    out, run, ids = [], [], []
+    for m in messages + [None]:
+        if m is not None and m.get("role") == "tool":
+            content = m.get("content")
+            parts = content if isinstance(content, list) else []
+            text = content is None or isinstance(content, (str, list)) and all(
+                isinstance(p, str) or isinstance(p, dict) and p.get("type") == "text" for p in parts)
+            cid = m.get("tool_call_id")
+            run.append((ids.index(str(cid)) if text and cid is not None and str(cid) in ids else None, m))
+            continue
+        if all(at is not None for at, _ in run):
+            run.sort(key=lambda r: r[0])
+        out += [r[1] for r in run]
+        run = []
+        if m is not None:
+            if m.get("role") == "assistant":
+                ids = [str(c["id"]) for c in m.get("tool_calls") or [] if isinstance(c, dict) and c.get("id") is not None]
+            out.append(m)
+    return out
+
+
+def chat_prompt_q4(messages, effort, tools=None):
+    """Qwen4's chat template: the reasoning effort and the tools as the first
     system turn, earlier answers with their <think> blocks (its
-    preserve_thinking default), the answer after <think> (and </think> when
-    the effort is off)."""
-    out = [f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"]
-    for m in messages:
+    preserve_thinking default) and calls, the answer after <think> (and
+    </think> when the effort is off). ValueError: tools or calls that are
+    none."""
+    out = [f"<|im_start|>system\nReasoning effort is set to {effort}."]
+    if tools:
+        out.append("\n\n" + tools_q4(tools))
+    out.append("<|im_end|>\n")
+    for m in in_call_order(messages):
         role = m.get("role", "user")
         content = text_of(m.get("content"))
         if role == "developer":
@@ -236,7 +324,8 @@ def chat_prompt_q4(messages, effort):
             if "</think>" in content:
                 reasoning, content = content.split("</think>")[0].replace("<think>", "").strip(), \
                     content.split("</think>")[-1]
-            out.append(f"<|im_start|>assistant\n<think>{reasoning}</think>{content.strip()}<|im_end|>\n")
+            calls = calls_q4(m.get("tool_calls") or [])
+            out.append(f"<|im_start|>assistant\n<think>{reasoning}</think>{content.strip()}{calls}<|im_end|>\n")
         elif role == "tool":
             out.append(f"<|im_start|>tool\n{content}\n<|im_end|>\n")
         else:
@@ -245,6 +334,68 @@ def chat_prompt_q4(messages, effort):
     if effort == "off":
         out.append("</think>")
     return "".join(out)
+
+
+def value_of(text, schema):
+    """A call's parameter, whose text is a string as it is or JSON, by its schema."""
+    schema = schema if isinstance(schema, dict) else {}
+    kinds = set()
+    for x in [schema] + [y for k in ("anyOf", "oneOf", "allOf") for y in schema.get(k) or []]:
+        t = x.get("type") if isinstance(x, dict) else None
+        kinds.update([t] if isinstance(t, str) else t or [])
+    if text == "null" and "null" in kinds:
+        return None
+    if "string" in kinds or not kinds and text[:1] not in ("{", "["):
+        return text
+    try:
+        return json.loads(text.lower() if kinds & {"boolean"} and text.lower() in ("true", "false") else text)
+    except ValueError:
+        return text
+
+
+class Calls:
+    """The calls of an answer apart from its text: the text goes on as it
+    comes (held back while it could still begin a call), the rest is read at
+    the answer's end."""
+
+    def __init__(self, tools):
+        self.schemas = {}
+        for t in tools or []:
+            f = t.get("function", t)
+            if isinstance(f, dict):
+                params = f.get("parameters")
+                self.schemas[f.get("name")] = (params.get("properties") if isinstance(params, dict) else None) or {}
+        self.on = bool(tools)
+        self.held = ""
+        self.calls = ""
+
+    def add(self, s):
+        """-> the text to send now."""
+        if not self.on:
+            return s
+        if self.calls:
+            self.calls += s
+            return ""
+        s = self.held + s
+        at = s.find(CALL_START)
+        if at >= 0:
+            self.held, self.calls = "", s[at:]
+            return s[:at]
+        n = next((n for n in range(min(len(CALL_START) - 1, len(s)), 0, -1) if CALL_START.startswith(s[-n:])), 0)
+        self.held = s[len(s) - n:]
+        return s[:len(s) - n]
+
+    def end(self):
+        """-> (the text left: what is no whole call, as it is; the calls as the API has them)."""
+        calls = []
+        for name, body in CALL.findall(self.calls):
+            name = name.strip()
+            types = self.schemas.get(name, {})
+            args = {k.strip(): value_of(v, types.get(k.strip())) for k, v in PARAM.findall(body)}
+            calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                          "function": {"name": name, "arguments": tojson(args)}})
+        left = CALL.sub("", self.calls)
+        return self.held + (left if left.strip() else ""), calls
 
 
 class Output:
@@ -371,14 +522,25 @@ class Handler(BaseHTTPRequestHandler):
         kw = req.get("chat_template_kwargs") or {}
         think = bool(req.get("think", kw.get("enable_thinking", cfg.think)))
         inside = False                  # the answer starts inside <think>
+        tools = None
         if chat:
             if not isinstance(req.get("messages"), list) or not req["messages"]:
                 return self.error(400, "messages: a non-empty list is required")
+            if req.get("tools"):
+                if cfg.family != "qwen4" or not isinstance(req["tools"], list):
+                    return self.error(400, "tools: a list, and a Qwen4 model")
+                choice = req.get("tool_choice") or "auto"
+                if choice not in ("auto", "none"):
+                    return self.error(400, "tool_choice: auto or none")
+                tools = req["tools"] if choice == "auto" else None
             if cfg.family == "qwen4":
                 effort = req.get("reasoning_effort", kw.get("reasoning_effort")) or ("high" if think else "off")
                 if effort not in EFFORTS:
                     return self.error(400, "reasoning_effort: one of " + ", ".join(EFFORTS))
-                text = chat_prompt_q4(req["messages"], effort)
+                try:
+                    text = chat_prompt_q4(req["messages"], effort, tools)
+                except (ValueError, AttributeError, TypeError) as e:
+                    return self.error(400, "messages or tools: %s" % e)
                 inside = effort != "off"
             else:
                 text = chat_prompt(req["messages"], think)
@@ -396,14 +558,15 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(req.get("stream"))
         opts = req.get("stream_options") or {}
         self.generate(chat, text, min(max_tokens, 0xFFFFFFFF), stops, stream, bool(opts.get("include_usage")),
-                      inside)
+                      inside, tools)
 
-    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside=False):
+    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside=False, tools=None):
         eng, cfg = self.server.engine, self.server.cfg
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         kind = "chat.completion" if chat else "text_completion"
         out = Output(stops, THINK_IDS.get(eng.vocab, (-1, -1)), inside)
+        calls, said = Calls(tools), []  # the answer's text without them
         t0 = time.time()
         eng.waiting += 1
         with eng.lock:
@@ -436,6 +599,8 @@ class Handler(BaseHTTPRequestHandler):
                         r, c = out.add(ev[1], ev[2])
                         if out.hit and not hit:
                             eng.stop()
+                        c = calls.add(c)
+                        said.append(c)
                         if stream and client and (r or c):
                             client = self.delta(rid, created, kind, chat, r, c)
                             if not client:
@@ -444,9 +609,13 @@ class Handler(BaseHTTPRequestHandler):
                 sys.stderr.write("engine gone: %s\n" % e)
                 os._exit(1)
             r, c = out.flush()
+            c = calls.add(c)
+            left, made = calls.end()
+            c += left
+            said.append(c)
             if chat and cfg.family == "qwen4":
                 eng.mark(text, out.answer(), end["prompt_tokens"], end["completion_tokens"])
-        finish = "stop" if out.hit else STOPS.get(end["stop"], "stop")
+        finish = "tool_calls" if made else "stop" if out.hit else STOPS.get(end["stop"], "stop")
         usage = {"prompt_tokens": end["prompt_tokens"], "completion_tokens": end["completion_tokens"],
                  "total_tokens": end["prompt_tokens"] + end["completion_tokens"],
                  "prompt_tokens_details": {"cached_tokens": end["cached_tokens"]}}
@@ -468,6 +637,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if (r or c) and not self.delta(rid, created, kind, chat, r, c):
                 return
+            if made and not self.chunk(rid, created, kind, {"tool_calls": [dict(m, index=i) for i, m in enumerate(made)]}, None):
+                return
             last = {"id": rid, "object": kind + ".chunk" if chat else kind, "created": created, "model": cfg.name,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish} if chat else
                                 {"index": 0, "text": "", "finish_reason": finish}], "timings": timings}
@@ -476,9 +647,11 @@ class Handler(BaseHTTPRequestHandler):
             self.event(last)
             self.event_raw(b"data: [DONE]\n\n")
             return
-        content = "".join(out.content)
+        content = "".join(said)
         if chat:
-            msg = {"role": "assistant", "content": content}
+            msg = {"role": "assistant", "content": content or None if made else content}
+            if made:
+                msg["tool_calls"] = made
             if out.reasoning:
                 msg["reasoning_content"] = "".join(out.reasoning).strip("\n")
             choice = {"index": 0, "message": msg, "finish_reason": finish}
