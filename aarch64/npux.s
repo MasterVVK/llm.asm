@@ -1143,7 +1143,6 @@ nx_work:
         ubfx    x3, x21, #4, #4                 // core
         ubfx    x4, x21, #8, #8                 // part
         lsr     x5, x21, #16                    // round
-        mov     x6, x19                         // (0: an A55)
         ADR_L   x10, nx_items
         ldr     x10, [x10, x9, lsl #3]
         blr     x10
@@ -1174,7 +1173,7 @@ nx_cost:                                        // NXC_*, in us
         .word   600, 3, 8, 260                  // ahead
         .text
 
-// void nx_{x,g,d,s,o}_item(core x3, part x4, round x5, cores x6): the items. x:
+// void nx_{x,g,d,s,o}_item(core x3, part x4, round x5): the items. x:
 // part of NX_CX of a unit's input, the rows of buf_mbxb of its tokens (fp16:
 // nx_half), four of them in a 64-byte line of each plane of 8 values
 nx_x_item:
@@ -1333,17 +1332,11 @@ nx_zip4:
         lsl     x2, x2, #2
         b       2b
 
-// nx_get4: rows x3-x6 = the f32 of such lines, x2 of them at x0; nx_get4w: rows
-// in memory, for an A55. Leaf, clobber x10.
-        .macro  NX_GET4 w
+// nx_get4: rows x3-x6 = the f32 of such lines, x2 of them at x0, for rows in
+// the core's cache. Leaf, clobbers x10
+nx_get4:
         lsl     x10, x1, #3                     // eight lines on
 1:      prfm    pldl1keep, [x0, x10]
-        .if     \w
-        prfm    pstl1keep, [x3, #256]
-        prfm    pstl1keep, [x4, #256]
-        prfm    pstl1keep, [x5, #256]
-        prfm    pstl1keep, [x6, #256]
-        .endif
         ldp     q16, q17, [x0]
         ldp     q18, q19, [x0, #32]
         fcvtl   v0.4s, v16.4h
@@ -1362,11 +1355,36 @@ nx_zip4:
         subs    x2, x2, #1
         b.ne    1b
         ret
+
+// nx_get4w: the same for rows in memory, x2 even: two planes at a time, so that
+// each line of a row is written whole. In halves, with those of the other rows
+// between them, a core reads it from memory first: four A76 made 7.1 GB/s of f32
+// instead of 9.3, four A55 4.6 instead of 8.0. Leaf, clobbers x10, x11
+        .macro  NX_ROW16 row, a, b
+        fcvtl   v0.4s, v\a\().4h
+        fcvtl2  v1.4s, v\a\().8h
+        fcvtl   v2.4s, v\b\().4h
+        fcvtl2  v3.4s, v\b\().8h
+        stp     q0, q1, [\row], #32
+        stp     q2, q3, [\row], #32
         .endm
-nx_get4:
-        NX_GET4 0
 nx_get4w:
-        NX_GET4 1
+        lsl     x10, x1, #3
+1:      add     x11, x0, x1
+        prfm    pldl1keep, [x0, x10]
+        prfm    pldl1keep, [x11, x10]
+        ldp     q16, q17, [x0]
+        ldp     q18, q19, [x0, #32]
+        ldp     q20, q21, [x11]
+        ldp     q22, q23, [x11, #32]
+        NX_ROW16 x3, 16, 20
+        NX_ROW16 x4, 17, 21
+        NX_ROW16 x5, 18, 22
+        NX_ROW16 x6, 19, 23
+        add     x0, x11, x1
+        subs    x2, x2, #2
+        b.ne    1b
+        ret
 
 // nx_drop: x3 bytes at x0 and every x1 bytes, x2 times, out of the caches: the
 // NPU has written them. Leaf, clobbers x4, x5
@@ -1537,12 +1555,6 @@ nx_o_item:
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
         mov     x29, sp
-        sub     sp, sp, #16
-        ADR_L   x19, nx_get4                    // the cores' own
-        ADR_L   x9, nx_get4w
-        cmp     x6, #0
-        csel    x19, x9, x19, eq
-        str     x19, [sp]
         ADR_L   x19, g_ctx
         ADR_L   x9, nx_st
         NX_UNIT x5, x3
@@ -1581,8 +1593,7 @@ nx_o_item:
         add     x0, x25, x23, lsl #4
         lsl     x1, x22, #4
         lsr     x2, x28, #3
-        ldr     x9, [x29, #-16]
-        blr     x9
+        bl      nx_get4w
         add     x23, x23, #4
         cmp     x23, x24
         b.lo    1b
