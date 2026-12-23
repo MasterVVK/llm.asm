@@ -834,8 +834,9 @@ tp_for_steps:
         mov     x20, x1
         ADR_L   x0, tp_n_threads
         ldr     x0, [x0]
-        cmp     x0, #1
-        b.gt    2f
+        cmp     x0, #1                  // one thread, or one item: here
+        ccmp    x20, #1, #0, gt
+        b.hi    2f
         mov     x21, #0
 1:      cmp     x21, x20
         b.hs    3f
