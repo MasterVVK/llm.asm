@@ -15,19 +15,19 @@
 //   see GMEM_* in gpu_defs.s and gpu_cache_clean / gpu_cache_inval. All our
 //   allocations together stay under gpu_alloc_limit (GPU_ALLOC_LIMIT unless
 //   the caller sets another before allocating).
-// - gpu_queue_init: the sync object (CSF event memory, uncached on both
-//   sides), the ring (GPU-uncached, as the upstream panthor driver maps its
+// - gpu_queue_init: the event page with the sync objects (CSF event memory,
+//   uncached on both sides), the ring (GPU-uncached, as panthor maps its
 //   rings), a compute-only queue group, its queue: QUEUE_REGISTER,
 //   QUEUE_BIND to CSI 0, one mmap of the three user I/O pages (doorbell,
 //   input page with CS_INSERT, output page with CS_EXTRACT and CS_ACTIVE).
 // - gpu_cs_*: instructions staged in memory; gpu_cs_tail appends the
-//   completion (SYNC_SET32 of a sequence number into the sync object, system
+//   completion (SYNC_SET32 of a sequence number into its sync object, system
 //   scope, with error propagation, then ERROR_BARRIER); gpu_submit copies
 //   them into the ring at CS_INSERT (a byte offset that only grows; the ring
 //   index is the offset modulo its size), NOP-padded to 64 bytes, publishes
 //   CS_INSERT, rings the doorbell and issues QUEUE_KICK (the doorbell only
 //   reaches the hardware while the group is resident on a CSG slot).
-// - gpu_wait: the sync object is checked, then ppoll on the device until the
+// - gpu_wait: the job's sync object is checked, then ppoll on the device until the
 //   deadline (the firmware's SYNC_UPDATE interrupt wakes it); each
 //   notification is read and the errors of the queue group are printed.
 // - gpu_import*: existing user memory made visible to the GPU. MEM_IMPORT of a
@@ -73,6 +73,7 @@
         .global gpu_queue_init, gpu_cs_begin, gpu_cs_emit, gpu_cs_move32
         .global gpu_cs_move48, gpu_cs_move64, gpu_cs_wait_all, gpu_cs_tail
         .global gpu_cs_dump, gpu_submit, gpu_wait, gpu_close, gpu_cache_clean
+        .global gpu_sync_off
         .global gpu_cache_inval, gpu_write_hex, gpu_kv, gpu_err, gpu_st
         .global gpu_import, gpu_import_mmap, gpu_import_map, gpu_import_unmap
         .global gpu_import_free, gpu_import_drop, gpu_alloc_limit, gpu_import_rw
@@ -1107,7 +1108,7 @@ gpu_import_drop:
 
 // --- the queue --------------------------------------------------------------------
 
-// int64 gpu_queue_init(void) -> 0 or -errno: the sync object, the ring, a
+// int64 gpu_queue_init(void) -> 0 or -errno: the event page, the ring, a
 // compute-only queue group, its queue (register, bind to CSI 0, map its I/O
 // pages once)
 gpu_queue_init:
@@ -1123,8 +1124,8 @@ gpu_queue_init:
         str     x1, [x19, #GS_EVT_GPU]
         and     x2, x2, #BM_CACHED_CPU
         str     x2, [x19, #GS_EVT_CACHED]
-        stp     xzr, xzr, [x0]          // value, error; the words gputest's cs
-        stp     xzr, xzr, [x0, #16]     // test stores
+        stp     xzr, xzr, [x0]          // the words that gputest's cs test
+        stp     xzr, xzr, [x0, #16]     // stores
         cbz     x2, 1f
         mov     x1, #32
         bl      gpu_cache_clean
@@ -1269,19 +1270,44 @@ gpu_cs_wait_all:
         orr     x0, x0, x9
         b       gpu_cs_emit
 
-// uint64 gpu_cs_tail(void) -> seq: MOVE48 r40 = the sync object, MOVE32 r42
-// = ++seq, SYNC_SET32 (system scope, error propagation) [r40] = r42,
-// ERROR_BARRIER. The job is done when gpu_wait sees seq; the work before
-// must end in a WAIT on what it started.
+// uint64 gpu_sync_off(uint64 seq x0) -> where the sync object of job seq lies in
+// the event page. The last EVT_NSYNC jobs have one each: with one for all, the
+// end of a job that went well would write over the error of the one before it,
+// which nobody has read yet. Leaf, x0 only.
+gpu_sync_off:
+        and     x0, x0, #(EVT_NSYNC - 1)
+        lsl     x0, x0, #EVT_SYNC_LOG
+        add     x0, x0, #EVT_SYNC
+        ret
+
+// uint64 gpu_cs_tail(void) -> seq: MOVE48 r40 = the job's sync object, MOVE32
+// r42 = ++seq, SYNC_SET32 (system scope, error propagation) [r40] = r42,
+// ERROR_BARRIER; the object starts as seq - 1 without an error. The job is
+// done when gpu_wait sees seq; the work before must end in a WAIT on what it
+// started.
 gpu_cs_tail:
         stp     x29, x30, [sp, #-32]!
-        str     x19, [sp, #16]
+        stp     x19, x20, [sp, #16]
         ADR_L   x9, gpu_st
         ldr     x19, [x9, #GS_SEQ]
         add     x19, x19, #1
         str     x19, [x9, #GS_SEQ]
+        mov     x0, x19
+        bl      gpu_sync_off
+        mov     x20, x0
+        ldr     x0, [x9, #GS_EVT_CPU]
+        cbz     x0, 1f                  // no device (gputest dump)
+        add     x0, x0, x20
+        sub     w10, w19, #1            // u32 value; u32 error = 0
+        str     x10, [x0]
+        ldr     x10, [x9, #GS_EVT_CACHED]
+        cbz     x10, 1f
+        mov     x1, #8
+        bl      gpu_cache_clean
+1:      ADR_L   x9, gpu_st
         mov     x0, #CSR_SYNC_ADDR
         ldr     x1, [x9, #GS_EVT_GPU]
+        add     x1, x1, x20
         bl      gpu_cs_move48
         mov     x0, #CSR_SYNC_VAL
         mov     x1, x19
@@ -1291,7 +1317,7 @@ gpu_cs_tail:
         movz    x0, #(CS_ERROR_BARRIER << 8), lsl #48
         bl      gpu_cs_emit
         mov     x0, x19
-        ldr     x19, [sp, #16]
+        ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 
@@ -1409,7 +1435,7 @@ gpu_submit:
         ret
 
 // int64 gpu_wait(uint64 seq x0, uint64 timeout_ns x1) -> 0, -ETIMEDOUT or
-// -EIO: until the sync object reaches seq. Between checks it blocks in ppoll
+// -EIO: until the job's sync object reaches seq. Between checks it blocks in ppoll
 // on the device (the firmware's SYNC_UPDATE interrupt and the errors wake
 // it) and reads the notifications; an error of the queue group is printed
 // and ends the wait, as does an error in the sync object.
@@ -1424,8 +1450,11 @@ gpu_wait:
         bl      sys_clock_ns
         add     x21, x0, x21            // deadline
         mov     x23, #0                 // errors notified
-.Lw_loop:
+        mov     x0, x20
+        bl      gpu_sync_off
         ldr     x22, [x19, #GS_EVT_CPU]
+        add     x22, x22, x0            // the job's sync object
+.Lw_loop:
         ldr     x9, [x19, #GS_EVT_CACHED]
         cbz     x9, 1f
         mov     x0, x22

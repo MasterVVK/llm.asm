@@ -212,6 +212,9 @@
         .equ GS_GROUP_NUM,      64
         .equ GS_STREAM_NUM,     68
         .equ GS_CSG_FEATURES,   72
+        .equ EVT_SYNC,          0xC00           // in the event page: the sync objects
+        .equ EVT_NSYNC,         16              // (u32 value, u32 error) of the last
+        .equ EVT_SYNC_LOG,      6               // jobs, one a job, 64 bytes apart
         .equ GS_CSG_STREAMS,    76
         .equ GS_CSG_SUSPEND,    80
         .equ GS_CS_FEATURES,    84
@@ -222,7 +225,8 @@
         .equ GS_RING_GPU,       112
         .equ GS_INSERT,         120             // u64, grows monotonically
         .equ GS_IO,             128             // user I/O pages
-        .equ GS_EVT_CPU,        136             // sync object: u32 value, u32 error
+        .equ GS_EVT_CPU,        136             // the event page: times and tests at
+                                                // its start, sync objects from EVT_SYNC
         .equ GS_EVT_GPU,        144
         .equ GS_EVT_CACHED,     152
         .equ GS_SEQ,            160

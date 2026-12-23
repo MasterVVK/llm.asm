@@ -489,8 +489,11 @@ cmd_cs:
         csel    x9, x25, x9, hi
         add     x10, x10, x25
         stp     x9, x10, [sp]
+        mov     x0, x24
+        bl      gpu_sync_off
         ADR_L   x9, gpu_st
         ldr     x27, [x9, #GS_EVT_CPU]
+        add     x21, x27, x0            // its sync object
         ldr     x10, [x9, #GS_EVT_CACHED]
         cbz     x10, 3f
         mov     x0, x27
@@ -502,7 +505,7 @@ cmd_cs:
         cmp     x9, x22
         b.eq    31f
         tbnz    x26, #63, 31f
-        ldr     w9, [x27]
+        ldr     w9, [x21]
         cmp     x9, x24
         b.ne    31f
         ldr     w9, [x27, #16]
@@ -520,7 +523,7 @@ cmd_cs:
         ADR_L   x1, s_c_sync
         bl      write_cstr
         mov     x0, #1
-        ldr     w1, [x27]
+        ldr     w1, [x21]
         bl      write_u64
         mov     x0, #1
         ADR_L   x1, s_c_want
@@ -554,7 +557,7 @@ cmd_cs:
         ADR_L   x1, s_c_us
         bl      write_cstr
 32:     tbnz    x26, #63, 8f            // the wait failed (printed)
-        ldr     w9, [x27]
+        ldr     w9, [x21]
         cmp     x9, x24
         b.ne    8f
         ldr     w9, [x27, #16]
