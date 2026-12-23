@@ -927,7 +927,10 @@ tp_side_init:
         tbz     x20, #63, 3f
         cmp     x23, x24
         b.hs    8f
-        mov     x9, #0
+        b       31f
+3:      cmp     x19, x20                // as many as asked for
+        b.hs    8f
+31:     mov     x9, #0
 2:      cmp     x9, x22                 // one of the GPU's threads'?
         b.hs    4f
         ldrb    w10, [x21, x9]
@@ -936,8 +939,6 @@ tp_side_init:
         b.ne    2b
         add     x23, x23, #1
         b       1b
-3:      cmp     x19, x20
-        b.hs    8f
 4:      mov     x0, #WORKER_STACK_SIZE
         bl      sys_mmap_anon
         cmn     x0, #4096

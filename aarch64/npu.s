@@ -161,11 +161,24 @@
         .equ NK_KP,     96                      // K'
         .equ NK_KL,     104                     // K of the last part: K - (s - 1) K'
         .equ NK_NR,     112                     // rows in the file (zeros after them)
-        .equ NK_SZ,     120
+        .equ NK_KC,     120                     // copies of the outputs: 1, or 3: the
+                                                // cores share the parts of K
+        .equ NK_SZ,     128
+        .macro  NK_TAB t, layer, t2             // the table that splits a layer's matmuls
+        ADR_L   \t, npu_nres
+        ldr     \t2, [\t]
+        cmp     \layer, \t2
+        ADR_L   \t, npu_kinds
+        ADR_L   \t2, npu_kinds_r
+        csel    \t, \t2, \t, hs
+        .endm
         .equ NPU_ZROW,  17408                   // a zero Q8_0 row of K <= 16384
         .equ NPU_GOOD_TILE, 128                 // K is split until a tile has this many
                                                 // tokens: half a pass in one tile
         .equ NPU_GOOD_TILE_A55, 64              // the same with only A55 in the pool
+        .equ NPU_KC_SH, 4                       // K of 16 N and more: the cores share
+                                                // the parts of K, not the rows
+        .equ NPU_TASK_COST, 90000               // a core's task, npu_kind_cost: 6 us
 
         // the attention (npa_*): a half of a pass in a slot
         .equ NPA_PT,    1024                    // positions of a QK^T task, at most
@@ -338,6 +351,8 @@
         .endm
 
         .text
+        .global npu_ring_lay
+        .global npu_copies
         .global npu_ring, npu_ring_bg
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
@@ -575,7 +590,16 @@ npu_kind:
         tst     x4, #31
         b.ne    9f
         mov     x4, #3
-        udiv    x5, x2, x4
+        lsl     x5, x2, #NPU_KC_SH
+        cmp     x1, x5
+        b.lo    7f
+        str     xzr, [x0, #NK_N0]       // few rows of many channels: all of
+        stp     xzr, xzr, [x0, #(NK_N0 + 8)] // them on each core, for its parts
+        stp     x2, x2, [x0, #NK_NCH]
+        str     x2, [x0, #(NK_NCH + 16)]
+        mov     x17, x4
+        b       8f
+7:      udiv    x5, x2, x4
         add     x5, x5, #31
         and     x5, x5, #~31            // rows of cores 0 and 1
         add     x6, x5, x5
@@ -585,12 +609,14 @@ npu_kind:
         stp     x5, x6, [x0, #(NK_N0 + 8)]
         stp     x5, x5, [x0, #NK_NCH]
         str     x7, [x0, #(NK_NCH + 16)]
+        mov     x17, #1
+8:      str     x17, [x0, #NK_KC]
         ADR_L   x13, npu_wbanks
         mov     x8, #0                  // s
         mov     x14, #0                 // the largest tile so far, its s, K'
         mov     x15, #0
         mov     x16, #0
-1:      add     x8, x8, #1
+1:      add     x8, x8, x17             // (as many parts on each core)
         cmp     x8, #16
         b.hi    3f
         add     x9, x1, x8
@@ -638,6 +664,165 @@ npu_kind:
         mov     x0, #0
         ret
 9:      mov     x0, #1
+        ret
+
+// uint64 npu_kind_cost(entry x0, uint64 B x1) -> x0: the time that the NPU
+// takes for a pass of B tokens through a matmul with this split, in steps of
+// 1/15 ns, in which it moves one value. The input, once for each core that
+// reads it all; then the longer of the memory's part, the weights once a tile
+// and the outputs once for a core's first part of K and twice for each part
+// after it, and the products', 1536 a ns, with 3/4 of the outputs; and 6 us a
+// task of a core. Fitted to the driver's times of 90 splits of Qwen4's matmuls,
+// 34 to 256 tokens: 7% rms, 22% at most (results/npu-prompt.txt). Leaf.
+npu_kind_cost:
+        ldp     x9, x10, [x0, #NK_K]    // K, N
+        ldr     x11, [x0, #NK_MT]
+        add     x12, x1, x11
+        sub     x12, x12, #1
+        udiv    x12, x12, x11           // tiles
+        ldr     x13, [x0, #NK_KC]
+        ldr     x14, [x0, #NK_SPLIT]
+        lsl     x15, x14, #1
+        sub     x15, x15, x13           // 2 s - 1; of three copies 2 s - 3
+        mul     x16, x10, x1
+        mul     x15, x16, x15           // the outputs' values
+        mul     x16, x16, x9
+        add     x16, x16, x16, lsl #2
+        add     x16, x15, x16, lsr #9   // the products' 15 / 1536
+        sub     x16, x16, x15, lsr #2
+        mul     x17, x9, x10
+        madd    x17, x17, x12, x15
+        cmp     x16, x17
+        csel    x16, x16, x17, hi
+        mul     x9, x9, x1              // the input: three cores read all of
+        add     x17, x9, x9, lsl #1     // it, or each its own third
+        mov     x15, #3
+        udiv    x15, x14, x15
+        cmp     x13, #1
+        csel    x9, x17, x9, eq
+        csel    x14, x14, x15, eq       // a core's parts
+        mul     x14, x14, x12
+        mov     x17, #(NPU_TASK_COST & 0xffff)
+        movk    x17, #(NPU_TASK_COST >> 16), lsl #16
+        madd    x14, x14, x17, x9
+        add     x0, x14, x16
+        ret
+
+// int npu_kind_b(entry x0, uint64 K x1, uint64 N x2, uint64 proj x3, uint64 B
+// x4) -> 0, or 1: npu_kind for passes of B tokens: of the splits for one to
+// four tiles the fastest by npu_kind_cost
+npu_kind_b:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        mov     x22, x3
+        mov     x23, x4
+        mov     x24, #0                 // tiles aimed at
+        mov     x25, #-1                // the lowest cost so far, its tiles
+        mov     x26, #0
+1:      add     x24, x24, #1
+        cmp     x24, #4
+        b.hi    2f
+        bl      3f
+        cbnz    x0, 9f
+        mov     x0, x19
+        mov     x1, x23
+        bl      npu_kind_cost
+        cmp     x0, x25
+        b.hs    1b
+        mov     x25, x0
+        mov     x26, x24
+        b       1b
+2:      mov     x24, x26
+        bl      3f
+9:      ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+3:      add     x4, x23, x24            // npu_kind for x24 tiles
+        sub     x4, x4, #1
+        udiv    x4, x4, x24
+        add     x4, x4, #3
+        and     x4, x4, #~3
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x21
+        mov     x3, x22
+        b       npu_kind
+
+// void npu_ring_lay(uint64 B x0): the split of K in the layers of the ring for
+// a prompt with passes of up to B tokens (npu_kind_b): each prompt converts
+// them, while the layers with blocks of their own keep npu_init's split, made
+// for passes of any size. It depends on B alone: a part's sums are rounded to
+// fp16, so with the split of the prompt before it the same prompt would give
+// other logits. Where the rows of a matmul lie otherwise than before, the
+// blocks hold no layer any more (the first layers are then converted while
+// the prompt waits). Before its first matmul.
+npu_ring_lay:
+        ADR_L   x9, npu_ring
+        ldr     x9, [x9]
+        cbnz    x9, 1f
+        ret
+1:      stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x23, x0
+        ADR_L   x19, npu_kinds_r
+        mov     x21, #0                 // matmul
+        mov     x22, #0                 // another split
+2:      ADR_L   x20, npu_kinds_t
+        ldp     x1, x2, [x19, #NK_K]
+        ldr     x3, [x19, #NK_PROJ]
+        mov     x4, x23
+        mov     x0, x20
+        bl      npu_kind_b
+        cbnz    x0, 8f
+        ldr     x9, [x19, #NK_KOFF]     // what npu_kind does not know
+        str     x9, [x20, #NK_KOFF]
+        ldr     x9, [x19, #NK_NR]
+        str     x9, [x20, #NK_NR]
+        .irp    o, NK_KP, NK_SPLIT, NK_KL, NK_KC // the same rows in each part?
+        ldr     x9, [x19, #\o]
+        ldr     x10, [x20, #\o]
+        cmp     x9, x10
+        b.ne    6f
+        .endr
+        b       4f
+6:      cbnz    x22, 4f                 // the first that moves: a list open
+        mov     x22, #1                 // for this prompt ends
+        ADR_L   x9, npu_rj
+        ldr     x9, [x9]
+        cmn     x9, #1
+        b.eq    3f
+        mov     x0, #0
+        bl      npu_ring_close
+3:      mov     x9, #-1
+        ADR_L   x10, npu_rl
+        stp     x9, x9, [x10]
+4:      mov     x9, #0
+5:      ldr     q0, [x20, x9]
+        str     q0, [x19, x9]
+        add     x9, x9, #16
+        cmp     x9, #NK_SZ
+        b.lo    5b
+8:      add     x19, x19, #NK_SZ
+        add     x21, x21, #1
+        ADR_L   x9, npu_nmm
+        ldr     x9, [x9]
+        cmp     x21, x9
+        b.lo    2b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
         ret
 
 // int npu_init(uint64 B x0, uint64 n x1) -> 0 when the NPU takes the batched
@@ -785,6 +970,13 @@ npu_init:
         ldr     x10, [x20, #NK_KOFF]    // layer's is (it has no more rows:
         str     x10, [x20, #(4 * NK_SZ + NK_KOFF)] // .Lni_kinds6)
 .Lni_koff:
+        mov     x9, x20                 // the ring's layers: the same at first
+        ADR_L   x10, npu_kinds_r
+        mov     x11, #(9 * NK_SZ)
+1:      ldp     q0, q1, [x9], #32
+        stp     q0, q1, [x10], #32
+        subs    x11, x11, #32
+        b.ne    1b
         // buffers: per IOMMU domain those of a pass in two slots (NPU_BATCH
         // tokens, and NPU_BATCH / 2 for the second half of a pipelined pass);
         // the layers' weights fill the domains in order. First the memory:
@@ -1317,22 +1509,30 @@ npu_sizes:
         add     x14, x0, x12
         sub     x14, x14, #1
         udiv    x14, x14, x12           // tiles
-        add     x15, x0, x14, lsl #2    // rows with the padding of the tiles
+        cmp     x14, #4                 // (npu_kind_b may take up to four)
+        mov     x15, #4
+        csel    x15, x14, x15, hi
+        add     x15, x0, x15, lsl #2    // rows with the padding of the tiles
         mul     x16, x15, x10
         lsl     x16, x16, #1
         cmp     x16, x2
         csel    x2, x16, x2, hi
+        ldr     x6, [x9, #NK_KC]
         mul     x16, x15, x11
         lsl     x16, x16, #1
+        mul     x16, x16, x6
         cmp     x16, x3
         csel    x3, x16, x3, hi
         mul     x16, x14, x13
-        add     x16, x16, x16, lsl #1   // three cores
+        add     x16, x16, x16, lsl #1   // three cores (or that share them)
         cmp     x16, x4
         csel    x4, x16, x4, hi
         add     x9, x9, #NK_SZ
         subs    x5, x5, #1
         b.ne    1b
+        mov     x10, #(16 * 3 * 4)      // (npu_kind_b: up to 16 parts, four tiles)
+        cmp     x4, x10
+        csel    x4, x4, x10, hs
         lsl     x10, x4, #10            // register lists: NPU_TASK_STRIDE
         mov     x11, #40                // task table: struct rknpu_task
         mul     x11, x11, x4
@@ -1462,6 +1662,9 @@ npu_prompt_save:
         ldr     x0, [x9]
         ADR_L   x9, npa_on0
         str     x0, [x9]
+        mov     x10, #1                 // there may be a next prompt
+        ADR_L   x9, npu_rnext           // (npu_ring_ready)
+        str     x10, [x9]
         ret
 
 // void npu_prompt_reset(void): a new prompt of --serve from position 0: the
@@ -1782,7 +1985,7 @@ npu_conv_q4:
 // the last part, rows in the file; -> x0 its groups of 16 rows. Leaf.
 npu_conv_rec:
         ADR_L   x10, g_ctx
-        ADR_L   x11, npu_kinds
+        NK_TAB  x11, x0, x9
         mov     x9, #NK_SZ
         madd    x12, x1, x9, x11        // the matmul
         ldr     x9, [x10, #CTX_IS_HYB]
@@ -1861,7 +2064,8 @@ npu_conv_mm:
 //   than the side threads do;
 // - all of them, for the rest, before the layer's first matmul
 //   (npu_ring_ready, from npu_mm_submit).
-// The last layer's list is the ring's first layer, for the next prompt.
+// With --serve the last layer's list is the ring's first layer, for the next
+// prompt.
         .ifndef NPU_RCHUNK
         .equ NPU_RCHUNK, 1 << 18                // bytes of fp16 weights a claim
         .endif                                  // of a pool's thread
@@ -2107,8 +2311,9 @@ npu_ring_close:
 // void npu_ring_ready(uint64 layer x0): before a matmul of the layer runs: a
 // layer of the ring in its block (what the time of the layer before left),
 // and the list of the layer after it open, when that one is of the ring (the
-// block of the layer before is free now); after the last layer the ring's
-// first one, for the next prompt, when it is not in the last one's block
+// block of the layer before is free now); after the last layer, with --serve,
+// the ring's first one, for the next prompt, when it is not in the last one's
+// block
 npu_ring_ready:
         ADR_L   x9, npu_ring
         ldr     x9, [x9]
@@ -2157,6 +2362,9 @@ npu_ring_ready:
         ldr     x9, [x9, #CTX_N_LAYERS]
         cmp     x0, x9
         b.lo    4f
+        ADR_L   x9, npu_rnext
+        ldr     x9, [x9]
+        cbz     x9, 9f                  // no prompt after this one
         sub     x10, x19, x20
         tbz     x10, #0, 9f             // the last one is in block 0
         mov     x0, x20
@@ -2389,6 +2597,15 @@ npu_gather4:
         b.ne    1b
         ret
 
+// uint64 npu_copies(void): 0, or from one of the three copies of the last
+// matmul's outputs to the next in planes of 4 values, npu_gather's p0: the
+// outputs are the sums of the copies (one from each core, npu_kind). Leaf,
+// x0 and x9 only.
+npu_copies:
+        ADR_L   x9, npu_up
+        ldr     w0, [x9, #28]
+        ret
+
 // void npu_scatter4(uint64 t0 x0, const float *src x1, uint64 src_stride x2,
 // uint64 p0 x3, uint64 np x4): npu_scatter for tokens t0 .. t0 + 3 (t0 a
 // multiple of 4, all four in the pass), token i from src + i * src_stride:
@@ -2536,7 +2753,7 @@ npu_mm_in:
         mov     x9, #NB_DSZ
         ADR_L   x13, npu_bufs
         madd    x12, x12, x9, x13       // the slot's buffers in the domain
-        ADR_L   x9, npu_kinds
+        NK_TAB  x9, x2, x10
         mov     x10, #NK_SZ
         madd    x2, x0, x10, x9
         ldr     x14, [x2, #NK_MT]
@@ -2559,7 +2776,9 @@ npu_mm_in:
         mul     x10, x4, x5
         mul     x10, x10, x8
         lsl     x10, x10, #1
-        stp     x10, x0, [x9, #48]      // bytes of the outputs, m
+        ldr     x8, [x2, #NK_KC]
+        mul     x10, x10, x8
+        stp     x10, x0, [x9, #48]      // bytes of the outputs (all copies), m
         ldr     x10, [x2, #NK_K]
         ldr     x11, [x12, #(NB_IN + NB_PTR)]
         ADR_L   x9, npk_s
@@ -2667,7 +2886,9 @@ npu_pack_rows:
         .equ MM_ST,     112                     // the slot's npu_st_s
         .equ MM_SLOT,   120
         .equ MM_DOM,    128                     // the domain
-        .equ MM_SZ,     160                     // + 3 words for NPU_PROF
+        .equ MM_J0,     136                     // the core's first part, its end
+        .equ MM_J1,     144
+        .equ MM_SZ,     176                     // + 3 words for NPU_PROF
 npu_mm_submit:
         stp     x29, x30, [sp, #-MM_SZ]!
         stp     x19, x20, [sp, #16]
@@ -2723,7 +2944,14 @@ npu_mm_submit:
 1:      add     x9, x19, x25, lsl #3
         ldr     x10, [x9, #NK_N0]
         str     x10, [sp, #104]         // first row of core c
-        mov     x26, #0                 // j
+        ldr     x9, [x19, #NK_SPLIT]    // its parts of K: all, or its third
+        ldr     x11, [x19, #NK_KC]
+        udiv    x9, x9, x11
+        mul     x26, x9, x25
+        cmp     x11, #1
+        csel    x26, xzr, x26, eq       // j
+        add     x9, x26, x9
+        stp     x26, x9, [sp, #MM_J0]
 2:      mov     x20, #0                 // t (the layer is not needed any more)
 3:      ldr     x0, [x28, #(NB_RC + NB_PTR)]
         add     x0, x0, x27, lsl #10
@@ -2749,18 +2977,24 @@ npu_mm_submit:
         add     x5, x9, x5, lsl #1
         mul     x6, x20, x22            // outputs: (t * N + n0) * Mt, the same
         add     x6, x6, x10             // for every part
-        mul     x6, x6, x24
+        ldr     x9, [x19, #NK_KC]
+        cmp     x9, #1
+        b.eq    32f
+        mul     x9, x23, x22            // a copy of them for each core
+        madd    x6, x9, x25, x6
+32:     mul     x6, x6, x24
         ldr     x9, [x28, #(NB_OUT + NB_DMA)]
         add     x6, x9, x6, lsl #1
-        cmp     x26, #0
-        cset    x7, ne                  // part j > 0 adds to them
+        ldr     x9, [sp, #MM_J0]
+        cmp     x26, x9
+        cset    x7, ne                  // a part after the first adds to them
         bl      npu_task
         ldr     x9, [x28, #(NB_RC + NB_DMA)]
         add     x9, x9, x27, lsl #10    // this list
         add     x10, x20, #1            // the last task of the core: no chain
         cmp     x10, x23
         b.lo    4f
-        ldr     x11, [x19, #NK_SPLIT]
+        ldr     x11, [sp, #MM_J1]
         add     x10, x26, #1
         cmp     x10, x11
         b.hs    5f
@@ -2792,7 +3026,7 @@ npu_mm_submit:
         cmp     x20, x23
         b.lo    3b
         add     x26, x26, #1
-        ldr     x11, [x19, #NK_SPLIT]
+        ldr     x11, [sp, #MM_J1]
         cmp     x26, x11
         b.lo    2b
         add     x25, x25, #1
@@ -2800,6 +3034,8 @@ npu_mm_submit:
         b.lo    1b
         // one submit: the three chains of s * tiles tasks
         ldr     x11, [x19, #NK_SPLIT]
+        ldr     x9, [x19, #NK_KC]
+        udiv    x11, x11, x9
         mul     x11, x11, x23           // tasks of a core
         ldr     x0, [sp, #MM_SLOT]
         mov     x9, #112
@@ -2839,7 +3075,12 @@ npu_mm_submit:
         stp     x10, x24, [x9]          // buffer, Mt
         ldr     x10, [sp, #MM_ST]
         ldr     x10, [x10, #48]
-        stp     x22, x10, [x9, #16]     // N, bytes of the outputs
+        ldr     x11, [x19, #NK_KC]
+        cmp     x11, #1
+        b.eq    6f
+        mul     x11, x23, x22           // three copies: from one to the next in
+        orr     x10, x10, x11, lsl #30  // npu_gather's planes of 4 (tiles * N / 4)
+6:      stp     x22, x10, [x9, #16]     // N, bytes of the outputs | that << 32
         PROF    2
         ldr     x0, [sp, #MM_SLOT]
         mov     x1, x27
@@ -2932,7 +3173,7 @@ npu_mm_post:
         ADR_L   x9, npu_up_s
         add     x9, x9, x0, lsl #5
         ldr     x0, [x9]                // buffer
-        ldr     x1, [x9, #24]           // bytes of the outputs
+        ldr     w1, [x9, #24]           // bytes of the outputs
         mov     x2, #1
         b       npu_cm
 
@@ -4479,6 +4720,8 @@ npu_wbufs: .skip MAX_LAYERS * NB_SZ      // weights, one buffer per layer (follo
                                         // npu_bufs: npu_release)
         .balign 8
 npu_kinds: .skip 9 * NK_SZ             // the 5th: v6, the 6th to 9th: v7 (.Lni_kinds6)
+npu_kinds_r: .skip 9 * NK_SZ           // those of the ring's layers (npu_ring_lay)
+npu_kinds_t: .skip NK_SZ
 npu_nmm:   .skip 8                      // matmuls of a layer there: 4, 2 with experts (v5),
                                         // 9 in v7 (4 not in the block: 0's place)
 npu_io:    .skip 2 * NB_N * 8           // sizes of the buffers of slot 0, 1 (as NB_IN ..)
@@ -4491,6 +4734,7 @@ npu_fd:    .skip 8
 npk:       .skip 40                     // input of the pass for the items: rows, stride
                                         // (npu_pack_rows), K, Mt, input buffer
 npu_up:    .skip 32                     // outputs for the items: buffer, Mt, N, bytes
+                                        // (32 bits) and npu_copies (32 bits)
 npk_s:     .skip 2 * 40                 // per slot: npk of its next matmul
 npu_up_s:  .skip 2 * 32                 // npu_up of its last matmul
 npu_st_s:  .skip 2 * 64                 // its pass (npu_mm_in): matmul, B, tiles, Mt,
@@ -4510,6 +4754,7 @@ npu_zrow:  .skip NPU_ZROW               // zeros: the rows past a matmul's in th
 npu_mem_cap: .skip 8                    // --npu-mem: MiB + 1 (0: none)
 npu_ring:  .skip 8                      // layers take turns in the last two blocks
 npu_nres:  .skip 8                      // layers with blocks of their own
+npu_rnext: .skip 8                      // 1: --serve, other prompts may follow
 npu_rl:    .skip 16                     // the layer in each of the two (-1: none)
 npu_rj:    .skip 8                      // the layer of the open list (-1: none)
 npu_rtk:   .skip 8                      // npu_ring_aitem: the claims

@@ -1123,6 +1123,13 @@ q35_prefill:
         sub     x0, x20, x23
         bl      qp_even
         str     x0, [sp, #QF_PASS2]
+        cbz     x24, 41f                        // the NPU: its matmuls cut for
+        ldr     x9, [sp, #QF_PASS]              // passes of this size
+        cmp     x0, x9
+        csel    x0, x0, x9, hs
+        bl      npu_ring_lay
+        mov     x1, x24
+41:
         mov     x1, #MAX_BATCH                  // the CPU: of up to MAX_BATCH,
         sub     x0, x23, x4                     // equal too (a small last one
         bl      qp_even                         // would stream the weights for a
@@ -2532,6 +2539,8 @@ q35_rows_item:
         mov     x9, #4
         csel    x20, x20, x9, lo                // tokens of the group
         mov     x21, #0
+        bl      npu_copies
+        cbnz    x0, 5f
         cmp     x20, #4
         b.lo    1f
         mov     x0, x19                         // four tokens: one 64-byte line
@@ -2558,6 +2567,40 @@ q35_rows_item:
         add     x21, x21, #1
         cmp     x21, x20
         b.lo    1b
+        b       9f
+5:      str     x0, [sp, #40]                   // the outputs in three copies, x0
+6:      ADR_L   x9, qp                          // planes apart (in fours): their
+        ldr     x3, [x9, #QP_UD]                // sums
+        ldr     x4, [x9, #QP_US]
+        madd    x3, x19, x4, x3
+        ldr     x2, [x9, #QP_UM]
+        lsr     x2, x2, #2
+        ldr     x1, [sp, #40]
+        mul     x1, x1, x21
+        cmp     x20, #4
+        b.lo    7f
+        mov     x0, x19
+        mov     x5, x21
+        bl      npu_gather4
+        b       8f
+7:      str     x20, [sp, #-16]!
+71:     sub     x20, x20, #1
+        add     x0, x19, x20
+        ADR_L   x9, qp
+        ldr     x3, [x9, #QP_UD]
+        ldr     x4, [x9, #QP_US]
+        madd    x3, x0, x4, x3
+        ldr     x2, [x9, #QP_UM]
+        lsr     x2, x2, #2
+        ldr     x1, [sp, #(16 + 40)]
+        mul     x1, x1, x21
+        mov     x4, x21
+        bl      npu_gather
+        cbnz    x20, 71b
+        ldr     x20, [sp], #16
+8:      add     x21, x21, #1
+        cmp     x21, #3
+        b.lo    6b
 9:      ldr     x21, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
