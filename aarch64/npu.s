@@ -2234,6 +2234,8 @@ npu_scatter4:
         b.ne    1b
         ret
 
+        .global npk
+
 // (x0, x1, x2, x3) npu_lines4(uint64 t0 x0): for tokens t0 .. t0 + 3 (t0 a
 // multiple of 4, all four in the pass) the 64-byte line of plane 0 in the
 // outputs of the last matmul (npu_up) and the bytes between its planes, then

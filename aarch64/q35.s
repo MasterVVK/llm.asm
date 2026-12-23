@@ -1338,6 +1338,8 @@ q35_prefill:
         cbnz    x9, .Lqp_npu_in
         ldr     x0, [x19, #CTX_IS_Q4]           // v7: the attention mixer of the
         cbz     x0, 11f                         // streams (and the q8b slots)
+        mov     x0, x25
+        bl      q4_pf_hy_pass
         ldr     x0, [x19, #CTX_DESC7]
         add     x0, x0, x24, lsl #7
         mov     x1, x26
@@ -1675,6 +1677,8 @@ q35_prefill:
         ldr     x9, [sp, #QF_START]
         sub     x2, x20, x9
         bl      moe_layer_batch
+        ADR_L   x9, q4_hy_pend                  // (this layer's mixers made them)
+        str     xzr, [x9]
         ldr     x0, [x19, #CTX_IS_Q4]           // v7: the MLP's output into the
         cbz     x0, 16f                         // streams
         ldr     x9, [sp, #QF_START]
@@ -1692,7 +1696,18 @@ q35_prefill:
         b.eq    19f
         bl      q4_pf_hy_lz
         b       16f
-19:     bl      q4_pf_hy
+19:     add     x11, x24, #1                    // else, unless it is PLE's or
+        ldr     x10, [x19, #CTX_N_LAYERS]       // there is none, in each of its
+        cmp     x11, x10                        // passes (q4_pf_hy_pass)
+        b.hs    191f
+        ldr     w10, [x22, #HDR7_PLE]
+        cmp     x11, x10
+        b.eq    191f
+        ADR_L   x9, q4_hy_pend
+        mov     x10, #1
+        str     x10, [x9]
+        b       16f
+191:    bl      q4_pf_hy
 16:     ldr     x0, [sp, #QF_START]
         neg     x0, x0
         bl      q35_shift
@@ -1909,6 +1924,8 @@ q35_prefill:
         str     xzr, [x9]
         b       .Lqp_next
 .Lqp_npu_in7:                                   // v7: the attention mixer of the
+        mov     x0, x25
+        bl      q4_pf_hy_pass
         ldr     x0, [x19, #CTX_DESC7]           // streams (matmuls 5 and 6), its
         add     x0, x0, x24, lsl #7             // means into the rows of buf_bxb
         mov     x1, x26                         // and the input of the fused
@@ -2301,10 +2318,11 @@ q35_mixn:
         ADR_L   x11, q4_hn_item
         stp     x9, x10, [x23, #QP_GR]
         str     x11, [x23, #QP_GF2]
-1:      ADR_L   x0, q35_grp_item
+1:      ADR_L   x0, q35_hn4_item
         add     x1, x20, #3
         lsr     x1, x1, #2
         bl      tp_for
+        bl      q4_pf_hy_done
         mov     x0, x22
         bl      npu_mm_run
         cbnz    x0, 9f
@@ -2399,6 +2417,21 @@ q35_grp_item:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
+
+// void q35_hn4_item(uint64 g x0): q35_mixn's first step of tokens 4 g .. 4 g +
+// 3: four tokens by q4_hn4 from the streams into the planes of the input, the
+// last group of fewer by q35_grp_item (through rows of buf_bhn)
+q35_hn4_item:
+        lsl     x1, x0, #2                      // t0
+        ADR_L   x9, tp_ab_b
+        ldr     x9, [x9]
+        sub     x9, x9, x1
+        cmp     x9, #4
+        b.lo    q35_grp_item
+        mov     x0, x1
+        ADR_L   x9, qp
+        ldr     x1, [x9, #QP_GR]                // the MLP's mixer: O's outputs
+        b       q4_hn4_g
 
 // void q35_mnp_item(uint64 g x0): q35_mixn's means of tokens 4 g .. 4 g + 3:
 // four tokens by q4_mean4 on the planes of up's outputs and of next's input,
