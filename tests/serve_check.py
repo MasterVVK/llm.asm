@@ -5,19 +5,25 @@ of the others. The engine is a stand-in (this file, run by serve.py), whose toke
 Each way of leaving is followed by three requests of others, at once or when the engine has long been done: each has to
 get its own answer, all of it. The ways: the connection reset (RST) or closed (FIN) before the first token, in the middle
 of the answer, while waiting for another's turn; with a stream and without; in a chat that goes on (the engine's KEEP
-flag). Then many clients at once, a third of which leave. Last, an engine that does not end an answer nobody wants: the
-server has to give up, not to go on."""
+flag). Then many clients at once, a third of which leave. A long answer has to end soon after its client has left, also
+where nothing is written to it for long (no stream, a call of a tool), and when the client stays connected and takes
+nothing (as one that has lost its network). Last, an engine that does not end an answer nobody wants: the server has to
+give up, not to go on."""
 import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
 KEEP = 1 << 13
 PROMPT_S, TOKEN_S, TOKENS = 0.12, 0.01, 12
+LONG = {b"long": (400, b" word"), b"call": (400, b" word"), b"flood": (30000, b" " + b"word" * 256)}
+CALL = b"<tool_call>\n<function=f>\n<parameter=a>\n"
+TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}]
 
 
 def engine():
     """The stand-in: `asm-llm --serve` as serve.py sees it (main.s: .Lsrv_loop, srv_stopped). An answer is TOKENS times " mark", its prompt takes PROMPT_S.
-    The mark is the last [...] of the text. FAKE_LOG: a line for every request, with the number of tokens it sent."""
+    The mark is the last [...] of the text; LONG: the marks with longer answers (call: in a call). FAKE_LOG: a line for
+    every request, with the number of tokens it sent."""
     i, o, log = sys.stdin.buffer.raw, sys.stdout.buffer, open(os.environ["FAKE_LOG"], "a", buffering=1)
 
     def take(n):
@@ -46,22 +52,24 @@ def engine():
         mark = re.findall(rb"\[([a-z0-9-]+)\]", text)[-1]
         time.sleep(PROMPT_S)
         sent, why = 0, 0
-        while sent < min(limit or TOKENS, TOKENS):
+        count, word = LONG.get(mark.split(b"-")[0], (TOKENS, b" " + mark))
+        while sent < min(limit or count, count):
             if select.select([i], [], [], 0)[0] and not mark.startswith(b"deaf"):
                 take(1)             # (any byte is a stop)
                 why = 3
                 break
-            b = b" " + mark
+            b = CALL if mark.startswith(b"call") and not sent else word
             o.write(struct.pack("<II", 1000 + sent, len(b)) + b); o.flush()
             sent += 1
-            time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
+            if not mark.startswith(b"flood"):
+                time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
         had = len(text) + sent
         o.write(struct.pack("<IIIIQQII", END, why, len(text), sent, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
         log.write("%s %d %s\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole"))
 
 
 class Server:
-    def __init__(self, serve, left_s=None):
+    def __init__(self, serve, left_s=None, client_s=None):
         self.dir = tempfile.TemporaryDirectory()
         d = self.dir.name
         with open(d + "/model", "wb") as f:
@@ -74,6 +82,8 @@ class Server:
         code = "import sys; sys.argv[0] = %r; sys.path.insert(0, %r); import serve\n" % (serve, os.path.dirname(serve))
         if left_s:
             code += "serve.LEFT_S = %r\n" % left_s
+        if client_s:
+            code += "if serve.Handler.timeout: serve.Handler.timeout = %r\n" % client_s    # (none: the test finds that)
         self.p = subprocess.Popen([sys.executable, "-c", code + "serve.main()", "--engine", d + "/engine", "--model",
                                    d + "/model", "--port", str(self.port)], stderr=self.err, cwd=os.path.dirname(serve),
                                   env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1"))
@@ -87,7 +97,8 @@ class Server:
 
     def body(self, mark, stream, turns=()):
         m = [t for q, a in turns for t in ({"role": "user", "content": q}, {"role": "assistant", "content": a})]
-        return json.dumps({"messages": m + [{"role": "user", "content": "[%s]" % mark}], "stream": stream}).encode()
+        return json.dumps(dict({"messages": m + [{"role": "user", "content": "[%s]" % mark}], "stream": stream},
+                               **({"tools": TOOLS} if mark.startswith("call") else {}))).encode()
 
     def ask(self, *a, **k):
         """answer(), or what went wrong."""
@@ -108,7 +119,7 @@ class Server:
                        if l.startswith("data: {"))
 
     def leave(self, mark, how, after, stream=True, turns=()):
-        """Asks and leaves after so many seconds: how = "rst" or "fin"."""
+        """Asks and leaves after so many seconds: how = "rst" or "fin" ("stay": it does not, but takes nothing either)."""
         try:
             s = socket.create_connection(("127.0.0.1", self.port), 5)
         except OSError:
@@ -116,6 +127,8 @@ class Server:
         b = self.body(mark, stream, turns)
         s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
         time.sleep(after)
+        if how == "stay":
+            return s
         if how == "rst":
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         s.close()
@@ -179,6 +192,22 @@ def main():
                 right("many at once", m, s.ask(m, random.random() < 0.7))
     ts = [threading.Thread(target=client, args=(k,)) for k in range(8)]
     [t.start() for t in ts]; [t.join() for t in ts]
+    s.close()
+    # a long answer that nobody takes any more
+    s = Server(serve, client_s=1)
+    for n, (what, stream, how) in enumerate((w, t, h) for w, t in (("long", True), ("long", False), ("call", True), ("call", False))
+                                            for h in ("rst", "fin")):
+        m = "%s-%d" % (what, n)
+        s.leave(m, how, PROMPT_S + 30 * TOKEN_S, stream)
+        right("after a %s answer left, stream %s" % (what, stream), "then-%d" % n, s.ask("then-%d" % n))
+        sent = [int(l.split()[1]) for l in open(s.log) if l.startswith(m + " ")]
+        if not sent or sent[0] > 200:
+            bad.append("%s, stream %s, a %s answer: the engine went on, %r tokens of %d" % (how, stream, what, sent, LONG[b"long"][0]))
+    t, c = time.time(), s.leave("flood-1", "stay", PROMPT_S + 0.5)
+    right("after one that takes nothing", "dry", s.ask("dry"))
+    if time.time() - t > 15:
+        bad.append("one that takes nothing: the next waited for %.0f s" % (time.time() - t))
+    c.close()
     s.close()
     # an engine that is deaf: the server ends, nobody gets the rest of that answer
     s = Server(serve, left_s=1)

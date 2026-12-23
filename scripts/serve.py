@@ -47,6 +47,7 @@ import argparse
 import codecs
 import contextlib
 import json
+import math
 import os
 import re
 import select
@@ -64,6 +65,9 @@ REQ = b"REQ1"
 STOP_BYTE = b"S"
 LEFT_S = 900                    # an engine that does not stop in this time is lost (it does so after the prompt at the
                                 # earliest, and a long one takes minutes)
+CLIENT_S = 60                   # a client that takes or sends nothing for this long is gone (it may have left the
+                                # network without a word, and the others wait for its answer to end)
+BODY_MOST = 1 << 24             # bytes of a request's body
 KEEP = 1 << 13                  # request flag: the text goes on after the first tokens of the last request's
 STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
 ERRORS = {1: "the prompt has no tokens",
@@ -99,6 +103,12 @@ class EngineGone(Exception):
     pass
 
 
+def utf8(s):
+    """The bytes of a text. JSON can hold half a surrogate pair, UTF-8 cannot:
+    a question mark for it."""
+    return s.encode("utf-8", "replace")
+
+
 class Engine:
     """One `asm-llm --serve` process; requests take turns (self.lock)."""
 
@@ -129,7 +139,7 @@ class Engine:
         flags as the engine's request frame (aarch64/main.s, "--serve").
         Closed before its end, it stops the engine and reads the rest of the
         answer: what stays in the pipe would be the next request's."""
-        data = text if isinstance(text, bytes) else text.encode("utf-8")
+        data = text if isinstance(text, bytes) else utf8(text)
         self.marks = []
         ended = False
         try:
@@ -176,7 +186,7 @@ class Engine:
                  and text.startswith(self.said[:m[0]])]
         if marks:
             chars, tokens, _ = marks[-1]
-            it = self.run(struct.pack("<I", tokens) + text[chars:].encode("utf-8"), max_tokens, KEEP)
+            it = self.run(struct.pack("<I", tokens) + utf8(text[chars:]), max_tokens, KEEP)
             try:
                 ev = next(it)
                 if ev[:2] != ("error", 4):
@@ -212,14 +222,26 @@ class Engine:
             self.p.kill()
 
 
-def text_of(content):
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-    return str(content)
+def tojson(x):
+    return json.dumps(x, ensure_ascii=False)
+
+
+def text_of(content, thought=False):
+    """A message's content (thought: its reasoning) as Qwen4's template writes
+    it: strings and parts of text in a row, other values as JSON. ValueError:
+    a part that is no text, such as a picture."""
+    if content is None or isinstance(content, str):
+        return content or ""
+    if not isinstance(content, list):
+        return tojson(content)
+    out = []
+    for p in content:
+        if isinstance(p, dict) and (p.get("type") == "text" or thought and p.get("type") is None):
+            p = p.get("text") or ""
+        elif not isinstance(p, str) and not thought:
+            raise ValueError("only text is supported in a message's content")
+        out.append(p if isinstance(p, str) else tojson(p))
+    return "".join(out)
 
 
 def chat_prompt(messages, think):
@@ -244,18 +266,21 @@ def chat_prompt(messages, think):
     return "".join(out)
 
 
-def tojson(x):
-    return json.dumps(x, ensure_ascii=False)
+def function_of(tool):
+    """The function schema in one of a request's tools. ValueError: there is none."""
+    f = tool.get("function", tool) if isinstance(tool, dict) else None
+    if not isinstance(f, dict) or not isinstance(f.get("name"), str):
+        raise ValueError("tools: a list of function schemas with names is required")
+    return f
 
 
 def tools_q4(tools):
     """The template's text on the tools a request offers."""
     out = [TOOLS_HEAD]
     for t in tools:
-        if not isinstance(t, dict):
-            raise ValueError("tools: a list of function schemas is required")
+        f = function_of(t)
         whole = t.get("type") == "function" and "function" in t
-        out.append(tojson(t if whole else {"type": "function", "function": t.get("function", t)}) + "\n")
+        out.append(tojson(t if whole else {"type": "function", "function": f}) + "\n")
     return "".join(out) + TOOLS_TAIL
 
 
@@ -268,7 +293,8 @@ def calls_q4(calls):
         f = f if isinstance(f, dict) else call
         args = f.get("arguments") if isinstance(f, dict) else 0
         if isinstance(args, str):
-            args = json.loads(args) if args.strip() else {}
+            with contextlib.suppress(ValueError):   # (what is no JSON stays a string)
+                args = json.loads(args) if args.strip() else {}
         if args is None:
             args = {}
         if not isinstance(args, dict):
@@ -320,7 +346,7 @@ def chat_prompt_q4(messages, effort, tools=None):
         if role == "developer":
             role = "system"
         if role == "assistant":
-            reasoning = text_of(m.get("reasoning_content", m.get("reasoning"))).strip()
+            reasoning = text_of(m.get("reasoning_content", m.get("reasoning")), True).strip()
             if "</think>" in content:
                 reasoning, content = content.split("</think>")[0].replace("<think>", "").strip(), \
                     content.split("</think>")[-1]
@@ -336,20 +362,33 @@ def chat_prompt_q4(messages, effort, tools=None):
     return "".join(out)
 
 
+def finite(s):
+    """A number in JSON. ValueError: NaN, Infinity or beyond a double, which
+    could not be written as JSON again."""
+    x = float(s)
+    if not math.isfinite(x):
+        raise ValueError("not a number in JSON: " + s)
+    return x
+
+
 def value_of(text, schema):
     """A call's parameter, whose text is a string as it is or JSON, by its schema."""
+    def listed(x):
+        return x if isinstance(x, list) else [x]
     schema = schema if isinstance(schema, dict) else {}
     kinds = set()
-    for x in [schema] + [y for k in ("anyOf", "oneOf", "allOf") for y in schema.get(k) or []]:
-        t = x.get("type") if isinstance(x, dict) else None
-        kinds.update([t] if isinstance(t, str) else t or [])
+    for x in [schema] + [y for k in ("anyOf", "oneOf", "allOf") for y in listed(schema.get(k))]:
+        kinds.update(t for t in listed(x.get("type") if isinstance(x, dict) else None) if isinstance(t, str))
     if text == "null" and "null" in kinds:
         return None
     if "string" in kinds or not kinds and text[:1] not in ("{", "["):
         return text
     try:
-        return json.loads(text.lower() if kinds & {"boolean"} and text.lower() in ("true", "false") else text)
-    except ValueError:
+        value = json.loads(text.lower() if kinds & {"boolean"} and text.lower() in ("true", "false") else text,
+                           parse_constant=finite, parse_float=finite)
+        tojson([[value]])           # (not too deep to be written again)
+        return value
+    except (ValueError, RecursionError):
         return text
 
 
@@ -360,11 +399,10 @@ class Calls:
 
     def __init__(self, tools):
         self.schemas = {}
-        for t in tools or []:
-            f = t.get("function", t)
-            if isinstance(f, dict):
-                params = f.get("parameters")
-                self.schemas[f.get("name")] = (params.get("properties") if isinstance(params, dict) else None) or {}
+        for f in map(function_of, tools or []):
+            params = f.get("parameters")
+            types = params.get("properties") if isinstance(params, dict) else None
+            self.schemas[f["name"]] = types if isinstance(types, dict) else {}
         self.on = bool(tools)
         self.held = ""
         self.calls = ""
@@ -473,17 +511,23 @@ class Output:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "asm-llm-serve"
+    timeout = CLIENT_S              # of the connection: each read and each write
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
     def send_json(self, code, obj):
-        body = json.dumps(obj, ensure_ascii=False).encode()
+        body = utf8(tojson(obj))
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:             # (the client is gone)
+            self.close_connection = True
 
     def error(self, code, message, kind="invalid_request_error", ecode=None):
         self.send_json(code, {"error": {"message": message, "type": kind, "code": ecode}})
@@ -492,8 +536,23 @@ class Handler(BaseHTTPRequestHandler):
         key = self.server.cfg.api_key
         if not key or self.headers.get("Authorization", "") == "Bearer " + key:
             return True
-        self.error(401, "invalid API key", "authentication_error")
+        self.refuse(401, "invalid API key", "authentication_error")
         return False
+
+    def body(self):
+        """The request's body. ValueError: its length is unknown or beyond
+        BODY_MOST. It stays unread then, and the connection ends with the answer."""
+        n = self.headers.get("Content-Length") or "0"
+        if self.headers.get("Transfer-Encoding") or not re.fullmatch("[0-9]{1,9}", n) or int(n) > BODY_MOST:
+            self.close_connection = True
+            raise ValueError("a body of at most %d bytes is required, with its Content-Length" % BODY_MOST)
+        return self.rfile.read(int(n))
+
+    def refuse(self, *error):
+        """error() for a request that is not looked into: what follows its body is the next one."""
+        with contextlib.suppress(ValueError):
+            self.body()
+        self.error(*error)
 
     def do_GET(self):
         eng, cfg = self.server.engine, self.server.cfg
@@ -510,14 +569,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
-            return self.error(404, "no such endpoint")
+            return self.refuse(404, "no such endpoint")
         if not self.authorized():
             return
         try:
-            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        except (ValueError, json.JSONDecodeError):
-            return self.error(400, "the body is not JSON")
-        chat = self.path == "/v1/chat/completions"
+            req = self.body()
+            try:
+                req = json.loads(req or b"{}")
+            except (ValueError, RecursionError):
+                raise ValueError("the body is not JSON, or nested too deep")
+            if not isinstance(req, dict):
+                raise ValueError("the body is not a JSON object")
+            args = self.asked(req, self.path == "/v1/chat/completions")
+        except (ValueError, TypeError, AttributeError, RecursionError) as e:
+            return self.error(400, str(e) if isinstance(e, ValueError) else "a field of the wrong type: %s" % e)
+        self.generate(*args)
+
+    def asked(self, req, chat):
+        """generate()'s arguments for a request. ValueError (or, for a field of
+        another type than expected, whatever comes of it): it is not to be run."""
         cfg = self.server.cfg
         kw = req.get("chat_template_kwargs") or {}
         think = bool(req.get("think", kw.get("enable_thinking", cfg.think)))
@@ -525,22 +595,21 @@ class Handler(BaseHTTPRequestHandler):
         tools = None
         if chat:
             if not isinstance(req.get("messages"), list) or not req["messages"]:
-                return self.error(400, "messages: a non-empty list is required")
+                raise ValueError("messages: a non-empty list is required")
+            if not all(isinstance(m, dict) for m in req["messages"]):
+                raise ValueError("messages: each is an object with a role and a content")
             if req.get("tools"):
                 if cfg.family != "qwen4" or not isinstance(req["tools"], list):
-                    return self.error(400, "tools: a list, and a Qwen4 model")
+                    raise ValueError("tools: a list, and a Qwen4 model")
                 choice = req.get("tool_choice") or "auto"
                 if choice not in ("auto", "none"):
-                    return self.error(400, "tool_choice: auto or none")
+                    raise ValueError("tool_choice: auto or none")
                 tools = req["tools"] if choice == "auto" else None
             if cfg.family == "qwen4":
                 effort = req.get("reasoning_effort", kw.get("reasoning_effort")) or ("high" if think else "off")
                 if effort not in EFFORTS:
-                    return self.error(400, "reasoning_effort: one of " + ", ".join(EFFORTS))
-                try:
-                    text = chat_prompt_q4(req["messages"], effort, tools)
-                except (ValueError, AttributeError, TypeError) as e:
-                    return self.error(400, "messages or tools: %s" % e)
+                    raise ValueError("reasoning_effort: one of " + ", ".join(EFFORTS))
+                text = chat_prompt_q4(req["messages"], effort, tools)
                 inside = effort != "off"
             else:
                 text = chat_prompt(req["messages"], think)
@@ -548,25 +617,25 @@ class Handler(BaseHTTPRequestHandler):
             prompt = req.get("prompt", "")
             text = prompt[0] if isinstance(prompt, list) and prompt else prompt
             if not isinstance(text, str) or not text:
-                return self.error(400, "prompt: a non-empty string is required")
-            think = False
+                raise ValueError("prompt: a non-empty string is required")
         stops = req.get("stop") or []
-        stops = [stops] if isinstance(stops, str) else list(stops)
+        stops = [stops] if isinstance(stops, str) else stops
+        if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
+            raise ValueError("stop: a string or a list of strings is required")
         max_tokens = req.get("max_completion_tokens", req.get("max_tokens")) or 0
         if not isinstance(max_tokens, int) or max_tokens < 0:
-            return self.error(400, "max_tokens: a non-negative integer is required")
-        stream = bool(req.get("stream"))
+            raise ValueError("max_tokens: a non-negative integer is required")
         opts = req.get("stream_options") or {}
-        self.generate(chat, text, min(max_tokens, 0xFFFFFFFF), stops, stream, bool(opts.get("include_usage")),
-                      inside, tools)
+        return (chat, text, min(max_tokens, 0xFFFFFFFF), stops, bool(req.get("stream")), bool(opts.get("include_usage")),
+                inside, Calls(tools))
 
-    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside=False, tools=None):
+    def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside, calls):
         eng, cfg = self.server.engine, self.server.cfg
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         kind = "chat.completion" if chat else "text_completion"
         out = Output(stops, THINK_IDS.get(eng.vocab, (-1, -1)), inside)
-        calls, said = Calls(tools), []  # the answer's text without them
+        said = []                       # the answer's text without its calls
         t0 = time.time()
         eng.waiting += 1
         with eng.lock:
@@ -589,9 +658,12 @@ class Handler(BaseHTTPRequestHandler):
                         if ev[0] == "end":
                             end = ev[1]
                             break
+                        if client and self.gone():      # (no stream or a call: nothing is written to it for long)
+                            client = False
+                            eng.stop()
                         if first is None:
                             first = time.time()
-                            if stream:
+                            if stream and client:
                                 client = self.start_stream(rid, created, kind, chat)
                                 if not client:
                                     eng.stop()
@@ -630,9 +702,10 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("%s %d+%d tokens (%d of them not run again), first token %.0f ms, %s\n" % (
             rid, usage["prompt_tokens"], usage["completion_tokens"], end["cached_tokens"],
             timings["first_token_ms"], finish))
+        if not client:
+            self.close_connection = True
+            return
         if stream:
-            if not client:
-                return
             if first is None and not self.start_stream(rid, created, kind, chat):
                 return
             if (r or c) and not self.delta(rid, created, kind, chat, r, c):
@@ -687,11 +760,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b)
             self.wfile.flush()
             return True
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except OSError:             # (a TimeoutError too)
             return False
 
     def event(self, obj):
-        return self.event_raw(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
+        return self.event_raw(b"data: " + utf8(tojson(obj)) + b"\n\n")
 
     def chunk(self, rid, created, kind, delta, finish):
         return self.event({"id": rid, "object": kind + ".chunk", "created": created, "model": self.server.cfg.name,
