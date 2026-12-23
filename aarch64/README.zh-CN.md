@@ -48,7 +48,7 @@ DDR 固定时的预填充速度（token/秒）：本移植版在 1 / 2 / 4 个 A
 - **服务器。** `--serve` 在多个提示词之间保留模型和 NPU 的权重，`scripts/serve.py` 在它前面提供与 OpenAI 兼容的 HTTP API：Qwen3-4B 使用 `--npu` 时，34 个 token 的提示词在 0.36–0.39 秒后给出第一个 token，而单次运行需要 4.2 秒，因为它要先加载模型并生成 NPU 的 fp16 权重（[服务器](#服务器)）。
 - **混合专家。** Qwen3-30B-A3B（305 亿参数，每个 token 用到 33 亿）直接使用其 Q4_K_M GGUF，转换无损。在四个 A76 上使用 `--npu` 时，227 到 1732 个 token 的提示词速度为 51–54 tok/s（全部八个核心为 53–59），是 Ollama 的 2.8–3.0 倍、llama.cpp 的 2.8–3.7 倍；生成速度为 6.0–10.1 tok/s，比 Ollama 快 23–46%。贪心生成的文本与 llama.cpp 逐字节相同（见 [Qwen3-30B-A3B](#qwen3-30b-a3b-混合专家模型)）。
 - **Gated DeltaNet。** Qwen3.6-35B-A3B（347 亿参数，每个 token 用到 30 亿；每四层中有三层使用线性注意力 Gated DeltaNet）由其 GGUF 生成的 `.asmbin` v6 运行。在四个 A76 上，34 到 1739 个 token 的提示词在 CPU 上为 29–45 tok/s（全部八个核心为 30–49），约为 llama.cpp 的两倍；投影放到 NPU 上后为 36–63 tok/s（八核为 36–67），是 llama.cpp 的 2.5–3.1 倍，且更接近 float64 参考；生成速度为 6.2–7.3 tok/s，是 llama.cpp 的 1.5 倍。贪心生成的文本与 llama.cpp 逐字节相同（见 [Qwen3.6-35B-A3B](#qwen36-35b-a3b-与-gated-deltanet)）。
-- **超连接与 n-gram 表。** Qwen4-35B-A3B（Qwen3.6 的各层加上每个块之前混合的四条残差流，以及一张 205 亿个值的 n-gram 表，每个 token 读取其中 16 行）由其 GGUF 生成的 `.asmbin` v7 运行，表保留在自己的文件中。在四个 A76 上，45 到 1750 个 token 的提示词在 CPU 上为 27–33 tok/s，是 llama.cpp 的 2.6–3.2 倍；把除专家以外的全部矩阵乘法放到 NPU 上为 28–47 tok/s，是 llama.cpp 的 3.3–4.9 倍（其 fp16 权重固定 2 GiB，其余层在每个提示词时重新转换）；生成速度为 4.6–6.0 tok/s，是 llama.cpp 的 1.55 倍。稀疏注意力（QSA）让上下文超过 2048 个 token：4,181 个 token 的提示词为 30 tok/s（使用 NPU 时 38 tok/s），10,914 个 token 的为 20.7 tok/s（27.1 tok/s）；两种长度下，贪心生成的 24 个 token 中前 20 个与 llama.cpp 相同。与基于 GGUF 精确权重的 float64 参考相比，使用 NPU 时三个提示词的第一个 token 都比 llama.cpp 更接近参考（在 CPU 上为三个中的两个）；在两个引擎的贪心文本分叉之处，本引擎保留了参考的 token（见 [Qwen4-35B-A3B](#qwen4-35b-a3b-超连接与-n-gram-表)）。
+- **超连接与 n-gram 表。** Qwen4-35B-A3B（Qwen3.6 的各层加上每个块之前混合的四条残差流，以及一张 205 亿个值的 n-gram 表，每个 token 读取其中 16 行）由其 GGUF 生成的 `.asmbin` v7 运行，表保留在自己的文件中。在四个 A76 上，45 到 1750 个 token 的提示词在 CPU 上为 27–33 tok/s，是 llama.cpp 的 2.6–3.2 倍；把除专家以外的全部矩阵乘法放到 NPU 上为 28–47 tok/s，是 llama.cpp 的 3.3–4.9 倍（其 fp16 权重固定 2 GiB，其余层在每个提示词时重新转换）；重组各步骤并让 A55 作旁路线程后，34 到 556 个 token 的提示词为 37–69 tok/s（128 个 token 起再加 GPU 为 63–95 tok/s）；生成速度为 4.6–6.0 tok/s，是 llama.cpp 的 1.55 倍；每个 pass 使用 MTP 块的 3 个草稿时，俄语问题为 12.5 tok/s，code 提示词为 16.9 tok/s，token 相同。稀疏注意力（QSA）让上下文超过 2048 个 token：4,181 个 token 的提示词为 30 tok/s（使用 NPU 时 38 tok/s），10,914 个 token 的为 20.7 tok/s（27.1 tok/s）；两种长度下，贪心生成的 24 个 token 中前 20 个与 llama.cpp 相同。与基于 GGUF 精确权重的 float64 参考相比，使用 NPU 时三个提示词的第一个 token 都比 llama.cpp 更接近参考（在 CPU 上为三个中的两个）；在两个引擎的贪心文本分叉之处，本引擎保留了参考的 token（见 [Qwen4-35B-A3B](#qwen4-35b-a3b-超连接与-n-gram-表)）。
 - **GPU。** 使用 `--gpu` 时，RK3588 的 Mali-G610 承担提示词的一部分专家：通过 kbase 驱动而不用厂商库，内核用 Valhall 汇编编写，结果与 CPU 逐位相同。每层一半的 (token, 专家) 对放到 GPU 上时，Qwen4-35B-A3B 886 个 token、矩阵乘法在 NPU 上的提示词用时 13.68 秒，而不用 GPU 时为 16.65 秒（−17.8%），token 和 logits 相同。调速器让 GPU 在此期间停在 333–370 MHz；若在提示词期间把调速器的下限提高到 1000 MHz（这是开发板的设置），四分之三的对放到 GPU 上时提示词用时 12.20 秒，而不用 GPU 时为 16.65 秒（−26.7%）；再把 DDR 的下限提高到 2400 MHz 时为 11.71 秒，而不用 GPU 时为 16.79 秒（−30.3%）；8 个 IQ4_XS 层的专家也放到 GPU 上时为 10.97 秒（−34.7%）；再把路由器的 logits、注意力分数、DeltaNet 一半的头以及 PLE 的键和值也放到 GPU 上，则为 9.12 秒（−45.7%）；混合器的门控再改为查表，则为 8.59 秒（−48.8%）。使用 `--npu-mem 0` 分块转换权重后，耗时降至 8.36 秒。解码仍在 CPU 上（见 [Mali-G610 GPU 上的专家](#mali-g610-gpu-上的专家--gpu)）。
 - **预填充**改为批处理：矩阵乘法使用寄存器分块内核，注意力每层只派发一次任务，逐 token 步骤分配到各线程。在 4×A76 上，227 个 token 的提示词比 llama.cpp 快 45%（297–300 对 206 token/秒），34 个 token 的快 34%（286 对 213），1732 个 token 的快 52%（185 对 122，见[长提示词](#长提示词)），在单个 A76 上快 29%，在四个 A55 上快 62–77%（84–94 对 52–53；逐 token 预填充时 llama.cpp 快 1.6–4.3 倍）。
 
@@ -111,7 +111,7 @@ Qwen3-1.7B Q8_0 的生成速度（token/秒），测试方法同上（本移植�
 
 工作线程在模型加载之后启动。主线程先把自己绑定到第一个大核，再用 `clone()` 创建它们，而新线程继承了这个只含一个核心的掩码：只有当调度器抢占主线程时它才能开始运行，而此时主线程已经在执行提示词的第一个任务。按线程池任务统计的剖析显示，这第一个任务（第 0 层的 RMSNorm）在四个 A76 上耗时 22 毫秒，而其余 839 个 RMSNorm 任务合计只有 9.7 毫秒。现在主线程在创建每个工作线程后立即把它迁移到它的核心上（按线程 ID 调用 `sched_setaffinity`），并等待所有线程都已绑定运行。34 个 token 的提示词在 4×A76 上提升 15%（226 → 259 token/秒），在两个 A76 上提升 9%，在四个 A55 上提升 3%；LFM2 的 32 个 token 提示词在 4×A76 上提升 13%，长提示词在 4×A76 上提升 2–4%；单个 A76 没有工作线程（`results/thread-start.txt`）。
 
-每批都会把全部权重读一遍，而四个一组中缺少的 token 会照常计算但不保存，所以一批的计算量相当于向上取到 4 的倍数的 token 数。在按 16 行领取任务块的四个 A76 上，长提示词每批 24 个 token 比 16 个快 4–5%，预填充任务改用 32 行的块又快 1%；在单个 A76 上，24 个 token 快 2–3%。在取最多 256 行均分任务块的两个和三个 A76 上，以及 L1D 只有 32 KB 的四个 A55 上，每批超过 16 个 token 会慢最多 6%。因此在一个或四个 A76 上（以及 A76 与 A55 同时工作时，见[A76 与 A55 同时工作](#a76-与-a55-同时工作)）每批 24 个 token，只用 A76 且权重为 Q4_0 或 Q4_K 时每批 32 个（[Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)、[A76 上的 Q4_K 预填充](#a76-上的-q4_k-预填充)），其他组合每批 16 个；未指定 `--batch` 时，如果剩余 token 最多只比一批多 8 个，就一次处理完：34 个 token 的提示词在四个 A76 上按 24 + 10 处理，在两个 A76 上按 16 + 18 处理，而不是 16 + 16 + 2；32 个 token 的提示词在四个 A76 上一批完成。与上一版相比，Qwen3-0.6B 在 4×A76 上 227 个 token 的提示词提升 6%（279 → 295 token/秒），34 个 token 的提升 11%（259 → 286），LFM2 分别提升 6% 和 5%（220 → 233，221 → 232）；单个 A76 最多提升 3%，两个和三个 A76 在短提示词上提升 0–4%；logits 不变。使用这一版时，LFM2 在四个 A55 上的生成慢 2–3%，预填充慢 1–2%。保持激活 arena 旧大小的版本没有变慢，而保持代码和 .bss 的旧偏移、或把预填充缓冲区移出 arena 都没有帮助：arena 紧挨着模型文件映射，它的位置随大小而移动，这又是[A55 与 x 的地址](#a55-与-x-的地址)一节那类情况。Qwen3-0.6B 不受影响（`results/batch-size.txt`）。
+每批都会把全部权重读一遍，而四个一组中缺少的 token 会照常计算但不保存，所以一批的计算量相当于向上取到 4 的倍数的 token 数（A76 上最多 8 个 token 的分块不做这种多余计算：[Qwen4-35B-A3B](#qwen4-35b-a3b-超连接与-n-gram-表)，“每个分块最多 8 个 token”）。在按 16 行领取任务块的四个 A76 上，长提示词每批 24 个 token 比 16 个快 4–5%，预填充任务改用 32 行的块又快 1%；在单个 A76 上，24 个 token 快 2–3%。在取最多 256 行均分任务块的两个和三个 A76 上，以及 L1D 只有 32 KB 的四个 A55 上，每批超过 16 个 token 会慢最多 6%。因此在一个或四个 A76 上（以及 A76 与 A55 同时工作时，见[A76 与 A55 同时工作](#a76-与-a55-同时工作)）每批 24 个 token，只用 A76 且权重为 Q4_0 或 Q4_K 时每批 32 个（[Q4_0 与 Q4_K 权重](#q4_0-与-q4_k-权重)、[A76 上的 Q4_K 预填充](#a76-上的-q4_k-预填充)），其他组合每批 16 个；未指定 `--batch` 时，如果剩余 token 最多只比一批多 8 个，就一次处理完：34 个 token 的提示词在四个 A76 上按 24 + 10 处理，在两个 A76 上按 16 + 18 处理，而不是 16 + 16 + 2；32 个 token 的提示词在四个 A76 上一批完成。与上一版相比，Qwen3-0.6B 在 4×A76 上 227 个 token 的提示词提升 6%（279 → 295 token/秒），34 个 token 的提升 11%（259 → 286），LFM2 分别提升 6% 和 5%（220 → 233，221 → 232）；单个 A76 最多提升 3%，两个和三个 A76 在短提示词上提升 0–4%；logits 不变。使用这一版时，LFM2 在四个 A55 上的生成慢 2–3%，预填充慢 1–2%。保持激活 arena 旧大小的版本没有变慢，而保持代码和 .bss 的旧偏移、或把预填充缓冲区移出 arena 都没有帮助：arena 紧挨着模型文件映射，它的位置随大小而移动，这又是[A55 与 x 的地址](#a55-与-x-的地址)一节那类情况。Qwen3-0.6B 不受影响（`results/batch-size.txt`）。
 
 剩余差距（227 个 token 的提示词，按线程池任务统计的性能剖析见 `results/attn-groups.txt`、`results/thread-start.txt`、`results/batch-size.txt`）：在单个 A76 上，矩阵乘法批次（含 Q/K/V 批次）占 3.19 秒中的 2.70 秒，注意力 0.37 秒（按 token 分组之前为 0.50 秒，批量注意力之前为 0.83 秒），SwiGLU 0.07 秒，残差加法和 RMSNorm 0.03 秒；在 4×A76 上分别为 0.77 秒中的 0.65、0.09、0.02 和 0.01 秒。单个 A76 上矩阵乘法批次每周期完成 16.4 次乘加，是数据位于 L1 时单独测试内核速度的 89%。在 Q/K/V 融合之前，逐 token 步骤在 4×A76 上占 1.07 秒中的 0.11 秒（之前单线程为 0.20 秒），在 4×A55 上占 5.4 秒中的 0.38 秒（之前为 0.82 秒）；在四个 A76 上的耗时与单个 A76 上几乎相同，这曾被看作在核心之间搬运 token 行的迹象，但其中 22 毫秒其实是在等待工作线程。融合消除了 QK 归一化、RoPE 和写入 KV 缓存的这部分搬运；同样融合 gate/up 和残差在这里没有收益。
 
@@ -592,7 +592,7 @@ Qwen3-4B Q4_K，`--npu`，四个 A76，KV 缓存 4096 个位置：服务器在 4
 
 包装程序运行在引擎不用的核心上，没有可测量的开销：直接通过管道与通过 HTTP 交替运行，1732 个 token 提示词之后的生成速度为 6.71 / 6.36 和 6.26 / 6.25 tok/s。
 
-Qwen3.6 和 Qwen4（`.asmbin` v6 和 v7）除了 KV 缓存之外，还在 token 之间传递一份状态：DeltaNet 的矩阵；Qwen4 另有 QSA 最后一个未满的块和 n-gram 步骤的最近几个 token，Qwen4 共约 63 MB。服务器在每个提示词之后保存这份状态的副本和该提示词的 token。如果一个请求的提示词以上一个提示词的全部 token 开头（例如对话的下一轮），就取回副本，只计算新的 token：它们之前的 KV 缓存和块的键都还在原处。取回的 token 数见 `usage.prompt_tokens_details.cached_tokens` 和 `timings.cache_n`。在 QEMU 下、Qwen4 的 4 层切片上，254 个 token 的第二轮（其中 231 个来自第一轮）在 CPU 上 15.6 秒得到第一个 token（否则 139.6 秒），用软件 NPU 为 84 秒（否则 867 秒），文本与单次运行相同。`scripts/serve.py` 中 Qwen4 的模板保留之前的回答及其推理，所以对话的下一个提示词延续上一个；Qwen3.6 的模板删去之前回答的推理，所以它的对话仍从第一个 token 开始计算。
+Qwen3.6 和 Qwen4（`.asmbin` v6 和 v7）除了 KV 缓存之外，还在 token 之间传递一份状态：DeltaNet 的矩阵；Qwen4 另有 QSA 最后一个未满的块和 n-gram 步骤的最近几个 token，Qwen4 共约 63 MB。服务器保留每次回答之后的状态，以及它在三个位置的副本：上一个提示词之后、之前，以及用户第一轮之前。它还保留 KV 缓存中各行所属的 token，即上一个提示词及其回答的 token。新的提示词从这些位置中最靠后、且在此之前 token 都相同的那一个开始计算，因为该位置之前的 KV 缓存行和块的键仍然有效：对话的下一轮从回答的末尾开始，修改过的问题从它之前的一轮开始，指令相同的新对话从指令的末尾开始。没有重新计算的 token 数见 `usage.prompt_tokens_details.cached_tokens` 和 `timings.cache_n`。回答的文本再次切分后，得到的 token 可能与模型给出的不同，因此 `scripts/serve.py` 告诉引擎从它自己的第几个 token 之后继续，只发送其后的文本。在开发板上（`--npu --npu-mem 0`，四个 A76，对话的指令有 523 个 token；`results/qwen4.txt`，窗口 123），第二轮的提示词有 731 个 token，其中 701 个没有重新计算，用时 1.09 s；服务器只保留上一个提示词之后的状态时为 3.59 s。第三轮用时 1.37 s（原为 4.28 s），1102 个 token 的第四轮 1.12 s（原为 3.14 s），第三轮换一个问题 1.09 s（原为 16.39 s），指令相同的两个新对话 0.90 s 和 0.83 s（原为 10.36 s 和 10.28 s）。带新指令的第一个提示词在同一次计算的途中保存指令末尾的状态：556 个 token 用时 10.11 s，之后不保存时为 9.79 s（窗口 126）。在 QEMU 下、Qwen4 的 4 层切片上，两者都在 CPU 上运行时，这类提示词之后的 logits 与新进程逐位相同。`scripts/serve.py` 中 Qwen4 的模板保留之前的回答及其推理，所以对话的下一个提示词延续上一个；Qwen3.6 的模板删去之前回答的推理，所以它的对话从更早的一轮继续。使用 `--mtp-spec` 时，提示词一处理完就输出第一个 token：MTP 块对提示词的条目和第一批草稿在其后计算，计入解码时间（在开发板上，556 个 token 的提示词之后它原来要晚 0.32 s 才输出，现在只晚 0.3 ms）。
 
 ## Qwen3-30B-A3B 混合专家模型
 
@@ -681,7 +681,7 @@ Qwen4-35B-A3B 保留了 Qwen3.6-35B-A3B 的 40 层（每三层 Gated DeltaNet �
 - 第四组 DeltaNet 槽；
 - QSA 原始键的环形缓冲现在容纳两个块。否则只保留前几个 token 的 pass 会改写某个保留位置的槽，快照随后又把更早的键放回那里。用旧的环并只凭门限放入第四个草稿时，生成后的块键与普通解码不同；用新的环则逐字节相同。
 
-超出预算时，提示词按 8 个 token 一组计算注意力，其 softmax 把一个 token 的行加在与解码不同的通道里。带草稿的 pass 现在在那里逐个处理 token，无论其长度如何（被拒绝的 pass 之后，待处理的 token 会使 pass 超过 5 个 token），因此草稿在任何长度上都保持解码的文本。在把预算缩到 32 个位置的模型副本上，3 个和 4 个草稿都给出普通解码的 64 个 token；此前从第 8 个起就不同。在该副本上让草稿总是错误时，每个 pass 都被拒绝，pass 增长到 13 个 token；每个 pass 在其待处理 token 之后的 logits 与普通解码逐位相同，而此前 6 个及以上 token 的 pass 并不相同。在开发板上，NPU 处理 4,181 个 token 的提示词之后（`results/qwen4.txt` §39），3 个草稿给出普通解码的 64 个 token，生成速度从 6.18 提高到 8.49 tok/s；提示词用时 89.4 s（46.8 tok/s）。在 QEMU 下，用 3 个草稿时每个 MTP 步骤和草稿头的记录都与此前的构建逐字节相同。用 4 个草稿时，code 提示词给出参考的 64 个 token，并且每个头的 logits 都等于各个 x 的单 x GEMV。
+超出预算时，提示词按 8 个 token 一组计算注意力，其 softmax 把一个 token 的行加在与解码不同的通道里。在那里，带草稿的 pass 无论长度如何都为每个 token 给出与解码相同的求和（被拒绝的 pass 之后，待处理的 token 会使 pass 超过 5 个 token），因此草稿在任何长度上都保持解码的文本。起初它逐个处理 token，现在最多 8 个 token 一起遍历各自的行（`attnpass.s`，见下文）。在把预算缩到 32 个位置的模型副本上，3 个和 4 个草稿都给出普通解码的 64 个 token；此前从第 8 个起就不同。在该副本上让草稿总是错误时，每个 pass 都被拒绝，pass 增长到 13 个 token；每个 pass 在其待处理 token 之后的 logits 与普通解码逐位相同，而此前 6 个及以上 token 的 pass 并不相同。在开发板上，NPU 处理 4,181 个 token 的提示词之后（`results/qwen4.txt` §39），3 个草稿给出普通解码的 64 个 token，生成速度从 6.18 提高到 8.49 tok/s；提示词用时 89.4 s（46.8 tok/s）。在 QEMU 下，用 3 个草稿时每个 MTP 步骤和草稿头的记录都与此前的构建逐字节相同。用 4 个草稿时，code 提示词给出参考的 64 个 token，并且每个头的 logits 都等于各个 x 的单 x GEMV。
 
 在开发板上（`results/qwen4.txt` §32：每次运行单独加载，提示词在 CPU 上，每次解码前降到 66 °C 以下，构建按 a c d d c a 的顺序），一次扫描所有头和只写 K/V 的步骤让 code 提示词的 128 个 token 在 3 个草稿下从 11.0 s 降到 10.1 s（−8.5%；主干的头 1.09 s，原为 1.51 s）。第四个草稿没有带来收益：code 快 1.5%，俄语问题慢 1.3%，sky 慢 1.2%，token 相同，因此推荐的设置仍是 `--mtp-draft 3`。更低的门限也没有带来收益：门限 0.6 时 code 快 0.7–2.3%，俄语问题慢 0.9%（草稿 92 个而非 83 个，被接受的同为 62 个），sky 不变，因此门限仍为 0.8（§35）。提示词在 NPU 上的服务器现在在 886 个 token 的提示词之后 18.8 s 给出第一个 token，前一天带草稿为 22.0 s，不带草稿为 18.4 s；238 个 token 的提示词之后为 5.75 s（6.16 s、5.67 s）。token 相同。
 
@@ -689,9 +689,17 @@ Qwen4-35B-A3B 保留了 Qwen3.6-35B-A3B 的 40 层（每三层 Gated DeltaNet �
 
 **用码得到主干的 token。** 使用草稿时，主干的头在每个 pass 中仍要读取整个 Q6_K 头（417 MB）。`--head-pq FILE`（与 `--mtp-spec` 和 `--mtp-pq` 一起使用）改用草稿的码来取 token：先算所有行的分数，再算得分最高的 1024 行和码拟合最差的 512 行（连同它们 4 行组中的其他行）的精确 logits，然后算余量，即被略去的行要胜出，其误差需要达到这些行上所测误差的多少个标准差。余量低于 13 时，加上同样大小的第二个文件（每行减去第一层之后剩余部分的码，`scripts/export_head_pq.py --after`）并重新计算余量；若仍低于 13，则运行整个头。这是统计上的论据，不是证明，因此不加该选项时每个 token 都由整个头决定。在 16 个回答的 10092 个 token 和原始文本的 880 个位置上，被略去的行从未是最大值，最大误差为 10.8 个标准差（`results/qwen4.txt`，“The trunk's tokens from two layers of PQ scores”）。在开发板上（当时阈值仍为 16，3 个草稿），code 提示词从 12.8 提高到 14.1 tok/s，俄语问题从 9.9 提高到 10.2–10.5，sky 从 9.8 提高到 10.8，token 相同。
 
+**两个头都用短码。** `--head-pq` 也接受 `scripts/export_head_fast.py` 生成的文件（80 MiB），此时不需要上面的两个文件：主干的 token 和草稿的 token 都由它得到（`heads.s`）。最常进入最大 logits 之列的 16,384 行用全部 512 个码打分，其中最好的 8 行计算精确 logit：L 是其中最大的一个，s 是分数的离散程度。其余 231,936 行用 160 个短码打分（草稿只用前 96 个）；短码覆盖对 logits 影响最大的维度，每个码对应 1、2、4 或 8 个维度。分数超过 a·L + b·s 的行再用其全部码打分，若仍超过第二个阈值，则由完整头的内核计算其精确 logit。阈值根据引擎在回答时记录的头输入（`--head-log FILE`）拟合，因此漏选率是测得的，而不是证明的。在主干头的 419,576 个记录输入中，有 7 个得到与完整头不同的 token（六万分之一）；用 40 段文本拟合的文件，在其余文本上漏掉主干头 399,607 个输入中的 2 个和草稿头输入的 1.05%：后者可能损失一个草稿，但不改变文本。在四个 A76 上，含 1、2、3、4 个 token 的 pass 中主干的 token 用时 1.4、2.2、3.0、4.0 ms，一个草稿的 token 用时 0.56 ms。在服务器的同一构建中（`results/qwen4.txt`，窗口 118，3 个草稿，稠密行为 6 位，见下文），code 提示词从 17.6 提高到 18.4 tok/s，俄语问题从 13.5 提高到 14.2，token 与使用两个文件时相同。
+
+**6 位的稠密行（`--overlay FILE`）。** 稠密矩阵（各投影、O、混合器、共享专家）在 GGUF 中为 Q8_0：每个 pass 都要读取 1,861 MB。如果模型的一个副本中稠密 Q8_0 行的码都在 −32 到 31 之间，引擎就在内存中以 6 位保存它们（`matmulq60.s`），共 1,423 MB。`scripts/make_overlay.py` 写出该副本与模型文件不同的页面，引擎把它们映射到该文件之上，因此开发板的磁盘只需再多 1.9 GB，而不是 23 GB。直接舍入到 6 位会损失精度，而根据校准文本选出的码没有可测出的损失：在两段各 12k token 的文本上，与 Q8_0 模型的 KL 散度为 0.0530 和 0.0825，而原文件为 0.0535 和 0.0850（两者的专家都是 4 到 5 位），舍入的码则增加 0.011 和 0.017。选取这些码的脚本不在本仓库中。文本不再与原文件逐 token 相同，因此这仍是一个选项。在开发板上，使用 3 个草稿且两个头都用短码时，code 提示词为 18.4 tok/s，而不是 16.9；俄语问题为 14.2，而不是 12.5（`results/qwen4.txt`，窗口 118）。
+
 **带草稿的 pass 读写什么。** 解码受内存限制（四个 A76 约 25 GB/s），因此一个 pass 应当为其全部 token 只读一次每个权重，并尽量少写。共四步，输出逐位不变：Q8_0 矩阵有用于 2–5 个 token 的内核（`matmul_q8_0_4x4n_*`），一组行只读一次，预取与单 token 内核相同；路由器和 n-gram 步骤的 BF16 行同样如此（`bf16_rows`）；n-gram 表的行在草稿选定时就请求，此时 MTP 块正在生成下一个草稿，而不是在 pass 开始时（离使用只差一层）；DeltaNet 的状态（60 MB）每个 pass 只写一次。原位保存的始终是已确认 token 之后的状态；草稿在每次 16 KB、不离开 L1 的副本上计算，被接受的草稿对状态的更新在下一个 pass 处理到该部分时再加上。在开发板上（`results/qwen4.txt`，窗口 105 和 107），后三步让 code 提示词从 14.3 提高到 15.2 tok/s，俄语问题从 10.9 提高到 11.5；n-gram 表不在内存中时，从 14.0 提高到 15.3，从 10.5 提高到 11.5。token 相同。
 
-**提示词的专家。** 提示词对一层的每个专家一次计算其全部 token，每块 4 个 token；IQ4_XS（gate/up）和 Q5_K（down）行的内核此前为每一块重新拆解每个 4 行组。如同 Q4_K 的 `matmul_q4k_4x4b_u`，现在当一个专家有 4 个以上 token 时，`matmul_iq4xs_4x4b_u` 和 `matmul_q5k_4x4b_u` 把组一次拆解到栈上的副本中（IQ4_XS 为查表后的值，Q5_K 为带第五位的码）。各块从副本计算，浮点步骤与原内核相同且顺序相同，因此输出逐位不变：在 QEMU 下，215 个 token 的提示词之后的 logits 在 1 到 4 个线程下都与此前构建相同。在开发板上，提示词在 NPU 上的服务器（`results/qwen4.txt` §34；构建按 k p p k 的顺序，各两次请求）在 886 个 token 的提示词之后 17.1 s 给出第一个 token（原为 18.8 s；52.6–53.2 tok/s，原为 48.0–48.5），在 238 个 token 的提示词之后为 5.0 s（原为 5.5 s），token 相同。短问题中每个专家只有少数 token，仍走原内核。
+之后又有四步，输出同样逐位不变（`results/qwen4.txt`，窗口 108–121）。稠密行的内核把码放在字节的高位，整数和从 1.5·2²³ 的位模式开始：用掩码代替移位，用减法代替转换，因为 A76 只在两条向量流水线中的一条上执行移位和转换。O 和专家要加到各残差流上的值，由下一个混合器的范数步骤加上，它本来就要读取这些流。这两步让 code 提示词从 14.6 提高到 15.9 tok/s，俄语问题从 11.2 提高到 12.2。一个 pass 中多个 token 选中的专家，最多为其中 4 个只读取和解包一次（`matmulxn.s`，由 `scripts/gen_moe_kernels.py` 生成）：code 提示词每个 pass 减少 4.6 ms。最后，一个 pass 的各 token 关注的 K/V 缓存行几乎相同，现在只遍历一次这些行的并集（`attnpass.s`）：上下文为 2,116 个 token、使用 `--kv f16` 时，一个 pass 的注意力从 20.0 ms 降到 9.2 ms，解码从 12.2 提高到 12.8 tok/s。
+
+**提示词的专家。** 提示词对一层的每个专家一次计算其全部 token，起初每块 4 个 token；IQ4_XS（gate/up）和 Q5_K（down）行的内核此前为每一块重新拆解每个 4 行组。如同 Q4_K 的 `matmul_q4k_4x4b_u`，现在当一个专家有 4 个以上 token 时，`matmul_iq4xs_4x4b_u` 和 `matmul_q5k_4x4b_u` 把组一次拆解到栈上的副本中（IQ4_XS 为查表后的值，Q5_K 为带第五位的码）。各块从副本计算，浮点步骤与原内核相同且顺序相同，因此输出逐位不变：在 QEMU 下，215 个 token 的提示词之后的 logits 在 1 到 4 个线程下都与此前构建相同。在开发板上，提示词在 NPU 上的服务器（`results/qwen4.txt` §34；构建按 k p p k 的顺序，各两次请求）在 886 个 token 的提示词之后 17.1 s 给出第一个 token（原为 18.8 s；52.6–53.2 tok/s，原为 48.0–48.5），在 238 个 token 的提示词之后为 5.0 s（原为 5.5 s），token 相同。短问题中每个专家只有少数 token，仍走原内核。
+
+**每个分块最多 8 个 token。** 在 A76 上，批量内核现在由 `scripts/gen_gemm_kernels.py` 生成（`aarch64/matmulgn.s`），IQ4_XS、Q4_K、Q5_K、Q8_0、Q6_0 和 Q5_0 行上超过 4 个 token 的前向都走这些内核。一个分块处理 4 行、最多 8 个 token（稠密类型每个 token 要保留两个累加和，最多 6 个），而不是 4 个；对不存在的 token 不做任何计算。A76 有两条 SIMD 流水线，而 `scvtf` 只能在其中一条上执行，每条指令占两个周期（Arm 的 Neoverse N1 优化指南，两者是同一核心）。因此 `sdot` 的累加和现在从浮点数 1.5 · 2²³ 的位模式开始：它们与该值的距离始终在 2²² 以内，一条两条流水线都能执行的 `fsub` 就得到其精确的浮点值。Q6_0 或 Q5_0 的每个 4 行组在一次前向中只解包一次，放进栈上的副本，专家所用的类型此前已经如此；稠密行的 fp16 缩放系数每组只转换为 f32 一次。每个浮点步骤都与单 token 内核相同，顺序也相同，所以输出逐位不变。按 token 数不同，四个 A76 上的乘法用 IQ4_XS 内核最多快 13%，Q5_K 快 7–18%，Q4_K 快 5–6%，Q8_0 快 3–15%，Q6_0 快 9–27%（`results/prefill-tile8.txt`）。稠密行为 6 位时，34 到 128 个 token 的提示词在四个 A76 上用时减少 9–14%（34 个 token 用时 1.07 s，原为 1.24 s；128 个 token 用时 3.54 s，原为 3.88 s）。使用 `--npu --npu-mem 0` 时稠密行由 NPU 计算，705 个 token 用时 12.32 s（原为 12.97 s），128 个 token 以内的提示词用时与以前相同（`results/qwen4.txt`，窗口 125）。
 
 **在开发板上与 llama.cpp 对比。** 对比双方：提示词在 NPU 上的服务器（`--npu --npu-mem 0`，四个 A76），以及 llama.cpp b13171 的 `llama-server`（同一个 GGUF，`-t 4 -c 2048 -np 1 -lm dio`：权重绕过页缓存放在它自己的内存中；四个 A76）。三个聊天问题，关闭推理，最多 128 个贪心 token，每个请求前开发板降到 66 °C 以下。表中为生成速度（tok/s），给出各次请求的范围（`results/qwen4.txt` §29、§33、§38）：
 
@@ -724,7 +732,21 @@ Qwen4-35B-A3B 保留了 Qwen3.6-35B-A3B 的 40 层（每三层 Gated DeltaNet �
 | 886 | 30.7 (28.8 s) / 5.0 | 32.2 (27.5 s) / 5.0 | 46.5 (19.0 s) / 5.3 | 47.0 (18.9 s) / 5.5 | 12.2 |
 | 1750 | 28.8 (60.8 s) / 4.35 | 30.5 (57.5 s) / 4.6 | 44.5 (39.4 s) / 4.75 | 47.0 (37.2 s) / 5.1 | 9.5 |
 
-提示词速度在 CPU 上是 llama.cpp 的 2.6–3.2 倍，使用 NPU 时是 3.3–4.9 倍，最多为 CPU 的 1.5 倍；生成为 1.55 倍。短提示词从 NPU 得到的好处最少，因为此时轮流使用缓冲区的层的转换无法被掩盖：固定全部层时，45 个 token 的提示词为 33.7–34.7 tok/s（1.30–1.34 秒），但这块板的内存因此不够（见上文）。使用 NPU 时，全部八个核反而比只用四个 A76 慢（31.5–31.6、38.9–42.4、41.4 和 38.6 tok/s，测量时混合器还在线程上）。服务器在 CPU 上占用 22.1 GB，使用 NPU 时占用 24.0 GB，都不使用交换区；表只有被读到的行所在的页进入内存。A55 对该模型的提示词没有帮助：只用四个 A76 快 2–6%。启动时要从 eMMC 读取 22.7 GB 的文件，耗时 108–121 秒，因为该文件与引擎的副本无法同时放进页缓存。
+提示词速度在 CPU 上是 llama.cpp 的 2.6–3.2 倍，使用 NPU 时是 3.3–4.9 倍，最多为 CPU 的 1.5 倍；生成为 1.55 倍。短提示词从 NPU 得到的好处最少，因为此时轮流使用缓冲区的层的转换无法被掩盖：固定全部层时，45 个 token 的提示词为 33.7–34.7 tok/s（1.30–1.34 秒），但这块板的内存因此不够（见上文）。使用 NPU 时，全部八个核反而比只用四个 A76 慢（31.5–31.6、38.9–42.4、41.4 和 38.6 tok/s，测量时混合器还在线程上）。服务器在 CPU 上占用 22.1 GB，使用 NPU 时占用 24.0 GB，都不使用交换区；表只有被读到的行所在的页进入内存。作为线程池的线程，A55 对该模型的提示词没有帮助：只用四个 A76 快 2–6%（作为线程池之外的旁路线程则有帮助，见下文）。启动时要从 eMMC 读取 22.7 GB 的文件，耗时 108–121 秒，因为该文件与引擎的副本无法同时放进页缓存。
+
+**提示词在 CPU 上的步骤。** 专家的每一步（gate 和 up、SwiGLU、down）原来都是线程池的一个按行切分的任务：每层有几百个任务，而且一个线程算出的结果，下一步要从另一个核心的缓存中读取。现在一层的所有专家是一个任务：一个专家最多 32 个 token 从 gate 到 down 都留在同一个线程上；token 最多的组排在最前面，同时有一个线程从另一端取最小的组。混合器的归一化和门控均值每次处理四个 token，直接读写 NPU 的平面；PLE 的 BF16 矩阵每行为四个 token 只展开一次。所有这些都保持逐位相同。使用 `--npu` 时，少于 34 个 token 的提示词（`--npu-min`），或在服务器保留的状态之后剩余不足此数的提示词，在 CPU 上计算，因为那里不需要转换权重。
+
+**线程池之外的 A55。** 作为线程池的成员，A55 会拖慢这个模型的提示词（见上文）：每个任务结束时，其他线程都要等待 A55 上的那一项。现在使用 `-t 4` 和 `--npu` 并在 `taskset` 掩码中保留 A55 时，它们作为旁路线程工作，负责两件事。它们为 NPU 转换下一层的权重（超出 `--npu-mem` 的层轮流使用两个缓冲区）；以前这由四个 A76 在等待 NPU 时完成，来不及时 NPU 要等它们。在 128 个或更多 token 的批次中，它们还协助计算专家：每次取一个 token 组，从最小的组开始，只要剩余的组足够多、线程池不必等待它们。前者使 34 到 128 个 token 的提示词快 8–10%，后者使 556 个 token 的提示词快约 5%（`results/qwen4.txt`，窗口 129）。DeltaNet 的头、注意力的 token 对以及逐 token 的步骤没有从中获益。生成阶段它们处于休眠状态。`--side <n>` 设置其数量（默认：线程池和 GPU 线程未占用的每个 A55 一个）。
+
+`--serve` 进程中提示词的秒数，两次运行的平均值，其中两项仅运行一次（不用 NPU 的 128 token，以及现在用 GPU 的 556 token；`results/qwen4.txt`，窗口 130；稠密行为 6 位，`--overlay`）：
+
+| 提示词，token | 34 | 64 | 128 | 556 |
+|---|---:|---:|---:|---:|
+| 四个 A76，`--npu --npu-mem 0`，以前 | 1.33 | 1.84 | 2.83 | 10.69 |
+| 现在，A55 作旁路线程 | 0.92 | 1.22 | 1.96 | 8.05 |
+| 现在，不用 NPU | 0.97 | 1.60 | 3.04 | – |
+| 再加 `--gpu`，以前 | – | – | 2.55 | 7.23 |
+| 再加 `--gpu`，现在 | – | – | 2.04 | 5.86 |
 
 在四个 A76 上用 CLI 运行长提示词（`-c 4352` 和 `-c 11264`，`results/qwen4.txt`）：提示词速度单位为 tok/s，斜杠后为生成 24 个 token 的速度；这些运行中开发板最高到 85 °C。
 
@@ -739,7 +761,7 @@ Qwen4-35B-A3B 保留了 Qwen3.6-35B-A3B 的 40 层（每三层 Gated DeltaNet �
 
 ## Mali-G610 GPU 上的专家（`--gpu`）
 
-RK3588 还有一个 Mali-G610 MP4 GPU。使用 `--gpu` 时，提示词的混合专家层中 token 最多的那些专家在 GPU 上计算，其余专家由线程计算：默认是每层 (token, 专家) 对的一半（`--gpu-share`），且每个这样的专家至少有 8 个 token。gate/up 为 Q4_K 或 IQ4_XS、down 为 Q4_K 或 Q5_K 的层可以上 GPU：即 Qwen4-35B-A3B 的全部 40 层，其中前 8 层的 gate/up 为 IQ4_XS。GPU 的结果与 CPU 内核逐位相同，因此在任何比例下 token 和 logits 都与不用 GPU 时相同。引擎一侧见 `GPU-DESIGN.md`，内核接口见 `shaders/KERNELS.md`，测量数据见 `results/gpu.txt`。
+RK3588 还有一个 Mali-G610 MP4 GPU。使用 `--gpu` 时，提示词的混合专家层中 token 最多的那些专家在 GPU 上计算，其余专家由线程计算：GPU 承担的每层 (token, 专家) 对的比例由前面各层的用时决定（`--gpu-share`），且每个这样的专家至少有 8 个 token。gate/up 为 Q4_K 或 IQ4_XS、down 为 Q4_K 或 Q5_K 的层可以上 GPU：即 Qwen4-35B-A3B 的全部 40 层，其中前 8 层的 gate/up 为 IQ4_XS。GPU 的结果与 CPU 内核逐位相同，因此在任何比例下 token 和 logits 都与不用 GPU 时相同。引擎一侧见 `GPU-DESIGN.md`，内核接口见 `shaders/KERNELS.md`，测量数据见 `results/gpu.txt`。
 
 **驱动。** 不运行任何厂商库，既没有 libmali，也没有 Mesa。`gpu.s` 通过 `/dev/mali0` 直接使用厂商内核的 kbase 驱动及其 CSF 接口（UK 1.31）：一个上下文，带一个计算队列组及其队列；由驱动分配的内存，以及导入给 GPU 的进程内存（固定并映射，`buf_my` 就是这样）；以及引擎自己写入的命令流指令环。一个批次就是一次提交：每个内核的描述符和 uniform 值、RUN_COMPUTE、对它的等待和缓存维护，最后是 CPU 等待的 SYNC_SET32。`gputest`（`build_gpu.sh`）在开发板上逐项检查这些部分，`gputest kq` 在来自文件的缓冲区上单独运行一个内核，并把输出与预期文件逐字比较。
 
@@ -762,7 +784,8 @@ RK3588 还有一个 Mali-G610 MP4 GPU。使用 `--gpu` 时，提示词的混合�
 
 选项（都需配合 `--gpu`）：
 
-- `--gpu-share <pct>`：GPU 占每层 (token, 专家) 对的百分比（默认 50）；
+- `--gpu-share <pct>`：GPU 占每层 (token, 专家) 对的百分比，或 `auto`（默认）：从 62% 开始，每层之后，下一层的比例向线程与 GPU 同时结束的位置移动一半，每次最多 10%（gate/up 为 Q4_K 和 IQ4_XS 的层各有自己的比例）；
+- `--gpu-min <n>`：少于 `<n>` 个 token 的 Qwen3.6 和 Qwen4 提示词不使用 GPU（默认 128）；`--serve` 的请求可以在任何长度下不用它（标志位 10）；
 - `--gpu-cpus <list>`：GPU 线程（第一个）及其辅助线程的 CPU（默认：掩码中有且线程池不用的 cpu0–2）；`--gpu-cpu <n>` 指定一个 CPU；
 - `--gpu-kernels <dir>`：内核的 `.bin` 和 `.meta` 文件，由 `aarch64/shaders/build.sh` 生成（默认 `build/shaders`）；没有它们时提交的是空任务，这些专家留在线程上；
 - `--gpu-check`：在线程上再算一遍 GPU 的专家，每层逐位比较（打印第一个差异），路由器的 logits 和注意力的分数也同样比较；运行继续使用线程的结果；
@@ -812,7 +835,7 @@ Qwen4-35B-A3B，886 个 token 的提示词，其矩阵乘法在 NPU 上（`--npu
 
 **准备下一层。** NPU 计算时，CPU 将下一层权重分块转换为 FP16，每块约 1 MiB。融合投影占用大量内存带宽，期间暂停转换。使用 `--npu-mem 0` 且 GPU 处理 75% 的专家对时，886 个 token 的提示词耗时从同一轮测试的 8.66 秒降至 8.36 秒（中位数，−3.5%）。在同一实验版本中，将符合条件的每批分成两半耗时 8.55 秒，整批处理耗时 8.38 秒。全部 17 次请求的 token 和 logits 均一致（`results/gpu.txt` §24）。
 
-**生成**留在 CPU 上，受内存带宽限制，而 GPU 无法增加带宽：CPU 单独读取为 21.4 GB/s，CPU 与 GPU 同时读取为 20.7 GB/s。一个测试多种读取方式的探针（`results/qwen4.txt` §41）测得板子的上限为 24.5–24.9 GB/s，约为 LPDDR5-4800 的 38.4 GB/s 的 65%，而两个 A76 就已达到它（24.5 GB/s）：瓶颈在内存控制器而不在核心；2 MiB 页面并未提高它。用于四个 A76 的解码内核副本现在提前 512 字节而不是 1024 字节预取：Q5_K 专家的 down 用时减少 16%，解码减少 2.3%（性能剖析版本中每 token 145.3 → 142.0 ms），token 和 logits 不变。
+**生成**留在 CPU 上，受内存带宽限制，而 GPU 无法增加带宽：CPU 单独读取为 21.4 GB/s，CPU 与 GPU 同时读取为 20.7 GB/s。一个测试多种读取方式的探针（`results/qwen4.txt` §41）测得核心的上限为 24.5–24.9 GB/s，约为 LPDDR5-4800 的 38.4 GB/s 的 65%；两个 A76 就已达到它（24.5 GB/s），2 MiB 页面并未提高它。这是核心到内存的通路的极限，而不是内存的极限：在同一秒内读取时（窗口 113），NPU 的三个核心单独为 31.8 GB/s，与四个 A76 一起为 31.6，与两个 A76 一起为 33.9；GPU 单独为 15.3–18.4，与 A76 一起为 19.4–20.8，低于 A76 单独的速度。用于四个 A76 的解码内核副本现在提前 512 字节而不是 1024 字节预取：Q5_K 专家的 down 用时减少 16%，解码减少 2.3%（性能剖析版本中每 token 145.3 → 142.0 ms），token 和 logits 不变。
 
 ## 构建与运行
 
@@ -837,8 +860,8 @@ python3 scripts/export_gguf_q35.py <qwen35moe 的 .gguf> <Qwen3.6 的 tokenizer.
 python3 scripts/export_gguf_q4.py <qwen4exp 的 .gguf> <它的表：-00002-of-00002 的 .gguf> <Qwen4 的 tokenizer-compat/tokenizer.json> models/qwen4-35b-a3b.asmbin   # 超连接与 n-gram 表，.asmbin v7
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4   # 表保留在自己的文件中
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -c 16384 --kv f16 -p "..." -n 64 -t 4   # 超过 2048 个位置时使用稀疏注意力
-taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4 --npu   # 提示词的矩阵乘法在 NPU 上计算，其权重固定 2,048 MiB
-taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4 --npu --npu-mem 0   # 只固定两层的权重，其余层每个提示词都重新转换
+taskset -c 0-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4 --npu   # 提示词的矩阵乘法在 NPU 上计算，其权重固定 2,048 MiB
+taskset -c 0-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4 --npu --npu-mem 0   # 只固定两层的权重，其余层每个提示词都重新转换
 aarch64/shaders/build.sh   # 把 GPU 内核生成到 build/shaders（需要 Python 3）
 taskset -c 0-2,4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> -p "..." -n 64 -t 4 --npu --gpu   # 提示词一半的专家对在 GPU 上，其线程在 cpu0-2 上
 python3 scripts/export_gguf_q4_mtp.py <qwen4exp .gguf> models/qwen4-35b-a3b.mtp   # 它的 MTP 块，569 MiB
@@ -850,6 +873,11 @@ taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --mtp models/qwen4-35b-a3b.mtp --mtp-pq models/qwen4-35b-a3b.pq --mtp-spec --mtp-draft 3 -p "..." -n 64 -t 4   # 每轮最多 3 个草稿
 python3 scripts/export_head_pq.py <qwen4exp .gguf> models/qwen4-35b-a3b.pq2 sky.f32 code.f32 ru.f32 --after models/qwen4-35b-a3b.pq   # 码的第二层，60.8 MiB
 taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --mtp models/qwen4-35b-a3b.mtp --mtp-pq models/qwen4-35b-a3b.pq --head-pq models/qwen4-35b-a3b.pq2 --mtp-spec --mtp-draft 3 -p "..." -n 64 -t 4   # 主干的 token 也由码得到
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --mtp models/qwen4-35b-a3b.mtp --mtp-spec --mtp-draft 3 --head-log sky.log -p "..." -n 512 -t 4   # 回答期间两个头的输入，每个回答一个文件
+python3 scripts/export_head_fast.py <qwen4exp .gguf> models/qwen4-35b-a3b.apq3 sky.log code.log ru.log   # 两个头的短码，80 MiB；回答越多越好
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --mtp models/qwen4-35b-a3b.mtp --head-pq models/qwen4-35b-a3b.apq3 --mtp-spec --mtp-draft 3 -p "..." -n 64 -t 4   # 两个头都用短码，不需要 --mtp-pq
+python3 scripts/make_overlay.py models/qwen4-35b-a3b.asmbin <稠密码在 -32 到 31 之间的副本> models/qwen4-35b-a3b-d6.ovl   # 副本中不同的页面
+taskset -c 4-7 build/asm-llm-arm64 -m models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --mtp models/qwen4-35b-a3b.mtp --head-pq models/qwen4-35b-a3b.apq3 --mtp-spec --mtp-draft 3 --overlay models/qwen4-35b-a3b-d6.ovl -p "..." -n 64 -t 4   # 稠密行用 6 位
 python3 scripts/serve.py --engine build/asm-llm-arm64 --model models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --ctx 16384 --npu --cpus 4-7   # 每个请求可设 reasoning_effort
 python3 scripts/serve.py --engine build/asm-llm-arm64 --model models/qwen4-35b-a3b.asmbin --ple <表的 .gguf> --mtp models/qwen4-35b-a3b.mtp --npu --cpus 4-7   # 使用草稿的服务器
 ```

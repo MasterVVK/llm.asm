@@ -85,7 +85,7 @@ A layer goes to the GPU if:
 
 So all 40 of Qwen4's layers qualify; Qwen3-30B's Q8_0 down layers stay on the threads.
 
-Its experts with the most pairs then go to the GPU until `--gpu-share` percent of the layer's pairs (default 50). Each expert:
+Its experts with the most pairs then go to the GPU until `--gpu-share` percent of the layer's pairs. By default (`auto`) that share follows the times of the layers before (`gx_adapt`): with C the time of the threads' experts, G that of the GPU's, both from when the rows were there, and S the layer's share, the next layer of the kind (gate/up in G4K, or in G8) gets S plus half of (C − G) / (C / (100 − S) + G / S), by at most 10 percent. The outputs do not depend on the share, so no two runs differ but in time. Each expert:
 - needs at least 8 tokens;
 - has its slots padded to a multiple of 4.
 

@@ -1,0 +1,59 @@
+# The prompt's kernels of the A76 with up to 8 tokens a tile (aarch64/matmulgn.s, written by
+# scripts/gen_gemm_kernels.py) against those with 4 (matmulq4.s, matmuliq.s, matmulq60.s, matmul.s
+# before), CM3588 (RK3588), 22 December 2026. The outputs are the same bits: under QEMU in 760
+# cases (all types, 1-32 tokens, 1-4 threads, the extreme codes, x and scales, weights that end at
+# an unreadable page), on the board in every matrix below; and so are the logits of Qwen3-0.6B
+# (Q8_0, Q4_K) and of 4-layer slices of Qwen4-35B-A3B under QEMU.
+#
+# The kernels alone, a bench with both builds' kernels in one process (not in the repository; one
+# kernel on one core: aarch64/kbench.s): random weights read from memory, one matrix after the
+# other, chunks of 32 rows on the four A76 at 2304 MHz, passes of the two in turn; GMAC/s, their
+# ratio, and the same again later where there are two:
+# type      rows x K    tokens   before    now            before    now
+  IQ4_XS   1024 x 2048     8    128.6   134.3  1.04       126.7   132.2  1.04
+  IQ4_XS   1024 x 2048    16    148.2   153.4  1.03       148.7   148.1  1.00
+  IQ4_XS   1024 x 2048    22    142.2   160.3  1.13
+  IQ4_XS   1024 x 2048    32    157.2   160.0  1.02       153.3   159.4  1.04
+  Q5_K     2048 x 512      8    100.2   113.7  1.13       100.0   114.1  1.14
+  Q5_K     2048 x 512     16    123.9   137.0  1.11       124.1   132.9  1.07
+  Q5_K     2048 x 512     22    121.5   143.0  1.18
+  Q5_K     2048 x 512     32    137.1   148.9  1.09       136.1   147.2  1.08
+  Q8_0    12288 x 2048     5    100.8   104.2  1.03
+  Q8_0    12288 x 2048     8    131.8   151.1  1.15
+  Q8_0    12288 x 2048    16    159.9   175.0  1.09
+  Q8_0    12288 x 2048    32    164.1   177.1  1.08
+  Q6_0    12288 x 2048     8    122.7   133.8  1.09
+  Q6_0    12288 x 2048    16    128.1   156.3  1.22
+  Q6_0    12288 x 2048    32    127.5   162.4  1.27
+  Q4_K     1024 x 2048     8    121.4   128.6  1.06
+  Q4_K     1024 x 2048    16    137.2   144.7  1.05
+  Q4_K     1024 x 2048    32    140.6   148.2  1.05
+  Q8_0     2048 x 4096    16    162.9   174.6  1.07
+  Q8_0      260 x 8192    16    156.9   167.1  1.06
+  Q8_0     8192 x 256     16    138.8   154.9  1.12
+  Q5_0    12288 x 2048    16    119.6   152.4  1.27
+# One A76, the weights in its caches (16 rows), cycles per 4 rows x 4 tokens x 32 weights:
+# type          K    tokens   before    now
+  IQ4_XS    2048      8      33.43   32.15  1.04
+  IQ4_XS    2048     22      30.86   27.09  1.14
+  IQ4_XS    2048     32      27.73   26.72  1.04
+  Q5_K       512      8      40.47   36.14  1.12
+  Q5_K       512     32      31.86   29.38  1.08
+  Q4_K      2048      8      35.74   33.50  1.07
+  Q4_K      2048     32      30.39   28.74  1.06
+  Q8_0      2048      5      29.46   25.25  1.17
+  Q8_0      2048      8      26.25   25.93  1.01
+  Q8_0      2048     32      26.57   25.19  1.05
+  Q6_0      2048      8      33.10   31.51  1.05
+  Q6_0      2048     32      33.75   26.62  1.27
+# (SDOT, FMUL, FMLA, FMLS and FSUB alone are 44 or 48 operations of two pipes there: 22 cycles, 24
+# with a minimum. A prefetch of the x as well changed nothing: 0.997-1.005.)
+#
+# Whole prompts of Qwen4-35B-A3B with its dense rows in 6 bits (window 125 of results/qwen4.txt),
+# --serve on the four A76, one token out, seconds, one run each, the logits the same:
+# tokens                    34      47      64      96     128     556     705
+# CPU, before            1.243   1.482   1.986   2.963   3.876
+# CPU, now               1.073   1.356   1.786   2.691   3.537
+# --npu, before          1.130   1.356   1.591   2.095   2.682  10.375  12.966
+# --npu, now             1.164   1.337   1.580   2.169   2.692   9.901  12.319
+# (With --npu the NPU runs the dense rows: the experts alone go through these kernels.)

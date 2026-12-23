@@ -882,3 +882,253 @@
 # values and sums 4.1 -> 2.1, O (after the heads in a layer) 19.7 -> 18.9, the mixers' down and
 # up 18.2 -> 17.1; q, k, v as before (44.6), experts down as before (20.3), gate and up 31.3 -> 30.5.
 # Undoing refused drafts: 41 ms -> 0 in the request.
+# The dense rows in 6 bits as an overlay (--overlay FILE, scripts/make_overlay.py: the pages in
+# which two versions of the file differ, mapped over the base file). 22 December, CM3588. The
+# 412 dense matrices are 1423 MB a pass instead of 1861; their 6-bit codes are chosen on
+# calibration text, not by rounding. Accuracy: KL divergence of the next token's distribution
+# from that of the model in Q8_0, two texts of 12k tokens, the second not in the calibration:
+#                                     text 1   text 2
+# the file as it is (dense in Q8_0)   0.0535   0.0850
+# 6 bits, calibrated                  0.0530   0.0825     (differences -0.0004 +-0.0020, -0.0025 +-0.0039)
+# 5 bits, calibrated                  0.0638   0.0930     (+0.0103 +-0.0017, +0.0080 +-0.0032)
+# 6 bits, rounded                     +0.011   +0.017 over the file as it is
+# Decode tok/s with three drafts, --head-pq, prompts as before (window 108, one run each; four
+# A76 at 2304 MHz, most 86.7 C):       code     ru       sky
+# the file as it is                   14.640   11.176   11.018
+# with the 6-bit overlay              16.653   12.730   12.617
+#
+# Kernels for the port limits of the A76. Shifts by a constant and SCVTF go through one of its
+# two vector ports, AND, ADD, FSUB, FMLA, TBL and SDOT through both. So codes lie in the high
+# bits of their bytes (a mask instead of a shift) and the sums start at 0x4B400000, the bits of
+# 1.5 * 2^23, whose subtraction as floats gives the converted sum. The same bits. The kernels
+# alone (window 110), 12288 x 2048 with 2 / 3 / 4 tokens a pass, us a matrix, before -> after:
+# Q8_0 1044 / 1068 / 1121 -> 1042 / 1060 / 1180 (a disturbed run); 6 bits 805 / 857 / 925 ->
+# 805 / 821 / 887: 25.4, 24.9 and 23.1 GB/s, the memory's speed for the cores.
+#
+# What the memory gives to whom (window 113; each reads its weights for the same second, GB/s):
+# four A76 25.2, two 21.1; the GPU 18.4; the NPU's three cores 31.8; four A76 and the NPU 8.9 +
+# 22.7 = 31.6, two A76 and the NPU 8.2 + 25.7 = 33.9; four A76 and the GPU 8.1 + 11.2 = 19.4; all
+# three 6.6 + 6.6 + 13.8 = 27.0. So 25 GB/s is what the cores' own path to the memory takes, not
+# the memory's limit. The NPU could only take a share of the dense rows with a scale a row, at 8
+# bits a weight: by these numbers at most 4 % of a pass, before the cost of a job a matrix.
+#
+# Window 111: those kernels, the streams' sums joined with the next mixer's norms, DeltaNet's b
+# and a by rows, and the drafts' tokens from 256 of the 512 code tables. tok/s, code / ru / sky:
+# the file as it is 15.930 / 12.194; the 6-bit overlay 17.713 / 13.396 / 13.341 (the tokens of
+# window 108's runs); a 5-bit overlay 18.197 / 13.626 (its own text); four drafts instead of
+# three 17.413 / 12.923 / 12.048. Answers of up to 512 tokens: ru 12.885 (178 tokens), code
+# 16.329 (393). Most 85 C, the A76 at 2304 MHz throughout.
+#
+# The experts of a pass (moe.s, matmulxn.s): an expert that several of a pass's tokens chose is run
+# once for all of them, its codes read and unpacked once, Q5_K as five vectors of codes a block. The
+# same bits. The experts alone, over the choices recorded in window 111 (window 115), ms a
+# pass: ru gate/up 28.40 -> 25.73, down 18.95 -> 16.31; code 35.83 -> 33.50, 23.81 -> 20.89.
+#
+# The next tokens by short codes of the head's rows (heads.s, scripts/export_head_fast.py). Of
+# 419576 recorded inputs of the trunk's head 7 give another token than the whole head (ru 4,
+# code 2, en 0), of 114131 of the drafts' 783 (0.7 %). A file made from 40 of the texts (42
+# thousand inputs) misses 2 of 399607 inputs of the trunk's head in the others, 991 of 94629 of
+# the drafts' (1.05 %). Four A76 (windows 116 and 117; the results are the reference's), ms for
+# 1 / 2 / 3 / 4 tokens: 1.40 / 2.16 / 2.97 / 3.95; a draft 0.56.
+#
+# Window 118: these heads and the experts' kernels in the server, three drafts, the prompts and
+# settings as before, the tokens of all nine requests those of window 111; most 86.7 C, the A76 at
+# 2304 MHz, min available 8227 MB. Decode tok/s, one run each:
+#                                                  code     ru       sky
+# 6-bit overlay, the older head files              17.648   13.540
+# 6-bit overlay, short codes                       18.444   14.229   13.427
+# the file as it is, short codes                   16.885   12.514
+# (a profile build of the second row: 18.866, 14.404: loads of the same build differ by 2-3 %.)
+# A pass on ru is 141 ms there and moves about 2.96 GB, which is 117 ms at 25.2 GB/s: the dense
+# rows 58 ms (24.4 GB/s), the experts 42 (25.6), the MTP block 13, DeltaNet 6.5, both heads 4.3.
+#
+# Window 119: another MTP block, the GGUF's trained further on this model's own answers (neither
+# it nor the training is in this repository), --mtp-gate 0.65 --mtp-first 0.4; its drafts change
+# the speed, not the text. Decode tok/s, one run each:
+#                                                  code     ru       sky
+# 6-bit overlay, short codes                       18.893   16.214   13.859
+# the file as it is, short codes                   17.701   14.039   12.609
+# Longer and other answers with the overlay: ru, 178 tokens, 15.313; six more questions, ru 13.043
+# and 15.953, en 13.995 and 15.445, code 17.146 and 16.558. A code answer of 393 tokens reached 90
+# C in its 22nd second and was paused for 6 s: 14.969 with the pause.
+#
+# The attention of a pass of drafts, the rows of all its tokens walked once (attnpass.s). One
+# attention layer alone, made-up caches, four A76 (window 120), us: each token alone as decode
+# does / the pass before / the pass now, the same bits:
+# past QSA's budget, f32, 1 token    987  1602   857
+#                         2 tokens  1809  3211  1155
+#                         3 tokens  2555  4837  1479
+#                         4 tokens  3395  6409  1824
+# past the budget, --kv f16, 3      2004  3483  1284
+# all rows, f32, 3 tokens: 1024      866   910   677
+#                           512      459   455   343
+#                           256      235   227   177
+#                           128      119   109    82
+# Window 121, in the server after a prompt of 2116 tokens (-c 3072 --kv f16, the overlay and the
+# MTP block of window 119, 128 tokens): decode 12.229 -> 12.796 tok/s, a pass 158.6 -> 151.6 ms,
+# its attention 20.0 -> 9.2 ms, the same tokens. Short contexts as in window 119 within the spread
+# of loads (code 19.820, ru 15.732, sky 13.989, ru of 178 tokens 15.457). Most 87.6 C, no pause,
+# min available 8027 MB. That prompt on the NPU in parts of 705 tokens, each from 66 C or below:
+# 12.99, 13.63 and 14.76 s.
+#
+# Short prompts on the NPU and on the CPU (window 122): --serve --npu --npu-mem 0 -c 2048, four A76,
+# one token a request, the SoC at 66 C or below before each. "before": the build of window 118;
+# "now": a layer's experts are the items of one job (a prompt of up to 128 tokens), the CPU's
+# passes of equal size. ms of the prompt, the first / second run; the tokens of a prompt are the
+# same in all runs of a path. With the overlay: the dense rows in 6 bits.
+# tokens   NPU before    NPU now     CPU now    | overlay: NPU     CPU
+#    16     993  955     892  808    525  519   |    856  830    602  597
+#    24    1070 1100     968  928    713  753   |
+#    34    1331 1299    1187 1145   1101 1117   |   1132 1149   1174 1180
+#    47    1522 1516    1336 1323   1370 1391   |
+#    64    1786 1777    1637 1584   1794 1774   |   1596 1593   2027 2006
+#    96    2235 2292    2121 2119   2690 2640   |   2123 2122   2971 2970
+#   128    2793 2794    2769 2655   3540 3550   |   2672 2683   3850 3865
+# The CPU is faster below about 40 tokens (32 with the overlay): --npu-min 36. Most SoC 77.6 C, A76
+# 83.1 C, min available 8963 MB.
+#
+# Prompts that go on from a state the server kept (window 123): --serve --npu --npu-mem 0 -c 2048,
+# four A76, the overlay, the MTP block of window 119, three drafts. "before": the build before,
+# which kept one state, after the last prompt; "now": the state after the answer too, and the
+# places of serve.txt. One chat with instructions of 523 tokens, each request from 66 C or below;
+# the prompt's tokens, of them not run again, its seconds; the tokens out, their tok/s:
+#                                 before                          now
+# first turn               556      0  10.462  134 13.62    556     0  12.055  145 13.80
+# second turn              720    556   3.592  160 13.86    731   701   1.092  160 13.89
+# third turn               923    720   4.277  120 14.13    934   890   1.373  109 16.17
+# its question changed     910      0  16.391  105 13.28    921   890   1.088  150 12.66
+# fourth turn             1046    910   3.140  115 14.90   1102  1071   1.116  108 14.62
+# a new chat               549      0  10.356  100 16.00    549   523   0.897  100 13.61
+# another                  546      0  10.275  100 13.17    546   523   0.827  100 14.34
+# (The first turn takes longer now: it runs in two parts, the instructions, then the rest. The
+# last 30 of its tokens run on the CPU instead of the NPU, so the two builds' answers differ.)
+# Two prompts of 117 and 200 tokens on the CPU, 86 and 156 of them kept, against the same prompts
+# from position 0: 1.034 against 3.684 s and 1.469 against 6.150 s, the same logits and tokens.
+# Three threads (-t 3 on cpu4-7) against four, the same tokens; decode tok/s, a pass in ms, the
+# hottest A76 at the start and the end:
+#                              four A76                     three A76
+# ru, 128 tokens         15.89  141.4   83.1  86.7      14.61  153.7   80.3  84.0
+# code, 128              19.46  168.6   84.0  86.7      17.04  192.7   81.3  84.0
+# code, 256              18.87  176.1   83.1  88.5      16.78  198.2   81.3  85.8
+# Most 89 C, the A76 at 2304 MHz throughout, no pause, min available 8139 MB.
+#
+# The prompt's kernels of up to 8 tokens a tile, the first token before the drafts' preparation and
+# --gpu at the default clocks (window 125): --serve --npu --npu-mem 0 -c 2048, four A76, the overlay,
+# the MTP block of window 119, three drafts, each request from 66 C or below. Seconds of prompts of
+# one token out by the CPU's kernels before and now, one run each, the logits the same:
+# tokens            34      47      64      96     128     556     705
+# CPU before     1.243   1.482   1.986   2.963   3.876
+# CPU now        1.073   1.356   1.786   2.691   3.537
+# NPU before     1.130   1.356   1.591   2.095   2.682  10.375  12.966
+# NPU now        1.164   1.337   1.580   2.169   2.692   9.901  12.319
+# (On the NPU's path the NPU runs the dense rows, so only the experts gain, and only in a longer
+# prompt, which gives each of them more tokens.) The same path with 75% of the experts' rows on the
+# GPU at its default clocks and without the GPU, two runs each, the logits the same:
+# GPU            1.427   1.646   1.920   2.298   2.659
+# GPU            1.382   1.640   1.935   2.431   2.651
+# no GPU         1.134   1.351   1.576   2.099   2.692
+# no GPU         1.187   1.364   1.593   2.149   2.729
+# 705 tokens: 7.626 s with the GPU (734 MHz in the mean), 12.222 without it, 6.996 with the GPU at
+# 1000 and the memory at 2400 MHz throughout. So by default --gpu-min 128, and --npu-min 42: the CPU
+# and the NPU's path meet at about 45 tokens.
+# The chat of window 123 with and without the GPU: the prompt's tokens, of them not run again, its
+# seconds; the tokens out, their tok/s (the same tokens). The first token now follows the prompt by
+# 0.3 ms (with the build of window 123 by 28-41 ms, by 0.32 s after the first turn's prompt), and the
+# drafts' preparation counts as decoding:
+#                               without the GPU          with the GPU
+# first turn            556     0   10.326   145 13.46    7.166   145 13.52
+# second turn           731   701    0.951   160 13.53    0.951   160 13.82
+# third turn            934   890    1.304   109 16.23    1.322   109 16.31
+# a new chat            549   523    0.814   100 13.71    0.835   100 13.75
+# A prompt from the state after a stopped answer against the same prompt from position 0, on the CPU:
+# 78 tokens, 47 kept, 0.975 against 2.167 s; 193 tokens, 161 kept, 0.963 against 5.143 s; the same
+# logits and tokens.
+# Most SoC 83.1 C, A76 88.5 C, GPU 77.6 C, the A76 at 2304 MHz throughout, min available 7853 MB.
+#
+# The first prompt of a chat in one run, the GPU's share, and the cores (window 126): --serve --npu
+# --npu-mem 0 -c 2048, the overlay, the MTP block of window 119, three drafts, each request from
+# 66 C or below; one run each, the same logits for a prompt in every column. The first turn of the
+# chat of window 123, the first request of the process, now keeps the state at the end of its 523
+# tokens of instructions within one run: 556 tokens in 10.105 s, where window 125 took 10.326 in
+# two parts; with 75% of the experts' rows on the GPU 7.090 instead of 7.166. The same prompt later
+# in the series, keeping nothing: 9.786 and 6.563. The second turn, 690 of 720 tokens kept, took
+# 0.946 s, a new chat with the same instructions, 523 of 549, 0.841 (0.821 with the GPU).
+# The threads and their cores, seconds of a prompt from position 0 and tok/s of 64 tokens out:
+# tokens            34      47      64     128     556     705     code      ru
+# 4, cpu4-7      1.080   1.378   1.618   2.708   9.786  12.339    18.28   16.89
+# 6, cpu2-7      1.302   1.511   1.724   2.639  10.097  12.551    18.19   16.84
+# 8, cpu0-7      1.308   1.589   1.805   2.979  10.540  13.094    17.38   16.15
+# 705 tokens by the share of the experts' rows on the GPU at its default clocks: 55% 8.070 s, 65%
+# 7.765 and 7.575, 75% 7.670 and 7.530.
+# Most SoC 81.3 C, A76 85.8 C, GPU 77.6 C, the A76 at 2304 MHz throughout, min available 7941 MB.
+#
+# The steps of the prompt between its matrix products (windows 127 and 128): --serve --npu --npu-mem 0
+# -c 2048, four A76, the overlay, the MTP block of window 119, three drafts, each request from 66 C or
+# below, one token out, the same logits for a prompt in every row of a window.
+# First (window 127) PLE's projections, keys and values, four tokens at a time instead of one: ms of
+# all of PLE's steps for 34, 128 and 556 tokens 36, 130 and 585 -> 20, 73 and 325; and the pages of the
+# embedding's rows asked for together before the first is read: 34 tokens' preparation 36 -> 8 ms.
+# Then (window 128) the mixers' norms, the adds to the streams before them and the means four tokens
+# at a time and straight from and to the NPU's planes; and an expert's pairs, up to 32, on one thread
+# from gate to down, the experts of a layer one job of the pool, not a job a step. Seconds of a prompt
+# from position 0 before and now, two runs each:
+# tokens                    34             64            128            556
+# CPU before       1.061 1.066    1.766 1.749    3.450 3.461
+# CPU now          0.982 0.982    1.581 1.607    3.126 3.121
+# NPU before       1.147 1.154    1.568 1.572    2.507 2.551*   9.754 9.798
+# NPU now          1.054 1.017    1.370 1.384    2.208 2.209    8.658 8.649
+# (* the experts as before, the rest as now; 556 tokens so: 9.329.) ms of the steps of 556 before
+# and now (one run each): experts 4427 -> 3843 with their tokens' int8, the mixers' norms 484 -> 223,
+# down 494 -> 449, up 176 -> 166, the experts' outputs into the tokens' rows 127 -> 112, the dense
+# rows on the NPU (q, k, v and O) 1332 -> 1231, DeltaNet's heads 839 -> 831, the router 314 -> 317.
+# With 75% of the experts' rows on the GPU at its default clocks 6.411 -> 6.122 (5.979 to 6.130 with
+# the variants below); the pool then waits for the GPU for about 0.9 s of the prompt.
+# Variants without gain: groups of few pairs on none or on two of the four threads instead of one:
+# 8.795 and 8.769 s for 556 tokens; the router's scores by blocks of rows 78-90 ms against 70 for 128
+# tokens; DeltaNet's heads by blocks of columns over all tokens 836 against 834 ms (window 127); the
+# NPU's weights converted with their lines zeroed first or cleaned one by one: half the speed.
+# 128 tokens out after the prompt: code 19.23, ru 14.79, en 14.59 tok/s.
+# Most SoC 82.2 C, A76 86.7 C, GPU 77.6 C, the A76 at 2304 MHz throughout, min available 8123 MB.
+#
+# The A55 beside a pool of four A76 as side threads (window 129): --serve --npu --npu-mem 0 -c 2048 -t 4
+# on cpu0-7, the overlay, the MTP block of window 119, three drafts, each request from 66 C or below, one
+# token out, the same logits for a prompt in every row. Seconds of a prompt from position 0, two runs
+# each (one where one number stands), by what the four side threads do beside the pool:
+# tokens                                      34            64            128           556
+# nothing (as in window 128)              1.043 1.030   1.420 1.397   2.245 2.290   8.848
+# the next layer's weights for the NPU    0.965 0.922   1.253 1.271   2.088 2.084   8.795
+# the experts' smallest groups            1.056 1.040   1.423 1.436   2.160 2.236   8.338
+# DeltaNet's heads                                                    2.384 2.227   8.800
+# the attention's pairs, small steps                                  2.338 2.221   8.774
+# all of these                            1.051 0.978   1.340 1.374   2.093 2.167   8.418
+# all, the small steps with 16 left       0.994 1.005   1.276 1.302   2.148 2.063   8.327 8.598
+# On the CPU's path (passes of 32 tokens) all of these cost time: 34 tokens 1.027 0.974 -> 1.117 1.015,
+# 64 tokens 1.608 1.600 -> 1.702 1.690; 128 tokens 3.061 3.053 -> 3.052 3.088 with 16 left.
+# So the side threads convert the weights, and help with the experts in passes of 128 tokens and more:
+# 556 tokens with that help 8.31 to 8.60 s (nine runs of eight variants, mean 8.39), without 8.77 to 8.85
+# (four, mean 8.80). ms of its steps without and with (one run each): the experts 3867 -> 3508, 14% of
+# their (token, expert) pairs on the A55; the pool's conversions 1007 -> 196, of them with the NPU idle
+# 110 -> 3; 34 tokens: 378 -> 59, with the NPU idle 261 -> 3.
+# Most SoC 82.2 C, A76 85.8 C, GPU 75.7 C, the A76 at 2304 MHz throughout, min available 8467 MB.
+#
+# The step of the mixers' gated means alone (q4_mean4), on synthetic rows: 256 tokens, dim 2048, four
+# streams, four A76, ms a mixer, the best of 15 rounds, two runs; all forms give the same bits:
+# by rows of the four tokens at once 2.97 2.97; in blocks of 512 values, the gates of a block gathered
+# first and then token by token (the form of the engine) 2.24 2.24; eight tokens and 256 values 1.90 1.91.
+# In another process of the bench: by rows 2.79 2.69, blocks of 512 with software prefetch and DC ZVA
+# 1.79 1.94, without the prefetch 1.86 1.88, without DC ZVA 1.82 1.78, blocks of 256 1.85 1.85, of 1024
+# 2.08 2.02. With the buffers on 2 MiB pages the blocks are slower: 2.21 2.44, by rows 2.64 2.65.
+# About 80% of the step's cycles wait for memory.
+#
+# Before all of this (the build at the end of the section on window 107's passes, published) and after it
+# (window 130): --serve -c 2048 -t 4, the overlay, the MTP block of window 119, three drafts, --npu
+# --npu-mem 0 but for "without the NPU", each request from 66 C or below, the same logits for a prompt
+# in every row of a path. Seconds of a prompt from position 0, each run:
+# tokens                               34            64            128           556
+# before, cpu4-7                       1.349 1.307   1.863 1.823   2.741 2.916   11.068 10.317
+# now, cpu0-7: the A55 beside the pool 0.928 0.902   1.217 1.229   1.931 1.987   8.089 8.003
+# now, without the NPU                 0.977 0.972   1.599 1.593   3.039
+# with --gpu, before (half the pairs)                              2.442 2.654   7.199 7.252
+# with --gpu, now (--gpu-share auto)                               2.092 1.991   5.864
+# Answers of 128 tokens, tok/s: code 12.98 -> 19.66, Russian 10.66 -> 15.72, English 9.92 -> 14.33.
+# At most SoC 82.2, A76 87.6 and GPU 76.6 C, the A76 at 2304 MHz throughout, at least 8,090 MB available.
