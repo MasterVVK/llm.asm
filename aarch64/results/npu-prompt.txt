@@ -950,3 +950,39 @@
 #   4B RKLLM w8a8     0.925199  5.886  1.065  5.4e-01  same
 #   4B Q8_0 --npu     0.999924  0.181  0.035  5.1e-05  same
 #   4B Q8_0 CPU       0.999685  0.491  0.073  3.4e-03  same
+#
+# 18. The split of K and the length of a pass (December 23). A tile of tokens
+# has to fit into a core's buffer, so K is cut into parts (npu_kind), whose
+# sums the threads add: more parts for longer tiles. The matmuls of
+# Qwen4-35B-A3B alone on the board, made-up weights, the memory at 2400 MHz,
+# the NPU at 1000: us from the start of a job until the thread that waits for
+# it goes on, the least of 24 runs, by the tokens of the pass; * in two tiles.
+# "rows": the three cores share the rows (N), and each reads all of the input;
+# "K": they share the parts of K, and each reads its own. proj is DeltaNet's
+# fused projection, O its output, down and up the hyper-connections' matmuls,
+# gate/up and shared down the shared expert's:
+#   matmul              K x N  shared parts      34      64     128     186     256
+#   proj         2048 x 12288    rows     2   1777    1852    2273    3947*   4517*
+#   proj         2048 x 12288    rows     3   1848    1929    2419    3448    4751*
+#   proj         2048 x 12288    rows     4   1927    2026    2588    3749    4682
+#   O             4096 x 2048    rows     4    646     694     919    1589*   1815*
+#   O             4096 x 2048    rows     6    675     730     992    1373    1968*
+#   O             4096 x 2048    rows     8    716     772    1095    1529    1863
+#   O             4096 x 2048       K     6    631     662     860    1233    1700*
+#   O             4096 x 2048       K     9    688     736     996    1407    1751
+#   down           8192 x 288    rows     8    270     348     543     973*   1066*
+#   down           8192 x 288    rows    11    281     354     602     752    1181*
+#   down           8192 x 288    rows    15    291     361     606     808     991
+#   down           8192 x 288       K     9    213     237     345     584*    671*
+#   down           8192 x 288       K    12    226     247     387     494     752*
+#   down           8192 x 288       K    15    236     265     409     550     657
+#   up             256 x 8192    rows     1    193     212     303     401     497
+#   gate/up       2048 x 1024    rows     2    184     203     285     474*    549*
+#   gate/up       2048 x 1024    rows     4    198     226     349     467     558
+#   shared down    512 x 2048    rows     1    100     107     154     206     254
+# On passes of 186 tokens and more proj is bound by the products (12288 x 2048
+# x 256 at 1536 a ns: 4.2 ms), on shorter ones by the memory, which gives the
+# NPU about 30 GB/s: so few parts are the best for one tile, and more parts
+# better than a second tile up to about 190 tokens. npu_kind_cost estimates the
+# time that the driver gives for a job, 10 to 90 us less than these, from the
+# bytes, the products and the tasks: 7% rms off, 22% at most.
