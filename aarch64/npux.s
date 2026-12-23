@@ -43,6 +43,7 @@
 
         .text
         .global nx_init, nx_bytes, nx_select, nx_run, nx_sel, nx_go, nx_ready
+        .global nx_fewer
         .global nx_plan, nx_ahead, nx_hf, nx_half, nx_half_item
 
         .equ NX_T,      352                     // tokens of a unit at most
@@ -169,7 +170,11 @@ nx_bytes:
         add     x0, x0, x14
         str     x0, [x10, #NXS_OO]
         add     x0, x0, x17
-        mov     x9, #NX_L                       // and those converted ahead
+        ADR_L   x9, tp_n_side                   // and those converted ahead (by
+        ldr     x9, [x9]                        // the side threads)
+        cmp     x9, #0
+        mov     x9, #NX_L
+        csel    x9, x9, xzr, ne
         stp     x0, x9, [x10, #NXS_OL]
         ldp     x15, x16, [x10, #NXS_WG]
         add     x15, x15, x16
@@ -186,12 +191,33 @@ nx_init:
         cbz     x0, nx_still
         ret
 
+// uint64 nx_fewer(void) -> x10: the bytes of the buffer without places for
+// weights converted ahead; from now on it has none. Leaf, x9.
+nx_fewer:
+        ADR_L   x9, nx_st
+        str     xzr, [x9, #NXS_LN]
+        ldr     x10, [x9, #NXS_OL]
+        ret
+
 // uint64 nx_ready(void) -> 1: experts of a prompt whose passes run on the NPU
-// go there. Leaf, x9.
+// go there: the buffer is there, and the pool runs the others of every layer
+// as nx_select needs it (mo_open: four A76, these kinds of weights). x9-x14.
 nx_ready:
         ADR_L   x9, nx_st
         ldr     x0, [x9, #NXS_ON]
-        ret
+        cbz     x0, 9f
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        ADR_L   x9, g_ctx
+        ldr     x19, [x9, #CTX_N_LAYERS]
+1:      sub     x19, x19, #1
+        mov     x0, x19
+        bl      mo_open
+        cbz     x0, 2f
+        cbnz    x19, 1b
+2:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+9:      ret
 
 // NX_KP t, k, kp: K of a part of k values for t tokens: k, or its half, or its
 // quarter .., the largest whose inputs leave two groups of the weights room in

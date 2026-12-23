@@ -1086,12 +1086,18 @@ npu_init:
         b.ls    14f
         str     xzr, [x9]
         sub     x1, x1, x10
-14:     ADR_L   x9, npu_nx              // and the experts' (npux.s)
-        ldr     x10, [x9]
-        add     x1, x1, x10
+14:     ADR_L   x9, npu_nx              // and the experts' (npux.s), or that
+        ldr     x10, [x9]               // without places for weights converted
+        add     x1, x1, x10             // ahead, or none
         cmp     x1, x0
         b.ls    13f
-        str     xzr, [x9]
+        sub     x1, x1, x10
+        bl      nx_fewer
+        add     x1, x1, x10
+        cmp     x1, x0
+        csel    x10, x10, xzr, ls
+        ADR_L   x9, npu_nx
+        str     x10, [x9]
 13:     bl      sys_clock_ns
         mov     x27, x0
         mov     x9, #NPU_DOM_MIB        // layers per domain: the driver's

@@ -1228,15 +1228,26 @@ q35_prefill:
         bl      q35_shift
 7:      MPROF   15
         bl      nx_ready                        // --gpu: a short prompt without it,
-        ldr     x9, [sp, #QF_PASS]              // and one whose passes and experts
-        ldr     x10, [sp, #QF_PASS2]            // run on the NPU, which is faster
-        orr     x9, x9, x10                     // alone, unless a share is given
+        ADR_L   x9, gx_dnh_set                  // and one whose passes and experts
+        ldr     x9, [x9]                        // run on the NPU, which is faster
+        ADR_L   x10, gx_dnh                     // alone, unless the GPU is asked
+        ldr     x10, [x10]                      // for: heads of DeltaNet,
         cmp     x9, #0
+        csel    x9, x10, xzr, ne
+        ADR_L   x10, gx_check                   // --gpu-check
+        ldr     x10, [x10]
+        orr     x9, x9, x10
+        ADR_L   x10, gx_share                   // or a share
+        ldr     x10, [x10]
+        mov     x11, #GX_SHARE_AUTO
+        eor     x10, x10, x11
+        orr     x9, x9, x10
+        ldr     x10, [sp, #QF_PASS]
+        ldr     x11, [sp, #QF_PASS2]
+        orr     x10, x10, x11
+        cmp     x10, #0
         ccmp    x0, #0, #4, ne
-        ADR_L   x9, gx_share
-        ldr     x9, [x9]
-        mov     x10, #GX_SHARE_AUTO
-        ccmp    x9, x10, #0, ne
+        ccmp    x9, #0, #0, ne
         cset    x0, eq
         ldr     x9, [sp, #QF_START]
         sub     x9, x20, x9
