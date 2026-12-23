@@ -23,6 +23,7 @@ def engine():
     o.write(struct.pack("<6I", 0xFFFFFFFD, 248320, 2048, 0, 0, 4)); o.flush()
     while i.read(4) == b"REQ1":
         n, limit, flags = struct.unpack("<III", i.read(12))
+        i.read(32 if flags >> 17 & 1 else 0)    # how the answer's tokens are drawn
         text = i.read(n)
         open(os.environ["FAKE_LOG"], "ab").write(text + b"\0")
         b = open(os.environ["FAKE_ANSWER"], "rb").read()
