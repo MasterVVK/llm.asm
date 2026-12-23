@@ -4440,15 +4440,16 @@ gx_b16t:
         mov     x1, x15
         b       gpu_cache_clean
 
-// void gpux_hold(uint64 n x9): q35_prefill, before the GPU's parts are asked: a
-// prompt of fewer than gx_min tokens to run (--gpu-min), or of a request
-// without the GPU (gx_none, --serve's flags bit 10), leaves it out: gx_on is 0
-// until gpux_free, at its end (its experts one by one: mx_open). Leaves,
-// x9-x11.
+// void gpux_hold(uint64 n x9, uint64 out x0): q35_prefill, before the GPU's
+// parts are asked: a prompt of fewer than gx_min tokens to run (--gpu-min), of
+// a request without the GPU (gx_none, --serve's flags bit 10), or that is
+// faster without it (out), leaves it out: gx_on is 0 until gpux_free, at its
+// end (its experts one by one: mx_open). Leaves, x9-x11.
 gpux_hold:
         ADR_L   x10, gx_on
         ldr     x11, [x10]
         cbz     x11, 9f
+        cbnz    x0, 1f
         ADR_L   x11, gx_min
         ldr     x11, [x11]
         cmp     x9, x11

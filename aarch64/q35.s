@@ -1227,7 +1227,18 @@ q35_prefill:
         neg     x0, x0
         bl      q35_shift
 7:      MPROF   15
-        ldr     x9, [sp, #QF_START]             // --gpu: a short prompt without it
+        bl      nx_ready                        // --gpu: a short prompt without it,
+        ldr     x9, [sp, #QF_PASS]              // and one whose passes and experts
+        ldr     x10, [sp, #QF_PASS2]            // run on the NPU, which is faster
+        orr     x9, x9, x10                     // alone, unless a share is given
+        cmp     x9, #0
+        ccmp    x0, #0, #4, ne
+        ADR_L   x9, gx_share
+        ldr     x9, [x9]
+        mov     x10, #GX_SHARE_AUTO
+        ccmp    x9, x10, #0, ne
+        cset    x0, eq
+        ldr     x9, [sp, #QF_START]
         sub     x9, x20, x9
         bl      gpux_hold
         ldr     x9, [sp, #QF_PASS]              // the router's logits of the

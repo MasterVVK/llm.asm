@@ -42,7 +42,7 @@
         .include "constants.s"
 
         .text
-        .global nx_init, nx_bytes, nx_select, nx_run, nx_sel, nx_go
+        .global nx_init, nx_bytes, nx_select, nx_run, nx_sel, nx_go, nx_ready
         .global nx_plan, nx_ahead, nx_hf, nx_half, nx_half_item
 
         .equ NX_T,      352                     // tokens of a unit at most
@@ -184,6 +184,13 @@ nx_init:
         ADR_L   x9, nx_st
         str     x0, [x9, #NXS_ON]
         cbz     x0, nx_still
+        ret
+
+// uint64 nx_ready(void) -> 1: experts of a prompt whose passes run on the NPU
+// go there. Leaf, x9.
+nx_ready:
+        ADR_L   x9, nx_st
+        ldr     x0, [x9, #NXS_ON]
         ret
 
 // NX_KP t, k, kp: K of a part of k values for t tokens: k, or its half, or its
