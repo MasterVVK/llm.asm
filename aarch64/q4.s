@@ -943,12 +943,16 @@ q4_pf_ple_prefetch:
         ret
 
 // void emb_warm(void): --serve, v6 and v7: the asker reads the embedding (540
-// MB) into the page cache while it has nothing else to do. A word that is used
-// for the first time then does not wait for the disk.
+// MB) into the page cache while it has nothing else to do, if that leaves
+// EMB_SPARE bytes available. A word that is used for the first time then does
+// not wait for the disk.
+        .equ EMB_SPARE, 1 << 30
 emb_warm:
-        str     x30, [sp, #-16]!
+        stp     x19, x30, [sp, #-16]!
         bl      q4_ask_start
         cbz     x0, 9f
+        bl      npu_mem_avail
+        mov     x19, x0
         ADR_L   x9, g_ctx
         ldr     x0, [x9, #CTX_EMB_PTR]
         ldr     x1, [x9, #CTX_VOCAB_SIZE]
@@ -956,11 +960,16 @@ emb_warm:
         ldr     x9, [x9]
         madd    x1, x1, x9, x0
         and     x0, x0, #~4095
+        sub     x9, x1, x0
+        mov     x10, #EMB_SPARE
+        add     x9, x9, x10
+        cmp     x19, x9                         // (0: MemAvailable is not known)
+        b.lo    9f
         ADR_L   x9, q4ask_emb
         str     x0, [x9], #8
         stlr    x1, [x9]                        // its end: the asker may start
         bl      q4_ask_wake
-9:      ldr     x30, [sp], #16
+9:      ldp     x19, x30, [sp], #16
         ret
 
 // void q4_ask_wake(void): there is work for the asker. x0-x3, x8.

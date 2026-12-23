@@ -368,7 +368,7 @@
         .global npu_finite, npu_prompt_save, npu_prompt_reset, npa_rewind
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
-        .global npu_mem_cap, npu_nrt, npu_ple
+        .global npu_mem_cap, npu_mem_avail, npu_nrt, npu_ple
         .global npu_nxb, npu_xj_new, npu_xj_add, npu_xj_go, npu_hgen, npu_hdone, npu_hres
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
