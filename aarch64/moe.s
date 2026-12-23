@@ -24,7 +24,7 @@
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
-        .global moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
+        .global moe_own_item, mo_st, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -1215,6 +1215,8 @@ iq4xs_x_kernels:
 // choices and weights from them, the same as moe_router_item's. A pass on the
 // NPU makes them itself (moe_nsel_item): mr_npu says for how many tokens from
 // the prompt's first one.
+// In a prompt whose passes run on the NPU (nx_go) nx_select gives it the
+// experts with the most tokens (npux.s), and nx_run runs both.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
 // At most MOE_SMALL tokens (the passes of --mtp-spec) run as decode's moe_ffn
 // each, on their rows copied into buf_xb and buf_x: the same choices, weights
@@ -1381,8 +1383,43 @@ moe_layer_batch:
         mov     x1, x21
         bl      gpux_select
         str     x0, [sp, #ML_GX]
-12:     ldr     x9, [sp, #ML_WHOLE]
+12:     ADR_L   x9, nx_go                       // a prompt on the NPU: the experts
+        ldr     x10, [x9]                       // with the most tokens there
+        str     xzr, [x9]
+        ldr     x9, [sp, #ML_WHOLE]
         cbz     x9, 14f
+        cbz     x10, .Lml_own
+        ldr     x9, [sp, #ML_GX]                // (unless the GPU has some)
+        cbnz    x9, .Lml_own
+        ldr     x9, [sp, #ML_ENTRY]
+        ldr     w2, [x9, #MOE_TAB_TGU]
+        ldr     w3, [x9, #MOE_TAB_TDOWN]
+        sub     w2, w2, #2
+        sub     w3, w3, #2
+        orr     x2, x2, x3, lsl #32
+        mov     x0, x22
+        mov     x1, x25
+        bl      nx_select
+        cbz     x0, .Lml_own
+        mov     x0, x22                         // the others' groups
+        mov     x1, x25
+        ADR_L   x2, nx_sel
+        mov     x3, #0
+        bl      mo_order
+        mov     x1, x21
+        bl      nx_run
+        MPROF   2
+        cbz     x0, .Lml_acc
+        mov     x0, x22                         // it failed: its experts here
+        mov     x1, x25
+        ADR_L   x2, nx_sel
+        mov     x3, #1
+        bl      mo_order
+        mov     x1, x0
+        ADR_L   x0, moe_own_item
+        mov     x2, #MO_SIDE
+        bl      tp_for_side
+        b       .Lml_acc
 .Lml_own:
         mov     x0, x22                         // groups of an expert's pairs, each
         mov     x1, x25                         // on one thread; with the GPU of the

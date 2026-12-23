@@ -1701,6 +1701,11 @@ q35_prefill:
         add     x25, x25, x26
         b       .Lqp_pass
 .Lqp_experts:
+        ldr     x9, [sp, #QF_PASS]              // passes on the NPU: some of the
+        ldr     x10, [sp, #QF_PASS2]            // experts there too (npux.s)
+        orr     x9, x9, x10
+        ADR_L   x10, nx_go
+        str     x9, [x10]
         mov     x0, x24                         // the layer's attention on the
         bl      gpux_alayer                     // GPU: its counts, --gpu-check
         mov     x0, x24                         // the GPU's heads' state back into

@@ -237,6 +237,7 @@
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
         .equ NPU_M_PLE,         9               // PLE's keys and values (npu.s: npu_ple):
         .equ NPU_L_PLE,         MAX_LAYERS      // the matmul, the layer of its block
+        .equ NPU_XT,            8               // npux.s: tasks of a core in a job at most
         .equ GPU_MIN_HYB,       128             // v6, v7 with --gpu: prompts of less without
                                                 // the GPU (--gpu-min)
         .equ NPU_MIN_HYB,       34              // v6, v7: and prompts of less (--npu-min):

@@ -369,6 +369,7 @@
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
         .global npu_mem_cap, npu_nrt, npu_ple
+        .global npu_nxb, npu_xj_new, npu_xj_add, npu_xj_go, npu_hgen, npu_hdone, npu_hres
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
         .endif
@@ -1082,6 +1083,13 @@ npu_init:
         ldr     x10, [x9]
         add     x1, x1, x10
         cmp     x1, x0
+        b.ls    14f
+        str     xzr, [x9]
+        sub     x1, x1, x10
+14:     ADR_L   x9, npu_nx              // and the experts' (npux.s)
+        ldr     x10, [x9]
+        add     x1, x1, x10
+        cmp     x1, x0
         b.ls    13f
         str     xzr, [x9]
 13:     bl      sys_clock_ns
@@ -1096,6 +1104,9 @@ npu_init:
         cmp     x11, #(2 * NB_N)
         b.lo    3b
         ADR_L   x10, npu_ple
+        ldr     x10, [x10]
+        sub     x9, x9, x10
+        ADR_L   x10, npu_nx
         ldr     x10, [x10]
         sub     x9, x9, x10
         udiv    x26, x9, x21            // x26 = layers per domain
@@ -1151,7 +1162,8 @@ npu_init:
         bl      npu_dom_open
         cbnz    x0, .Lni_buf
         cbnz    x24, 31f                // PLE's block, in domain 0 beside the
-        bl      npu_ple_alloc           // buffers of a pass
+        bl      npu_ple_alloc           // buffers of a pass, and the experts'
+        bl      npu_nx_alloc
 31:     cmp     x24, #0                 // the domain's layers, by the threads
         csel    x23, x22, x26, eq
         cmp     x25, x23
@@ -1359,6 +1371,9 @@ npu_init:
         ADR_L   x9, npu_ple
         ldr     x9, [x9]
         add     x1, x28, x9
+        ADR_L   x9, npu_nx
+        ldr     x9, [x9]
+        add     x1, x1, x9
         lsr     x1, x1, #20
         mov     x0, #2
         bl      write_u64
@@ -1384,7 +1399,14 @@ npu_init:
         mov     x2, #1                  // clean and invalidate
         bl      npu_cm
         b       5b
-6:      bl      npu_helper_start
+6:      ADR_L   x9, npu_nx              // and those of npux.s's block
+        ldr     x1, [x9]
+        cbz     x1, 7f
+        ADR_L   x9, npu_nxb
+        ldr     x0, [x9, #NB_PTR]
+        mov     x2, #1
+        bl      npu_cm
+7:      bl      npu_helper_start
         ADR_L   x9, g_npu_on
         mov     x0, #1
         str     x0, [x9]
@@ -1502,6 +1524,9 @@ npu_init:
         // dim (npu_ple: the bytes of the block of its own)
         ADR_L   x9, npu_ple
         str     xzr, [x9]
+        bl      nx_bytes                // the experts' block (npux.s)
+        ADR_L   x9, npu_nx
+        str     x0, [x9]
         ldr     x9, [x19, #CTX_Q4F]
         tbz     x9, #1, .Lni_kok        // Q4F_PLE
         add     x0, x20, #(NPU_M_PLE * NK_SZ)
@@ -1662,6 +1687,45 @@ npu_ple_alloc:
 3:      ldp     x29, x30, [sp], #16
 9:      ret
 
+// void npu_nx_alloc(void): the block of npux.s (npu_nx bytes) as PLE's, and the
+// register lists and the task table of its jobs; without them npu_nx = 0
+npu_nx_alloc:
+        ADR_L   x9, npu_nx
+        ldr     x0, [x9]
+        cbz     x0, 9f
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x2, npu_nxb
+        ADR_L   x9, npu_heap_fd
+        ldr     x9, [x9]
+        tbnz    x9, #63, 1f
+        mov     x1, x2
+        bl      npu_heap_alloc
+        b       2f
+1:      mov     x1, #NPU_MEM_PAGES
+        mov     x3, #0
+        bl      npu_alloc
+2:      cbnz    x0, 3f
+        mov     x0, #(3 * NPU_XT * NPU_TASK_STRIDE)
+        mov     x1, #NPU_MEM_UNCACHED
+        ADR_L   x2, npu_nxb + NB_SZ
+        mov     x3, #0
+        bl      npu_alloc
+        cbnz    x0, 3f
+        mov     x0, #(3 * NPU_XT * 40 + 64)
+        mov     x1, #NPU_MEM_KMAP
+        ADR_L   x2, npu_nxb + 2 * NB_SZ
+        mov     x3, #0
+        bl      npu_alloc
+        cbnz    x0, 3f
+        mov     x0, #1
+        b       4f
+3:      ADR_L   x9, npu_nx
+        str     xzr, [x9]
+        mov     x0, #0
+4:      bl      nx_init
+        ldp     x29, x30, [sp], #16
+9:      ret
+
 // void npu_ple_conv(void): PLE's key rows (HC dim) and after them its value
 // rows (dim) into that block in fp16, by the pool, from their BF16 rows
 // (q4_pkv16) or else the F32 ones of the file
@@ -1777,8 +1841,10 @@ npu_release:
         b       5b
 4:      ADR_L   x19, npu_ple
         str     xzr, [x19]
+        mov     x0, #0
+        bl      nx_init
         ADR_L   x19, npu_bufs           // npu_wbufs follows it
-        mov     x20, #(NPU_MAX_DOM * 2 * NB_N + MAX_LAYERS + 1)
+        mov     x20, #(NPU_MAX_DOM * 2 * NB_N + MAX_LAYERS + 1 + 3)
 1:      ldr     x0, [x19, #NB_PTR]
         cbz     x0, 2f
         ldr     x1, [x19, #NB_SIZE]
@@ -3359,6 +3425,95 @@ npu_mm_submit:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #MM_SZ
         ret
+
+// The jobs of npux.s, whose tasks need not be alike: npu_xj_new, then
+// npu_xj_add for each task, those of a core in the order they run, one at
+// least on each core and at most NPU_XT, then npu_xj_go.
+// void npu_xj_new(void): a job without tasks. Leaf.
+npu_xj_new:
+        ADR_L   x9, npu_xn
+        stp     xzr, xzr, [x9]
+        str     xzr, [x9, #16]
+        ret
+
+// void npu_xj_add(uint64 core x0, uint64 Mt x1, uint64 K x2, uint64 N x3,
+// uint32 in x4, uint32 w x5, uint32 out x6, uint64 ew x7): one more task of a
+// core (npu_task)
+npu_xj_add:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, npu_xn
+        ldr     x20, [x9, x0, lsl #3]   // the core's tasks before it
+        add     x10, x20, #1
+        str     x10, [x9, x0, lsl #3]
+        mov     x10, #NPU_XT
+        madd    x19, x0, x10, x20       // its index
+        ADR_L   x9, npu_nxb + NB_SZ
+        ldr     x0, [x9, #NB_PTR]
+        add     x0, x0, x19, lsl #10
+        bl      npu_task
+        ADR_L   x9, npu_nxb + NB_SZ
+        ldr     x0, [x9, #NB_PTR]
+        add     x0, x0, x19, lsl #10    // its register list
+        ldr     x9, [x9, #NB_DMA]
+        add     x9, x9, x19, lsl #10    // for the NPU
+        cbz     x20, 1f
+        lsl     x10, x9, #16            // the task before it goes on with it
+        movk    x10, #0x0010            // (PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS:
+        movk    x10, #T_PC, lsl #48     // npu_mm_submit)
+        movz    x11, #0x0014
+        movk    x11, #NPU_CHAIN_AMOUNT, lsl #16
+        movk    x11, #T_PC, lsl #48
+        sub     x12, x0, #NPU_TASK_STRIDE
+        str     x10, [x12, #(NPU_TASK_BODY * 8)]
+        str     x11, [x12, #((NPU_TASK_BODY + 1) * 8)]
+1:      ADR_L   x11, npu_nxb + 2 * NB_SZ
+        ldr     x0, [x11, #NB_PTR]
+        mov     x10, #40                // struct rknpu_task (npu_mm_submit)
+        madd    x0, x19, x10, x0
+        stp     wzr, wzr, [x0]
+        mov     w10, #0x1d
+        mov     w11, #0x300
+        stp     w10, w11, [x0, #8]
+        mov     w10, #0x1ffff
+        stp     w10, wzr, [x0, #16]
+        mov     w10, #NPU_TASK_BODY
+        stp     w10, wzr, [x0, #24]
+        str     x9, [x0, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void npu_xj_go(void): the job to the NPU, in domain 0 (npu_kick: npu_hdone
+// reaches npu_hgen when it is done, its result in npu_hres)
+npu_xj_go:
+        ADR_L   x9, npu_xn
+        ldp     x10, x11, [x9]
+        ldr     x12, [x9, #16]
+        ADR_L   x1, npu_xsub
+        .irp    o, 0, 16, 32, 48, 64, 80
+        stp     xzr, xzr, [x1, #\o]
+        .endr
+        str     xzr, [x1, #96]
+        mov     w9, #NPU_JOB_FLAGS
+        mov     w13, #6000              // ms
+        stp     w9, w13, [x1]
+        add     w9, w10, w11
+        add     w9, w9, w12
+        str     w9, [x1, #12]           // task_number
+        ADR_L   x9, npu_nxb + 2 * NB_SZ
+        ldr     x9, [x9, #NB_OBJ]
+        str     x9, [x1, #24]           // task_obj_addr
+        mov     w9, #7
+        mov     w13, #-1
+        stp     w9, w13, [x1, #56]      // core_mask, fence_fd
+        stp     wzr, w10, [x1, #80]     // subcore_task[2 + c]: the first, how many
+        mov     w9, #NPU_XT
+        stp     w9, w11, [x1, #88]
+        lsl     w9, w9, #1
+        stp     w9, w12, [x1, #96]
+        mov     x0, #0
+        b       npu_kick
 
 // void npu_kick(uint64 slot x0, struct rknpu_submit *s x1): the job to the
 // helper thread (npu_hreq), or the blocking submit here without one; either
@@ -4984,6 +5139,8 @@ npu_bufs:  .skip NPU_MAX_DOM * 2 * NB_DSZ // the buffers of a pass, per domain
                                         // and slot
 npu_wbufs: .skip (MAX_LAYERS + 1) * NB_SZ // weights, one buffer per layer, and PLE's
                                         // (follows npu_bufs: npu_release)
+npu_nxb:   .skip 3 * NB_SZ                 // npux.s: its block, its jobs' register
+                                        // lists, their task table (follows it)
         .balign 8
 npu_kinds: .skip NPU_NK * NK_SZ        // the 5th: v6, the 6th to 9th: v7 (.Lni_kinds6),
                                         // the 10th: PLE
@@ -5018,6 +5175,9 @@ npu_hdone: .skip 64                     // generation done (futex word of the ma
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
 npu_cv:    .skip 72                     // npu_conv_mm's record, its first group (npu_conv_rec)
 npu_nrt:   .skip 8                      // the router's rows in matmul 2 (0: none)
+npu_nx:    .skip 8                      // bytes of npux.s's block (0: none)
+npu_xn:    .skip 24                     // its job's tasks on each core
+npu_xsub:  .skip 112                    // the job's struct rknpu_submit
 npu_ple:   .skip 8                      // bytes of PLE's weights here (0: on the CPU)
 npu_zrow:  .skip NPU_ZROW               // zeros: the rows past a matmul's in the file
 npu_mem_cap: .skip 8                    // --npu-mem: MiB + 1 (0: none)
