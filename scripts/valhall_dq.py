@@ -12,14 +12,13 @@ no tiles are made; the rows (activations) have a layout of their own.
   - the kernel run in the emulator on a batch of experts, against the NumPy reference of
     the CPU kernels in scripts/valhall_qk.py, bit for bit. Every buffer has its exact size
     and ends at memory that is not there: a load past an end stops the run;
-  - with --cost, the counts of the loop and the rates they allow;
   - with --write, the files of a batch for gputest's kq mode on the board;
   - with --saved, the buffers of gputest's dq mode (aarch64/gpudq.s; its dry=1 needs no
-    device): the rows gx_split wrote, the work list, and the kernel on that memory against
+    device): the rows gx_split8 wrote, the work list, and the kernel on that memory against
     the outputs of the engine's own CPU kernels.
 
   python3 -I scripts/valhall_dq.py [--type q4k|q5k] [--M 64] [--K 512] [--slots 5,12,1] [--seed 1]
-      [--modes 21|1|2] [--extreme] [--scatter] [--cost | --write PREFIX | --saved PREFIX]
+      [--modes 21|1|2] [--extreme] [--scatter] [--write PREFIX | --saved PREFIX]
   gputest dq - - dry=1 q5k=0 k=512 m=128 mb=3 experts=6 slots=7 check=6 reps=2 save=PREFIX
   python3 -I scripts/valhall_dq.py --saved PREFIX --type q4k --K 512 --M 128 --slots 7
 """
@@ -39,7 +38,7 @@ import valhall_qk as vq  # noqa: E402
 
 KERNEL = os.path.join(os.path.dirname(HERE), 'aarch64', 'shaders', 'mm_dq.vasm')
 SB = {'q4k': 576, 'q5k': 704}           # bytes of a super-block of 4 rows
-XSTEP = 1280                            # bytes of a super-block of a group of 4 slots' rows
+XSTEP = 2560                            # bytes of a super-block of a group of 8 slots' rows
 f32 = np.float32
 
 
@@ -88,26 +87,25 @@ def make_rows_extreme(kind, M, K, rng):
 # ---- activations ---------------------------------------------------------------
 
 def split_rows(kind, xq, xs, xf):
-    """Slots' quantized rows [n][K] (n a multiple of 4) -> the kernel's rows: per group of 4
-    slots, per pair of sub-blocks and lane parity p, 160 bytes: the int8 of the pair's two
-    sub-blocks (64 each), then xs, xf of the lane's own slots 2 p and 2 p + 1 for each.
-    A sub-block's 64 bytes are, for the slots 2 p, 2 p + 1, 2 - 2 p, 3 - 2 p, the 4 k-groups
-    (4 int8) of parity p (q4k), or the first two of them of the 4 slots, then the last two
-    (q5k)."""
+    """Slots' quantized rows [n][K] (n a multiple of 8) -> the kernel's rows: per group of 8
+    slots and sub-block (32 k) 5 lines of 64 bytes, in each 16 bytes for half h (slots 0-3 or
+    4-7 of the group) and lane parity p, at 32 h + 16 p. Lines 0-3, the int8: line j has the 4
+    k-groups (4 int8) of parity p of the half's slot j ^ 2 p (q4k); or (q5k) lines 0 and 1 the
+    first two of them of the lane's own slots 2 p, 2 p + 1 and of its partner's, lines 2 and 3
+    the last two. Line 4: xs, xf of the lane's own slots."""
     n, K = xq.shape
-    x = xq.view(np.uint8).reshape(n // 4, 4, K // 64, 2, 8, 4)           # [group][slot][pair][sub][k-group][b]
-    t = np.stack([xs, xf], axis=2).astype(f32).reshape(n // 4, 4, K // 64, 2, 2)      # ... [sub][xs, xf]
-    out = np.zeros((n // 4, K // 64, 2, 160), dtype=np.uint8)
+    g, b = n // 8, K // 32
+    x = xq.view(np.uint8).reshape(g, 2, 4, b, 8, 4)                      # [group][h][slot][sub][k-group][byte]
+    t = np.stack([xs, xf], axis=2).astype(f32).reshape(g, 2, 4, b, 2)
+    out = np.zeros((g, b, 5, 2, 2, 16), dtype=np.uint8)                  # [group][sub][line][h][p][byte]
     for p in (0, 1):
-        slot = np.array([0, 1, 2, 3]) ^ (2 * p)
-        for s in (0, 1):
-            c = x[:, :, :, s][:, slot][:, :, :, p::2]                    # [group][j][pair][4 k-groups][b]
-            c = c.transpose(0, 2, 1, 3, 4)                               # [group][pair][j][4][b]
-            if kind == 'q5k':
-                c = c.reshape(n // 4, K // 64, 4, 2, 2, 4).transpose(0, 1, 3, 2, 4, 5)
-            out[:, :, p, 64 * s:64 * s + 64] = c.reshape(n // 4, K // 64, 64)
-            tab = np.ascontiguousarray(t[:, :, :, s][:, slot[:2]].transpose(0, 2, 1, 3))
-            out[:, :, p, 128 + 16 * s:144 + 16 * s] = tab.view(np.uint8).reshape(n // 4, K // 64, 16)
+        c = x[:, :, np.array([0, 1, 2, 3]) ^ (2 * p)][:, :, :, :, p::2]  # [group][h][j][sub][4 k-groups][byte]
+        c = c.transpose(0, 3, 2, 1, 4, 5)                                # [group][sub][j][h][4][byte]
+        if kind == 'q5k':                                                # [..][own, partner's][2][h][first, last][2]
+            c = c.reshape(g, b, 2, 2, 2, 2, 2, 4).transpose(0, 1, 5, 2, 4, 3, 6, 7)
+        out[:, :, :4, :, p] = c.reshape(g, b, 4, 2, 16)
+        tab = np.ascontiguousarray(t[:, :, 2 * p:2 * p + 2].transpose(0, 3, 1, 2, 4))
+        out[:, :, 4, :, p] = tab.view(np.uint8).reshape(g, b, 2, 16)
     return out.reshape(-1)
 
 
@@ -116,9 +114,11 @@ def split_rows(kind, xq, xs, xf):
 def work_list(kind, slots, offsets, K, M, modes='21'):
     """The entries of a batch, one per warp: (matrix offset / 64, first slot, mode, first row).
     An expert's slots are padded to a multiple of 4. modes '21': 8 slots at a time in mode 2
-    (16 rows), a last group of 4 in mode 1 (32 rows); '1': all in mode 1; '2': all in mode 2,
-    the slots padded to a multiple of 8. By expert, then rows, then slots, so the warps that
-    read the same weights run together. -> the entries, each expert's first slot, the slots."""
+    (16 rows) where they are a whole group of 8, else a half of one in mode 1 (32 rows): an
+    expert that starts in the middle of a group (after one with 4, 12 .. slots) starts with
+    mode 1; '1': all in mode 1; '2': all in mode 2, the slots padded to a multiple of 8. By
+    expert, then rows, then slots, so the warps that read the same weights run together.
+    -> the entries, each expert's first slot, the slots."""
     work, firsts, first = [], [], 0
     for n, off in zip(slots, offsets):
         assert off % 64 == 0
@@ -127,7 +127,7 @@ def work_list(kind, slots, offsets, K, M, modes='21'):
         for row in range(0, M, 32):
             at = 0
             while at < padded:
-                if modes != '1' and padded - at >= 8:
+                if modes != '1' and (first + at) % 8 == 0 and padded - at >= 8:
                     work += [(off // 64, first + at, 2, r) for r in range(row, min(row + 32, M), 16)]
                     at += 8
                 else:
@@ -167,7 +167,11 @@ def make_batch(kind, M, K, slots, seed, extreme=False, modes='21'):
         offsets[e] = at
         parts.append(mats[e])
         at += mats[e].size
-    rows = np.concatenate([split_rows(kind, *x) for x in xs_all])
+    x = [np.concatenate(a) for a in zip(*xs_all)]
+    half = len(x[0]) % 8                                     # the last group's second half may have no owner
+    rows = split_rows(kind, *(np.concatenate([a, a[len(a) - half:]]) for a in x))
+    if half:
+        rows.reshape(-1, 5, 2, 32)[-(K // 32):, :, 1] = 0xFF
     work, firsts, nslot = work_list(kind, slots, offsets, K, M, modes)
     return np.concatenate(parts), rows, work, firsts, nslot, refs
 
@@ -178,10 +182,11 @@ def fau(kind, out, bufs, M):
     return [out, *bufs[:3], M | (0x10101010 << 32), masks, SB[kind] | (XSTEP << 32), *bufs[3:]]
 
 
-def run_kernel(kind, weights, rows, work, nslot, K, M, rowtab=None, out_rows=0):
+def run_kernel(kind, weights, rows, work, nslot, K, M, rowtab=None, out_rows=0, touch=1):
     """The kernel in the emulator -> its output [slots][M] as u32; with rowtab [out_rows][M],
     the rows that no slot names 0xDEADBEEF."""
-    prog = va.assemble_file(KERNEL, {'K': K, 'TYPE': kind, 'OUT': 'slots' if rowtab is None else 'scatter'}, 'mm_dq')
+    prog = va.assemble_file(KERNEL, {'K': K, 'TYPE': kind, 'OUT': 'slots' if rowtab is None else 'scatter',
+                                     'TOUCH': touch}, 'mm_dq')
     meta = {'regs': '64', 'preload_mask': hex(prog.preload_mask()), 'wg_size': '64 1 1'}
     nout = nslot if rowtab is None else out_rows
     mem = ve.Memory()
@@ -211,7 +216,7 @@ def expected(M, slots, seed, firsts, nslot, refs, scatter):
     return want, np.concatenate([mine[i] for mine, i in zip(per_expert, pick)]).astype(np.uint32)
 
 
-def check(kind, M, K, slots, seed, extreme=False, scatter=False, modes='21', verbose=True):
+def check(kind, M, K, slots, seed, extreme=False, scatter=False, modes='21', verbose=True, touch=1):
     """A random batch through the CPU's repack, the reference and the kernel -> failures."""
     weights, rows, work, firsts, nslot, refs = make_batch(kind, M, K, slots, seed, extreme, modes)
     fails = 0
@@ -219,7 +224,7 @@ def check(kind, M, K, slots, seed, extreme=False, scatter=False, modes='21', ver
         fails += 1
         print(f'{kind}: the reference has infinities or NaNs')
     want, table = expected(M, slots, seed, firsts, nslot, refs, scatter)
-    got = run_kernel(kind, weights, rows, work, nslot, K, M, table, len(want))
+    got = run_kernel(kind, weights, rows, work, nslot, K, M, table, len(want), touch)
     same = got == want
     if not same.all():
         fails += 1
@@ -261,7 +266,7 @@ def write_case(prefix, kind, M, K, slots, seed, extreme=False, scatter=False, mo
     return info
 
 
-# ---- what the listing says -------------------------------------------------------
+# ---- gputest's own run -----------------------------------------------------------
 
 def check_saved(prefix, kind, M, K, S):
     """The buffers PREFIX.* of `gputest dq ... slots=S save=PREFIX` (aarch64/gpudq.s): the
@@ -279,11 +284,12 @@ def check_saved(prefix, kind, M, K, S):
     weights, rows, work = load('weights'), load('rows'), load('work', np.uint32).reshape(-1, 4)
     perm, stok, ref = load('perm', np.uint32), load('stok', np.uint32), load('ref', np.uint32).reshape(-1, S, M)
     E, P, C, size = len(perm), (S + 3) // 4 * 4, len(ref), M // 4 * (K // 256) * SB[kind]
-    tok = load('tok').reshape(-1, K + K // 4)[stok]
+    whole = np.minimum(np.arange((len(stok) + 7) // 8 * 8), len(stok) - 1)   # the last group of 8 is filled up
+    tok = load('tok').reshape(-1, K + K // 4)[stok[whole]]
     xq, xs, xf = tok[:, :K].view(np.int8), *(tok[:, K + i * K // 8:][:, :K // 8].copy().view('<f4') for i in (0, 1))
     ok(len(set(perm.tolist())) == E and (int(perm.max()) + 1) * size <= len(weights) and len(stok) == E * P,
        f'{E} different experts inside the memory, {P} slots each')
-    ok(np.array_equal(split_rows(kind, xq, xs, xf), rows), 'the rows of gx_split')
+    ok(np.array_equal(split_rows(kind, xq, xs, xf), rows), 'the rows of gx_split8')
     ok(np.array_equal(work_list(kind, [P] * E, [int(e) * size for e in perm], K, M)[0], work),
        f'the work list, {len(work)} entries')
     got = run_kernel(kind, weights, rows, work, E * P, K, M).reshape(E, P, M)
@@ -292,38 +298,6 @@ def check_saved(prefix, kind, M, K, S):
        f'{np.abs(ref.view(f32)).max():.3g}')
     ok(np.array_equal(got[:, S:], np.repeat(got[:, S - 1:S], P - S, axis=1)), 'the padding slots repeat the last pair')
     return failed
-
-
-def loop_cost(kind, K=2048):
-    """Per pair of sub-blocks (128 IDPADD a lane = 16384 products a warp): the instructions of
-    the loop by unit, the core's cycles for issue and for the SFU, and the loads' lines of 64
-    bytes in each mode (a load takes the LS unit 4 cycles, or one per line if it is more)."""
-    prog = va.assemble_file(KERNEL, {'K': K, 'TYPE': kind}, 'mm_dq')
-    at = {n: pc for n, pc in prog.labels.items()}
-    body = [i for i in prog.instrs if at['loop'] <= i.pc < at['loop'] + 10 ** 9]
-    end = next(k for k, i in enumerate(body) if i.mnemonic == 'BRANCHZ')
-    body = body[:end + 1]
-    units, issue, _ = va.cost(body)
-    ls = {1: 0, 2: 0}
-    for i in body:
-        if i.mnemonic.startswith('LOAD'):
-            w = next(s for s, size, _ in i.srcs if size == 64).reg != 62             # the weights, not the rows
-            for mode, groups in ((1, 8), (2, 4)):
-                ls[mode] += max(4, groups if w else 2 if mode == 1 else 4)
-    return units, issue / 16, units['sfu'] / 4, {m: n / 4 for m, n in ls.items()}
-
-
-def show_cost(kind):
-    units, issue, sfu, ls = loop_cost(kind)
-    print(f'{kind}, per pair of sub-blocks and warp: ' + ', '.join(f'{u} {n / 4:.2f}' for u, n in units.items()) +
-          f'; core cycles: issue {issue:.1f}, SFU {sfu:.1f}, LS {ls[2]:.1f} (mode 2), {ls[1]:.1f} (mode 1)')
-    for mode in (2, 1):
-        bound = max(issue, sfu, ls[mode])
-        for eff in (0.77, 0.65):
-            cyc = bound / eff
-            rate = [128 * 16 * 8 / cyc * 4 * mhz * 1e6 / 1e12 for mhz in (1000, 400, 300)]
-            print(f'  mode {mode}: bound {bound:.1f} cycles, at {eff:.0%} of it {cyc:.0f}: '
-                  f'{rate[0]:.3f} TOPS at 1 GHz, {rate[1]:.3f} at 400 MHz, {rate[2]:.3f} at 300 MHz')
 
 
 def main():
@@ -336,12 +310,9 @@ def main():
     ap.add_argument('--modes', choices=('21', '1', '2'), default='21')
     ap.add_argument('--extreme', action='store_true', help='edge values in weights and activations')
     ap.add_argument('--scatter', action='store_true', help='the -DOUT=scatter form')
-    ap.add_argument('--cost', action='store_true', help='only the counts of the loop and the rates they allow')
     ap.add_argument('--write', metavar='PREFIX', help='write the files of a gputest kq case instead')
     ap.add_argument('--saved', metavar='PREFIX', help="check the buffers of gputest's dq mode instead")
     args = ap.parse_args()
-    if args.cost:
-        return show_cost(args.type)
     slots = [int(s) for s in args.slots.split(',')]
     if args.saved:
         sys.exit(1 if check_saved(args.saved, args.type, args.M, args.K, slots[0]) else 0)

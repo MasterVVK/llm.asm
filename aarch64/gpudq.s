@@ -13,7 +13,7 @@
 //       GPU reads the very bytes that the CPU's kernels read. Each of R reps
 //       picks E experts at random and S pairs (tokens) for each, and does
 //       what the engine would for a batch, every step timed:
-//       - mm_dq: gx_split writes the pairs' rows, they and the work list are
+//       - mm_dq: gx_split8 writes the pairs' rows, they and the work list are
 //         cleaned out of the CPU's caches, then the dispatch;
 //       - the tile kernel: gx_tiles makes the experts' tiles in GPU memory
 //         (one thread, cleaned), the rows are copied in groups of 4 with their
@@ -23,7 +23,8 @@
 //         thread's of the CPU.
 //       GPU times are the GPU's timestamps around RUN_COMPUTE, clocks its
 //       cycles by them; GOPS counts a product and an addition per weight and
-//       pair (padding slots not). The means leave the first rep out.
+//       pair (padding slots not). The means leave the first rep out; the last
+//       line is how much of the other reps' time the GPU was at work.
 // Keys:
 // - q5k=0|1     the matrices: Q4_K (default) or Q5_K
 // - k=K m=M     input length (a multiple of 256, the kernels' own -DK; default
@@ -38,6 +39,8 @@
 // - tokens=T    token rows the pairs are drawn from (default 64)
 // - reps=R      (default 8); burst=B: a dispatch is run B times in a row and
 //               its last run counts (default 2)
+// - pause=US    microseconds of sleep before every run (default 0); with
+//               burst=1 the GPU is idle most of the time and its clock stays low
 // - task=K      task increment (default 4, as the engine's)
 // - tiles=0|1   0: without the tile kernel (TILE.bin not read)
 // - check=C     experts of a rep checked with the CPU's kernel (default 2)
@@ -71,6 +74,7 @@
         .equ DP_DRY,            128
         .equ DP_SHOW,           136
         .equ DP_SAVE,           144             // PREFIX or 0
+        .equ DP_PAUSE,          152
 
         .equ DV_SB,             0               // bytes of a super-block of 4 rows
         .equ DV_EB,             8               // of an expert's packed matrix
@@ -101,7 +105,8 @@
         .equ DQB_ROWST,         (DV_BUF + 32 * 5)
         .equ DQB_WORKT,         (DV_BUF + 32 * 6)
         .equ DQB_OUTT,          (DV_BUF + 32 * 7)
-        .equ DV_SIZE,           (DV_BUF + 32 * 8)
+        .equ DV_T0,             (DV_BUF + 32 * 8)       // rep 2's start
+        .equ DV_SIZE,           (DV_T0 + 8)
 
         .equ DT_SPLIT,          0               // a rep's times (ns) and clocks:
         .equ DT_CLEAN,          8               // mm_dq's rows, their cleaning
@@ -192,7 +197,11 @@ cmd_dq:
         bl      hello_freq
 4:      mov     x23, #1                         // the reps
 5:      str     x23, [x19, #DV_REP]
-        bl      dq_rep
+        cmp     x23, #2
+        b.ne    51f
+        bl      sys_clock_ns
+        str     x0, [x19, #DV_T0]
+51:     bl      dq_rep
         cbz     x0, 8f
         ldr     x9, [x22, #DP_REPS]
         add     x23, x23, #1
@@ -280,8 +289,11 @@ dq_sizes:
         mul     x14, x14, x15
         str     x14, [x20, #DV_TB]
         str     x5, [x20, #(DQB_WEIGHTS + 16)]  // the buffers' bytes
-        add     x15, x1, x1, lsl #2             // 5 K a group of 4 slots
-        mul     x15, x15, x10
+        add     x15, x1, x1, lsl #2             // 10 K a group of 8 slots
+        lsl     x15, x15, #1
+        add     x16, x10, #1
+        lsr     x16, x16, #1
+        mul     x15, x15, x16
         str     x15, [x20, #(DQB_ROWS + 16)]
         lsl     x11, x11, #4
         str     x11, [x20, #(DQB_WORK + 16)]
@@ -666,7 +678,7 @@ dq_descs:
         ldr     x1, =0x3F3F3F3F0F0F0F0F
         stp     x0, x1, [x12, #32]
         ldr     x0, [x9, #DV_SB]
-        mov     x1, #1280
+        mov     x1, #2560
         orr     x0, x0, x1, lsl #32
         stp     x0, xzr, [x12, #48]
         add     x12, x11, #DQD_FAUT             // the tile kernel: out, tiles, rows,
@@ -751,10 +763,10 @@ dq_pick:
         ldp     x29, x30, [sp], #64
         ret
 
-// void dq_rows(void): mm_dq's rows, by gx_split (DT_SPLIT), and out of the
-// CPU's caches (DT_CLEAN)
+// void dq_rows(void): mm_dq's rows, by gx_split8 (DT_SPLIT; the slots that the
+// last group lacks take the last slot's), and out of the CPU's caches (DT_CLEAN)
 dq_rows:
-        stp     x29, x30, [sp, #-96]!
+        stp     x29, x30, [sp, #-128]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -764,27 +776,30 @@ dq_rows:
         mov     x24, x0
         ldr     x21, [x19, #DV_STOK]
         ldr     x22, [x19, #DQB_ROWS]
-        ldr     x23, [x19, #DV_NSLOT]
-1:      ldr     x9, [x19, #DV_TOKR]
+        ldr     x23, [x19, #DV_NSLOT]           // slots left
+1:      add     x1, sp, #64                     // the rows of a group's 8
+        ldr     x9, [x19, #DV_TOKR]
         ldr     x10, [x19, #DV_ROW]
-        ldp     w11, w12, [x21], #8
-        ldp     w13, w14, [x21], #8
-        madd    x11, x11, x10, x9
-        madd    x12, x12, x10, x9
+        sub     x11, x23, #1
+        mov     x12, #0
+2:      cmp     x12, x11
+        csel    x13, x12, x11, lo
+        ldr     w13, [x21, x13, lsl #2]
         madd    x13, x13, x10, x9
-        madd    x14, x14, x10, x9
-        stp     x11, x12, [sp, #64]
-        stp     x13, x14, [sp, #80]
+        str     x13, [x1, x12, lsl #3]
+        add     x12, x12, #1
+        cmp     x12, #8
+        b.lo    2b
+        add     x21, x21, #32
         mov     x0, x22
-        add     x1, sp, #64
         ldr     x2, [x20, #DP_K]
         ldr     x3, [x20, #DP_Q5K]
-        bl      gx_split
+        bl      gx_split8
         ldr     x9, [x20, #DP_K]
         add     x9, x9, x9, lsl #2
-        add     x22, x22, x9
-        subs    x23, x23, #4
-        b.hi    1b
+        add     x22, x22, x9, lsl #1
+        subs    x23, x23, #8
+        b.gt    1b
         bl      sys_clock_ns
         sub     x9, x0, x24
         mov     x24, x0
@@ -800,11 +815,12 @@ dq_rows:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #128
         ret
 
 // void dq_work(void): mm_dq's work list (its header): by expert, 32 rows, then
-// slots: 8 at a time in two warps of 16 rows, 4 left over in one of 32
+// slots: a whole group of 8 of the rows' in two warps of 16 rows, half of one (the
+// expert's first 4 slots after an odd number of halves, or its last 4) in one of 32
 dq_work:
         ADR_L   x9, dv
         ADR_L   x10, dp
@@ -824,7 +840,8 @@ dq_work:
 2:      mov     w4, #0                          // slot
 3:      add     w5, w17, w4
         sub     w6, w13, w4
-        cmp     w6, #8
+        tst     w5, #7
+        ccmp    w6, #8, #0, eq                  // (else: lower)
         b.lo    4f
         mov     w6, #2
         add     w7, w3, #16
@@ -987,7 +1004,7 @@ dq_table:
 // mm_dq (tile = 0) or of the tile kernel completed, each of its burst=B runs;
 // t[0], t[1] = the last one's time (ns) and cycles
 dq_dispatch:
-        stp     x29, x30, [sp, #-64]!
+        stp     x29, x30, [sp, #-80]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -995,7 +1012,22 @@ dq_dispatch:
         mov     x23, x1
         ADR_L   x9, dp
         ldr     x24, [x9, #DP_BURST]
-1:      ADR_L   x9, gpu_st                      // the timestamps: all ones until
+1:      ADR_L   x9, dp                          // the pause: a poll of nothing
+        ldr     x9, [x9, #DP_PAUSE]
+        cbz     x9, 11f
+        ldr     x10, =1000000
+        udiv    x11, x9, x10
+        msub    x9, x11, x10, x9
+        mov     x10, #1000
+        mul     x9, x9, x10
+        stp     x11, x9, [sp, #64]
+        mov     x0, #0
+        mov     x1, #0
+        add     x2, sp, #64
+        mov     x3, #0
+        mov     x4, #0
+        SYSCALL SYS_ppoll
+11:     ADR_L   x9, gpu_st                      // the timestamps: all ones until
         ldr     x20, [x9, #GS_EVT_CPU]          // written
         add     x20, x20, #TS_AREA
         mov     x10, #-1
@@ -1062,7 +1094,7 @@ dq_dispatch:
 9:      ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #80
         ret
 
 // uint64 dq_diff(const uint32 *a x0, const uint32 *b x1, uint64 words x2) ->
@@ -1453,6 +1485,7 @@ dq_means:
         ADR_L   x0, ds
         mov     x2, #0
         bl      dq_put
+        bl      dq_busy
 1:      ADR_L   x9, dp
         ldr     x10, [x9, #DP_DRY]
         cbnz    x10, 3f
@@ -1465,6 +1498,38 @@ dq_means:
         DQ_TEXT s_dq_right2
 3:      ldp     x29, x30, [sp], #16
         ret
+
+// void dq_busy(void): how long the reps from the second on took, and the GPU's
+// part of it, each dispatch's last time for all of its burst
+dq_busy:
+        ADR_L   x9, dp
+        ldr     x10, [x9, #DP_DRY]
+        cbnz    x10, 1f
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        bl      sys_clock_ns
+        ADR_L   x9, dv
+        ldr     x9, [x9, #DV_T0]
+        sub     x19, x0, x9
+        DQ_TEXT s_dq_b1
+        mov     x0, x19
+        bl      put_ms
+        DQ_TEXT s_dq_b2
+        ADR_L   x9, ds
+        ldr     x0, [x9, #DT_DQ]
+        ldr     x10, [x9, #DT_TK]
+        add     x0, x0, x10
+        ADR_L   x9, dp
+        ldr     x10, [x9, #DP_BURST]
+        mul     x0, x0, x10
+        mov     x10, #100
+        mul     x0, x0, x10
+        mov     x1, x19
+        bl      dq_pr
+        DQ_TEXT s_dq_b3
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+1:      ret
 
 // uint64 dq_save_all(void) -> 1 when save=PREFIX's files are written (or there
 // is none)
@@ -1582,6 +1647,7 @@ dq_keys:
         .quad s_dk_slots, DP_SLOTS, 1, MAX_BATCH, 0
         .quad s_dk_reps, DP_REPS, 1, 1000, 0
         .quad s_dk_burst, DP_BURST, 1, 1000, 0
+        .quad s_dk_pause, DP_PAUSE, 0, 1000000, 0
         .quad s_dk_tokens, DP_TOK, 1, 4096, 0
         .quad s_dk_check, DP_CHECK, 0, 256, 0
         .quad s_dk_tiles, DP_TILES, 0, 1, 0
@@ -1603,6 +1669,7 @@ s_dk_experts:   .asciz "experts"
 s_dk_slots:     .asciz "slots"
 s_dk_reps:      .asciz "reps"
 s_dk_burst:     .asciz "burst"
+s_dk_pause:     .asciz "pause"
 s_dk_tokens:    .asciz "tokens"
 s_dk_check:     .asciz "check"
 s_dk_tiles:     .asciz "tiles"
@@ -1649,6 +1716,9 @@ s_dq_cpu2:      .asciz " GOPS\n"
 s_dq_d1:        .asciz "dq: words of mm_dq that differ: from the tile kernel's "
 s_dq_d2:        .asciz ", from the CPU's "
 s_dq_d3:        .asciz "; the first is word "
+s_dq_b1:        .asciz "dq: these reps took "
+s_dq_b2:        .asciz " ms, the GPU at work "
+s_dq_b3:        .asciz " % of them\n"
 s_dq_right:     .asciz "dq: in every rep mm_dq's outputs have the tile kernel's bits\n"
 s_dq_right2:    .asciz "dq: in every rep they have the CPU kernel's bits for the experts checked\n"
 
@@ -1657,6 +1727,7 @@ s_dq_right2:    .asciz "dq: in every rep they have the CPU kernel's bits for the
 dp:             .quad 0, 2048, 1024, 512        // q5k, k, m, mb
                 .quad 64, 8, 8, 2, 64, 2        // experts, slots, reps, burst, tokens, check
                 .quad 1, 4, 1, 0, 0, 1, 0, 1, 0 // tiles, task, seed, gpu, thp, rand, dry, show, save
+                .quad 0                         // pause
 
         .bss
         .balign 64

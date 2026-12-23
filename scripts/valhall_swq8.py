@@ -8,15 +8,13 @@ The SwiGLU-and-quantization kernel of aarch64/shaders/KERNELS.md section 12
     the IEEE division), bit for bit;
   - reference: silu_mul_cpu then quantize_core (valhall_qk.quantize_x) per slot, into
     the grouped rows that mm_q*_dn reads (valhall_qk.group_rows), or with --rows q4k or
-    q5k into mm_dq's (valhall_dq.split_rows, the bytes of gx_split);
+    q5k into mm_dq's (valhall_dq.split_rows, the bytes of gx_split8);
   - the kernel run in the emulator on mm_q4k_gu-shaped outputs, compared with the
     reference byte for byte;
-  - with --write, the files of a case for gputest's kq mode (KERNELS.md section 11);
-  - with --cost, what a group of 4 slots takes, for every form: the instructions by unit
-    from the listing, the lines of 64 bytes from the addresses of a run.
+  - with --write, the files of a case for gputest's kq mode (KERNELS.md section 11).
 
   python3 -I scripts/valhall_swq8.py [--rows grouped|q4k|q5k] [--E 512] [--slots 8] [--seed 1]
-      [--write PREFIX [--gu FILE] [--emulate] | --cost]
+      [--write PREFIX [--gu FILE] [--emulate]]
 """
 
 import argparse
@@ -42,10 +40,10 @@ C6, C5, C4, C3, C2 = (f32(0.0013888889225199819), f32(0.008333333767950535), f32
                       f32(0.1666666716337204), f32(0.5))
 INV127 = f32(0.007874015748031496)       # q8_consts of aarch64/matmul.s
 ROWS = ('grouped', 'q4k', 'q5k')         # -DROWS: mm_q*_dn's rows, mm_dq's for a Q4_K or a Q5_K down
-# valhall_test.py's cases per form: (E or None for the variant's own, slots, seed); with E 256
-# and 12 slots half a workgroup, with E 768 a quarter of the threads are past the end
+# valhall_test.py's cases per form: (E or None for the variant's own, slots, seed). With 20 and
+# 4 slots half a group of 8 has no owner, with E 768 a quarter of the threads no block
 TEST_CASES = {'grouped': [(None, 8, 1)]}
-TEST_CASES['q4k'] = TEST_CASES['q5k'] = [(None, 8, 1), (256, 12, 2), (768, 4, 3)]
+TEST_CASES['q4k'] = TEST_CASES['q5k'] = [(None, 8, 1), (256, 20, 2), (768, 4, 3)]
 
 
 def bits(x):
@@ -68,8 +66,11 @@ def fau(slots):
             pair(0x3FFFFFFF, 0x3F000001)]
 
 
-def workgroups(slots, E):
-    return -(-slots * threads_per_slot(E) // 64)
+def workgroups(slots, E, rows='grouped'):
+    """Workgroups of 64 threads: B threads a slot, for mm_dq's rows of whole groups of 8 slots."""
+    if rows != 'grouped':
+        slots += -slots % 8
+    return (slots * threads_per_slot(E) + 63) // 64
 
 
 def silu_mul_cpu(g, u):
@@ -98,23 +99,17 @@ def silu_mul_cpu(g, u):
 
 
 def reference(gu, E, rows='grouped'):
-    """mm_q4k_gu's outputs [slots][2E] (gate, then up) -> the rows that down reads."""
+    """mm_q4k_gu's outputs [slots][2E] (gate, then up) -> the rows that down reads. In mm_dq's
+    rows the last group of 8 slots is whole: slots past the end repeat the last one."""
     sw = silu_mul_cpu(gu[:, :E].astype(f32), gu[:, E:].astype(f32))
-    xq, xs, xf = vq.quantize_x(sw)
-    return vq.group_rows(xq, xs, xf) if rows == 'grouped' else vdq.split_rows(rows, xq, xs, xf)
+    x = vq.quantize_x(sw)
+    if rows == 'grouped':
+        return vq.group_rows(*x)
+    n = len(gu)
+    return vdq.split_rows(rows, *(a[np.minimum(np.arange(n + -n % 8), n - 1)] for a in x))
 
 
-class Messages(ve.Emulator):
-    """The emulator, noting of every message: the warp, load or store, its 64-byte lines."""
-    log = None
-
-    def _mem_hazard(self, w, op, kind, ranges, mask):
-        if self.log is not None:
-            self.log.append(((w.wg, w.index), kind, {a >> 6 for lo, hi in ranges for a in (lo, hi - 1)}))
-        super()._mem_hazard(w, op, kind, ranges, mask)
-
-
-def run_kernel(gu, E, rows='grouped', log=None):
+def run_kernel(gu, E, rows='grouped'):
     """The kernel in the emulator on mm_q4k_gu's outputs [slots][2E] -> the rows. Both buffers
     have their exact size: a load or a store past an end stops the run."""
     prog = va.assemble_file(KERNEL, {'E': E, 'ROWS': rows}, 'swq8')
@@ -122,11 +117,10 @@ def run_kernel(gu, E, rows='grouped', log=None):
     mem = ve.Memory()
     src = mem.alloc(4 * gu.size)
     mem.write(src, gu.astype(f32).reshape(-1).view(np.uint8))
-    out_bytes = n // 4 * (6 if rows == 'grouped' else 5) * E
+    out_bytes = n // 4 * 6 * E if rows == 'grouped' else (n + 7) // 8 * 10 * E
     out = mem.alloc(out_bytes, fill=0xEE)
-    emu = Messages(prog.code(), regs=64, preload_mask=prog.preload_mask(), wg_size=(64, 1, 1))
-    emu.log = log
-    emu.run((workgroups(n, E), 1, 1), [src, out] + fau(n), mem)
+    emu = ve.Emulator(prog.code(), regs=64, preload_mask=prog.preload_mask(), wg_size=(64, 1, 1))
+    emu.run((workgroups(n, E, rows), 1, 1), [src, out] + fau(n), mem)
     return np.frombuffer(bytes(mem.u32(out, out_bytes // 4).view(np.uint8)), dtype=np.uint8)
 
 
@@ -175,26 +169,6 @@ def check(E, n, seed, verbose=True, rows='grouped'):
     return 0 if same.all() else 1
 
 
-def show_cost(E):
-    """Per form and group of 4 slots: the instructions by unit, a core's cycles for issue (4 fetch
-    units), for the SFU (a quarter rate) and for the messages (4 each, or one per line of 64
-    bytes if it is more), and the lines written, by one warp or by several."""
-    for rows in ROWS:
-        units, issue, _ = va.cost(va.assemble_file(KERNEL, {'E': E, 'ROWS': rows}, 'swq8').instrs)
-        log = []
-        run_kernel(make_gu(4, E, 1), E, rows, log)
-        warps = len({w for w, _, _ in log})
-        ls = {kind: sum(max(4, len(lines)) for _, k, lines in log if k == kind) for kind in ('load', 'store')}
-        by = {}
-        for w, kind, lines in log:
-            if kind == 'store':
-                for a in lines:
-                    by.setdefault(a, set()).add(w)
-        print(f'{rows}: a warp: ' + ', '.join(f'{u} {c}' for u, c in units.items()) + f'; 4 slots ({warps} warps): '
-              f'issue {issue * warps / 4:.0f}, SFU {units["sfu"] * warps}, LS {ls["load"]} + {ls["store"]} cycles '
-              f'of a core; {len(by)} lines written, {sum(len(v) > 1 for v in by.values())} of them by several warps')
-
-
 def write_case(prefix, E, gu, emulate=False, rows='grouped'):
     """Files for gputest's kq mode: PREFIX.in (in0, f32 [slots][2E]), PREFIX.expect (the rows,
     the CPU's bytes) and PREFIX.txt (the parameters, with the uniforms)."""
@@ -202,7 +176,7 @@ def write_case(prefix, E, gu, emulate=False, rows='grouped'):
     want = reference(gu, E, rows)
     gu.astype(f32).tofile(f'{prefix}.in')
     want.tofile(f'{prefix}.expect')
-    info = dict(E=E, rows=rows, slots=n, wgs=workgroups(n, E), out_bytes=len(want), in_bytes=4 * gu.size,
+    info = dict(E=E, rows=rows, slots=n, wgs=workgroups(n, E, rows), out_bytes=len(want), in_bytes=4 * gu.size,
                 fau=','.join(['in0', 'out'] + [f'0x{c:x}' for c in fau(n)]))
     with open(f'{prefix}.txt', 'w') as f:
         for k, v in info.items():
@@ -221,10 +195,7 @@ def main():
     ap.add_argument('--write', metavar='PREFIX')
     ap.add_argument('--gu', help='with --write: mm_q4k_gu outputs (f32 [slots][2E]) instead of random ones')
     ap.add_argument('--emulate', action='store_true')
-    ap.add_argument('--cost', action='store_true', help='only what a group of 4 slots takes, for every form')
     args = ap.parse_args()
-    if args.cost:
-        return show_cost(args.E)
     if args.write:
         gu = (np.fromfile(args.gu, f32).reshape(-1, 2 * args.E) if args.gu
               else make_gu(args.slots, args.E, args.seed))

@@ -26,16 +26,20 @@
 ; thread past the last block or slot does the last one again and stores the same
 ; bytes.
 ;
-; -DROWS=q4k or q5k: the same numbers as the rows of mm_dq (its header: 5 E bytes per
-; group of 4 slots, as gx_split of aarch64/gxsplit.s writes them), for a Q4_K or a Q5_K
-; down. Per pair of blocks 320 bytes: 160 for the lanes of parity 0, then 160 for
-; parity 1; in those of parity P, 64 per block: the k-groups (4 int8) P, P + 2, P + 4,
-; P + 6 of the slots 0-3 (P = 1: of 2, 3, 0, 1), 16 bytes a slot; q5k: P, P + 2 of the
-; four slots, then P + 4, P + 6. After the two blocks (at 128) xs, xf of the slots 2 P
-; and 2 P + 1 for the first block, then for the second.
-; There a warp takes 4 blocks of the 4 slots of a group: thread t does slot t & 3 of
-; group t >> (log2(B) + 2), block (t >> 2) & (B - 1). So a warp writes whole lines, and
-; no line is written by two warps. The launch is the same, but for u1.
+; -DROWS=q4k or q5k: the same numbers as the rows of mm_dq (its header: 10 E bytes per
+; group of 8 slots, as gx_split8 of aarch64/gxsplit.s writes them), for a Q4_K or a Q5_K
+; down. Block b of a group is 5 lines of 64 bytes at 320 b, each of them 16 bytes at
+; 32 h + 16 P for half h of the group and the lanes of parity P: lines 0-3 the k-groups (4
+; int8) P, P + 2, P + 4, P + 6 of the half's slot j ^ 2 P in line j (q5k: lines 0 and 1 the
+; k-groups P, P + 2 of its slots 2 P and 2 P + 1, and of the other two, lines 2 and 3 P + 4
+; and P + 6), line 4 xs, xf of its slots 2 P and 2 P + 1.
+; There a warp does 2 blocks of the 8 slots of a group: thread t the slot 2 u + e of half h,
+; u = t & 1, h = (t >> 1) & 1, e = (t >> 2) & 1, in block (t >> 3) & (B - 1) of group
+; t >> (log2(B) + 3). So the four lanes of a quad (one e and block) store the four quarters
+; of a line at once: the lanes with u = 1 load every two k-groups in the other order, which
+; puts their odd k-groups where the others have the even ones. No line is written by two
+; warps. A slot past the last one (slots a multiple of 4, not of 8) reads the last slot
+; again. The launch is the same, but for u1 and ceil(slots / 8) * B / 8 workgroups.
 ;
 ; Launch:
 ;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60
@@ -45,6 +49,10 @@
 ;         group of 4 slots: 4 rows of 5 E/4 bytes, then the table: 6 E bytes),
 ;         u2.w0 = slots (a multiple of 4), u3-u15 the constants of KERNELS.md
 ;         section 12
+; The loads spread a quad over 4 lines, as each lane has a block of its own: 1024 cycles of
+; a core per 4 slots of E = 512, for about 1600 of instructions (scripts/valhall_cost.py).
+; Four lanes on one block would load a line at a time, but would have to put its max and its
+; sum together and make its scale four times.
 ; Check: scripts/valhall_swq8.py runs it in the emulator against the CPU's steps
 ; ([--rows q4k|q5k]).
 
@@ -61,7 +69,7 @@
 .if ROWS != "q4k" and ROWS != "q5k"
 .error ROWS must be grouped, q4k or q5k
 .endif
-.fau 1 out mm_dq's rows, 5 E bytes per group of 4 slots
+.fau 1 out mm_dq's rows, 10 E bytes per group of 8 slots
 .endif
 .fau 2 n w0 = slots
 .fau 3 ex w0 = 0x42AEAC50 (87.33654, -exp_lo), w1 = log2e
@@ -95,10 +103,22 @@
 .if ROWS == "grouped"
 .meta row_stride {RS}
 .set XF 44
+.set P 61
+.irp j, 0, 1, 2, 3
+.set B\j 56
+.set A\j {16 * \j}
+.endr
 .else
 .meta rows {ROWS}
-.meta group_bytes {5 * E}
+.meta group_bytes {10 * E}
 .set XF 35
+.set P 55
+; the pointer and the offset of the k-group (4 values) that goes to registers 4 j ..: every
+; second one of a line from the other pointer, so u swaps the two of a pair
+.irp j, 0, 1, 2, 3
+.set B\j {56 + 2 * (\j & 1)}
+.set A\j {32 * (\j >> 1)}
+.endr
 .endif
 .meta threads_per_slot {1 << LB}
 
@@ -108,8 +128,8 @@
 ;   up r32-r47, temporaries r48-r59 (a whole 64-byte line per load group: each line once)
 ;   r56:r57 the slot's block in the input   r60 the thread   r61 slot p   r62 block b
 ;   quantization: r32 amax, r34 xs, r40 inv, r42 the sum, r44 xf, r48-r55 the packed int8
-;   mm_dq's rows: r60 the slot in its group (p & 3), r63 the group; r35 xf; r48-r51 the even
-;   k-groups, r52-r55 the odd ones
+;   mm_dq's rows: r58:r59 as r56:r57, for the second of every two k-groups; r60 32 h + 16 u,
+;   r61 e, r63 the group; r35 xf; r48-r51 the k-groups of parity u, r52-r55 the others
 
 ; silu(g) * up of r\g, r\u into r\o (which may be r\g), the CPU's silu_mul step by step;
 ; temporaries r\t .. r\t + 11
@@ -163,46 +183,57 @@
     IADD_IMM.i32 r52, n.w0, #0xFFFFFFFF
     CSEL.u32.gt r61, r61, r52, r52, r61                  ; p
 .else
-    ; block b = min((t >> 2) & (B - 1), E/32 - 1), group g = min(t >> (LB + 2), slots / 4 - 1),
-    ; slot p = 4 g + (t & 3); the input as above
+    ; block b = min((t >> 3) & (B - 1), E/32 - 1), group o = t >> (LB + 3) (its 8 B threads
+    ; are whole workgroups: none is past the last group), the input's slot
+    ; p = min(8 o + 4 h + 2 u + e, slots - 1)
     IADD_IMM.i32 r52, 0x0, #{(1 << LB) - 1}
-    RSHIFT_AND.i32 r62, r60, 0x3020100.b22, r52
+    RSHIFT_AND.i32 r62, r60, 0x3020100.b33, r52
     IADD_IMM.i32 r52, 0x0, #{NB - 1}
     CSEL.u32.gt r62, r62, r52, r52, r62                  ; b
-    IADD_IMM.i32 r52, 0x0, #{LB + 2}
-    RSHIFT_AND.i32 r63, r60, r52.b00, 0xFFFFFFFF
-    IADD_IMM.i32 r52, n.w0, #0xFFFFFFFF
-    RSHIFT_AND.i32 r52, r52, 0x3020100.b22, 0xFFFFFFFF   ; slots / 4 - 1
-    CSEL.u32.gt r63, r63, r52, r52, r63                  ; g
-    IADD_IMM.i32 r52, 0x0, #3
-    LSHIFT_AND.i32 r60, r60, 0x0.b00, r52                ; q = t & 3
-    LSHIFT_OR.i32 r61, r63, 0x3020100.b22, r60           ; p
+    IADD_IMM.i32 r52, 0x0, #{LB + 3}
+    RSHIFT_AND.i32 r63, r60, r52.b00, 0xFFFFFFFF         ; o
+    IADD_IMM.i32 r54, n.w0, #0xFFFFFFFF                  ; slots - 1
+    RSHIFT_AND.i32 r50, 0x1000000, 0x1B1A1918.b00, r60   ; u
+    RSHIFT_AND.i32 r51, r60, 0x3020100.b11, 0xFFFFFFFF
+    RSHIFT_AND.i32 r51, 0x1000000, 0x1B1A1918.b00, r51   ; h
+    RSHIFT_AND.i32 r61, r60, 0x3020100.b22, 0xFFFFFFFF
+    RSHIFT_AND.i32 r61, 0x1000000, 0x1B1A1918.b00, r61   ; e
+    LSHIFT_OR.i32 r60, r51, 0x3020100.b11, r50           ; 2 h + u
+    LSHIFT_OR.i32 r55, r60, 0x3020100.b11, r61
+    LSHIFT_OR.i32 r55, r63, 0x3020100.b33, r55
+    CSEL.u32.gt r55, r55, r54, r54, r55                  ; p
 .endif
     IADD_IMM.i32 r52, 0x0, #{8 * E}
-    IMUL.i32 r52, r61, r52
+    IMUL.i32 r52, r{P}, r52
     LSHIFT_OR.i32 r53, r62, 0x07060504.b33, 0x0          ; 128 b
     IADD.u32 r52, r52, r53
     SHADDX.u64 [r56:r57], in, [r52:r53].w0, shift:0x0
+.if ROWS != "grouped"
+    IADD_IMM.i32 r52, 0x0, #1
+    ISUB.u32 r52, r52, r50
+    SHADDX.u64 [r58:r59], [r56:r57], [r52:r53].w0, shift:0x4   ; + 16 (1 - u)
+    SHADDX.u64 [r56:r57], [r56:r57], [r50:r51].w0, shift:0x4   ; + 16 u
+.endif
     ; values 0-15 (a 64-byte line of gate, one of up): gate in r0-r15, up in r16-r31; silu(g) up
     ; over the gate
 .irp j, 0, 1, 2, 3
-    LOAD.i128.unsigned.slot0 @r{4 * \j}:r{4 * \j + 1}:r{4 * \j + 2}:r{4 * \j + 3}, [r56:r57], offset:{16 * \j}
+    LOAD.i128.unsigned.slot0 @r{4 * \j}:r{4 * \j + 1}:r{4 * \j + 2}:r{4 * \j + 3}, [r{B\j}:r{B\j + 1}], offset:{A\j}
 .endr
 .irp j, 0, 1, 2
-    LOAD.i128.unsigned.slot0 @r{16 + 4 * \j}:r{17 + 4 * \j}:r{18 + 4 * \j}:r{19 + 4 * \j}, [r56:r57], offset:{4 * E + 16 * \j}
+    LOAD.i128.unsigned.slot0 @r{16 + 4 * \j}:r{17 + 4 * \j}:r{18 + 4 * \j}:r{19 + 4 * \j}, [r{B\j}:r{B\j + 1}], offset:{4 * E + A\j}
 .endr
-    LOAD.i128.unsigned.slot0.wait0 @r28:r29:r30:r31, [r56:r57], offset:{4 * E + 48}
+    LOAD.i128.unsigned.slot0.wait0 @r28:r29:r30:r31, [r{B3}:r{B3 + 1}], offset:{4 * E + A3}
 .irp v, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     SILU \v, {16 + \v}, \v, 32
 .endr
     ; values 16-31: gate in r16-r31, up in r32-r47; the pointer's registers are temporaries after
 .irp j, 0, 1, 2, 3
-    LOAD.i128.unsigned.slot0 @r{16 + 4 * \j}:r{17 + 4 * \j}:r{18 + 4 * \j}:r{19 + 4 * \j}, [r56:r57], offset:{64 + 16 * \j}
+    LOAD.i128.unsigned.slot0 @r{16 + 4 * \j}:r{17 + 4 * \j}:r{18 + 4 * \j}:r{19 + 4 * \j}, [r{B\j}:r{B\j + 1}], offset:{64 + A\j}
 .endr
 .irp j, 0, 1, 2
-    LOAD.i128.unsigned.slot0 @r{32 + 4 * \j}:r{33 + 4 * \j}:r{34 + 4 * \j}:r{35 + 4 * \j}, [r56:r57], offset:{4 * E + 64 + 16 * \j}
+    LOAD.i128.unsigned.slot0 @r{32 + 4 * \j}:r{33 + 4 * \j}:r{34 + 4 * \j}:r{35 + 4 * \j}, [r{B\j}:r{B\j + 1}], offset:{4 * E + 64 + A\j}
 .endr
-    LOAD.i128.unsigned.slot0.wait0 @r44:r45:r46:r47, [r56:r57], offset:{4 * E + 112}
+    LOAD.i128.unsigned.slot0.wait0 @r44:r45:r46:r47, [r{B3}:r{B3 + 1}], offset:{4 * E + 64 + A3}
 .irp v, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     SILU {16 + \v}, {32 + \v}, {16 + \v}, 48
 .endr
@@ -290,37 +321,36 @@
     MOV.i32 r17, r44
     STORE.i64.slot0.end @r16:r17, [r14:r15], offset:{4 * RS}
 .else
-    ; addresses: the pair of blocks P = (E/64) g + (b >> 1) at out + 320 P; its block s = b & 1: the
-    ; even k-groups of slot q at + 64 s + 16 q, the odd ones at + 160 + 64 s + 16 (q ^ 2) (q5k: 8 q,
-    ; 8 (q ^ 2), their second halves 32 bytes on); xs, xf at + 128 + 16 s + 160 (q >> 1) + 8 (q & 1)
-    IADD_IMM.i32 r1, 0x0, #{E >> 6}
-    IMUL.i32 r0, r63, r1
-    RSHIFT_AND.i32 r1, r62, 0x3020100.b11, 0xFFFFFFFF
-    IADD.u32 r0, r0, r1                                  ; P
+    ; addresses: block b of group o at out + 10 E o + 320 b. The k-groups of parity u: line e at
+    ; + 32 h + 16 u, the others: line e + 2 at + 32 h + 16 (1 - u) (q5k: + 8 e in the lines 0 and
+    ; 2, and 1 and 3); xs, xf: line 4 at + 32 h + 16 u + 8 e
+    IADD_IMM.i32 r0, 0x0, #{10 * E}
+    IMUL.i32 r0, r63, r0
     IADD_IMM.i32 r1, 0x0, #320
-    IMUL.i32 r0, r0, r1
-    SHADDX.u64 [r2:r3], out, [r0:r1].w0, shift:0x0       ; the pair
-    RSHIFT_AND.i32 r4, 0x1000000, 0x1B1A1918.b00, r62    ; s
-    SHADDX.u64 [r6:r7], [r2:r3], [r4:r5].w0, shift:0x6
-    IADD_IMM.i32 r1, 0x0, #2
-    LSHIFT_XOR.i32 r10, r60, 0x0.b00, r1                 ; q ^ 2
+    IMUL.i32 r1, r62, r1
+    IADD.u32 r0, r0, r1
+    SHADDX.u64 [r2:r3], out, [r0:r1].w0, shift:0x0
+    LSHIFT_OR.i32 r4, r60, 0x07060504.b00, 0x0           ; 32 h + 16 u
+    IADD_IMM.i32 r1, 0x0, #16
+    LSHIFT_XOR.i32 r6, r4, 0x0.b00, r1                   ; 32 h + 16 (1 - u)
+    LSHIFT_OR.i32 r12, r61, 0x3020100.b33, r4            ; + 8 e
 .if ROWS == "q4k"
-    SHADDX.u64 [r8:r9], [r6:r7], [r60:r61].w0, shift:0x4
-    SHADDX.u64 [r10:r11], [r6:r7], [r10:r11].w0, shift:0x4
+    LSHIFT_OR.i32 r4, r61, 0x07060504.b22, r4            ; + 64 e
+    LSHIFT_OR.i32 r6, r61, 0x07060504.b22, r6
+    SHADDX.u64 [r8:r9], [r2:r3], [r4:r5].w0, shift:0x0
+    SHADDX.u64 [r10:r11], [r2:r3], [r6:r7].w0, shift:0x0
     STORE.i128.slot0.wait0 @r48:r49:r50:r51, [r8:r9], offset:0
-    STORE.i128.slot0.wait0 @r52:r53:r54:r55, [r10:r11], offset:160
+    STORE.i128.slot0.wait0 @r52:r53:r54:r55, [r10:r11], offset:128
 .else
-    SHADDX.u64 [r8:r9], [r6:r7], [r60:r61].w0, shift:0x3
-    SHADDX.u64 [r10:r11], [r6:r7], [r10:r11].w0, shift:0x3
+    LSHIFT_OR.i32 r4, r61, 0x3020100.b33, r4
+    LSHIFT_OR.i32 r6, r61, 0x3020100.b33, r6
+    SHADDX.u64 [r8:r9], [r2:r3], [r4:r5].w0, shift:0x0
+    SHADDX.u64 [r10:r11], [r2:r3], [r6:r7].w0, shift:0x0
     STORE.i64.slot0.wait0 @r48:r49, [r8:r9], offset:0
-    STORE.i64.slot0.wait0 @r50:r51, [r8:r9], offset:32
-    STORE.i64.slot0.wait0 @r52:r53, [r10:r11], offset:160
+    STORE.i64.slot0.wait0 @r50:r51, [r8:r9], offset:128
+    STORE.i64.slot0.wait0 @r52:r53, [r10:r11], offset:64
     STORE.i64.slot0.wait0 @r54:r55, [r10:r11], offset:192
 .endif
-    SHADDX.u64 [r2:r3], [r2:r3], [r4:r5].w0, shift:0x4   ; + 16 s
-    LSHIFT_OR.i32 r12, r60, 0x3020100.b33, 0x0           ; 8 q
-    IADD_IMM.i32 r13, 0x0, #0xA8A00800                   ; byte q: 160 (q >> 1) + 8 (q & 1)
-    RSHIFT_AND.i32 r12, r13, r12.b00, bmask.w0
     SHADDX.u64 [r12:r13], [r2:r3], [r12:r13].w0, shift:0x0
-    STORE.i64.slot0.end @r34:r35, [r12:r13], offset:128
+    STORE.i64.slot0.end @r34:r35, [r12:r13], offset:256
 .endif

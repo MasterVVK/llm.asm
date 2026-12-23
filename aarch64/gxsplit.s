@@ -7,92 +7,115 @@
         .include "constants.s"
 
         .text
-        .global gx_split
+        .global gx_split8
 
-// GXS_SUB g, e, q5: sub-block e (0, 1) of pair g (0, 1) of the 4 slots: their
-// next 32 int8, 8 k-groups of 4, by the k-groups' parity: the even ones of
-// slots 0, 1, 2, 3 at pair g + 64 e, the odd ones of slots 2, 3, 0, 1 160 bytes
-// on; q5 = 1: the first two k-groups of the 4 slots, then their last two
-        .macro  GXS_SUB g, e, q5
-        ldp     q0, q1, [x4], #32
-        ldp     q2, q3, [x5], #32
-        ldp     q4, q5, [x6], #32
-        ldp     q6, q7, [x7], #32
-        uzp1    v16.4s, v0.4s, v1.4s            // slot 0: k-groups 0, 2, 4, 6
-        uzp2    v20.4s, v0.4s, v1.4s            // 1, 3, 5, 7
-        uzp1    v17.4s, v2.4s, v3.4s
-        uzp2    v21.4s, v2.4s, v3.4s
-        uzp1    v18.4s, v4.4s, v5.4s
-        uzp2    v22.4s, v4.4s, v5.4s
-        uzp1    v19.4s, v6.4s, v7.4s
-        uzp2    v23.4s, v6.4s, v7.4s
+// GXS_UZP s, a, b, e: the next 32 int8 of the slot at \s into v\a, v\b, then its
+// even k-groups (of 4) in v\e and its odd ones in v\b
+        .macro  GXS_UZP s, a, b, e
+        ldp     q\a, q\b, [\s], #32
+        uzp1    v\e\().4s, v\a\().4s, v\b\().4s
+        uzp2    v\b\().4s, v\a\().4s, v\b\().4s
+        .endm
+
+// GXS_ZIP a, b, t: the first 8 bytes of v\a, v\b in v\t, their last 8 in v\b
+        .macro  GXS_ZIP a, b, t
+        zip1    v\t\().2d, v\a\().2d, v\b\().2d
+        zip2    v\b\().2d, v\a\().2d, v\b\().2d
+        .endm
+
+// GXS_LINE p, at, a, b, c, d: a line of 4 q registers
+        .macro  GXS_LINE p, at, a, b, c, d
+        stp     q\a, q\b, [\p, #(\at)]
+        stp     q\c, q\d, [\p, #(\at + 32)]
+        .endm
+
+// GXS_SUB p, at, q5: a sub-block of the 8 slots, its 4 lines of int8 at \p + \at.
+// Line j: the even k-groups of slot j, the odd ones of slot j ^ 2, the same of
+// slots 4 + j and 4 + (j ^ 2); q5 = 1: lines 0 and 1 the first two of slots 0, 1
+// (even), 2, 3 (odd), 4, 5, 6, 7 and of 2, 3, 0, 1, 6, 7, 4, 5, then the last two
+        .macro  GXS_SUB p, at, q5
+        GXS_UZP x4, 0, 1, 24                    // slot i: even v(24 + i); odd v1, v3,
+        GXS_UZP x5, 2, 3, 25                    // v5, v7, v17, v19, v21, v23
+        GXS_UZP x6, 4, 5, 26
+        GXS_UZP x7, 6, 7, 27
+        GXS_UZP x8, 16, 17, 28
+        GXS_UZP x9, 18, 19, 29
+        GXS_UZP x10, 20, 21, 30
+        GXS_UZP x11, 22, 23, 31
         .if \q5
-        zip1    v0.2d, v16.2d, v17.2d
-        zip1    v1.2d, v18.2d, v19.2d
-        zip2    v2.2d, v16.2d, v17.2d
-        zip2    v3.2d, v18.2d, v19.2d
-        zip1    v4.2d, v22.2d, v23.2d
-        zip1    v5.2d, v20.2d, v21.2d
-        zip2    v6.2d, v22.2d, v23.2d
-        zip2    v7.2d, v20.2d, v21.2d
-        stp     q0, q1, [x0, #(320 * \g + 64 * \e)]
-        stp     q2, q3, [x0, #(320 * \g + 64 * \e + 32)]
-        stp     q4, q5, [x0, #(320 * \g + 64 * \e + 160)]
-        stp     q6, q7, [x0, #(320 * \g + 64 * \e + 192)]
+        GXS_ZIP 24, 25, 0                       // slots 0, 1 even
+        GXS_ZIP 5, 7, 2                         // 2, 3 odd
+        GXS_ZIP 28, 29, 4                       // 4, 5 even
+        GXS_ZIP 21, 23, 6                       // 6, 7 odd
+        GXS_ZIP 26, 27, 16                      // 2, 3 even
+        GXS_ZIP 1, 3, 18                        // 0, 1 odd
+        GXS_ZIP 30, 31, 20                      // 6, 7 even
+        GXS_ZIP 17, 19, 22                      // 4, 5 odd
+        GXS_LINE \p, \at, 0, 2, 4, 6
+        GXS_LINE \p, (\at + 64), 16, 18, 20, 22
+        GXS_LINE \p, (\at + 128), 25, 7, 29, 23
+        GXS_LINE \p, (\at + 192), 27, 3, 31, 19
         .else
-        stp     q16, q17, [x0, #(320 * \g + 64 * \e)]
-        stp     q18, q19, [x0, #(320 * \g + 64 * \e + 32)]
-        stp     q22, q23, [x0, #(320 * \g + 64 * \e + 160)]
-        stp     q20, q21, [x0, #(320 * \g + 64 * \e + 192)]
+        GXS_LINE \p, \at, 24, 5, 28, 21
+        GXS_LINE \p, (\at + 64), 25, 7, 29, 23
+        GXS_LINE \p, (\at + 128), 26, 1, 30, 17
+        GXS_LINE \p, (\at + 192), 27, 3, 31, 19
         .endif
         .endm
 
-// GXS_TAB a, b, at: xs, xf of the slots at a, b (their xs; xf is x9 bytes on)
-// for the next 4 sub-blocks: xs a, xf a, xs b, xf b of the first two at x0 + at,
-// of the others 320 bytes on
-        .macro  GXS_TAB a, b, at
-        ldr     q1, [\a, x9]
-        ldr     q0, [\a], #16
-        ldr     q3, [\b, x9]
-        ldr     q2, [\b], #16
-        zip1    v4.4s, v0.4s, v1.4s
-        zip2    v5.4s, v0.4s, v1.4s
-        zip1    v6.4s, v2.4s, v3.4s
-        zip2    v7.4s, v2.4s, v3.4s
-        zip1    v0.2d, v4.2d, v6.2d
-        zip2    v1.2d, v4.2d, v6.2d
-        zip1    v2.2d, v5.2d, v7.2d
-        zip2    v3.2d, v5.2d, v7.2d
-        stp     q0, q1, [x0, #\at]
-        stp     q2, q3, [x0, #(\at + 320)]
+// GXS_TAB s, t, o0, o1, o2, o3: xs, xf of the slots at \s, \t (their xs x12, their
+// xf x13 bytes on) for the next 4 sub-blocks: xs, xf of \s, xs, xf of \t for
+// sub-block e in v\o<e>; clobbers v24-v31
+        .macro  GXS_TAB s, t, o0, o1, o2, o3
+        ldr     q24, [\s, x12]
+        ldr     q25, [\s, x13]
+        ldr     q26, [\t, x12]
+        ldr     q27, [\t, x13]
+        zip1    v28.4s, v24.4s, v25.4s
+        zip2    v29.4s, v24.4s, v25.4s
+        zip1    v30.4s, v26.4s, v27.4s
+        zip2    v31.4s, v26.4s, v27.4s
+        zip1    v\o0\().2d, v28.2d, v30.2d
+        zip2    v\o1\().2d, v28.2d, v30.2d
+        zip1    v\o2\().2d, v29.2d, v31.2d
+        zip2    v\o3\().2d, v29.2d, v31.2d
         .endm
 
         .macro  GXS_LOOP q5
-1:      GXS_SUB 0, 0, \q5
-        GXS_SUB 0, 1, \q5
-        GXS_SUB 1, 0, \q5
-        GXS_SUB 1, 1, \q5
-        GXS_TAB x13, x14, 128                   // lane parity 0: slots 0, 1
-        GXS_TAB x15, x16, 288                   // 1: slots 2, 3
-        add     x0, x0, #640
+1:      add     x14, x0, #640
+        GXS_TAB x4, x5, 0, 4, 16, 20
+        GXS_TAB x6, x7, 1, 5, 17, 21
+        GXS_TAB x8, x9, 2, 6, 18, 22
+        GXS_TAB x10, x11, 3, 7, 19, 23
+        GXS_LINE x0, 256, 0, 1, 2, 3
+        GXS_LINE x0, 576, 4, 5, 6, 7
+        GXS_LINE x14, 256, 16, 17, 18, 19
+        GXS_LINE x14, 576, 20, 21, 22, 23
+        GXS_SUB x0, 0, \q5
+        GXS_SUB x0, 320, \q5
+        GXS_SUB x14, 0, \q5
+        GXS_SUB x14, 320, \q5
+        sub     x12, x12, #112                  // the int8 went 128 on, xs and xf
+        sub     x13, x13, #112                  // go 16
+        add     x0, x0, #1280
         subs    x2, x2, #128
         b.hi    1b
         ret
         .endm
 
-// void gx_split(void *group x0, const void *const rows[4] x1, uint64 K x2,
-// uint64 q5k x3): a group of 4 slots for mm_dq: 5 K bytes, from its slots' rows
-// as moe_q8_item leaves them: int8 [K], f32 xs [K / 32], xf [K / 32]. q5k: the
-// order of the Q5_K kernel's halves. K a multiple of 128. Leaf; clobbers x0-x16,
-// v0-v7, v16-v23.
-gx_split:
+// void gx_split8(void *group x0, const void *const rows[8] x1, uint64 K x2,
+// uint64 q5k x3): a group of 8 slots for mm_dq, 10 K bytes, from its slots' rows
+// as moe_q8_item leaves them: int8 [K], f32 xs [K / 32], xf [K / 32] (a row may be
+// given for several slots: at the end of a batch for the slots that nobody owns).
+// q5k: the order of the Q5_K kernel's halves. K a multiple of 128. Leaf; clobbers
+// x0-x14, v0-v7, v16-v31.
+gx_split8:
         ldp     x4, x5, [x1]
         ldp     x6, x7, [x1, #16]
-        lsr     x9, x2, #3                      // xf - xs
-        add     x13, x4, x2                     // the slots' xs
-        add     x14, x5, x2
-        add     x15, x6, x2
-        add     x16, x7, x2
+        ldp     x8, x9, [x1, #32]
+        ldp     x10, x11, [x1, #48]
+        mov     x12, x2                         // the slots' xs, their xf
+        add     x13, x2, x2, lsr #3
         cbnz    x3, 5f
         GXS_LOOP 0
 5:      GXS_LOOP 1

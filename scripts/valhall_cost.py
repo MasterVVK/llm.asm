@@ -41,7 +41,8 @@ def jobs(name, src, d):
     if name.startswith('dq'):
         import valhall_dq as vdq
         return [(f'{n} slots', f'{rows} rows x 64 k x {n} slots', 64 // rows * d['K'] // 64,
-                 lambda n=n: vdq.check(d['TYPE'], 64, d['K'], [n], 1, scatter=scatter, verbose=False))
+                 lambda n=n: vdq.check(d['TYPE'], 64, d['K'], [n], 1, scatter=scatter, verbose=False,
+                                       touch=d.get('TOUCH', 1)))
                 for n, rows in ((8, 16), (4, 32))]
     if name.startswith('swq8'):
         import valhall_swq8 as vs

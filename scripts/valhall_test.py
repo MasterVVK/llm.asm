@@ -391,7 +391,7 @@ IQ4_CASES = [(64, 256, [1, 4], 2, False, None), (128, 512, [7, 2], 3, False, Non
              (64, 512, [3], 8, False, (0, 0))]
 
 # mm_dq, per variant: (M, K or None for the variant's own, slots, seed, extreme, modes)
-DQ_CASES = [(64, None, [5, 12, 1], 1, False, '21'), (32, 512, [6, 3], 2, True, '21'),
+DQ_CASES = [(64, None, [5, 12, 1], 1, False, '21'), (32, 512, [3, 12, 2], 2, True, '21'),
             (32, 256, [9, 2], 3, True, '1'), (48, 256, [9, 2], 4, False, '2')]
 
 
@@ -442,7 +442,7 @@ def test_shaders(r):
             for M, K, slots, seed, extreme, modes in DQ_CASES:
                 K = K or defines['K']
                 fails = vdq.check(defines['TYPE'], M, K, slots, seed, extreme, defines.get('OUT') == 'scatter', modes,
-                                  verbose=False)
+                                  verbose=False, touch=defines.get('TOUCH', 1))
                 r.check(fails == 0, f'{name} (K {K}, M {M}, slots {slots}, seed {seed}, modes {modes}'
                                     f'{", extreme" if extreme else ""}): kernel vs the reference of the CPU kernels')
             continue
