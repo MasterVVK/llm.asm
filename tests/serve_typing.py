@@ -8,7 +8,7 @@ middle of the second one; then a question that is only pasted; words that go on,
 read; another client that types while a talk is going on; a question that comes while a part of it is being read, and a part
 that comes during an answer; what the server says about requests it cannot take. The answers tell something only when the
 model has finite logits for the text: a small one whose vocabulary is cut says one token for ever."""
-import http.client, json, os, subprocess, sys, threading, time
+import http.client, json, os, subprocess, sys, threading, time, urllib.request
 
 PORT = int(sys.argv[sys.argv.index("--port") + 1])
 N = int(os.environ.get("N") or 6)
@@ -62,6 +62,8 @@ try:
     for t in (Q[1][:20], Q[1][:14] + "рассвете оно ", Q[1][:9], Q[1][:33], Q[1][:33], Q[1][:47] + "  "): r = typed(talk, t); print("  ", repr(t), r)
     b2 = ask(talk, Q[1])
     check(b2[:2] == a2[:2] and b2[2] > a2[2], f"the second, changed on the way: the same answer, {b2[2]} of its {b2[1]} tokens known")
+    n = json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health"))["served"]
+    check(n == 4, f"the server counts its answers, not the parts of a question: {n}")
     long = " ".join(Q * 6)
     r = typed([], long); k = 1
     while r.get("more"): r = typed([], long); k += 1

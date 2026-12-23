@@ -151,7 +151,8 @@ class Engine:
         self.count = threading.Lock()   # of waiting
         self.lost = None        # stop()'s timer
         self.waiting = 0
-        self.served = 0
+        self.served = 0         # answers
+        self.part = False       # the request in progress: a question that is still being typed
         self.said = ""          # the last chat's text with its answer, as the template renders them
         self.marks = []         # places in it: (characters, the engine's tokens up to there, what must follow, a regexp)
         self.owner = (None, 0)  # who asked last, and when
@@ -172,6 +173,7 @@ class Engine:
         answer: what stays in the pipe would be the next request's."""
         data = text if isinstance(text, bytes) else utf8(text)
         self.marks = []
+        self.part = bool(flags & TYPING)
         ended = False
         try:
             self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0)) + draw + data)
@@ -200,7 +202,7 @@ class Engine:
         a, b = struct.unpack("<II", self.read(8))
         if a == MAGIC_END:
             n_prompt, n_gen, t_prompt, t_gen, npu, cached = struct.unpack("<IIQQII", self.read(32))
-            self.served += 1
+            self.served += not self.part            # (a part of a question is no answer)
             return ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
                             "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
                             "cached_tokens": cached})
