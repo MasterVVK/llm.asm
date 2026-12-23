@@ -282,11 +282,17 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_GPU]
         b       .Lnext
-.Lopt_gpushare: NEXT_ARG x0              // gpux.s: percent of a layer's pairs
+.Lopt_gpushare: NEXT_ARG x0              // gpux.s: percent of a layer's pairs,
+        ADR_L   x1, str_auto            // or "auto"
+        bl      gx_word_is
+        mov     x1, x0
+        mov     x0, #GX_SHARE_AUTO
+        cbnz    x1, 1f
+        ldr     x0, [x20, x21, lsl #3]
         bl      parse_u64
         cmp     x0, #100
         b.hi    .Lusage
-        ADR_L   x1, gx_share
+1:      ADR_L   x1, gx_share
         str     x0, [x1]
         b       .Lnext
 .Lopt_gpumin: NEXT_ARG x0                // gpux.s: shorter prompts without it
@@ -1555,9 +1561,9 @@ _start:
         //            tokens as text (tok_encode_bpe takes them out); flags
         //            bit 16: the text is the prompt's token IDs instead
         //            (u32 each); bit 15: this request's GPU share (bits 0-7,
-        //            percent, at most 100), --gpu-check (bit 8) and
-        //            --gpu-attn-cpu (bit 9), else those given at start (so 0:
-        //            the text, as at start), and with bit 11 the trunk's
+        //            percent, at most 100, or 255: auto), --gpu-check (bit
+        //            8) and --gpu-attn-cpu (bit 9), else those given at start
+        //            (so 0: the text, as at start), and with bit 11 the trunk's
         //            tokens by the whole head in spite of --head-pq; bit 10:
         //            v6 and v7, without the GPU in spite of --gpu; bit 12:
         //            v6 and v7, the prompt on the CPU in spite of --npu;
@@ -1671,8 +1677,9 @@ _start:
         ldr     x15, [x11, #16]
         tbz     w10, #15, 1f            // this request's GPU share and check,
         and     w12, w10, #0xff         // the attention's scores on the CPU
-        mov     w14, #100
-        cmp     w12, w14
+        mov     w14, #100               // (255: auto)
+        cmp     w12, #GX_SHARE_AUTO
+        ccmp    w12, w14, #0, ne
         csel    w12, w12, w14, ls
         ubfx    w13, w10, #8, #1
         ubfx    w15, w10, #9, #1
@@ -2819,6 +2826,7 @@ flg_npumem: .asciz "--npu-mem"
 flg_npumin: .asciz "--npu-min"
 flg_gpu: .asciz "--gpu"
 flg_gpushare: .asciz "--gpu-share"
+str_auto:   .asciz "auto"
 flg_gpumin: .asciz "--gpu-min"
 flg_gpucpu: .asciz "--gpu-cpu"
 flg_gpucpus: .asciz "--gpu-cpus"
@@ -2930,7 +2938,7 @@ msg_usage:
         .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 42)\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
-        .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default 50)\n"
+        .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the last layer's times)\n"
         .ascii "  --gpu-min <n>        With --gpu: Qwen3.6/Qwen4 prompts of fewer tokens without the GPU (default 128)\n"
         .ascii "  --gpu-cpus <list>    With --gpu: the CPUs of the GPU thread (the first) and of its helpers, which make the\n"
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"

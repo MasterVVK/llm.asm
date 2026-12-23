@@ -231,6 +231,7 @@
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
         .equ MAX_BATCH,         32              // prompt tokens per weight pass, at most
+        .equ GX_SHARE_AUTO,     255             // --gpu-share auto (gpux.s)
         .equ NPU_BATCH,         256             // with --npu (npu.s): the fp16 tiles of
                                                 // the NPU need passes of a few hundred
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU

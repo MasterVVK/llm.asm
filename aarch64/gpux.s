@@ -106,7 +106,12 @@
         .equ GX_MAX_BATCH,    16                // batches a layer
         .equ GX_EXP_MAX,      128               // experts a batch (1024 / 8)
         .equ GX_MIN_TOKENS,   8                 // fewer: the expert stays on the CPU
-        .equ GX_SHARE_DEF,    50                // % of a layer's pairs (--gpu-share)
+        .equ GX_SHARE_DEF,    GX_SHARE_AUTO     // % of a layer's pairs (--gpu-share)
+        .equ GX_AS_ALL,       (100 * 256)       // auto (gx_adapt): 1/256 percent;
+        .equ GX_AS_DEF,       (62 * 256)        // the first layer's,
+        .equ GX_AS_MIN,       (10 * 256)        // the least, the most,
+        .equ GX_AS_MAX,       (95 * 256)
+        .equ GX_AS_STEP,      (10 * 256)        // the most from layer to layer
         .equ GX_THREADS_MAX,  8                 // the GPU thread and its helpers
         .equ GX_SEGS_MAX,     4                 // segments of a job of the threads
         .equ GX_IMPORT_MAX,   (1 << 30)         // bytes of buf_my imported at most
@@ -331,6 +336,7 @@
         .global gpux_init, gpux_select, gpux_wait, gpux_report, gpux_close
         .global gpux_pbegin, gpux_pple, gpux_pcheck, gpux_pfin, gx_pchunk
         .global gx_on, gx_share, gx_sel, gx_kdir, gx_verbose, gx_parse_cpus
+        .global gx_word_is
         .global gx_min, gx_none, gpux_hold, gpux_free
         .global gpux_check, gx_check, gx_nosw, gx_nosc, gx_warm_ms
         .global gpux_rbegin, gpux_rpost, gpux_rwait, gpux_rcheck, gpux_rend
@@ -579,10 +585,14 @@ gpux_init:
         mov     x0, #2
         ADR_L   x9, gx_share
         ldr     x1, [x9]
+        cmp     x1, #GX_SHARE_AUTO
+        b.eq    711f
         bl      write_u64
         mov     x0, #2
         ADR_L   x1, gxm_share
-        bl      write_cstr
+        b       712f
+711:    ADR_L   x1, gxm_shauto
+712:    bl      write_cstr
         ADR_L   x9, gx_kernel
         ldr     x9, [x9]
         cbz     x9, 8f
@@ -1404,9 +1414,16 @@ gpux_select:
         ldr     w22, [x27, x28, lsl #2]         // the layer's pairs
         ADR_L   x9, gx_share
         ldr     x9, [x9]
-        mul     x22, x22, x9
-        mov     x9, #100
-        udiv    x22, x22, x9                    // x22 = the GPU's share of them
+        mov     x10, #100
+        cmp     x9, #GX_SHARE_AUTO              // auto: 1/256 percent (gx_adapt)
+        b.ne    33f
+        ADR_L   x9, gx_g8
+        ldr     x9, [x9]
+        ADR_L   x10, gx_as
+        ldr     x9, [x10, x9, lsl #3]
+        mov     x10, #GX_AS_ALL
+33:     mul     x22, x22, x9
+        udiv    x22, x22, x10                   // x22 = the GPU's share of them
         mov     x23, #0                         // x23 = pairs taken
         mov     x24, #0                         // x24 = batch
         mov     x26, #0                         // x26 = its tile bytes
@@ -1536,6 +1553,9 @@ gpux_select:
         bl      sys_clock_ns
         ADR_L   x9, gx_t_sel                    // the threads' experts from now
         str     x0, [x9]
+        mrs     x10, cntvct_el0
+        ADR_L   x9, gx_t0v
+        str     x10, [x9]
         sub     x0, x0, x21
         ADR_L   x9, gx_st
         ldr     x10, [x9, #GXS_ROWS]
@@ -1711,9 +1731,11 @@ gx_imp_clean:
 // --gpu-check they are kept in gx_out (copied there from buf_my: gx_save_item)
 // for gpux_check. With --gpu-layers a line on the layer.
 gpux_wait:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        mrs     x9, cntvct_el0
+        str     x9, [sp, #48]                   // the threads' end
         bl      sys_clock_ns
         mov     x19, x0
         ADR_L   x9, gx_t_sel                    // the threads' experts since the
@@ -1747,6 +1769,8 @@ gpux_wait:
         ldr     x19, [x9]
         cmp     x19, #GX_OK
         b.ne    3f
+        ldr     x0, [sp, #48]
+        bl      gx_adapt
         ADR_L   x9, gx_check                    // --gpu-check: they stay in gx_out
         ldr     x9, [x9]                        // for gpux_check, the threads
         cbz     x9, 21f                         // recompute those experts
@@ -1866,8 +1890,59 @@ gpux_wait:
         cset    x0, eq
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
+
+// void gx_adapt(uint64 end x0): --gpu-share auto: the share of the next layer
+// of this kind (gate/up in G4K, in G8: gx_as) from this one's times, C of the
+// threads for their experts (up to `end`, ticks) and G of the GPU for its
+// (gx_tend), both from when the rows were there. With times in proportion to
+// the pairs, a share S percent higher by (C - G) / (C / (100 - S) + G / S)
+// has both end together. Half of that at a time, as the layers differ, and at
+// most GX_AS_STEP. The outputs do not depend on the share. Leaf.
+gx_adapt:
+        ADR_L   x9, gx_share
+        ldr     x9, [x9]
+        cmp     x9, #GX_SHARE_AUTO
+        b.ne    9f
+        ADR_L   x9, gx_t0v
+        ldp     x10, x11, [x9]                  // from, the GPU's end
+        sub     x12, x0, x10                    // C
+        sub     x13, x11, x10                   // G
+        cmp     x12, #1
+        csinc   x12, x12, xzr, gt
+        cmp     x13, #1
+        csinc   x13, x13, xzr, gt
+        ADR_L   x9, gx_g8
+        ldr     x9, [x9]
+        ADR_L   x10, gx_as
+        add     x10, x10, x9, lsl #3
+        ldr     x11, [x10]                      // S, in 1/256 percent
+        mov     x14, #GX_AS_ALL
+        sub     x14, x14, x11
+        lsl     x15, x12, #8
+        udiv    x14, x15, x14                   // 256 C / (100 - S)
+        lsl     x15, x13, #8
+        udiv    x15, x15, x11                   // 256 G / S
+        add     x14, x14, x15
+        add     x14, x14, #1
+        sub     x12, x12, x13
+        lsl     x12, x12, #7                    // half of 256 (C - G)
+        sdiv    x12, x12, x14
+        mov     x13, #GX_AS_STEP
+        cmp     x12, x13
+        csel    x12, x12, x13, lt
+        cmn     x12, x13
+        csneg   x12, x12, x13, gt
+        add     x11, x11, x12
+        mov     x13, #GX_AS_MIN
+        cmp     x11, x13
+        csel    x11, x11, x13, gt
+        mov     x13, #GX_AS_MAX
+        cmp     x11, x13
+        csel    x11, x11, x13, lt
+        str     x11, [x10]
+9:      ret
 
 // void gpux_check(void): --gpu-check, after moe_layer_batch's second pass
 // recomputed the GPU's experts on the threads into buf_my: the GPU's outputs
@@ -2268,6 +2343,9 @@ gx_thread:
         bl      gx_run_layer
         ADR_L   x9, gx_status
         str     x0, [x9]
+        mrs     x10, cntvct_el0
+        ADR_L   x9, gx_t0v
+        str     x10, [x9, #8]                   // gx_tend
 23:     ADR_L   x0, gx_done
         stlr    w19, [x0]
         mov     x1, #FUTEX_WAKE_PRIVATE
@@ -7240,6 +7318,7 @@ gxm_shared:     .asciz ", one shared with the pool; weight ring 2 x 32 MiB, "
 gxm_kib:        .asciz " KiB of buffers for "
 gxm_slots:      .asciz " pair slots a batch, "
 gxm_share:      .asciz "% of a layer's pairs; "
+gxm_shauto:     .asciz "its share of a layer's pairs by the last one's times; "
 gxm_kfrom:      .asciz "kernels from "
 gxm_swg:        .asciz "; SwiGLU on the GPU"
 gxm_swc:        .asciz "; SwiGLU on the threads"
@@ -7594,6 +7673,7 @@ gx_mib:         .double 1048576.0
         .data
         .balign 8
 gx_share:       .quad GX_SHARE_DEF              // --gpu-share
+gx_as:          .quad GX_AS_DEF, GX_AS_DEF      // auto: the next layer's, 1/256 percent
 gx_min:         .quad GPU_MIN_HYB               // --gpu-min
 gx_pchunk:      .quad GX_PCHUNK_DEF             // --gpu-ple: tokens a chunk (0: PLE on the CPU)
 gx_kdir:        .quad gxs_kdir_def              // --gpu-kernels
@@ -7654,6 +7734,8 @@ gx_chk:         .skip 8 * 10                    // differing, compared, the firs
 gx_cv:          .skip 8 * 9                     // gpux_check's line
 gx_lpairs:      .skip 8                         // the layer's pairs on the GPU
 gx_t_sel:       .skip 8                         // when the job went out
+gx_t0v:         .skip 8                         // --gpu-share auto: when its rows were
+gx_tend:        .skip 8                         // there, the GPU's end (ticks)
 gx_mem:         .skip 8 * GXM_N                 // the GPU memory (CPU = GPU address)
 gx_size:        .skip 8 * GXM_N
 gx_kgpu:        .skip 8 * GXN_N                 // the kernels' code (GPU), 0: none
