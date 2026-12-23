@@ -441,6 +441,7 @@ def test_shaders(r):
                 r.check(fails == 0, f'{name} (D {D}, {T} tokens at {pos0}, {H} heads over {KV}, seed {seed}'
                                     f'{", edge" if edge else ""}, {order}{f", rows padded {spad}" if spad else ""}'
                                     f'{f", scale {scale}" if scale else ""}): kernel vs the CPU steps')
+            continue
         if name.startswith('dnh'):
             import valhall_dnh as vd
             for T, heads, seed, edge, j0, wgs in vd.TEST_CASES:
