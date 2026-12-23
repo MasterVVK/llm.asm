@@ -40,6 +40,9 @@
 //       a kernel test: the shader over wgs workgroups (see "kq" below), its
 //       buffers loaded from files, its output compared with a file word for
 //       word.
+//   gputest [--dev PATH] dq DQ.bin TILE.bin [key=value ...]
+//       the expert kernel on the CPU's packed weights over imported memory,
+//       beside the tile kernel and checked against it and the CPU's: gpudq.s.
 //   gputest dump
 //       no device: prints the command streams of "cs", "hello" and the
 //       import check and the descriptors of "hello", built with fixed fake
@@ -271,6 +274,10 @@ _start:
         ADR_L   x1, s_cmd_kq
         bl      str_eq
         cbnz    x0, cmd_kq
+        mov     x0, x21
+        ADR_L   x1, s_cmd_dq
+        bl      str_eq
+        cbnz    x0, cmd_dq
 usage:
         mov     x0, #2
         ADR_L   x1, s_usage
@@ -3426,6 +3433,8 @@ parse_num:
 
         .ltorg
 
+        .include "gpudq.s"              // "dq"
+
 // --- data ------------------------------------------------------------------------------
 
 
@@ -3492,6 +3501,10 @@ s_usage:        .ascii "usage: gputest [--dev PATH] probe\n"
                 .ascii "               [fau=E,E,..] [expect=FILE] [save=PATH] [regs=32|64] [wg=W]\n"
                 .ascii "               [preload=MASK] [merge=0|1] [task=K] [repeat=R] [cached=0|1]\n"
                 .ascii "               [show=K]\n"
+                .ascii "       gputest [--dev PATH] dq DQ.bin TILE.bin [q5k=0|1] [k=K] [m=M] [mb=MB]\n"
+                .ascii "               [experts=E] [slots=S] [reps=R] [burst=B] [tokens=T] [check=C]\n"
+                .ascii "               [tiles=0|1] [task=K] [seed=N] [gpu=0|1] [thp=0|1] [rand=0|1]\n"
+                .ascii "               [show=0|1] [dry=0|1] [save=PREFIX]\n"
                 .asciz "       gputest dump\n"
 s_ok:           .asciz ": OK\n"
 s_failed:       .asciz ": FAILED\n"
@@ -3598,6 +3611,7 @@ s_d_desc:       .asciz "hello descriptors:\n"
 s_d_import:     .asciz "import check (64 MiB at a fake alias):\n"
 s_cmd_import:   .asciz "import"
 s_cmd_kq:       .asciz "kq"
+s_cmd_dq:       .asciz "dq"
 s_key_wgs:      .asciz "wgs"
 s_key_out:      .asciz "out"
 s_key_fau:      .asciz "fau"

@@ -13,10 +13,15 @@ no tiles are made; the rows (activations) have a layout of their own.
     the CPU kernels in scripts/valhall_qk.py, bit for bit. Every buffer has its exact size
     and ends at memory that is not there: a load past an end stops the run;
   - with --cost, the counts of the loop and the rates they allow;
-  - with --write, the files of a batch for gputest's kq mode on the board.
+  - with --write, the files of a batch for gputest's kq mode on the board;
+  - with --saved, the buffers of gputest's dq mode (aarch64/gpudq.s; its dry=1 needs no
+    device): the rows gx_split wrote, the work list, and the kernel on that memory against
+    the outputs of the engine's own CPU kernels.
 
   python3 -I scripts/valhall_dq.py [--type q4k|q5k] [--M 64] [--K 512] [--slots 5,12,1] [--seed 1]
-      [--modes 21|1|2] [--extreme] [--scatter] [--cost | --write PREFIX]
+      [--modes 21|1|2] [--extreme] [--scatter] [--cost | --write PREFIX | --saved PREFIX]
+  gputest dq - - dry=1 q5k=0 k=512 m=128 mb=3 experts=6 slots=7 check=6 reps=2 save=PREFIX
+  python3 -I scripts/valhall_dq.py --saved PREFIX --type q4k --K 512 --M 128 --slots 7
 """
 
 import argparse
@@ -258,6 +263,37 @@ def write_case(prefix, kind, M, K, slots, seed, extreme=False, scatter=False, mo
 
 # ---- what the listing says -------------------------------------------------------
 
+def check_saved(prefix, kind, M, K, S):
+    """The buffers PREFIX.* of `gputest dq ... slots=S save=PREFIX` (aarch64/gpudq.s): the
+    number of checks that failed, each printed."""
+    def load(ext, t=np.uint8):
+        return np.fromfile(f'{prefix}.{ext}', dtype=t)
+
+    failed = 0
+
+    def ok(good, what):
+        nonlocal failed
+        failed += not good
+        print(f'{"ok" if good else "FAILED"}: {what}')
+
+    weights, rows, work = load('weights'), load('rows'), load('work', np.uint32).reshape(-1, 4)
+    perm, stok, ref = load('perm', np.uint32), load('stok', np.uint32), load('ref', np.uint32).reshape(-1, S, M)
+    E, P, C, size = len(perm), (S + 3) // 4 * 4, len(ref), M // 4 * (K // 256) * SB[kind]
+    tok = load('tok').reshape(-1, K + K // 4)[stok]
+    xq, xs, xf = tok[:, :K].view(np.int8), *(tok[:, K + i * K // 8:][:, :K // 8].copy().view('<f4') for i in (0, 1))
+    ok(len(set(perm.tolist())) == E and (int(perm.max()) + 1) * size <= len(weights) and len(stok) == E * P,
+       f'{E} different experts inside the memory, {P} slots each')
+    ok(np.array_equal(split_rows(kind, xq, xs, xf), rows), 'the rows of gx_split')
+    ok(np.array_equal(work_list(kind, [P] * E, [int(e) * size for e in perm], K, M)[0], work),
+       f'the work list, {len(work)} entries')
+    got = run_kernel(kind, weights, rows, work, E * P, K, M).reshape(E, P, M)
+    ok(np.array_equal(got[[c * E // C for c in range(C)], :S], ref),
+       f"the kernel's bits are the CPU kernel's: {C} experts, {ref.size} outputs, |out| to "
+       f'{np.abs(ref.view(f32)).max():.3g}')
+    ok(np.array_equal(got[:, S:], np.repeat(got[:, S - 1:S], P - S, axis=1)), 'the padding slots repeat the last pair')
+    return failed
+
+
 def loop_cost(kind, K=2048):
     """Per pair of sub-blocks (128 IDPADD a lane = 16384 products a warp): the instructions of
     the loop by unit, the core's cycles for issue and for the SFU, and the loads' lines of 64
@@ -302,10 +338,13 @@ def main():
     ap.add_argument('--scatter', action='store_true', help='the -DOUT=scatter form')
     ap.add_argument('--cost', action='store_true', help='only the counts of the loop and the rates they allow')
     ap.add_argument('--write', metavar='PREFIX', help='write the files of a gputest kq case instead')
+    ap.add_argument('--saved', metavar='PREFIX', help="check the buffers of gputest's dq mode instead")
     args = ap.parse_args()
     if args.cost:
         return show_cost(args.type)
     slots = [int(s) for s in args.slots.split(',')]
+    if args.saved:
+        sys.exit(1 if check_saved(args.saved, args.type, args.M, args.K, slots[0]) else 0)
     if args.write:
         info = write_case(args.write, args.type, args.M, args.K, slots, args.seed, args.extreme, args.scatter,
                           args.modes)
