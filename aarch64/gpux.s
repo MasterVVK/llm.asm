@@ -334,6 +334,7 @@
 
         .text
         .global gpux_init, gpux_select, gpux_wait, gpux_report, gpux_close
+        .global gpux_unpin
         .global gpux_pbegin, gpux_pple, gpux_pcheck, gpux_pfin, gx_pchunk
         .global gx_on, gx_share, gx_sel, gx_kdir, gx_verbose, gx_parse_cpus
         .global gx_word_is
@@ -4665,6 +4666,18 @@ gx_rimp_drop:
         mov     x0, #0
         bl      gpu_import_slot
 9:      ldp     x29, x30, [sp], #16
+        ret
+
+// void gpux_unpin(void): both imports dropped, before pages of buf_my and
+// buf_mbxb go back to the system (main.s: rows_back): the GPU would keep the old
+// ones. A warm-up that still runs is ended first. The main thread, between two
+// prompts.
+gpux_unpin:
+        stp     x29, x30, [sp, #-16]!
+        bl      gx_idle
+        bl      gx_rimp_drop
+        bl      gx_imp_drop
+        ldp     x29, x30, [sp], #16
         ret
 
 // uint64 gx_rimp_clean(void) -> 1 if an import of buf_mbxb was live: its

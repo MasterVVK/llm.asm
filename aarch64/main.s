@@ -61,6 +61,9 @@
         .equ SRV_SNAP_MIN, 64                   // a snapshot inside a prompt saves the
                                                 // next ones at least these tokens
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
+        .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
+        .equ RUN_TOKENS, 2048                   // pr_part: tokens of a long prompt run
+                                                // at a time
 
 
         .text
@@ -671,8 +674,10 @@ _start:
         ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
         cmp     x0, #1
         b.ls    4f
-        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill
-        cbz     x0, 44f
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill, of a long prompt
+        cbz     x0, 44f                 // the last part
+391:    bl      pr_part
+        cbnz    x0, 391b
         bl      pr_nologits             // its next token by the codes, or none?
         cmp     x0, #0
         cset    x2, eq                  // else the logits
@@ -1869,6 +1874,7 @@ _start:
         mov     x1, x9
         mov     x2, #40
         bl      sys_write_all
+        bl      srv_trim
         b       .Lsrv_loop
 .Lsrv_exit:
         ldr     x0, [x24, #O_GPU]
@@ -1967,7 +1973,11 @@ srv_reuse:
         sub     x10, x20, #1            // with its first token left the
         cmp     x9, x10                 // prompt's out)
         csel    x10, x9, x10, lo
-        ADR_L   x9, mtp_from
+        ldr     x9, [x24, #O_MTPSPEC]   // (its indexer's raw keys of the block
+        cmp     x9, #0                  // are those of later positions by now:
+        and     x9, x10, #~(QSA_B - 1)  // the snapshot has the trunk's only;
+        csel    x10, x9, x10, ne        // without --mtp-spec an answer leaves
+        ADR_L   x9, mtp_from            // no rows of the streams for more)
         str     x10, [x9]
         ADR_L   x9, srv_slot
         add     x9, x9, x21, lsl #4
@@ -2163,6 +2173,194 @@ srv_live:
 9:      ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
+
+// uint64 pr_part(void) -> x0: v6 and v7, before a prompt's run: when more than
+// 1.5 RUN_TOKENS of its tokens are left (from O_START), the next RUN_TOKENS are
+// run, with the MTP block's entries of them, their rows go back (rows_back), the
+// rest starts after them, and x0 = 1; else 0. So a prompt of any length needs the
+// rows of some RUN_TOKENS tokens beside the KV cache. x23-x25 as in main.
+pr_part:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x0, #0
+        ADR_L   x9, g_hlog_fd           // (--head-log: one run, which logs the
+        ldr     x9, [x9]                // head's input of every token)
+        cbnz    x9, 9f
+        ldr     x4, [x24, #O_START]
+        sub     x9, x23, x4
+        cmp     x9, #(RUN_TOKENS + RUN_TOKENS / 2)
+        b.ls    9f
+        add     x19, x4, #RUN_TOKENS    // the part's end
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        mov     x1, x19
+        mov     x2, #0                  // no logits
+        ldr     x3, [x24, #O_BATCH]
+        bl      q35_prefill
+        str     x19, [x24, #O_START]
+        ADR_L   x9, q35_cut             // a snapshot at that very place (one
+        ldp     x9, x1, [x9]            // before it q35_prefill took)
+        cmp     x9, x19
+        ccmp    x1, #0, #4, eq
+        b.eq    1f
+        mov     x0, #0
+        bl      q35_snap
+1:      ADR_L   x20, g_npu_on
+        ldr     x21, [x20]
+        ldr     x0, [x24, #O_MTPS]
+        ldr     x9, [x24, #O_MTPSPEC]
+        orr     x0, x0, x9
+        ADR_L   x9, mtp_on
+        ldr     x9, [x9]
+        cmp     x0, #0
+        ccmp    x9, #0, #4, ne
+        b.eq    2f
+        str     xzr, [x20]              // (on the CPU)
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        ADR_L   x9, mtp_from
+        ldr     x1, [x9]
+        str     x19, [x9]
+        mov     x2, x19
+        bl      mtp_prefill
+        str     x21, [x20]
+2:      bl      rows_back
+        cbz     x21, 3f
+        bl      npu_prompt_reset
+3:      mov     x0, #1
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void srv_trim(void): --serve, v6 and v7, once a request is answered: rows_back,
+// after the MTP block's entries up to the state in place that are missing (a
+// request for one token makes none). x23-x28 as in main.
+srv_trim:
+        stp     x29, x30, [sp, #-16]!
+        ldr     x9, [x25, #CTX_IS_HYB]
+        cbz     x9, 9f
+        add     x9, x23, x28            // the prompt's and the answer's rows
+        cmp     x9, #ROWS_KEPT
+        b.ls    9f
+        ADR_L   x9, srv_toks
+        ldr     x0, [x9]
+        ADR_L   x9, spec_mtp
+        ldr     x9, [x9]
+        cmp     x0, #0
+        ccmp    x9, #0, #4, ne
+        b.eq    1f
+        ADR_L   x9, srv_live_n          // up to the last token of the state in
+        ldr     x2, [x9]                // place, whose entry waits for the next
+        cmp     x2, #0                  // token (none kept: the prompt's)
+        csel    x2, x2, x23, ne
+        sub     x2, x2, #1
+        ADR_L   x9, srv_mfrom
+        ldr     x1, [x9]
+        cmp     x1, x2
+        b.hs    1f
+        str     x2, [x9]
+        ADR_L   x9, g_npu_on
+        str     xzr, [x9]
+        ADR_L   x9, tp_little_off       // (on every thread of the pool)
+        str     xzr, [x9]
+        bl      mtp_prefill
+1:      bl      rows_back
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// void rows_back(void): v6 and v7: the rows of the prompt's per-token buffers
+// from ROWS_KEPT on go back to the system. They are indexed by position and take
+// over 110 KiB a token (the residual, the experts' inputs and outputs, the
+// streams), so those of a long text, read in parts or in turns that each go on
+// from the last one, would all stay beside the KV cache. The next run writes
+// rows of its own. Of the ones before its start only the MTP block reads any,
+// for the entries that it makes again there (mtp_from): of the streams the rows
+// of the last block (QSA_B tokens) before each state a prompt can start from
+// stay, the one in place and the snapshots. x24, x25 as in main.
+rows_back:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ldr     x9, [x25, #CTX_IS_MOE]
+        cbz     x9, 9f
+        ldr     x0, [x24, #O_GPU]
+        cbz     x0, 2f
+        bl      gpux_unpin
+2:      ldr     x19, [x25, #CTX_DIM]
+        lsl     x19, x19, #2
+        .irp    f, MBX, MBXB
+        ldr     x0, [x25, #CTX_BUF_\f]
+        mov     x1, x19
+        bl      rows_free
+        .endr
+        ldr     x0, [x25, #CTX_BUF_MY]
+        ldr     x1, [x25, #CTX_N_USED]
+        mul     x1, x1, x19
+        bl      rows_free
+        ldr     x0, [x25, #CTX_BUF_MQ8]
+        lsr     x1, x19, #2
+        add     x1, x1, x1, lsr #2      // a quantized row: dim * 5 / 4
+        bl      rows_free
+        ldr     x9, [x25, #CTX_IS_Q4]
+        cbz     x9, 9f
+        mov     x19, #ROWS_KEPT         // the streams: from x19 up to the next
+3:      ldr     x20, [x25, #CTX_MAX_SEQ] // rows that stay, x20 .. x21 - 1
+        mov     x21, x20
+        ADR_L   x9, q35_cut             // (a snapshot not counted yet)
+        ldp     x13, x14, [x9]
+        cmp     x14, #0
+        csel    x13, x13, xzr, ne
+        ADR_L   x9, srv_live_n
+        ldr     x10, [x9]
+        ADR_L   x9, srv_slot
+        mov     x11, #-1
+4:      cbz     x10, 5f                 // (after no tokens: no state there)
+        sub     x12, x10, #1
+        and     x12, x12, #~(QSA_B - 1)
+        cmp     x10, x19
+        ccmp    x12, x20, #2, hi
+        csel    x20, x12, x20, lo
+        csel    x21, x10, x21, lo
+5:      add     x11, x11, #1            // the slots', then x13
+        cmp     x11, #SRV_SLOTS
+        b.hi    6f
+        add     x12, x9, x11, lsl #4
+        mov     x10, x13
+        b.eq    4b
+        ldr     x10, [x12, #8]
+        b       4b
+6:      ldr     x0, [x25, #CTX_BUF_MH]
+        ldr     x1, [x25, #CTX_DIM]
+        lsl     x1, x1, #4
+        mov     x2, x19
+        mov     x3, x20
+        bl      rows_free_ab
+        mov     x19, x21
+        ldr     x9, [x25, #CTX_MAX_SEQ]
+        cmp     x19, x9
+        b.lo    3b
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void rows_free(void *rows x0, uint64 bytes x1): the whole pages of the rows,
+// of that many bytes each, from ROWS_KEPT on (rows_free_ab: from x2 to x3 - 1)
+// back to the system: they read as zeros then. x25 as in main.
+rows_free:
+        mov     x2, #ROWS_KEPT
+        ldr     x3, [x25, #CTX_MAX_SEQ]
+rows_free_ab:
+        madd    x9, x2, x1, x0
+        madd    x10, x3, x1, x0
+        add     x9, x9, #4095
+        and     x0, x9, #~4095
+        and     x10, x10, #~4095
+        subs    x1, x10, x0
+        b.ls    1f
+        mov     x2, #MADV_DONTNEED
+        b       sys_madvise
+1:      ret
 
 // uint64 pr_nologits(void) -> x0: whether the prompt runs without logits, and
 // pr_how: 1 when its next token comes from the codes of --head-pq (v7 with
