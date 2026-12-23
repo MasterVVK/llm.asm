@@ -1131,12 +1131,14 @@ q35_prefill:
         cmp     x0, x9
         csel    x0, x0, x9, hs
         bl      npu_ring_lay
-        mov     x1, x24
-41:
-        mov     x1, #MAX_BATCH                  // the CPU: of up to MAX_BATCH,
-        sub     x0, x23, x4                     // equal too (a small last one
-        bl      qp_even                         // would stream the weights for a
-        str     x0, [sp, #QF_CPUP]              // few tokens)
+        mov     x3, x24
+41:     sub     x9, x3, #1                      // the CPU: of up to `pass`, at
+        mov     x1, #MAX_BATCH                  // most MAX_BATCH, equal too (a
+        cmp     x9, x1                          // small last one would stream the
+        csel    x1, x3, x1, lo                  // weights for a few tokens)
+        sub     x0, x23, x4
+        bl      qp_even
+        str     x0, [sp, #QF_CPUP]
         sub     x0, x20, x23
         bl      qp_even
         str     x0, [sp, #(QF_PASS2 + 8)]
