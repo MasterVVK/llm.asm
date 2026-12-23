@@ -590,7 +590,7 @@
         .equ SMP_SZ,    32
         .equ SMP_KMAX,  256             // top-k at most
 
-// aq_st (attnpass.s): the attention of a pass of --mtp-spec
+// aq_st (attnpass.s): the tokens of a pass whose attention runs together
         .equ AQ_NB,     0               // blocks of 4 rows in the union of its tokens' rows
         .equ AQ_NW,     8               // words of 16 of them
         .equ AQ_BL,     16              // u32 [AQ_NB] their first rows (0: the cache in order)
@@ -601,7 +601,8 @@
         .equ AQ_BM,     56              // u64 [tokens][AQ_WS] a bit per row of the union: its own
         .equ AQ_BR,     64              // u32 [tokens][AQ_WS] how many of them before the word
         .equ AQ_WS,     72
-        .equ AQ_N,      80              // u64 [QSA_G] rows of each token
+        .equ AQ_B0,     80              // the first token's row in buf_dnb, buf_batt
+        .equ AQ_N,      88              // u64 [QSA_G] rows of each token
         .equ AQ_ST,     (AQ_N + 8 * QSA_G)
 
         .ifndef PF4                     // the prefetch distance of the GEMV copies for four or

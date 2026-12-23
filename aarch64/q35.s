@@ -1530,6 +1530,7 @@ q35_prefill:
         mov     x1, x26
         mov     x2, x25
         mov     x3, x23
+        mov     x4, #0
         bl      attn_kv_pass
         ADR_L   x9, ap_qsrc
         str     xzr, [x9]
@@ -1569,12 +1570,14 @@ q35_prefill:
         str     x25, [x9]
         b       .Lqp_out
 .Lqp_qsa:                                       // QSA past the budget: groups of
-        ADR_L   x9, ap_qsrc                     // QSA_G tokens (tp_ab_b of them
-        ldr     x0, [x28, #QP_DNB]              // from fb_t0), each over the union
-        ldr     x1, [x28, #QP_ROW]              // of their rows with a mask of its
-        stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache; a
-                                                // pass of --mtp-spec (qp_g1) that
-                                                // attn_kv_pass does not take one
+        ADR_L   x9, ap_qsrc                     // QSA_G tokens, each over its own
+        ldr     x0, [x28, #QP_DNB]              // rows (attn_kv_pass). A group it
+        ldr     x1, [x28, #QP_ROW]              // does not take (tp_ab_b tokens
+        stp     x0, x1, [x9]                    // from fb_t0): each over the union
+                                                // of their rows with a mask of its
+                                                // own (qsa_pf_grp), or the cache;
+                                                // a pass of --mtp-spec (qp_g1), of
+                                                // more tokens than it takes, one
                                                 // token at a time: the union is then
                                                 // the token's own rows, in the lanes
                                                 // decode adds them, so the pass is
@@ -1583,6 +1586,25 @@ q35_prefill:
 .Lqp_qsa_grp:
         cmp     x23, x26
         b.hs    .Lqp_qsa_done
+        sub     x2, x26, x23
+        ADR_L   x9, qp_g1
+        ldr     x9, [x9]
+        cbnz    x9, .Lqp_qsa_old
+        mov     x1, #QSA_G              // the group's tokens over their own
+        cmp     x2, x1                  // rows (attnpass.s)
+        csel    x1, x2, x1, ls
+        add     x2, x25, x23
+        add     x9, x2, x1
+        lsr     x9, x9, #2
+        ADR_L   x10, qsa_keep
+        ldr     x10, [x10]
+        cmp     x9, x10
+        cset    x3, hi
+        mov     x0, x24
+        mov     x4, x23
+        bl      attn_kv_pass
+        cbnz    x0, .Lqp_qsa_next
+.Lqp_qsa_old:
         sub     x2, x26, x23
         ADR_L   x9, qp_g1                       // a pass of --mtp-spec: groups
         ldr     x9, [x9]                        // of one token
@@ -1627,6 +1649,9 @@ q35_prefill:
         mov     x9, #QSA_G
         csinc   x9, x9, xzr, eq
         add     x23, x23, x9
+        b       .Lqp_qsa_grp
+.Lqp_qsa_next:
+        add     x23, x23, #QSA_G
         b       .Lqp_qsa_grp
 .Lqp_qsa_done:
         bl      gpux_apass_end                  // (no GPU job reaches here)

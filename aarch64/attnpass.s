@@ -1,9 +1,11 @@
 // ============================================================================
-// attnpass.s - the attention of a pass of --mtp-spec, a token and its drafts
+// attnpass.s - Qwen4's attention for up to QSA_G tokens of a pass at once
 //
-// The tokens of a pass attend to nearly the same rows of the K/V cache: all
-// rows up to their own, or past the budget of QSA (qsa.s) the blocks of 4
-// rows that their queries pick. attn_kv_pass walks the union of their rows
+// The tokens of a pass of --mtp-spec, a token and its drafts, attend to nearly
+// the same rows of the K/V cache: all rows up to their own, or past the budget
+// of QSA (qsa.s) the blocks of 4 rows that their queries pick. A prompt's
+// tokens past the budget, taken here in groups as well, have fewer blocks in
+// common. attn_kv_pass walks the union of their rows
 // once for all of them, by kv head as attn_kv_dec (transformer.s) does for
 // one token, so a row comes from the memory once a pass:
 //
@@ -29,13 +31,14 @@
         .text
         .global attn_kv_pass, aq_st
 
-// uint64 attn_kv_pass(uint64 layer x0, uint64 B x1, uint64 pos0 x2, uint64
-// past x3) -> x0 = 1, or 0 when it does not take the pass (nothing done): more
-// than QSA_G tokens, heads of other sizes, query heads of a kv head no
-// multiple of 4, a last block that ends past the cache. The attention of
-// tokens 0 .. B - 1 of the pass at pos0, their K and V in the cache, their q
-// at ap_qsrc (rows ap_qrow bytes apart), the outputs into the rows of
-// buf_batt; past: a token is past QSA's budget (qsa_pf made the queries)
+// uint64 attn_kv_pass(uint64 layer x0, uint64 n x1, uint64 pos0 x2, uint64
+// past x3, uint64 b0 x4) -> x0 = 1, or 0 when it does not take them (nothing
+// done): more than QSA_G tokens, heads of other sizes, query heads of a kv
+// head no multiple of 4, a last block that ends past the cache. The attention
+// of tokens b0 .. b0 + n - 1 of the pass, the first at pos0, their K and V in
+// the cache, their q at ap_qsrc (rows ap_qrow bytes apart), the outputs into
+// the rows of buf_batt; past: a token is past QSA's budget (qsa_pf made the
+// queries)
         .equ KP_SZ,     64
 attn_kv_pass:
         ADR_L   x9, g_ctx
@@ -67,6 +70,7 @@ attn_kv_pass:
         mov     x23, x3
         str     x1, [x20, #AQ_M]
         str     x2, [x20, #AQ_POS]
+        str     x4, [x20, #AQ_B0]
         str     xzr, [x20, #AQ_BL]      // the cache in order: whole blocks up
         lsr     x11, x11, #2            // to the last token's
         str     x11, [x20, #AQ_NB]
@@ -84,6 +88,7 @@ attn_kv_pass:
         cbz     x23, 2f
         mov     x1, x21                 // past the budget: those of the blocks
         ldr     x2, [x20, #AQ_POS]      // the tokens' queries pick
+        ldr     x3, [x20, #AQ_B0]
         bl      qsa_pass
         MPROF   36
 2:      ldr     x9, [x20, #AQ_NB]
@@ -227,6 +232,8 @@ aq_sc_item:
         ldp     x10, x11, [x9]
         ldr     x9, [sp, #AQS_HB]
         madd    x10, x24, x9, x10
+        ldr     x9, [x28, #AQ_B0]
+        madd    x10, x9, x11, x10
         stp     x10, x11, [sp, #AQS_Q]
         ldr     x25, [x19, #CTX_BUF_BSCR]
         ldr     x9, [sp, #AQS_RS]
@@ -417,6 +424,10 @@ aq_vl_item:
         ldr     x13, [x19, #CTX_Q_DIM]
         lsl     x13, x13, #2
         stp     x12, x13, [sp, #AQV_SS]
+        ldp     x9, x10, [sp, #AQV_S0]
+        ldr     x11, [x28, #AQ_B0]
+        madd    x10, x11, x13, x10
+        str     x10, [sp, #(AQV_S0 + 8)]
         mov     x22, #0                 // word w
 1:      lsl     x9, x22, #4             // its blocks
         ldr     x15, [sp, #AQV_NB]

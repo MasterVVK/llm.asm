@@ -4164,7 +4164,8 @@ attn_pair_dec:
 // outputs of each token are then quantized into its q8b slot (whole Q8_0
 // blocks) for the output projection; not in v6, whose q35_prefill multiplies
 // them by the output gate first (and reads q from the rows of buf_dnb,
-// ap_qsrc). In QSA's groups (q35_prefill past the budget: qsa_st's masks)
+// ap_qsrc). In QSA's groups with masks (qsa_pf_grp, the groups past the budget
+// that attn_kv_pass does not take: qsa_st)
 // every token sees all rows of the union, and the rows that are not its own
 // get -inf before the softmax (qsa_mask_rows) and weigh 0. A pair's scores
 // are then computed only on the blocks of four rows of a chunk where one of

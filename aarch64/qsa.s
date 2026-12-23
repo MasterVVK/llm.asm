@@ -17,27 +17,30 @@
 // the positions of the keep blocks of the highest scores (of equal scores the
 // earlier block) and to the positions of its incomplete block up to itself.
 // Their positions are listed in order (qsa_rl), and the attention reads those
-// rows of K and V from the cache by their positions: decode by kv head
-// (attn_kv_dec: a block's 4 rows a tile of scores, chunks of V staged), the
-// prompt chunk by chunk onto its stack (.Lap_kv, ap_cvt), so the attention
-// over them is the full attention's code. The
-// prompt (q35_prefill) takes the tokens of a pass in groups of QSA_G: the
-// union of their rows is listed the same way, and per token a mask of its own
+// rows of K and V from the cache by their positions, in decode by kv head
+// (attn_kv_dec: a block's 4 rows a tile of scores, chunks of V staged). The
+// tokens of a pass, a prompt's or one of --mtp-spec, go in groups of up to
+// QSA_G over the union of their blocks (qsa_pass), each over its own rows of
+// it alone: attn_kv_pass (attnpass.s) gives each the sums of decode, bit for
+// bit.
+//
+// A group that attn_kv_pass does not take (heads of other sizes, a last block
+// that ends past the cache) goes through the prompt's code for the full
+// attention instead, the union's rows chunk by chunk onto its stack (.Lap_kv,
+// ap_cvt): qsa_pf_grp lists them the same way, and per token a mask of its own
 // rows over the union turns the others' scores to -inf before the softmax
 // (qsa_mask_rows), which then weighs them by 0 (the attention skips the
 // blocks that a token, or for the scores a pair of tokens, does not own). The
-// softmax's sums then take the token's own rows in other lanes than the
-// token-by-token path, so the logits differ from it in the last bits: on
-// an 8-layer Qwen4 copy after 4181 tokens a cosine of 0.99991 between the
-// two, each 0.99914-0.99919 from the float64 reference. A pass of --mtp-spec
-// lists the union of its tokens' blocks (qsa_pass), and attn_kv_pass
-// (attnpass.s) gives each token the sums of decode, bit for bit.
+// softmax's sums then take the token's own rows in other lanes, so the logits
+// differ from decode's in the last bits: on an 8-layer Qwen4 copy after 4181
+// tokens a cosine of 0.99991 between the two, each 0.99914-0.99919 from the
+// float64 reference. A pass of --mtp-spec goes there one token at a time.
 // ============================================================================
         .include "constants.s"
 
         .text
         .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
-        .global qsa_pf_pre, qsa_pass
+        .global qsa_pf_pre, qsa_pass, qsa_keep
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
 // after the arena, when Q4F_QSA), as offsets first and then one mapping: the
@@ -591,10 +594,10 @@ qsa_pf_grp:
         ldp     x29, x30, [sp], #96
         ret
 
-// void qsa_pass(uint64 layer x0, uint64 n x1, uint64 pos0 x2): for the n
-// tokens (at most QSA_G) of a pass of --mtp-spec at pos0, at least one of them
-// past the budget, their queries from qsa_pf, the rows each attends to as
-// decode picks them (qsa_pick): past the budget its keep blocks of the highest
+// void qsa_pass(uint64 layer x0, uint64 n x1, uint64 pos0 x2, uint64 b0 x3):
+// for tokens b0 .. b0 + n - 1 (n <= QSA_G) of a pass, the first at pos0, at
+// least one of them past the budget, their queries from qsa_pf, the rows each
+// attends to as decode picks them: past the budget its keep blocks of the highest
 // scores and its incomplete block, else every row up to it. In aq_st for
 // attn_kv_pass: the blocks any of them needs in position order (AQ_BL, AQ_NB),
 // each token's rows of them as bits (AQ_BM, AQ_BR; of its incomplete block
@@ -610,7 +613,7 @@ qsa_pass:
         cbz     x9, 9f
         mov     x20, x1
         ADR_L   x9, qsa_gp
-        stp     x0, xzr, [x9]
+        stp     x0, x3, [x9]
         ADR_L   x9, qsa_ginfo                   // t and its visible blocks
         mov     x10, x1
 1:      add     x11, x2, #1
