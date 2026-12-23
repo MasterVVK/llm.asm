@@ -65,6 +65,7 @@
         .equ SRV_SLOTS, 3
         .equ SRV_SNAP_MIN, 64                   // a snapshot inside a prompt saves the
                                                 // next ones at least these tokens
+        .equ SRV_PART,  18                      // the flags' bit of a part of a question
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
         .equ RUN_TOKENS, 2048                   // pr_part: tokens of a long prompt run
@@ -1563,7 +1564,11 @@ _start:
         ADR_L   x1, msg_close_nl
         bl      write_cstr
 .Lmtp_report:
-        ldr     x0, [x24, #O_MTPS]      // --mtp-stats
+        ldr     x0, [x24, #O_MTPS]      // --mtp-stats (not for a part of a
+        ADR_L   x9, srv_part            // question)
+        ldr     x9, [x9]
+        cmp     x9, #0
+        csel    x0, x0, xzr, eq
         cbz     x0, 76f
         ADR_L   x9, mtp_on
         ldr     x9, [x9]
@@ -1702,7 +1707,11 @@ _start:
         //            bit 14: v6 and v7, from position 0 whatever states are
         //            there; bit 17: before the text (not in its bytes) come
         //            SMP_SZ bytes, how its tokens are drawn (constants.s:
-        //            SMP_*), else as given at start
+        //            SMP_*), else as given at start; bit 18: v6 and v7, the
+        //            start of a question that is still being typed (with 1 as
+        //            the most tokens): it is run for the longer one that comes
+        //            next, and the state before the question stays for one that
+        //            was changed
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
@@ -2012,18 +2021,28 @@ _start:
 //   SLOT_LAST, after the last prompt: it becomes SLOT_PREV;
 //   SLOT_PREV, before the last prompt;
 //   SLOT_SYS, before the first turn of a user.
-// Snapshots after more tokens are gone. A prompt that starts from none of them
-// or from SLOT_SYS or SLOT_PREV may leave one on its way (q35_cut, its slot in
-// srv_wslot; srv_snapshot counts it when the prompt is done): before its first
-// turn of a user into SLOT_SYS (the next chat's start), or, when it leaves the
+// Snapshots after more tokens are gone. A prompt may leave one on its way
+// (q35_cut, its slot in srv_wslot; srv_snapshot counts it when the prompt is
+// done): before its first turn of a user into SLOT_SYS (the next chat's start;
+// also when the text before it came in parts, by prompts of its own), or, when
+// it starts from none of them or from SLOT_SYS or SLOT_PREV and leaves the
 // tokens in common SRV_SNAP_MIN or more after the start, at the last multiple of
 // 16 of them into SLOT_PREV (prompts of one beginning). Flags bit 14: from
-// position 0, and no snapshots. x23-x25 as in main.
+// position 0, and no snapshots. While a question is being typed (flags bit 18:
+// this prompt is a part of it, srv_part: the last one was) SLOT_PREV stays what
+// it was before the first part. x23-x25 as in main.
 srv_reuse:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
+        stp     x21, x22, [sp, #32]
         mov     x20, #0                 // the start
+        ADR_L   x9, srv_hdr
+        ldr     w10, [x9, #12]
+        ubfx    x10, x10, #SRV_PART, #1
+        ADR_L   x9, srv_part
+        ldr     x22, [x9]               // x22: bit 0 the last one was a part,
+        str     x10, [x9]               // bit 1 this one is
+        orr     x22, x22, x10, lsl #1
         ADR_L   x9, mtp_from
         str     xzr, [x9]
         ADR_L   x9, q35_cut
@@ -2064,11 +2083,13 @@ srv_reuse:
         ldr     x10, [x9]
         ADR_L   x9, mtp_from
         str     x10, [x9]
+        tbnz    x22, #0, 21f
         mov     x0, #SLOT_PREV
         mov     x1, x20
         bl      srv_save_slot
-        bl      srv_forget
-        b       9f
+21:     bl      srv_forget
+        orr     x22, x22, #4            // bit 2: it goes on from the last
+        b       6f                      // prompt
 3:      ADR_L   x9, srv_slot            // or the snapshot after the most tokens
         mov     x21, #SRV_SLOTS
         mov     x13, #0
@@ -2108,7 +2129,7 @@ srv_reuse:
         ldr     x12, [x9, #(SLOT_PREV * 16)]
         stp     x10, x11, [x9, #(SLOT_PREV * 16)]
         stp     x12, xzr, [x9, #(SLOT_LAST * 16)]
-        b       9f
+        orr     x22, x22, #4
 6:      ADR_L   x9, g_chat              // a snapshot before the first turn of a
         ldr     w10, [x9]               // user (<|im_start|>user)?
         ldr     w11, [x9, #16]
@@ -2129,8 +2150,18 @@ srv_reuse:
         cmp     x15, x13                // SRV_SNAP_MIN tokens or more, after the
         ccmp    x15, x20, #0, hs        // start
         b.hi    81f
-8:      mov     x16, #SLOT_PREV         // or at the end of the common ones, if
-        and     x15, x19, #~15          // it does not end there?
+        b.ne    8f                      // (at the start: the state in place is
+        ADR_L   x9, srv_slot            // the one)
+        ldr     x10, [x9, #(SLOT_SYS * 16 + 8)]
+        cmp     x10, x15
+        b.eq    8f
+        mov     x0, #SLOT_SYS
+        mov     x1, x20
+        bl      srv_save_slot
+8:      cbnz    x22, 9f
+        mov     x13, #SRV_SNAP_MIN      // or at the end of the common ones, if
+        mov     x16, #SLOT_PREV         // it does not end there?
+        and     x15, x19, #~15
         add     x13, x13, x20
         cmp     x15, x13
         ccmp    x23, x19, #0, hs
@@ -2144,7 +2175,7 @@ srv_reuse:
         ADR_L   x9, q35_cut
         stp     x15, x10, [x9]
 9:      str     x20, [x24, #O_START]
-        ldr     x21, [sp, #32]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -3523,6 +3554,7 @@ srv_live_n: .skip 8                     // srv_live: the tokens of the state in
 srv_all_n: .skip 8                      // place (0: none), all of srv_toks; the
 srv_mfrom: .skip 8                      // first entry the MTP block lacks
 srv_keep: .skip 8                       // flags bit 13
+srv_part: .skip 8                       // flags bit 18 of the last prompt
 srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
 srv_kept: .skip 8                       // the tokens at its start not run
 mtp_from: .skip 8                       // the first MTP entry a prompt makes
