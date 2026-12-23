@@ -111,6 +111,8 @@
                                                 // blocks: a --mtp-spec pass of up to 8
                                                 // tokens rewrites no slot of a kept one)
         .equ QSA_G,             8               // tokens of a group of the prompt (q35_prefill)
+        .equ AH_G,              32              // the same with an f16 cache (attnh.s), a multiple
+                                                // of QSA_G: the rows of the picks' buffers
         .equ Q4F_SIG,           1               // DeltaNet's output gate is sigmoid(z)
         .equ Q4F_PLE,           2
         .equ Q4F_QSA,           4
@@ -590,7 +592,7 @@
         .equ SMP_SZ,    32
         .equ SMP_KMAX,  256             // top-k at most
 
-// aq_st (attnpass.s): the tokens of a pass whose attention runs together
+// aq_st (attnpass.s, attnh.s): the tokens of a pass whose attention runs together
         .equ AQ_NB,     0               // blocks of 4 rows in the union of its tokens' rows
         .equ AQ_NW,     8               // words of 16 of them
         .equ AQ_BL,     16              // u32 [AQ_NB] their first rows (0: the cache in order)
@@ -602,8 +604,9 @@
         .equ AQ_BR,     64              // u32 [tokens][AQ_WS] how many of them before the word
         .equ AQ_WS,     72
         .equ AQ_B0,     80              // the first token's row in buf_dnb, buf_batt
-        .equ AQ_N,      88              // u64 [QSA_G] rows of each token
-        .equ AQ_ST,     (AQ_N + 8 * QSA_G)
+        .equ AQ_LAYER,  88              // the layer (attnh.s)
+        .equ AQ_N,      96              // u64 [AH_G] rows of each token
+        .equ AQ_ST,     (AQ_N + 8 * AH_G)
 
         .ifndef PF4                     // the prefetch distance of the GEMV copies for four or
         .equ    PF4, 512                // more A76 (bytes of weights ahead): 512 by the board's

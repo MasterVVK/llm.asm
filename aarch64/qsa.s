@@ -22,7 +22,8 @@
 // tokens of a pass, a prompt's or one of --mtp-spec, go in groups of up to
 // QSA_G over the union of their blocks (qsa_pass), each over its own rows of
 // it alone: attn_kv_pass (attnpass.s) gives each the sums of decode, bit for
-// bit.
+// bit. With an f16 cache decode, prompts and passes of --mtp-spec, within the
+// budget too, run in attnh.s instead (groups of AH_G).
 //
 // A group that attn_kv_pass does not take (heads of other sizes, a last block
 // that ends past the cache) goes through the prompt's code for the full
@@ -40,7 +41,7 @@
 
         .text
         .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
-        .global qsa_pf_pre, qsa_pass, qsa_keep
+        .global qsa_pf_pre, qsa_pass, qsa_keep, qsa_pk, qsa_sc, qsa_scs, qsa_q
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
 // after the arena, when Q4F_QSA), as offsets first and then one mapping: the
@@ -107,11 +108,11 @@ qsa_init:
         and     x9, x9, #~63
         ADR_L   x10, qsa_scs
         str     x9, [x10]
-        mov     x10, #QSA_G
+        mov     x10, #AH_G
         mul     x9, x9, x10
-        QALLOC  qsa_sc, x9                      // [QSA_G][blocks]
-        mov     x9, #(8192 * QSA_G)
-        QALLOC  qsa_hist, x9                    // [QSA_G][2048]
+        QALLOC  qsa_sc, x9                      // [AH_G][blocks]
+        mov     x9, #(8192 * AH_G)
+        QALLOC  qsa_hist, x9                    // [AH_G][2048]
         ADR_L   x10, qsa_keep
         ldr     x10, [x10]
         lsl     x9, x10, #2                     // a token's keep blocks
@@ -119,9 +120,9 @@ qsa_init:
         and     x9, x9, #~63
         ADR_L   x10, qsa_sls
         str     x9, [x10]
-        mov     x10, #QSA_G
+        mov     x10, #AH_G
         mul     x9, x9, x10
-        QALLOC  qsa_sel, x9                     // [QSA_G][keep]
+        QALLOC  qsa_sel, x9                     // [AH_G][keep]
         lsr     x9, x26, #6
         add     x9, x9, #1
         lsl     x9, x9, #3
@@ -132,9 +133,9 @@ qsa_init:
         QALLOC  qsa_rl, x9                      // [cap] the union's rows
         ADR_L   x10, qsa_bw
         ldr     x10, [x10]
-        mov     x9, #(QSA_G * 8)
+        mov     x9, #(AH_G * 8)
         mul     x9, x9, x10
-        QALLOC  qsa_gbm, x9                     // [QSA_G][block words]
+        QALLOC  qsa_gbm, x9                     // [AH_G][block words]
         ADR_L   x10, qsa_cap
         ldr     x10, [x10]
         lsr     x10, x10, #6
@@ -148,15 +149,51 @@ qsa_init:
         add     x10, x10, #1
         ADR_L   x11, aq_st
         str     x10, [x11, #AQ_WS]
-        mov     x9, #(QSA_G * 8)
+        mov     x9, #(AH_G * 8)
         mul     x9, x9, x10
-        QALLOC  aq_st + AQ_BM, x9               // [QSA_G][AQ_WS] its tokens' rows
+        QALLOC  aq_st + AQ_BM, x9               // [AH_G][AQ_WS] its tokens' rows
         ADR_L   x10, aq_st
         ldr     x10, [x10, #AQ_WS]
-        mov     x9, #(QSA_G * 4)
+        mov     x9, #(AH_G * 4)
         mul     x9, x9, x10
-        QALLOC  aq_st + AQ_BR, x9               // [QSA_G][AQ_WS]
-        ADR_L   x26, qsa_pk                     // the blocks' keys of each layer
+        QALLOC  aq_st + AQ_BR, x9               // [AH_G][AQ_WS]
+        ldr     x9, [x19, #CTX_N_HEADS]         // attnh.s takes the attention: an
+        ldr     x10, [x19, #CTX_N_KV_HEADS]     // f16 cache, heads of 256 values,
+        udiv    x9, x9, x10                     // 4 or 8 of them a kv head
+        cmp     x9, #4
+        ccmp    x9, #8, #4, ne
+        ldr     x9, [x19, #CTX_HEAD_DIM]
+        mov     x10, #256
+        ccmp    x9, x10, #0, eq
+        ADR_L   x9, g_kv16
+        ldr     x9, [x9]
+        ccmp    x9, #0, #4, eq
+        cset    x9, ne
+        ADR_L   x10, ah_on
+        str     x9, [x10]
+        cbz     x9, 7f
+        ldr     x10, [x19, #CTX_N_HEADS]        // a group's queries as f16
+        lsl     x9, x10, #9
+        mov     x11, #AH_G
+        mul     x9, x9, x11
+        QALLOC  ah_q16, x9                      // [AH_G][heads][256]
+        mov     x9, #(AH_G * QSA_H * QSA_D * 2)
+        QALLOC  ah_k16, x9                      // [AH_G][QSA_H][QSA_D]
+        ADR_L   x9, qsa_rows                    // and its scores, 4 heads a row
+        ldr     x9, [x9]
+        add     x9, x9, #3
+        and     x9, x9, #~3
+        lsl     x9, x9, #4
+        ADR_L   x11, ah_qs
+        str     x9, [x11]
+        lsr     x10, x10, #2
+        mul     x9, x9, x10
+        ADR_L   x11, ah_ss
+        str     x9, [x11]
+        mov     x11, #AH_G
+        mul     x9, x9, x11
+        QALLOC  ah_sc, x9                       // [AH_G][quads][rows][4]
+7:      ADR_L   x26, qsa_pk                     // the blocks' keys of each layer
         mov     x12, #0                         // with an indexer (0 without)
 1:      cmp     x12, x22
         b.hs    2f
@@ -174,7 +211,7 @@ qsa_init:
         cmn     x0, #4096
         b.hi    9f
         mov     x25, x0
-        .irp    sym, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR"
+        .irp    sym, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR", ah_q16, ah_k16, ah_sc
         QRELOC  \sym
         .endr
         ADR_L   x9, qsa_st
@@ -261,6 +298,9 @@ qsa_dec:
         ldr     x2, [x19, #CTX_BUF_COS]
         ldr     x3, [x19, #CTX_BUF_SIN]
         bl      qsa_qprep
+        ADR_L   x9, ah_on                       // (attn_h_pass picks the rows)
+        ldr     x9, [x9]
+        cbnz    x9, 9f
         mov     x0, x20
         mov     x1, x21
         ADR_L   x2, qsa_q
@@ -595,11 +635,12 @@ qsa_pf_grp:
         ret
 
 // void qsa_pass(uint64 layer x0, uint64 n x1, uint64 pos0 x2, uint64 b0 x3):
-// for tokens b0 .. b0 + n - 1 (n <= QSA_G) of a pass, the first at pos0, at
-// least one of them past the budget, their queries from qsa_pf, the rows each
-// attends to as decode picks them: past the budget its keep blocks of the highest
+// for tokens b0 .. b0 + n - 1 (n <= AH_G) of a pass, the first at pos0, their
+// queries from qsa_pf (of those past the budget), the rows each attends to as
+// decode picks them: past the budget its keep blocks of the highest
 // scores and its incomplete block, else every row up to it. In aq_st for
-// attn_kv_pass: the blocks any of them needs in position order (AQ_BL, AQ_NB),
+// attn_kv_pass and attn_h_pass: the blocks any of them needs in position order
+// (AQ_BL, AQ_NB),
 // each token's rows of them as bits (AQ_BM, AQ_BR; of its incomplete block
 // those up to it) and their number (AQ_N). The picks and the bits of the
 // tokens run on the pool. A layer without an indexer: nothing (all rows)
@@ -822,9 +863,13 @@ qsa_pick_item:
         ldr     x3, [x3]
         ADR_L   x9, qsa_scs
         ldr     x9, [x9]
-        madd    x22, x19, x9, x3                // its scores
+        madd    x22, x19, x9, x3                // its scores (attnh.s: there
+        ADR_L   x9, qsa_scd                     // already)
+        ldr     x9, [x9]
+        cbnz    x9, 3f
         mov     x3, x22
         bl      qsa_score
+3:
         mov     x0, x20
         mov     x1, x22
         ADR_L   x2, qsa_hist
@@ -1273,9 +1318,9 @@ qsa_rows: .skip 8               // keep QSA_B + QSA_B - 1
 qsa_ring: .skip 8               // [layers][QSA_R][QSA_D] raw keys of the last positions
 qsa_q:    .skip 8               // [cap][QSA_H x QSA_D] queries (decode: row 0)
 qsa_kb:   .skip 8               // [cap][QSA_D] raw keys of a pass
-qsa_sc:   .skip 8               // [QSA_G][blocks] scores (decode: row 0)
-qsa_hist: .skip 8               // [QSA_G][2048] counters
-qsa_sel:  .skip 8               // [QSA_G][keep] blocks
+qsa_sc:   .skip 8               // [AH_G][blocks] scores (decode: row 0)
+qsa_hist: .skip 8               // [AH_G][2048] counters
+qsa_sel:  .skip 8               // [AH_G][keep] blocks
 qsa_scs:  .skip 8               // bytes of a row of qsa_sc
 qsa_sls:  .skip 8               // of qsa_sel
 qsa_gp:   .skip 16              // qsa_pf_grp: the layer, the group's first token
@@ -1289,7 +1334,7 @@ qsa_bw:   .skip 8               // words of a token's block bitmap
 qsa_rbm:  .skip 8               // the group's rows, a bit per position
 qsa_rl:   .skip 8               // [cap] its union (decode: the token's rows), in position order
 qsa_nr:   .skip 8               // rows of the union
-qsa_gbm:  .skip 8               // [QSA_G][qsa_bw] the tokens' blocks
+qsa_gbm:  .skip 8               // [AH_G][qsa_bw] the tokens' blocks
 qsa_mask: .skip 8               // [QSA_G][row words] the tokens' rows of the union
-qsa_ginfo: .skip (16 * QSA_G)   // t and the visible blocks of each token
+qsa_ginfo: .skip (16 * AH_G)    // t and the visible blocks of each token
 qsa_bl:   .skip 8               // [blocks] first rows of the blocks of a pass's union (qsa_pass)

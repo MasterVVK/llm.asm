@@ -1180,7 +1180,7 @@ _start:
         ADR_L   x14, dn_delta
         str     x17, [x14]
         mov     x17, #1                 // the attention of its tokens as decode's
-        ADR_L   x14, qp_g1              // (attn_kv_pass)
+        ADR_L   x14, qp_g1              // (attn_kv_pass, attn_h_pass)
         str     x17, [x14]
         mov     x0, x12
         add     x1, x11, x13            // P + 1 + nd
@@ -1503,8 +1503,8 @@ _start:
         mov     x0, #24                 // v6, v7: the steps before the experts
         mov     x1, #8                  // (v7: and PLE)
         bl      moe_prof_print
-        mov     x0, #32                 // v7: QSA past its budget
-        mov     x1, #4
+        mov     x0, #32                 // v7: QSA past its budget; with an f16
+        mov     x1, #6                  // cache the picks and the attention
         bl      moe_prof_print
         mov     x0, #40                 // v7: the mixers' steps, the gate before O
         mov     x1, #7
@@ -3441,7 +3441,7 @@ msg_usage:
         .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
         .ascii "  -t <threads>         Threads (default: one per big core of the taskset mask)\n"
         .ascii "  -c <ctx_len>         KV cache length (default: 2048)\n"
-        .ascii "  --kv <f32|f16>       KV cache element type (default: f32; f16 halves it)\n"
+        .ascii "  --kv <f32|f16>       KV cache element type (default f32; f16 halves it, and Qwen4's attention computes in f16)\n"
         .ascii "  --think | --raw      Qwen3 reasoning mode | no chat template\n"
         .ascii "  --tokens <csv>       Pass exact comma-separated token IDs\n"
         .ascii "  --tokenize           Print the prompt token IDs to stdout and exit\n"
@@ -3470,7 +3470,8 @@ msg_usage:
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"
         .ascii "                       that the threads leave, else the first CPU they leave); --gpu-cpu <n> is one CPU\n"
         .ascii "  --gpu-swiglu-cpu     With --gpu: SwiGLU between gate/up and down on those CPUs, not by the swq8 kernel\n"
-        .ascii "  --gpu-attn-cpu       With --gpu: the prompt attention's scores on the threads, not by the aqk kernel\n"
+        .ascii "  --gpu-attn-cpu       With --gpu: the prompt attention's scores on the threads, not by the aqk kernel (Qwen4 with\n"
+        .ascii "                       --kv f16: always)\n"
         .ascii "  --gpu-merge          With --gpu: down's outputs into GPU memory and then into buf_my by the threads, not\n"
         .ascii "                       written by the scatter kernels into buf_my\n"
         .ascii "  --gpu-warm <ms>      With --gpu: from the layer before a prompt's first GPU layer, keep the GPU busy for up\n"

@@ -212,7 +212,11 @@ model_init:
         cbz     x22, 1f
         cmp     x22, x0
         csel    x0, x22, x0, ls
-1:      str     x0, [x19, #CTX_MAX_SEQ]
+1:      ldr     x1, [x19, #CTX_Q4F]     // with QSA whole blocks of rows
+        tbz     x1, #2, 11f
+        add     x0, x0, #(QSA_B - 1)
+        and     x0, x0, #~(QSA_B - 1)
+11:     str     x0, [x19, #CTX_MAX_SEQ]
         ldr     x0, [x19, #CTX_N_HEADS]
         ldr     x1, [x19, #CTX_HEAD_DIM]
         mul     x0, x0, x1
@@ -1579,7 +1583,14 @@ transformer_forward:
         cmp     x0, #3
         ccmp    x9, #0, #0, eq
         b.ne    2f
-        bl      attn_kv_dec
+        ADR_L   x9, ah_on               // QSA over an f16 cache: in half
+        ldr     x9, [x9]                // precision (attnh.s)
+        cbz     x9, 77f
+        mov     x0, x24
+        mov     x1, x20
+        bl      attn_h_dec
+        cbnz    x0, 3f
+77:     bl      attn_kv_dec
         b       3f
 2:      ADR_L   x0, attn_pair_dec
         ldr     x1, [x19, #CTX_N_HEADS]

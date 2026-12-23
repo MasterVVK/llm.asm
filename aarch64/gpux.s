@@ -5324,7 +5324,8 @@ gx_run_router:
 // - the scores [token][head][gx_aS] of a pass: written by the GPU alone, read
 //   by the pool's items after DC CIVAC (ap_gsc);
 // - the work list of a job (the GPU thread: gx_run_attn).
-// A message once aqk is loaded.
+// With an f16 cache whose attention attnh.s computes: none of it. A message once
+// aqk is loaded.
 gx_ainit:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -5335,6 +5336,9 @@ gx_ainit:
         ADR_L   x9, gx_kgpu
         ldr     x9, [x9, #(8 * GXN_AQK)]
         cbz     x9, .Lai_ret                    // no kernel: nothing to say
+        ADR_L   x9, ah_on                       // attnh.s has the attention: the
+        ldr     x9, [x9]                        // same bits as in decode
+        cbnz    x9, .Lai_half
         ADR_L   x19, g_ctx
         ldr     x9, [x19, #CTX_IS_HYB]          // q35_prefill's attention layers
         cbz     x9, .Lai_no
@@ -5468,6 +5472,10 @@ gx_ainit:
         b       .Lai_ret
 .Lai_mem:
         ADR_L   x0, gxm_akmem
+        bl      gx_msg
+        b       .Lai_ret
+.Lai_half:
+        ADR_L   x0, gxm_akh
         bl      gx_msg
         b       .Lai_ret
 .Lai_no:
@@ -7374,6 +7382,7 @@ gxm_ak1:        .asciz "[asm-llm] gpu    : the attention's scores on the GPU (aq
 gxm_ak2:        .asciz " positions; K' "
 gxm_ak3:        .asciz " MiB, scores "
 gxm_akno:       .asciz "[asm-llm] gpu    : aqk_d256 loaded, but the model has no attention layers whose query heads make groups of 4 within a kv head: the attention on the CPU\n"
+gxm_akh:        .asciz "[asm-llm] gpu    : an f16 cache: the attention on the CPU, in half precision\n"
 gxm_akmem:      .asciz "[asm-llm] gpu    : no GPU memory for the attention's scores: the attention on the CPU\n"
 gxm_afail:      .asciz "[asm-llm] gpu    : an attention dispatch failed: its pass's scores and the rest of the run on the CPU\n"
 gxr_az0:        .asciz "[asm-llm] gpu    : ERROR: the attention's scores of layer "

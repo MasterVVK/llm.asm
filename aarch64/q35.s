@@ -1483,6 +1483,10 @@ q35_prefill:
         bl      qsa_pf
         mov     x23, x0
 .Lqp_noqsa:
+        ADR_L   x9, ah_on                       // QSA over an f16 cache: in half
+        ldr     x9, [x9]                        // precision (attnh.s)
+        cbnz    x9, .Lqp_half
+.Lqp_full:
         ADR_L   x9, qp_g1                       // a pass of --mtp-spec: its tokens
         ldr     x9, [x9]                        // over their rows at once
         cbnz    x9, .Lqp_kvp                    // (attnpass.s)
@@ -1540,6 +1544,31 @@ q35_prefill:
 1:      bl      gpux_apass_end                  // (no GPU job reaches here)
         MPROF   20
         b       .Lqp_out
+.Lqp_half:                                      // groups of AH_G tokens
+        ADR_L   x9, ap_qsrc
+        ldr     x0, [x28, #QP_DNB]
+        ldr     x1, [x28, #QP_ROW]
+        stp     x0, x1, [x9]
+        str     xzr, [sp, #QF_SAVE_N]
+1:      ldr     x3, [sp, #QF_SAVE_N]
+        mov     x0, x24
+        sub     x1, x26, x3
+        mov     x9, #AH_G
+        cmp     x1, x9
+        csel    x1, x1, x9, ls
+        add     x2, x25, x3
+        bl      attn_h_pass
+        cbz     x0, 2f
+        ldr     x3, [sp, #QF_SAVE_N]
+        add     x3, x3, #AH_G
+        str     x3, [sp, #QF_SAVE_N]
+        cmp     x3, x26
+        b.lo    1b
+2:      ADR_L   x9, ap_qsrc
+        str     xzr, [x9]
+        cbz     x0, .Lqp_full                   // (a layer without an indexer)
+        MPROF   20
+        b       .Lqp_out
 .Lqp_tok:
         mov     x23, #0                         // each token's attention
 9:      cmp     x23, x26
@@ -1586,12 +1615,12 @@ q35_prefill:
 .Lqp_qsa_grp:
         cmp     x23, x26
         b.hs    .Lqp_qsa_done
-        sub     x2, x26, x23
         ADR_L   x9, qp_g1
         ldr     x9, [x9]
         cbnz    x9, .Lqp_qsa_old
-        mov     x1, #QSA_G              // the group's tokens over their own
-        cmp     x2, x1                  // rows (attnpass.s)
+        sub     x2, x26, x23
+        mov     x1, #QSA_G              // each token over its own rows
+        cmp     x2, x1
         csel    x1, x2, x1, ls
         add     x2, x25, x23
         add     x9, x2, x1
@@ -1878,6 +1907,7 @@ q35_prefill:
         stp     xzr, xzr, [x9, #(8 * 9)]
         stp     xzr, xzr, [x9, #(8 * 11)]
         str     xzr, [x9, #(8 * 13)]
+        stp     xzr, xzr, [x9, #(8 * 36)]   // (attnh.s: in generation too)
         ADR_L   x9, npu_ring_ns         // the NPU's ring (npu.s): its
         ldp     x23, x24, [x9]          // conversions, and those that ran
         stp     xzr, xzr, [x9]          // before a matmul, not meanwhile
@@ -4703,7 +4733,8 @@ dn_pend:  .skip 8                               // --mtp-spec: the drafts taken 
 dn_hsrc:  .skip 8                               // the last one's set of slots minus
                                                 // the trunk's (its history)
 qp_g1:    .skip 8                               // 1: a pass of --mtp-spec (its
-                                                // attention: attn_kv_pass)
+                                                // attention: attn_kv_pass, or
+                                                // attn_h_pass)
 dn_rbuf:  .skip 8                               // the drafts' records [layer][SPEC_BMAX]
 dnr_p:    .skip 32                              // a layer's: the first, a record's
                                                 // bytes, delta's and the decays' offsets
