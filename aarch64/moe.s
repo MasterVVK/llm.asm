@@ -1378,7 +1378,11 @@ moe_layer_batch:
         bl      mo_order
         mov     x1, x0
         ADR_L   x0, moe_own_item
-        bl      tp_for
+        mov     x2, #MO_SIDE                    // many tokens: the side threads help
+        mov     x9, #-1                         // (threads.s); few: most groups are
+        cmp     x21, #MO_SIDE_B                 // read as fast as the memory gives
+        csel    x2, x2, x9, hs                  // them, and the A76 are faster alone
+        bl      tp_for_side
         MPROF   2
         b       .Lml_end
 14:     mov     x26, #0                         // expert e
@@ -1520,6 +1524,8 @@ moe_layer_batch:
         .equ MO_AREAS,  8                       // threads at most
         .equ MO_FEW,    3
         .equ MO_FEWT,   1
+        .equ MO_SIDE,   16                      // groups left for a side thread to take
+        .equ MO_SIDE_B, 128                     // one; the least tokens of such a pass
         .equ MO_DR,     256                     // down's rows at a time
         .equ MO_DS,     (MO_DR * 4 + 64)        // from pair to pair: not all in the
         .equ MO_GPAD,   320                     // same sets of L1 (gate/up's rows)
@@ -1562,7 +1568,7 @@ mo_open:
         ldr     x9, [x9]
         cmp     x9, #4
         b.ne    8f
-        ADR_L   x9, tp_n_threads
+        ADR_L   x9, tp_n_sum                    // (and the side threads)
         ldr     x9, [x9]
         cmp     x9, #MO_AREAS
         b.hi    8f
@@ -1696,9 +1702,10 @@ mo_order:
         str     x10, [x9]
         ret
 
-// void moe_own_item(uint64 i x0): one of mo_order's groups.
+// void moe_own_item(uint64 i x0, uint64 variant x1): one of mo_order's groups.
 // i only counts the calls: the group is the first or the last of those left
-// (mo_ends: u16 the first, u16 the end, u16 the threads with one of the few)
+// (mo_ends: u16 the first, u16 the end, u16 the threads with one of the few).
+// A side thread, on an A55 (variant 0), takes the last
         .equ MOS_OWN,   96                      // the kernels' own[4]
         .equ MOS_AREA,  128                     // the area's bit
         .equ MOS_FEW,   136                     // 1: one of the few
@@ -1719,6 +1726,7 @@ moe_own_item:
         ldr     x9, [x13]
 1:      and     x10, x9, #0xFFFF                // the first group left
         ubfx    x11, x9, #16, #16               // their end
+        cbz     x1, 21f
         ubfx    x12, x9, #32, #16
         cmp     x12, #MO_FEWT
         b.hs    2f
@@ -1730,6 +1738,11 @@ moe_own_item:
         mov     x15, #1
         sub     x10, x9, #0x10000
         add     x10, x10, x15, lsl #32
+        b       3f
+21:     sub     x11, x11, #1
+        ldr     x22, [x14, x11, lsl #3]
+        mov     x15, #0
+        sub     x10, x9, #0x10000
         b       3f
 2:      ldr     x22, [x14, x10, lsl #3]
         mov     x15, #0

@@ -1806,6 +1806,22 @@ q35_prefill:
         mov     x0, #2
         ADR_L   x1, qp_ring3
         bl      write_cstr
+        mov     x23, #0                 // the groups of 16 rows, by who
+20:     mov     x0, #2                  // converted them
+        ADR_L   x9, qp_rby
+        ldr     x1, [x9, x23, lsl #3]
+        bl      write_cstr
+        ADR_L   x9, npu_rcnt
+        ldr     x1, [x9, x23, lsl #3]
+        str     xzr, [x9, x23, lsl #3]
+        mov     x0, #2
+        bl      write_u64
+        add     x23, x23, #1
+        cmp     x23, #3
+        b.lo    20b
+        mov     x0, #2
+        ADR_L   x1, qp_rby3
+        bl      write_cstr
 19:
         .endif
         ldp     x27, x28, [sp, #80]
@@ -3582,7 +3598,13 @@ dn_consts:
 qp_prof7: .asciz " v7 (attention mixer, O, adds to the streams, MLP mixer, PLE):"
 qp_ring1: .asciz "[asm-llm] npu ring: "
 qp_ring2: .asciz " ms converting layers, "
-qp_ring3: .asciz " ms of them before a matmul (not while the NPU ran)\n"
+qp_ring3: .asciz " ms of them before a matmul (not while the NPU ran)"
+qp_rby0: .asciz "; groups of 16 rows by the side threads "
+qp_rby1: .asciz ", in the waits "
+qp_rby2: .asciz ", before a matmul "
+qp_rby3: .asciz "\n"
+        .balign 8
+qp_rby: .quad   qp_rby0, qp_rby1, qp_rby2
         .text
         .endif
 

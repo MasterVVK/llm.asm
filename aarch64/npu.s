@@ -89,11 +89,11 @@
 //   so only the layers whose blocks fit --npu-mem (NPU_MEM_DEF MiB without
 //   it) and the memory keep blocks of their own (npu_nres) and the others
 //   take turns in two more (the ring): each prompt converts each of those
-//   layers again, in chunks while the NPU runs the jobs of the layer before
-//   (npu_ring_chunk, in npu_mm_end), the rest before its first matmul
-//   (npu_ring_ready). The pinned memory drops from a block per layer to
-//   two, the cost is that conversion: its rows stay in the page cache, which
-//   generation reads too.
+//   layers again while the layer before it runs, by the side threads (the
+//   A55 that a pool on the A76 leaves) and by the pool where it waits for the
+//   NPU, the rest before its first matmul (npu_ring_open). The pinned memory
+//   drops from a block per layer to two, the cost is that conversion: its
+//   rows stay in the page cache, which generation reads too.
 // Register names follow the register map of Mesa's Rocket driver (MIT); the
 // values of a matmul task were checked on the hardware against exact sums.
 // ============================================================================
@@ -337,6 +337,7 @@
         .endm
 
         .text
+        .global npu_ring, npu_ring_bg
         .global npu_init, npu_mm_in, npu_mm_run, npu_pack_rows, npu_gather
         .global npu_scatter, npu_gather4, npu_scatter4, g_npu_on, fb_npu
         .global npu_mm_go, npu_mm_end, npu_lines4
@@ -349,7 +350,7 @@
         .global npu_prof_print, npu_prof_mark
         .endif
         .ifdef MOE_PROF
-        .global npu_ring_ns
+        .global npu_ring_ns, npu_rcnt
         .endif
 
 // int npu_open(void) -> 0 and npu_fd = the render node of the rknpu driver,
@@ -982,12 +983,18 @@ npu_init:
         ADR_L   x12, npu_ring
         mov     x13, #1
         str     x13, [x12]
+        ADR_L   x13, npu_ring_bg        // the side threads' work between jobs
+        ADR_L   x12, tp_n_side
+        ldr     x12, [x12]
+        cmp     x12, #0
+        csel    x13, x13, xzr, ne
+        ADR_L   x12, tp_side_bg
+        str     x13, [x12]
         mov     x13, #-1
-        ADR_L   x12, npu_rl             // no layer in either block yet
+        ADR_L   x12, npu_rl             // no layer in either block yet, no list
         stp     x13, x13, [x12]
-        ADR_L   x12, npu_pf
-        stp     x13, xzr, [x12]
-        str     xzr, [x12, #16]
+        ADR_L   x12, npu_rj
+        str     x13, [x12]
         mov     x12, x9                 // layer
 5:      cmp     x12, x10
         b.hs    7f
@@ -1022,8 +1029,6 @@ npu_init:
         b.eq    .Lni_cv_next
         mov     x0, x22
         mov     x1, x23
-        mov     x2, #0
-        mov     x3, #0
         bl      npu_conv_mm
 .Lni_cv_next:
         add     x23, x23, #1
@@ -1530,9 +1535,9 @@ npu_mem_avail:
         add     sp, sp, #560
         ret
 
-// void npu_conv_item(uint64 g x0): rows 16 g .. 16 g + 15 of the matmul in
-// npu_cv (zeros for those past its rows in the file, npu_cv + 56) into fp16
-// group g of each part of K' channels (the last one of
+// void npu_conv_item(uint64 g x0, const uint64 *rec x1): rows 16 g .. 16 g + 15
+// of the matmul in rec (npu_conv_rec; zeros for those past its rows in the
+// file) into fp16 group g of each part of K' channels (the last one of
 // K_l = K - (s - 1) K'): part j at j * N * K' * 2, in it row 16 g + r at
 // 16 g * K_j * 2 + 64 r, block b of 32 channels at 1024 b. Q8_0 rows (K
 // int8, then K / 32 fp16 scales): the products q * scale are rounded once
@@ -1540,24 +1545,21 @@ npu_mem_avail:
 // be; then the group's lines are cleaned to memory, while the core still
 // has them (the ring relies on that). Q4_0 / Q4_K: npu_conv_q4.
 npu_conv_item:
-        ADR_L   x9, npu_cv
+        mov     x9, x1
         ldp     x1, x2, [x9]            // rows, K
         ldp     x3, x15, [x9, #16]      // fp16 block, N
-        ldp     x16, x9, [x9, #32]      // K', weight type
-        cbnz    x9, npu_conv_q4
+        ldp     x16, x10, [x9, #32]     // K', weight type
+        cbnz    x10, npu_conv_q4
         add     x4, x2, x2, lsr #4      // Q8_0 row stride
         lsl     x5, x0, #4
         madd    x1, x5, x4, x1          // row 16 g
         mul     x12, x5, x16
         add     x3, x3, x12, lsl #1     // group g of part 0
-        ADR_L   x12, npu_cv             // rows in the file, of them in this
-        ldr     x12, [x12, #56]         // group (zero rows after those: a
-        sub     x5, x12, x5             // padded N, NK_NR)
-        mul     x15, x15, x16
+        ldp     x9, x12, [x9, #48]      // K_l; rows in the file, of them in
+        sub     x5, x12, x5             // this group (zero rows after those: a
+        mul     x15, x15, x16           // padded N, NK_NR)
         lsl     x15, x15, #1            // bytes of a part
         lsr     x17, x16, #5            // blocks of a part
-        ADR_L   x9, npu_cv
-        ldr     x9, [x9, #48]           // K_l
         sub     x11, x16, x9
         mul     x0, x0, x11
         lsl     x0, x0, #5              // group g of the last part: 16 g (K' - K_l)
@@ -1625,14 +1627,12 @@ npu_conv_item:
         dsb     sy
         ret
 
-// void npu_conv_gitem(uint64 i x0): npu_conv_item of group npu_cvg + i
+// void npu_conv_gitem(uint64 g x0): npu_conv_item of the matmul in npu_cv
 npu_conv_gitem:
-        ADR_L   x9, npu_cvg
-        ldr     x9, [x9]
-        add     x0, x0, x9
+        ADR_L   x1, npu_cv
         b       npu_conv_item
 
-// npu_conv_q4: npu_conv_item for Q4_0 (x9 = 1) and Q4_K (x9 = 2) rows of
+// npu_conv_q4: npu_conv_item (x9 = rec) for Q4_0 (type 1) and Q4_K (2) rows of
 // K / 2 packed bytes (byte i of group g of 32: weight 64 g + i in its low,
 // 64 g + 32 + i in its high nibble), then K / 16 bytes: Q4_0 one fp16 scale
 // per 32 weights, w = (c - 8) * d, rounded once to fp16 as Q8_0; Q4_K one
@@ -1644,9 +1644,7 @@ npu_conv_q4:
         stp     x19, x20, [sp, #-48]!
         stp     x21, x22, [sp, #16]
         stp     x23, x24, [sp, #32]
-        ADR_L   x9, npu_cv
-        ldr     x24, [x9, #40]          // the type again (x9 is reused)
-        ldr     x9, [x9, #48]           // K_l
+        ldp     x24, x9, [x9, #40]      // the type; K_l
         sub     x23, x16, x9
         mul     x23, x23, x0
         lsl     x23, x23, #5            // the last part's offset (npu_conv_item)
@@ -1770,277 +1768,464 @@ npu_conv_q4:
         ret
 
 // (uint8 *w x0, uint64 bytes x1, uint64 g x2, uint64 groups x3)
-// npu_conv_mm(uint64 layer x0, uint64 m x1, uint64 g0 x2, uint64 n x3): the
-// fp16 weights of matmul m of the layer (not 4, the fused projection of an
-// attention layer in v6 and v7: 0 of such a layer is that) into its place in
-// the layer's block (npu_wbufs) by the thread pool, one item per group of 16
-// rows: groups g0 .. g0 + n - 1 (all from g0 when n is 0 or more than are
-// left); returns that place and its bytes (all of the matmul's), the group
-// after those converted and the matmul's groups. The Q8_0 items clean their
-// lines to memory, Q4 ones (dense models: no ring) leave that to the caller.
-npu_conv_mm:
-        stp     x29, x30, [sp, #-64]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        stp     x23, x24, [sp, #48]
-        mov     x23, x2                 // g0
-        mov     x24, x3                 // n
-        ADR_L   x19, g_ctx
-        mov     x22, x0                 // layer
-        ADR_L   x20, npu_kinds
+// npu_conv_rec(uint64 layer x0, uint64 m x1, uint64 *rec x2): the record of
+// npu_conv_item for matmul m of the layer (not 4, the fused projection of an
+// attention layer in v6 and v7: 0 of such a layer is that): its rows in the
+// file, K, its fp16 place in the layer's block (npu_wbufs), N, K', type, K of
+// the last part, rows in the file; -> x0 its groups of 16 rows. Leaf.
+npu_conv_rec:
+        ADR_L   x10, g_ctx
+        ADR_L   x11, npu_kinds
         mov     x9, #NK_SZ
-        madd    x21, x1, x9, x20        // the matmul
-        ldr     x9, [x19, #CTX_IS_HYB]
+        madd    x12, x1, x9, x11        // the matmul
+        ldr     x9, [x10, #CTX_IS_HYB]
         cbnz    x9, 1f
-        ldr     x2, [x19, #CTX_LAYER_STRIDE]
-        ldr     x3, [x19, #CTX_LAYERS_PTR]
-        madd    x0, x22, x2, x3
-        ldr     x3, [x21, #NK_PROJ]
+        ldr     x3, [x10, #CTX_LAYER_STRIDE]
+        ldr     x4, [x10, #CTX_LAYERS_PTR]
+        madd    x5, x0, x3, x4
+        ldr     x3, [x12, #NK_PROJ]
         ADR_L   x9, g_proj_off
         ldr     x4, [x9, x3, lsl #3]
-        add     x0, x0, x4              // its rows in the file
+        add     x5, x5, x4              // its rows in the file
         ADR_L   x9, g_wt
-        ldr     w5, [x9, x3, lsl #2]    // their type
+        ldr     w6, [x9, x3, lsl #2]    // their type
         b       3f
-1:      ldr     x2, [x19, #CTX_LAYERS_PTR] // v6: the layer's descriptor; the
-        add     x2, x2, x22, lsl #7     // fused projection of an attention
-        ldr     x4, [x2, #D_KIND]       // layer is matmul 4; the rows at the
+1:      ldr     x3, [x10, #CTX_LAYERS_PTR] // v6: the layer's descriptor; the
+        add     x3, x3, x0, lsl #7      // fused projection of an attention
+        ldr     x4, [x3, #D_KIND]       // layer is matmul 4; the rows at the
         cmp     x1, #0                  // descriptor's offset in the file, Q8_0
         ccmp    x4, #0, #4, eq
-        add     x9, x20, #(4 * NK_SZ)
-        csel    x21, x9, x21, ne
+        add     x9, x11, #(4 * NK_SZ)
+        csel    x12, x9, x12, ne
         cmp     x1, #5                  // v7: the mixers' rows at their v7
         b.lo    2f                      // descriptor's offsets
-        ldr     x2, [x19, #CTX_DESC7]
-        add     x2, x2, x22, lsl #7
-2:      ldr     x3, [x21, #NK_PROJ]
-        ldr     x4, [x2, x3]
-        ldr     x0, [x19, #CTX_MMAP_BASE]
-        add     x0, x0, x4
-        mov     w5, #0
+        ldr     x3, [x10, #CTX_DESC7]
+        add     x3, x3, x0, lsl #7
+2:      ldr     x4, [x12, #NK_PROJ]
+        ldr     x4, [x3, x4]
+        ldr     x5, [x10, #CTX_MMAP_BASE]
+        add     x5, x5, x4
+        mov     w6, #0
 3:      ADR_L   x9, npu_wbufs
-        mov     x10, #NB_SZ
-        madd    x9, x22, x10, x9
-        ldr     x2, [x9, #NB_PTR]
-        ldr     x3, [x21, #NK_KOFF]
-        add     x22, x2, x3             // its fp16 place (the layer is done)
-        ldr     x3, [x21, #NK_K]
-        ADR_L   x9, npu_cv
-        stp     x0, x3, [x9]
-        ldr     x3, [x21, #NK_N]
-        stp     x22, x3, [x9, #16]
-        ldr     x3, [x21, #NK_KP]
-        stp     x3, x5, [x9, #32]
-        ldr     x3, [x21, #NK_KL]
-        ldr     x4, [x21, #NK_NR]
-        stp     x3, x4, [x9, #48]
-        ldr     x9, [x21, #NK_N]
-        lsr     x9, x9, #4              // the matmul's groups
-        sub     x1, x9, x23             // left from g0
-        cmp     x24, #0
-        ccmp    x24, x1, #2, ne         // n = 0, or more: all of them
-        csel    x24, x1, x24, hs
-        ADR_L   x9, npu_cvg
-        str     x23, [x9]
+        mov     x3, #NB_SZ
+        madd    x9, x0, x3, x9
+        ldr     x0, [x9, #NB_PTR]
+        ldr     x3, [x12, #NK_KOFF]
+        add     x0, x0, x3              // its fp16 place
+        ldp     x3, x4, [x12, #NK_K]
+        stp     x5, x3, [x2]
+        stp     x0, x4, [x2, #16]
+        ldr     x3, [x12, #NK_KP]
+        stp     x3, x6, [x2, #32]
+        ldr     x3, [x12, #NK_KL]
+        ldr     x5, [x12, #NK_NR]
+        stp     x3, x5, [x2, #48]
+        lsr     x0, x4, #4
+        ret
+
+// void npu_conv_mm(uint64 layer x0, uint64 m x1): the fp16 weights of matmul m
+// of the layer into its block by the thread pool, one item per group of 16
+// rows. The Q8_0 items clean their lines to memory, Q4 ones (dense models: no
+// ring) leave that to the caller.
+npu_conv_mm:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x2, npu_cv
+        bl      npu_conv_rec
+        mov     x1, x0
         ADR_L   x0, npu_conv_gitem
-        mov     x1, x24
-        cbz     x1, 1f
         bl      tp_for
-1:      ldp     x9, x10, [x21, #NK_K]
-        mul     x1, x9, x10
-        lsl     x1, x1, #1
-        mov     x0, x22
-        add     x2, x23, x24
-        lsr     x3, x10, #4
-        ldp     x23, x24, [sp, #48]
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #16
         ret
 
 // The ring (v6, v7, npu_ring): layers npu_nres and on have no blocks of their
 // own but take turns in the last two, npu_nres + (l - npu_nres) % 2, which
 // npu_rl says the layer of (-1: none, or one being converted). The prompt
 // runs layer by layer, all passes of a layer before the next, so each prompt
-// converts each such layer once, into its block while the NPU runs the jobs
-// of the layer before: in chunks of about NPU_RCHUNK bytes until the job is
-// done, in each wait of npu_mm_end (npu_ring_chunk), so the threads convert
-// only while they would wait for the NPU, in all the layer's waits; the rest
-// before the layer's first matmul (npu_ring_ready, from npu_mm_submit). The
-// last layer's waits convert the ring's first layer for the next prompt.
+// converts each such layer once, while the layer before runs: with that one's
+// first matmul the block of the layer before it is free, and the conversion
+// opens as a list (npu_ring_open) of groups of 16 rows, one matmul after the
+// other. Threads claim them (npu_ring_take) while they have nothing else to
+// do:
+// - the side threads (threads.s: the A55 beside a pool on A76), between the
+//   jobs open to them (npu_ring_bg);
+// - the pool while it waits for the NPU (npu_ring_chunk, in npu_mm_end): all
+//   the time without side threads, with them only as much as the layers before
+//   were short of (npu_rq): its threads slow the NPU's own reads down more
+//   than the side threads do;
+// - all of them, for the rest, before the layer's first matmul
+//   (npu_ring_ready, from npu_mm_submit).
+// The last layer's list is the ring's first layer, for the next prompt.
         .ifndef NPU_RCHUNK
-        .equ NPU_RCHUNK, 1 << 20                // bytes of fp16 weights a chunk
-        .endif
+        .equ NPU_RCHUNK, 1 << 18                // bytes of fp16 weights a claim
+        .endif                                  // of a pool's thread
+        .equ NPU_RSIDE, 1 << 16                 // of a side thread
         .ifndef RING_SKIP
-        .equ RING_SKIP, (1 << 0) | (1 << 4)     // matmuls whose jobs convert nothing
-        .endif                                  // (the fused projections)
+        .equ RING_SKIP, (1 << 0) | (1 << 4)     // matmuls in whose waits the pool
+        .endif                                  // converts nothing (the fused
+                                                // projections: they read the most
+                                                // bytes a second)
+        .equ RM_FIRST,  0                       // npu_rm: a matmul's first item,
+        .equ RM_END,    8                       // the item after its last,
+        .equ RM_REC,    16                      // its record (npu_conv_rec)
+        .equ RM_SZ,     80
+        .equ RM_N,      10
 
-// uint64 npu_ring_work(uint64 layer x0, uint64 bytes x1) -> 1 when the layer
-// is in its block after it, else 0: about `bytes` of its fp16 weights (whole
-// groups of 16 rows of one matmul, at least 4: one for each A76 of the pool)
-// converted from where npu_pf says its conversion stands, by the pool, the
-// lines cleaned to memory (npu_conv_mm); a layer other than npu_pf's starts
-// from matmul 0, group 0, and takes its block from the layer there
-npu_ring_work:
-        stp     x29, x30, [sp, #-80]!
+// uint64 npu_ring_take(uint64 bytes x0) -> 1 when it converted, 0 when no item
+// of the open list is left: the next items of it, about `bytes` of fp16
+// weights of one matmul, at least one item. Any thread, at any time: the claim
+// word holds the list's number, items and next item, and a list's records
+// stay until all its items are done.
+npu_ring_take:
+        .ifdef MOE_PROF                 // x1: its counter in npu_rcnt
+        str     x1, [sp, #-16]!
+        .endif
+        stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
-        stp     x23, x24, [sp, #48]
-        mov     x19, x0                 // layer
-        mov     x23, x1                 // bytes
+        ADR_L   x9, npu_rclaim
+        ldar    x2, [x9]
+1:      and     x3, x2, #0xFFFFFF       // the next item
+        ubfx    x4, x2, #24, #24        // items
+        cmp     x3, x4
+        b.hs    8f
+        ADR_L   x1, npu_rm
+2:      ldp     x5, x6, [x1]            // its matmul (the last entry ends
+        cmp     x3, x6                  // nowhere)
+        b.lo    3f
+        add     x1, x1, #RM_SZ
+        b       2b
+3:      ldr     x7, [x1, #(RM_REC + 8)] // items: 32 K bytes each
+        lsl     x7, x7, #5
+        udiv    x7, x0, x7
+        cmp     x7, #1
+        csinc   x7, x7, xzr, hs
+        add     x8, x3, x7
+        cmp     x8, x6
+        csel    x8, x8, x6, lo
+        sub     x22, x8, x3
+        add     x11, x2, x22
+        mov     x12, x2
+        casal   x12, x11, [x9]
+        cmp     x12, x2
+        mov     x2, x12
+        b.ne    1b
+        sub     x19, x3, x5             // the matmul's groups
+        sub     x20, x8, x5
+        add     x21, x1, #RM_REC
+4:      mov     x0, x19
+        mov     x1, x21
+        bl      npu_conv_item
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.lo    4b
+        .ifdef MOE_PROF
+        ldr     x10, [sp, #48]
+        ADR_L   x9, npu_rcnt
+        add     x9, x9, x10
+        ldadd   x22, x10, [x9]
+        .endif
+        ADR_L   x9, npu_rdone
+        ldaddal x22, x10, [x9]          // after the lines (npu_conv_item's DSB)
+        mov     x0, #1
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        .ifdef MOE_PROF
+        add     sp, sp, #16
+        .endif
+        ret
+
+// uint64 npu_ring_bg(void): what a side thread does between jobs (tp_side_bg)
+npu_ring_bg:
+        mov     x0, #NPU_RSIDE
+        .ifdef MOE_PROF
+        mov     x1, #0
+        .endif
+        b       npu_ring_take
+
+// void npu_ring_citem(uint64 i x0): one claim of a thread of the pool;
+// npu_ring_aitem: all it gets, counted in npu_rtk
+npu_ring_citem:
+        mov     x0, #NPU_RCHUNK
+        .ifdef MOE_PROF
+        mov     x1, #8
+        .endif
+        b       npu_ring_take
+npu_ring_aitem:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, #0
+1:      mov     x0, #NPU_RCHUNK
+        .ifdef MOE_PROF
+        mov     x1, #16
+        .endif
+        bl      npu_ring_take
+        add     x19, x19, x0
+        cbnz    x0, 1b
+        ADR_L   x9, npu_rtk
+        ldadd   x19, x10, [x9]
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void npu_ring_open(uint64 layer x0): the conversion of a layer of the ring
+// into its block, which no job uses any more, as the open list (none is open)
+npu_ring_open:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
         ADR_L   x9, npu_nres
         ldr     x9, [x9]
-        sub     x20, x19, x9
-        and     x20, x20, #1            // its block of the two
-        ADR_L   x9, npu_pf
-        ldp     x10, x21, [x9]          // the layer, its next matmul and
-        ldr     x22, [x9, #16]          // group
-        cmp     x10, x19
-        b.eq    1f
-        mov     x21, #0                 // another: from the start, its block
-        mov     x22, #0                 // no layer's until it is done
-        stp     x19, xzr, [x9]
-        str     xzr, [x9, #16]
-        mov     x10, #-1
+        sub     x10, x19, x9
+        and     x10, x10, #1
+        mov     x11, #-1                // its block no layer's until it is done
         ADR_L   x9, npu_rl
-        str     x10, [x9, x20, lsl #3]
-1:      cmp     x21, #4                 // (4: in 0's place)
-        cinc    x21, x21, eq
+        str     x11, [x9, x10, lsl #3]
+        ADR_L   x21, npu_rm
+        mov     x20, #0                 // matmul
+        mov     x22, #0                 // items
+1:      cmp     x20, #4                 // (4: in 0's place)
+        b.eq    2f
+        mov     x0, x19
+        mov     x1, x20
+        add     x2, x21, #RM_REC
+        bl      npu_conv_rec
+        add     x9, x22, x0
+        stp     x22, x9, [x21], #RM_SZ
+        mov     x22, x9
+2:      add     x20, x20, #1
         ADR_L   x9, npu_nmm
         ldr     x9, [x9]
-        cmp     x21, x9
-        b.hs    8f
-        .ifdef MOE_PROF
-        bl      sys_clock_ns
-        str     x0, [sp, #64]
+        cmp     x20, x9
+        b.lo    1b
+        mov     x9, #-1                 // the entry that ends nowhere
+        stp     x22, x9, [x21]
+        ADR_L   x9, npu_rj
+        str     x19, [x9]
+        ADR_L   x9, npu_rdone
+        str     xzr, [x9]
+        ADR_L   x9, npu_rtaken
+        str     xzr, [x9]
+        ADR_L   x9, npu_rclaim
+        ldr     x10, [x9]
+        lsr     x10, x10, #48
+        add     x10, x10, #1            // the list's number
+        lsl     x10, x10, #48
+        orr     x10, x10, x22, lsl #24
+        stlr    x10, [x9]
+        ADR_L   x9, tp_side_bg
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        bl      tp_side_kick
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void npu_ring_close(uint64 keep x0): the open list ends. keep = 1: with the
+// rest of its items done by the pool, the layer is in its block; keep = 0:
+// without (a prompt that ended early), only those claimed are waited for
+npu_ring_close:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x20, x0
+        ADR_L   x9, npu_rclaim
+        ldar    x10, [x9]
+        and     x11, x10, #0xFFFFFF
+        ubfx    x19, x10, #24, #24      // items to wait for
+        cbz     x20, 2f
+        ADR_L   x9, npu_rtk
+        str     xzr, [x9]
+        cmp     x11, x19
+        b.hs    1f
+        ADR_L   x0, npu_ring_aitem
+        ADR_L   x9, tp_n_threads
+        ldr     x1, [x9]
+        bl      tp_for
+1:      ADR_L   x9, npu_rtk             // the claims the pool had to make here:
+        ldr     x10, [x9]               // so many more in the waits of the
+        ADR_L   x9, npu_rq              // layers to come, or, none, an eighth
+        ldr     x11, [x9]               // less
+        lsr     x12, x11, #3
+        sub     x12, x11, x12
+        cmp     x12, x11
+        cset    x13, eq
+        cmp     x11, #0
+        csel    x13, x13, xzr, ne
+        sub     x12, x12, x13
+        add     x11, x11, x10
+        cmp     x10, #0
+        csel    x11, x11, x12, ne
+        str     x11, [x9]
+        b       4f
+2:      bic     x12, x10, #0xFFFFFF     // no more claims
+        orr     x12, x12, x19
+        mov     x13, x10
+        casal   x13, x12, [x9]
+        cmp     x13, x10
+        mov     x10, x13
+        and     x11, x10, #0xFFFFFF
+        b.ne    2b
+        cmp     x11, x19
+        csel    x19, x11, x19, lo
+4:      ADR_L   x9, npu_rdone
+5:      ldaxr   x10, [x9]
+        cmp     x10, x19
+        b.hs    6f
+        .ifdef NOWFE
+        yield
+        .else
+        wfe                             // an item's LDADD
         .endif
-        ADR_L   x9, npu_kinds           // groups: 32 K bytes each
-        mov     x10, #NK_SZ
-        madd    x9, x21, x10, x9
-        ldr     x9, [x9, #NK_K]
-        lsl     x9, x9, #5
-        udiv    x3, x23, x9
-        cmp     x3, #4
-        mov     x9, #4
-        csel    x3, x3, x9, hs
-        mov     x0, x19
-        mov     x1, x21
-        mov     x2, x22
-        bl      npu_conv_mm             // -> x2 the next group, x3 the groups
-        mov     x22, x2
-        mov     x24, x3
+        b       5b
+6:      clrex
+        ADR_L   x9, npu_rj
+        ldr     x10, [x9]
+        mov     x11, #-1
+        str     x11, [x9]
+        cbz     x20, 9f
+        ADR_L   x9, npu_nres
+        ldr     x9, [x9]
+        sub     x11, x10, x9
+        and     x11, x11, #1
+        ADR_L   x9, npu_rl
+        str     x10, [x9, x11, lsl #3]
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void npu_ring_ready(uint64 layer x0): before a matmul of the layer runs: a
+// layer of the ring in its block (what the time of the layer before left),
+// and the list of the layer after it open, when that one is of the ring (the
+// block of the layer before is free now); after the last layer the ring's
+// first one, for the next prompt, when it is not in the last one's block
+npu_ring_ready:
+        ADR_L   x9, npu_ring
+        ldr     x9, [x9]
+        cbnz    x9, 1f
+        ret
+1:      stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        ADR_L   x9, npu_nres
+        ldr     x20, [x9]
+        subs    x10, x19, x20
+        b.lo    3f
+        and     x10, x10, #1
+        ADR_L   x9, npu_rl
+        ldr     x9, [x9, x10, lsl #3]
+        cmp     x9, x19
+        b.eq    3f                      // in its block
         .ifdef MOE_PROF
         bl      sys_clock_ns
-        ldr     x1, [sp, #64]
+        str     x0, [sp, #32]
+        .endif
+        ADR_L   x9, npu_rj
+        ldr     x9, [x9]
+        cmp     x9, x19
+        b.eq    2f
+        cmn     x9, #1
+        b.eq    11f
+        mov     x0, #0                  // another's list, of a prompt that ended
+        bl      npu_ring_close
+11:     mov     x0, x19
+        bl      npu_ring_open
+2:      mov     x0, #1
+        bl      npu_ring_close
+        .ifdef MOE_PROF
+        bl      sys_clock_ns
+        ldr     x1, [sp, #32]
+        sub     x0, x0, x1
+        ADR_L   x9, npu_ring_ns         // conversion: all, before a matmul
+        ldp     x1, x2, [x9]
+        add     x1, x1, x0
+        add     x2, x2, x0
+        stp     x1, x2, [x9]
+        .endif
+3:      add     x0, x19, #1             // the layer after it
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_N_LAYERS]
+        cmp     x0, x9
+        b.lo    4f
+        sub     x10, x19, x20
+        tbz     x10, #0, 9f             // the last one is in block 0
+        mov     x0, x20
+4:      subs    x10, x0, x20
+        b.lo    9f                      // not of the ring
+        and     x10, x10, #1
+        ADR_L   x9, npu_rl
+        ldr     x9, [x9, x10, lsl #3]
+        cmp     x9, x0
+        b.eq    9f                      // in its block
+        ADR_L   x9, npu_rj
+        ldr     x9, [x9]
+        cmp     x9, x0
+        b.eq    9f                      // open
+        cmn     x9, #1
+        b.eq    5f
+        mov     x20, x0
+        mov     x0, #0
+        bl      npu_ring_close
+        mov     x0, x20
+5:      bl      npu_ring_open
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// uint64 npu_ring_chunk(void) -> 1 when it converted, else 0: while the NPU
+// runs the last job (npu_mm_end), a claim for each thread of the pool, as long
+// as the open list has items left and, with side threads, no more than
+// npu_rq says. Nothing during a job of a RING_SKIP matmul.
+npu_ring_chunk:
+        ADR_L   x9, npu_ring
+        ldr     x9, [x9]
+        cbz     x9, 8f
+        ADR_L   x9, npu_ml
+        ldr     x10, [x9, #8]           // the job's matmul
+        mov     x11, #RING_SKIP
+        lsr     x11, x11, x10
+        tbnz    x11, #0, 8f
+        ADR_L   x9, npu_rclaim
+        ldr     x10, [x9]
+        and     x11, x10, #0xFFFFFF
+        ubfx    x12, x10, #24, #24
+        cmp     x11, x12
+        b.hs    8f
+        ADR_L   x9, tp_n_threads
+        ldr     x1, [x9]
+        ADR_L   x9, tp_side_bg
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        ADR_L   x9, npu_rtaken          // claims made in the waits of this list
+        ldr     x10, [x9]
+        ADR_L   x11, npu_rq
+        ldr     x11, [x11]
+        cmp     x10, x11
+        b.hs    8f
+        add     x10, x10, x1
+        str     x10, [x9]
+1:      stp     x29, x30, [sp, #-32]!
+        .ifdef MOE_PROF
+        str     x1, [sp, #16]
+        bl      sys_clock_ns
+        ldr     x1, [sp, #16]
+        str     x0, [sp, #16]
+        .endif
+        ADR_L   x0, npu_ring_citem
+        bl      tp_for
+        .ifdef MOE_PROF
+        bl      sys_clock_ns
+        ldr     x1, [sp, #16]
         sub     x0, x0, x1
         ADR_L   x9, npu_ring_ns
         ldr     x1, [x9]
         add     x1, x1, x0
         str     x1, [x9]
         .endif
-        cmp     x22, x24
-        b.lo    7f
-        mov     x22, #0                 // the matmul done: the next one
-        add     x21, x21, #1
-        cmp     x21, #4
-        cinc    x21, x21, eq
-7:      ADR_L   x9, npu_pf
-        str     x21, [x9, #8]
-        str     x22, [x9, #16]
-        ADR_L   x9, npu_nmm
-        ldr     x9, [x9]
-        mov     x0, #0
-        cmp     x21, x9
-        b.lo    9f
-8:      ADR_L   x9, npu_rl              // all of it: the layer in its block
-        str     x19, [x9, x20, lsl #3]
-        mov     x10, #-1
-        ADR_L   x9, npu_pf
-        str     x10, [x9]
-        mov     x0, #1
-9:      ldp     x23, x24, [sp, #48]
-        ldp     x21, x22, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
-        ret
-
-// void npu_ring_ready(uint64 layer x0): a layer of the ring in its block
-// before a matmul of it runs (what the waits of the layer before left)
-npu_ring_ready:
-        ADR_L   x9, npu_ring
-        ldr     x9, [x9]
-        cbz     x9, 9f
-        ADR_L   x9, npu_nres
-        ldr     x9, [x9]
-        subs    x10, x0, x9
-        b.lo    9f
-        and     x10, x10, #1
-        ADR_L   x9, npu_rl
-        ldr     x9, [x9, x10, lsl #3]
-        cmp     x9, x0
-        b.eq    9f
-        stp     x29, x30, [sp, #-32]!
-        str     x19, [sp, #16]
-        mov     x19, x0
-        .ifdef MOE_PROF
-        ADR_L   x9, npu_ring_ns         // (the time before the NPU's matmuls)
-        ldr     x10, [x9]
-        str     x10, [sp, #24]
-        .endif
-1:      mov     x0, x19                 // a matmul's rest at a time
-        mov     x1, #-1
-        bl      npu_ring_work
-        cbz     x0, 1b
-        .ifdef MOE_PROF
-        ADR_L   x9, npu_ring_ns
-        ldr     x10, [x9]
-        ldr     x11, [sp, #24]
-        sub     x10, x10, x11
-        ldr     x11, [x9, #8]
-        add     x11, x11, x10
-        str     x11, [x9, #8]
-        .endif
-        ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
-9:      ret
-
-// uint64 npu_ring_chunk(void) -> 1 when it converted, else 0: while the NPU
-// runs the last job (npu_mm_end), NPU_RCHUNK bytes or so of the layer after
-// the job's (npu_ring_work) when that one is of the ring and not in its
-// block; after the last layer the ring's first, for the next prompt, when
-// its block (0) is not the last layer's. Nothing during a job of a RING_SKIP
-// matmul: the fused projections read the most bytes a second, and the
-// conversion's writes would slow them.
-npu_ring_chunk:
-        ADR_L   x9, npu_ring
-        ldr     x9, [x9]
-        cbz     x9, 8f
-        ADR_L   x9, npu_ml
-        ldp     x0, x10, [x9]           // the job's layer and matmul
-        mov     x11, #RING_SKIP
-        lsr     x11, x11, x10
-        tbnz    x11, #0, 8f
-        ADR_L   x9, npu_nres
-        ldr     x12, [x9]
-        sub     x13, x0, x12            // the job's layer in the ring
-        add     x0, x0, #1
-        ADR_L   x9, g_ctx
-        ldr     x10, [x9, #CTX_N_LAYERS]
-        cmp     x0, x10
-        b.lo    1f
-        tbz     x13, #0, 8f             // the last layer in block 0: not now
-        mov     x0, x12                 // the ring's first, in block 0
-1:      subs    x10, x0, x12
-        b.lo    8f                      // not of the ring
-        and     x10, x10, #1
-        ADR_L   x9, npu_rl
-        ldr     x9, [x9, x10, lsl #3]
-        cmp     x9, x0
-        b.eq    8f                      // in its block
-        stp     x29, x30, [sp, #-16]!
-        mov     x1, #NPU_RCHUNK
-        bl      npu_ring_work
-        ldp     x29, x30, [sp], #16
         mov     x0, #1
         ret
 8:      mov     x0, #0
@@ -4313,19 +4498,25 @@ npu_hok:   .skip 8                      // the helper thread runs
 npu_hreq:  .skip 64                     // generation kicked (futex word of the helper)
 npu_hdone: .skip 64                     // generation done (futex word of the main thread)
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
-npu_cv:    .skip 64                     // conversion job: rows, K, fp16 block, N, K', type,
-                                        // K of the last part, rows in the file
+npu_cv:    .skip 64                     // npu_conv_mm's record (npu_conv_rec)
 npu_zrow:  .skip NPU_ZROW               // zeros: the rows past a matmul's in the file
 npu_mem_cap: .skip 8                    // --npu-mem: MiB + 1 (0: none)
 npu_ring:  .skip 8                      // layers take turns in the last two blocks
 npu_nres:  .skip 8                      // layers with blocks of their own
 npu_rl:    .skip 16                     // the layer in each of the two (-1: none)
-npu_pf:    .skip 24                     // the layer being converted, its next matmul
-                                        // and group of it
+npu_rj:    .skip 8                      // the layer of the open list (-1: none)
+npu_rtk:   .skip 8                      // npu_ring_aitem: the claims
+npu_rq:    .skip 8                      // the pool's claims in the waits of a layer
+npu_rtaken: .skip 8                     // of this one so far
+npu_rm:    .skip (RM_N + 1) * RM_SZ     // the list's matmuls
+        .balign 64
+npu_rclaim: .skip 64                    // its number << 48, items << 24, next item
+npu_rdone: .skip 64                     // items done
 npu_ml:    .skip 16                     // the last job's layer and matmul
-npu_cvg:   .skip 8                      // npu_conv_gitem: the first group
         .ifdef MOE_PROF
 npu_ring_ns: .skip 16                   // conversion ns: all, before a matmul
+npu_rcnt:  .skip 24                     // groups of 16 rows converted: by the side
+                                        // threads, in the waits, before a matmul
         .endif
 g_npu_on:  .skip 8                      // the NPU takes the prompt's matmuls
 npa_on:    .skip 8                      // and the attention of this prompt

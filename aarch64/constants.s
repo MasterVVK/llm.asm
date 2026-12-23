@@ -237,8 +237,9 @@
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
         .equ GPU_MIN_HYB,       128             // v6, v7 with --gpu: prompts of less without
                                                 // the GPU (--gpu-min)
-        .equ NPU_MIN_HYB,       42              // v6, v7: and prompts of less (--npu-min):
-                                                // the CPU's are faster up to about 45
+        .equ NPU_MIN_HYB,       34              // v6, v7: and prompts of less (--npu-min):
+                                                // the CPU's are faster up to about 28 with
+                                                // side threads (threads.s), 39 without
         // Tokens per pass unless --batch (tp_init, main.s): 24 on one or four
         // A76, 2-6% faster there than 16, which stays best on the A55 and on
         // two or three A76; and a last pass of up to BATCH_MERGE tokens joins

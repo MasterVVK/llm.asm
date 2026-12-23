@@ -5,8 +5,8 @@
 //   chunks with an atomic compare-and-swap on tp_claim, so fast A76 cores take
 //   more rows than slow A55 cores instead of everyone waiting for the slowest
 //   static slice. tp_claim holds the next item (bits 0-31), the item count of
-//   the job (32-55) and the items an A76 takes per claim (56-63), so a claim
-//   reads them in one atomic access.
+//   the job (32-55) and the items an A76 takes per claim (56-62), so a claim
+//   reads them in one atomic access. Bit 63: the side threads may claim too.
 // - A job ends when its items are done: each thread adds the items it ran to
 //   a total in its own cache line (store-release), and the main thread waits
 //   until the totals add up to the items of all jobs so far. A worker that has
@@ -24,6 +24,13 @@
 //   that a thread of another process can use the core: workers on tp_gen, the
 //   main thread on tp_main_sleep. Each side makes its write, a barrier, then
 //   reads the other side's word (Dekker).
+// - Side threads (tp_side_init): one on each A55 that a pool on the A76
+//   leaves. They are not of the pool, whose jobs would end with an A55's last
+//   item. They do what tp_side_bg gives them (npu.s: the weights the NPU
+//   needs next), help with the jobs open to them (tp_for_side: many items
+//   that need the cores more than the memory) an item at a time, but with
+//   none of the last ones, and sleep on a generation of their own (tp_sgen),
+//   which those jobs and tp_side_kick raise.
 // ============================================================================
         .include "constants.s"
 
@@ -60,7 +67,7 @@
         // x0 = items finished by all threads so far (clobbers x9-x11)
         .macro SUM_DONE
         ADR_L   x9, tp_done_arr
-        ADR_L   x10, tp_n_threads
+        ADR_L   x10, tp_n_sum
         ldr     x10, [x10]
         mov     x0, #0
 91:     ldr     x11, [x9], #64
@@ -77,6 +84,7 @@
         .global tp_for, tp_for_steps, tp_pstep, tp_att_shift, tp_ab_b, tp_rows, tp_rows_pf
         .global tp_mixed, tp_main_variant, g_ktab, gemv_kernels, tp_little_off
         .global tp_pin, tp_cpu_list, tp_cpu_count       // gpux.s: the GPU thread
+        .global tp_side_init, tp_for_side, tp_side_kick, tp_n_side, tp_side_bg, tp_n_sum
 
 // void tp_init(uint64 n x0) — spawns n-1 workers (n clamped to [1, MAX_THREADS])
 // n = 0 picks the thread count automatically: one per big core of the
@@ -238,7 +246,11 @@ tp_init:
         b       1b
 2:      ADR_L   x1, tp_n_threads        // run with the workers we got
         str     x19, [x1]
-3:      mrs     x2, cntfrq_el0          // wait bounds in counter ticks, by the
+3:      ADR_L   x1, tp_n_threads
+        ldr     x2, [x1]
+        ADR_L   x1, tp_n_sum            // (tp_side_init adds the side threads)
+        str     x2, [x1]
+        mrs     x2, cntfrq_el0          // wait bounds in counter ticks, by the
         mov     x3, #16960              // threads we got (workers read them at
         movk    x3, #15, lsl #16        // every check; until then they wait in
         udiv    x2, x2, x3              // WFE); 1,000,000: ticks per us
@@ -475,7 +487,7 @@ tp_run_chunks:
         mov     w4, w2                  // next item
         cmp     x4, x3
         b.hs    9f
-        lsr     x5, x2, #56             // items per A76 claim
+        ubfx    x5, x2, #56, #7         // items per A76 claim
         cmp     x21, #0
         csinc   x5, x5, xzr, ne         // an A55 takes one
         sub     x6, x3, x4
@@ -566,8 +578,8 @@ tp_dispatch:
         b.ne    1f
         ldr     w3, [x0, #JOB_STEP]
         cmp     w3, #1
-        csinc   w3, w3, wzr, hs         // 1 .. 255: a claim size of 0 would
-        mov     w4, #255                // claim nothing for ever
+        csinc   w3, w3, wzr, hs         // 1 .. 127: a claim size of 0 would
+        mov     w4, #127                // claim nothing for ever
         cmp     w3, w4
         csel    w3, w3, w4, ls
 1:      ADR_L   x4, tp_expected
@@ -576,6 +588,11 @@ tp_dispatch:
         str     x19, [x4]
         lsl     x5, x3, #56
         orr     x5, x5, x1, lsl #32     // next item 0; chunk count below 2^24
+        ADR_L   x22, tp_side            // open to the side threads (bit 63)?
+        ldr     x22, [x22]
+        cmp     x22, #0
+        cset    x4, ne
+        orr     x5, x5, x4, lsl #63
         ADR_L   x0, tp_claim
         stlr    x5, [x0]                // after the job's parameters
         ADR_L   x0, tp_gen
@@ -592,7 +609,9 @@ tp_dispatch:
         mov     x2, #0x7fffffff
         mov     x8, #SYS_futex
         svc     #0
-2:      ADR_L   x0, tp_main_variant
+2:      cbz     x22, 21f
+        bl      tp_side_kick
+21:     ADR_L   x0, tp_main_variant
         ldr     x0, [x0]
         ADR_L   x1, tp_done_arr         // the main thread's total
         bl      tp_run_chunks
@@ -839,6 +858,235 @@ tp_for_steps:
         ldp     x29, x30, [sp], #48
         ret
 
+// void tp_for_side(fn x0, uint64 n x1, uint64 min x2): tp_for, open to the
+// side threads (variant 0): each takes an item at a time as long as min or
+// more are left (min > 0; an A55 takes about as long as three or four A76
+// items for one, and the job ends with its last item)
+tp_for_side:
+        ADR_L   x9, tp_n_side
+        ldr     x9, [x9]
+        cbz     x9, tp_for
+        cmp     x1, x2
+        b.lo    tp_for
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, tp_side
+        str     x2, [x9]
+        bl      tp_for
+        ADR_L   x9, tp_side
+        str     xzr, [x9]
+        ldp     x29, x30, [sp], #16
+        ret
+
+// void tp_side_kick(void): the side threads look for work: a new tp_sgen, and
+// those asleep are woken. x0-x3, x8.
+tp_side_kick:
+        ADR_L   x0, tp_sgen
+        ldr     w1, [x0]
+        add     w1, w1, #1
+        stlr    w1, [x0]
+        sev
+        dmb     ish                     // before the read of tp_swaiters
+        ADR_L   x1, tp_swaiters
+        ldr     w1, [x1]
+        cbz     w1, 1f
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #0x7fffffff
+        mov     x8, #SYS_futex
+        svc     #0
+1:      ret
+
+// uint64 tp_side_init(int64 want x0, const uint8 *skip x1, uint64 nskip x2)
+// -> x0: the side threads started: want of them (at most SIDE_MAX), or with
+// want < 0 one for each A55 of the mask that the pool leaves, but for the
+// nskip CPUs (indices of tp_cpu_list) in skip: those of the GPU's threads.
+// None for a pool that runs on an A55 itself. After tp_init.
+        .equ SIDE_MAX, 8
+tp_side_init:
+        stp     x29, x30, [sp, #-80]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        str     x25, [sp, #64]
+        mov     x20, x0
+        mov     x21, x1
+        mov     x22, x2
+        mov     x19, #0                 // side threads so far
+        ADR_L   x9, tp_n_threads
+        ldr     x23, [x9]               // the next CPU of the list
+        ADR_L   x9, tp_big_count
+        ldr     x10, [x9]
+        ADR_L   x9, tp_cpu_count
+        ldr     x24, [x9]
+        cbz     x20, 9f
+        tbz     x20, #63, 1f
+        cmp     x23, x10                // a pool on A55 too
+        b.hi    9f
+        mov     x23, x10                // the A55 come after the A76
+1:      cmp     x19, #SIDE_MAX
+        b.hs    8f
+        tbz     x20, #63, 3f
+        cmp     x23, x24
+        b.hs    8f
+        mov     x9, #0
+2:      cmp     x9, x22                 // one of the GPU's threads'?
+        b.hs    4f
+        ldrb    w10, [x21, x9]
+        add     x9, x9, #1
+        cmp     x10, x23
+        b.ne    2b
+        add     x23, x23, #1
+        b       1b
+3:      cmp     x19, x20
+        b.hs    8f
+4:      mov     x0, #WORKER_STACK_SIZE
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    8f
+        add     x1, x0, #WORKER_STACK_SIZE
+        ldr     x0, =CLONE_THREAD_FLAGS
+        mov     x2, #0
+        mov     x3, #0
+        mov     x4, #0
+        mov     x8, #SYS_clone
+        svc     #0
+        cbz     x0, side_main           // child: x19 = its number, x23 = its CPU
+        cmp     x0, #0
+        b.lt    8f
+        mov     x1, x23
+        bl      tp_pin
+        add     x19, x19, #1
+        add     x23, x23, #1
+        b       1b
+8:      ADR_L   x9, tp_n_threads
+        ldr     x9, [x9]
+        add     x9, x9, x19
+        ADR_L   x10, tp_n_sum
+        str     x9, [x10]
+        ADR_L   x10, tp_n_side
+        str     x19, [x10]
+9:      mov     x0, x19
+        ldr     x25, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #80
+        ret
+        .ltorg
+
+// A side thread: waits as a worker does, but on tp_sgen, and calls tp_side_bg
+// (-> x0 != 0 when it did something) as long as it has something to do
+side_main:
+        mov     x0, #0
+        mov     x1, x23
+        bl      tp_pin
+        ADR_L   x22, tp_done_arr
+        ADR_L   x9, tp_n_threads
+        ldr     x9, [x9]
+        add     x9, x9, x19
+        add     x22, x22, x9, lsl #6    // this thread's total
+        mov     w20, #0                 // last seen generation
+        ADR_L   x21, tp_sgen
+        ADR_L   x26, tp_swaiters
+1:      mrs     x24, cntvct_el0         // counter at the last check
+        mov     x25, #0                 // ticks waited
+2:      ldar    w0, [x21]
+        cmp     w0, w20
+        b.ne    5f
+        ADR_L   x9, tp_side_bg
+        ldr     x9, [x9]
+        cbz     x9, 3f
+        blr     x9
+        cbnz    x0, 1b
+3:      ldaxr   w0, [x21]
+        cmp     w0, w20
+        b.ne    5f
+        .ifdef NOWFE
+        yield
+        .else
+        wfe
+        .endif
+        mrs     x1, cntvct_el0
+        sub     x2, x1, x24
+        mov     x24, x1
+        ADR_L   x3, tp_desched
+        ldr     x3, [x3]
+        cmp     x2, x3
+        b.hs    2b
+        add     x25, x25, x2
+        ADR_L   x3, tp_spin_worker
+        ldr     x3, [x3]
+        cmp     x25, x3
+        b.lo    2b
+        mov     w1, #1
+        ldaddal w1, w2, [x26]           // waiters += 1
+        dmb     ish                     // before the read of tp_sgen
+        ldr     w0, [x21]
+        cmp     w0, w20
+        b.ne    4f
+        mov     x0, x21
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        mov     w2, w20
+        mov     x3, #0
+        mov     x8, #SYS_futex
+        svc     #0
+4:      mov     w1, #-1
+        ldaddal w1, w2, [x26]
+        b       1b
+5:      mov     w20, w0
+        bl      side_items
+        b       1b
+
+// side_items: a side thread's part of a job open to them (x22 = its total):
+// an item at a time while tp_side of them or more are left, then its total and
+// the main thread woken as in tp_run_chunks
+side_items:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x23, x24, [sp, #32]
+        mov     x24, #0                 // items run
+        ADR_L   x19, tp_job
+        ADR_L   x20, tp_claim
+        ADR_L   x23, tp_side
+1:      ldar    x2, [x20]               // before tp_side
+        tbz     x2, #63, 9f             // not for the side threads
+        ubfx    x3, x2, #32, #24
+        subs    x5, x3, w2, uxtw        // items left
+        b.ls    9f
+        ldr     x6, [x23]
+        cmp     x5, x6
+        b.lo    9f
+        add     x7, x2, #1
+        mov     x8, x2
+        casal   x8, x7, [x20]           // acquire: the job's parameters
+        cmp     x8, x2
+        b.ne    1b
+        add     x24, x24, #1
+        mov     w0, w2
+        mov     x1, #0
+        mov     x2, #1
+        ldr     x9, [x19, #JOB_W]
+        blr     x9
+        b       1b
+9:      cbz     x24, 10f
+        ldr     x0, [x22]
+        add     x0, x0, x24
+        stlr    x0, [x22]               // after this thread's results
+        dsb     ish
+        sev
+        ADR_L   x1, tp_main_sleep
+        ldr     w2, [x1]
+        cbz     w2, 10f
+        str     wzr, [x1]
+        mov     x0, x1
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #1
+        mov     x8, #SYS_futex
+        svc     #0
+10:     ldp     x23, x24, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
         .section .rodata
         .balign 8
 gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3, 4+ A76 threads;
@@ -888,8 +1136,16 @@ tp_prof:    .skip 32                    // ticks of the main thread's part of th
 tp_spin_worker: .skip 8                 // wait bounds in counter ticks
 tp_spin_main: .skip 8
 tp_desched: .skip 8
+tp_n_sum:   .skip 8                     // the threads whose totals count: the pool's, the side ones
+tp_n_side:  .skip 8                     // side threads
+tp_side:    .skip 8                     // the next job is open to them while so many items are left
+tp_side_bg: .skip 8                     // uint64 (*)(void): their work between jobs (0: none)
         .balign 64
 tp_expected: .skip 8                    // chunks of all jobs published so far (main thread)
+        .balign 64
+tp_sgen:    .skip 4                     // tp_gen and tp_waiters of the side threads
+        .balign 64
+tp_swaiters: .skip 4
         .balign 64
 tp_gen:     .skip 4                     // job generation, futex word of sleeping workers
         .balign 64
@@ -898,7 +1154,7 @@ tp_claim:   .skip 8                     // A76 claim size | item count | next it
 tp_waiters: .skip 4                     // workers asleep or about to sleep
 tp_main_sleep: .skip 4                  // 1 while the main thread may sleep (futex word)
         .balign 64
-tp_done_arr: .skip MAX_THREADS * 64     // items finished by each thread, a line each
+tp_done_arr: .skip (MAX_THREADS + SIDE_MAX) * 64        // items finished by each thread, a line each
         .balign 64
 tp_job:     .skip 64
 tp_kv_base: .skip 8

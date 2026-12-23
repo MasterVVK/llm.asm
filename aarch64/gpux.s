@@ -337,7 +337,7 @@
         .global gpux_pbegin, gpux_pple, gpux_pcheck, gpux_pfin, gx_pchunk
         .global gx_on, gx_share, gx_sel, gx_kdir, gx_verbose, gx_parse_cpus
         .global gx_word_is
-        .global gx_min, gx_none, gpux_hold, gpux_free
+        .global gx_min, gx_none, gpux_hold, gpux_free, gx_tcpu, gx_nt
         .global gpux_check, gx_check, gx_nosw, gx_nosc, gx_warm_ms
         .global gpux_rbegin, gpux_rpost, gpux_rwait, gpux_rcheck, gpux_rend
         .global gx_ract, gx_rlog

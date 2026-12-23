@@ -45,6 +45,7 @@
         .equ O_HEADPQ,  304             // the trunk head's second PQ layer (--head-pq)
         .equ O_HEADLOG, 312             // the heads' inputs out (--head-log)
         .equ O_NPUMIN,  320             // v6, v7: shorter prompts on the CPU (--npu-min)
+        .equ O_SIDE,    328             // side threads (--side; < 0: by the CPUs)
         .equ O_SIZE,    336
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
@@ -148,6 +149,8 @@ _start:
         str     x0, [x24, #O_MAX_TOK]
         mov     x0, #NPU_MIN_HYB
         str     x0, [x24, #O_NPUMIN]
+        mov     x0, #-1
+        str     x0, [x24, #O_SIDE]
         movz    w0, #(SPEC_FIRST_DEF & 0xffff)
         movk    w0, #(SPEC_FIRST_DEF >> 16), lsl #16
         str     x0, [x24, #O_MTPFIRST]
@@ -182,6 +185,7 @@ _start:
         FLAG    flg_npuany, .Lopt_npuany
         FLAG    flg_npumem, .Lopt_npumem
         FLAG    flg_npumin, .Lopt_npumin
+        FLAG    flg_side, .Lopt_side
         FLAG    flg_gpu, .Lopt_gpu
         FLAG    flg_gpushare, .Lopt_gpushare
         FLAG    flg_gpumin, .Lopt_gpumin
@@ -273,6 +277,10 @@ _start:
         add     x0, x0, #1
         ADR_L   x1, npu_mem_cap
         str     x0, [x1]
+        b       .Lnext
+.Lopt_side: NEXT_ARG x0
+        bl      parse_u64
+        str     x0, [x24, #O_SIDE]
         b       .Lnext
 .Lopt_npumin: NEXT_ARG x0
         bl      parse_u64
@@ -537,6 +545,17 @@ _start:
         bl      gpux_init
 .Lgpu_ready:
         ADR_L   x25, g_ctx
+        ldr     x0, [x24, #O_NPU]       // --npu, a model with experts: side
+        ldr     x1, [x25, #CTX_IS_MOE]  // threads on the A55 that the pool and
+        cmp     x0, #0                  // the GPU's threads leave
+        ccmp    x1, #0, #4, ne
+        b.eq    .Lside_ready
+        ldr     x0, [x24, #O_SIDE]
+        ADR_L   x1, gx_tcpu
+        ADR_L   x9, gx_nt
+        ldr     x2, [x9]
+        bl      tp_side_init
+.Lside_ready:
         ldr     x0, [x24, #O_SERVE]
         cbnz    x0, .Lsrv_init
         ldr     x0, [x24, #O_TOKENS]
@@ -2824,6 +2843,7 @@ flg_npu: .asciz "--npu"
 flg_npuany: .asciz "--npu-any"
 flg_npumem: .asciz "--npu-mem"
 flg_npumin: .asciz "--npu-min"
+flg_side: .asciz "--side"
 flg_gpu: .asciz "--gpu"
 flg_gpushare: .asciz "--gpu-share"
 str_auto:   .asciz "auto"
@@ -2931,11 +2951,14 @@ msg_usage:
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved (Q8_0 only)\n"
         .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default: by core type and thread count)\n"
         .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
+        .ascii "  --side <n>           With --npu and experts: threads beside those of -t that convert weights for the NPU and help\n"
+        .ascii "                       with the experts of long prompts (default: one on each A55 of the taskset mask that -t and\n"
+        .ascii "                       --gpu leave; 0: none)\n"
         .ascii "  --npu                Prompt matmuls on the RK3588 NPU in fp16 (Qwen3; passes of 256 tokens)\n"
         .ascii "  --npu-any            NPU layout for any prompt up to the KV length (as --serve)\n"
         .ascii "  --npu-mem <MiB>      Qwen3.6/Qwen4: at most this much fp16 weights pinned for the NPU (default 2048, at least\n"
         .ascii "                       two layers); the other layers take turns in two buffers, converted again for each prompt\n"
-        .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 42)\n"
+        .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 34)\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the last layer's times)\n"
