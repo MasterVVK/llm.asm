@@ -1325,3 +1325,35 @@
 # they help with a prompt) take items of the A76's jobs too, as long as the A76 need longer for the rest than
 # an A55 for the one it takes. An answer of 128 tokens took longer in every arrangement: the experts' items
 # open to them 17%, the dense rows' as well 26%, those of the heads, the router and the codes too 23 to 24%.
+#
+# Accuracy in chats (window 156): 20 Russian chats, questions of 33 to 109 tokens with the template, the
+# model's answers up to 320. The next token's distribution at 4,002 positions of the answers against the
+# exact calculation of scripts/ref_q4.py: the heads' inputs that the engine records (--head-log) through the
+# exact head. Mean KL divergence, and the share of positions with the same most likely token:
+#   question and answer as prompts, with the NPU       0.0180   96.8%
+#   the question with the NPU, the answer without it   0.0271   96.4%    (what an answer of the server is)
+#   all without the NPU                                0.0316   96.0%
+#   as the second, the dense rows in 6 bits            0.0353   95.4%
+# Differences paired by chats: the answer without the NPU +0.0083 +-0.0015, the question without it too
+# +0.0061 +-0.0018, the 6 bits +0.0081 +-0.0020 (on the two texts of 12k tokens above they made no difference
+# that could be measured).
+#
+# Tokens drawn at a temperature (window 156): --temp 1 --top-k 20 --top-p 0.95, the settings the model's GGUF
+# advises, and --temp 0.6, on the threads alone, otherwise the settings of window 145; answers of 128 tokens,
+# tok/s. Each drawn answer twice with one seed: its tokens by the head's short codes (--head-pq) and by the
+# whole LM head:
+#                                 greedy    by the codes     by the whole head
+# code, T 1.0, two seeds          18.56     17.84 18.32      15.85 16.17
+# Russian, T 1.0, two seeds       15.63     13.85 14.13      12.92 12.94
+# Russian, T 0.6                            15.10            13.29
+# English, T 1.0, two seeds       14.37     13.80 12.90      12.28 11.43
+# The two ways gave the same 128 tokens in all seven pairs, and no list of candidates ran over. Most SoC 81.3 C,
+# A76 86.7 C, the A76 at 2304 MHz throughout, min available 7375 MB.
+# How much of the head the codes look at, computed in Python with the codes and thresholds of the engine for
+# 3,072 places of 234 answers (top-k 20, top-p 0.95): groups of four rows with an exact logit within T ln(3200)
+# of the largest (mean, 90%, most), places with more than the list's 8,192 of them (there the whole head is
+# read), and how often one random number would draw another token than from the whole head:
+#   T 0.6     479   1343  10882     5 of 3072    1.0e-5
+#   T 1.0    1141   3157  24934    73 of 3072    4.2e-5
+#   T 1.5    3288   9905  45789   373 of 3072    1.2e-4
+# With the thresholds of greedy decode it would be 7.9e-5, 1.2e-3 and 6.6e-3.
