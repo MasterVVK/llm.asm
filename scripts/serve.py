@@ -25,7 +25,7 @@ greedy). "presence_penalty" and "frequency_penalty" work with both.
 sets "think": true or "chat_template_kwargs": {"enable_thinking": true} (or
 --think); its text then comes as "reasoning_content". Qwen4 also takes
 "reasoning_effort" (xhigh, high, low or off; thinking on is high), its
-template's first system line.
+template's first system line; none is off, minimal low, medium high, max xhigh.
 Qwen4 takes "tools" too, in its template's words: a call comes back whole, as
 "tool_calls" after the text before it ("tool_choice": "auto" or "none").
 Qwen4 needs its n-gram table: --ple FILE (the GGUF it was converted with).
@@ -83,6 +83,7 @@ ERRORS = {1: "the prompt has no tokens",
           4: "there is nothing to go on from"}
 THINK_IDS = {151936: (151667, 151668), 248320: (248068, 248069)}    # <think>, </think> by vocabulary
 EFFORTS = ("xhigh", "high", "low", "off")
+EFFORT_OF = {"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}         # the other names of OpenAI's API
 # the words of Qwen4's template on tools, and the shape of a call in an answer
 TOOLS_HEAD = """# Tools
 
@@ -643,8 +644,9 @@ class Handler(BaseHTTPRequestHandler):
                 tools = req["tools"] if choice == "auto" else None
             if cfg.family == "qwen4":
                 effort = req.get("reasoning_effort", kw.get("reasoning_effort")) or ("high" if think else "off")
+                effort = EFFORT_OF.get(effort, effort)
                 if effort not in EFFORTS:
-                    raise ValueError("reasoning_effort: one of " + ", ".join(EFFORTS))
+                    raise ValueError("reasoning_effort: one of " + ", ".join(EFFORTS + tuple(EFFORT_OF)))
                 text = chat_prompt_q4(req["messages"], effort, tools)
                 inside = effort != "off"
             else:

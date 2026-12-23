@@ -138,12 +138,16 @@ def main():
             m = json.loads(b)["choices"][0]
             check("tool_choice none", [m["message"]["content"], m["finish_reason"]], ["Смотрю." + CALL_1 + CALL_2, "stop"])
             check("its prompt has no tools", b"# Tools" in open(d + "/log", "rb").read().split(b"\0")[-2], False)
+            for said, ours in dict({x: x for x in serve.EFFORTS}, none="off", minimal="low", medium="high", max="xhigh").items():
+                ask(reasoning_effort=said)
+                head = open(d + "/log", "rb").read().split(b"\0")[-2].split(b"\n")[1]
+                check("the effort " + said, head[:head.index(b".")], b"Reasoning effort is set to " + ours.encode())
             open(d + "/answer", "w").write(CALL_2)
             m = json.loads(ask(tools=TOOLS)[1])["choices"][0]["message"]
             check("a call alone", [m["content"], len(m["tool_calls"])], [None, 1])
             open(d + "/answer", "w").write("Plain <tool")
             check("no call", json.loads(ask(tools=TOOLS)[1])["choices"][0]["message"], {"role": "assistant", "content": "Plain <tool"})
-            for bad in (dict(tools=TOOLS, tool_choice="required"), dict(tools=["x"]), dict(tools={"a": 1}), dict(messages=[
+            for bad in (dict(reasoning_effort="much"), dict(reasoning_effort=["low"]), dict(tools=TOOLS, tool_choice="required"), dict(tools=["x"]), dict(tools={"a": 1}), dict(messages=[
                     {"role": "user", "content": "?"}, {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "[1]"}}]}])):
                 check("refused: " + json.dumps(bad)[-60:], ask(**bad)[0], 400)
             # one connection: wrong requests, each with its answer, and good ones after them
