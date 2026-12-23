@@ -11,6 +11,11 @@
 // t's outputs at out + t * g_mm_m4. The first three pass up to 4 tokens on to
 // matmul_*_4x4b_pf*; the callers of the last do. Clobbers x5-x17, v0-v31
 // (v8-v15 whole), x30; up to 88 KiB of stack below its frame.
+// void matmul_{iq4xs,q4k,q5k}_4x4b_c(w x0, out x1, K x2, r0 x3, r1 x4, const
+// uint64 own[4] x5): the same for own[0] tokens, 5 or more, whose slots start
+// at own[2] (int8, XQ_STRIDE apart) and own[3] (scales, XS_STRIDE apart, and
+// Q8B_XF_OFF bytes on the sums), token t's outputs at out + t * own[1]:
+// threads that run matrix products of their own at a time (moe.s).
 // ============================================================================
         .include "constants.s"
 
@@ -76,6 +81,11 @@ gn_tab_f:                                       // by the tokens of a tile
         .quad 0, gn_f1, gn_f2, gn_f3, gn_f4, gn_f5, gn_f6
 
         .text
+        .global matmul_iq4xs_4x4b_c
+matmul_iq4xs_4x4b_c:
+        ldr     x9, [x5]
+        mov     x8, #3072
+        b       gn_iq4xs
         .global matmul_iq4xs_4x4b_u1
 matmul_iq4xs_4x4b_u1:
         ADR_L   x9, g_mm_b
@@ -83,6 +93,7 @@ matmul_iq4xs_4x4b_u1:
         mov     x8, #12288
         cmp     x9, #4
         b.ls    matmul_iq4xs_4x4b_pf1
+        mov     x5, #0
         b       gn_iq4xs
         .global matmul_iq4xs_4x4b_u2
 matmul_iq4xs_4x4b_u2:
@@ -91,6 +102,7 @@ matmul_iq4xs_4x4b_u2:
         mov     x8, #6144
         cmp     x9, #4
         b.ls    matmul_iq4xs_4x4b_pf2
+        mov     x5, #0
         b       gn_iq4xs
         .global matmul_iq4xs_4x4b_u3
 matmul_iq4xs_4x4b_u3:
@@ -99,6 +111,7 @@ matmul_iq4xs_4x4b_u3:
         mov     x8, #4096
         cmp     x9, #4
         b.ls    matmul_iq4xs_4x4b_pf3
+        mov     x5, #0
         b       gn_iq4xs
         .global matmul_iq4xs_4x4b_u
 matmul_iq4xs_4x4b_u:
@@ -107,8 +120,14 @@ matmul_iq4xs_4x4b_u:
         mov     x8, #3072
         cmp     x9, #4
         b.ls    matmul_iq4xs_4x4b_pf
+        mov     x5, #0
         b       gn_iq4xs
 
+        .global matmul_q4k_4x4b_c
+matmul_q4k_4x4b_c:
+        ldr     x9, [x5]
+        mov     x8, #3072
+        b       gn_q4k
         .global matmul_q4k_4x4b_u1
 matmul_q4k_4x4b_u1:
         ADR_L   x9, g_mm_b
@@ -116,6 +135,7 @@ matmul_q4k_4x4b_u1:
         mov     x8, #12288
         cmp     x9, #4
         b.ls    matmul_q4k_4x4b_pf1
+        mov     x5, #0
         b       gn_q4k
         .global matmul_q4k_4x4b_u2
 matmul_q4k_4x4b_u2:
@@ -124,6 +144,7 @@ matmul_q4k_4x4b_u2:
         mov     x8, #6144
         cmp     x9, #4
         b.ls    matmul_q4k_4x4b_pf2
+        mov     x5, #0
         b       gn_q4k
         .global matmul_q4k_4x4b_u3
 matmul_q4k_4x4b_u3:
@@ -132,6 +153,7 @@ matmul_q4k_4x4b_u3:
         mov     x8, #4096
         cmp     x9, #4
         b.ls    matmul_q4k_4x4b_pf3
+        mov     x5, #0
         b       gn_q4k
         .global matmul_q4k_4x4b_u
 matmul_q4k_4x4b_u:
@@ -140,8 +162,14 @@ matmul_q4k_4x4b_u:
         mov     x8, #3072
         cmp     x9, #4
         b.ls    matmul_q4k_4x4b_pf
+        mov     x5, #0
         b       gn_q4k
 
+        .global matmul_q5k_4x4b_c
+matmul_q5k_4x4b_c:
+        ldr     x9, [x5]
+        mov     x8, #3072
+        b       gn_q5k
         .global matmul_q5k_4x4b_u1
 matmul_q5k_4x4b_u1:
         ADR_L   x9, g_mm_b
@@ -149,6 +177,7 @@ matmul_q5k_4x4b_u1:
         mov     x8, #12288
         cmp     x9, #4
         b.ls    matmul_q5k_4x4b_pf1
+        mov     x5, #0
         b       gn_q5k
         .global matmul_q5k_4x4b_u2
 matmul_q5k_4x4b_u2:
@@ -157,6 +186,7 @@ matmul_q5k_4x4b_u2:
         mov     x8, #6144
         cmp     x9, #4
         b.ls    matmul_q5k_4x4b_pf2
+        mov     x5, #0
         b       gn_q5k
         .global matmul_q5k_4x4b_u3
 matmul_q5k_4x4b_u3:
@@ -165,6 +195,7 @@ matmul_q5k_4x4b_u3:
         mov     x8, #4096
         cmp     x9, #4
         b.ls    matmul_q5k_4x4b_pf3
+        mov     x5, #0
         b       gn_q5k
         .global matmul_q5k_4x4b_u
 matmul_q5k_4x4b_u:
@@ -173,6 +204,7 @@ matmul_q5k_4x4b_u:
         mov     x8, #3072
         cmp     x9, #4
         b.ls    matmul_q5k_4x4b_pf
+        mov     x5, #0
         b       gn_q5k
 
         .global matmul_q8_0_4x4b_pf1
@@ -279,8 +311,16 @@ gn_iq4xs:
         lsr     x4, x4, #2
         sub     x4, x4, x3              // groups
         lsr     x2, x2, #6              // pairs of blocks
+        cbz     x5, 7f
+        ldp     x20, x26, [x5, #8]      // a call's own slots and outputs
+        ldr     x27, [x5, #24]
+        b       8f
+7:
         ADR_L   x20, g_mm_m4
         ldr     x20, [x20]
+        ADR_L   x26, q8b_xq
+        ADR_L   x27, q8b_xs
+8:
         ADR_L   x12, gn_const
         add     x23, x9, #7             // tiles of up to 8 tokens
         lsr     x23, x23, #3
@@ -289,8 +329,6 @@ gn_iq4xs:
         ADR_L   x19, gn_tab_s
         add     x24, x29, #GN_LIST      // the list of the tiles: the slots of their x,
         mov     x25, x24                // their code (as a group's first, later), outputs
-        ADR_L   x26, q8b_xq
-        ADR_L   x27, q8b_xs
         mov     x21, #0
         mov     x28, x23
 5:
@@ -620,8 +658,16 @@ gn_q4k:
         lsr     x4, x4, #2
         sub     x4, x4, x3              // groups
         lsr     x2, x2, #6              // pairs of blocks
+        cbz     x5, 7f
+        ldp     x20, x26, [x5, #8]      // a call's own slots and outputs
+        ldr     x27, [x5, #24]
+        b       8f
+7:
         ADR_L   x20, g_mm_m4
         ldr     x20, [x20]
+        ADR_L   x26, q8b_xq
+        ADR_L   x27, q8b_xs
+8:
         ADR_L   x12, gn_const
         add     x23, x9, #7             // tiles of up to 8 tokens
         lsr     x23, x23, #3
@@ -630,8 +676,6 @@ gn_q4k:
         ADR_L   x19, gn_tab_sm
         add     x24, x29, #GN_LIST      // the list of the tiles: the slots of their x,
         mov     x25, x24                // their code (as a group's first, later), outputs
-        ADR_L   x26, q8b_xq
-        ADR_L   x27, q8b_xs
         mov     x21, #0
         mov     x28, x23
 5:
@@ -940,8 +984,16 @@ gn_q5k:
         lsr     x4, x4, #2
         sub     x4, x4, x3              // groups
         lsr     x2, x2, #6              // pairs of blocks
+        cbz     x5, 7f
+        ldp     x20, x26, [x5, #8]      // a call's own slots and outputs
+        ldr     x27, [x5, #24]
+        b       8f
+7:
         ADR_L   x20, g_mm_m4
         ldr     x20, [x20]
+        ADR_L   x26, q8b_xq
+        ADR_L   x27, q8b_xs
+8:
         ADR_L   x12, gn_const
         add     x23, x9, #7             // tiles of up to 8 tokens
         lsr     x23, x23, #3
@@ -950,8 +1002,6 @@ gn_q5k:
         ADR_L   x19, gn_tab_sm
         add     x24, x29, #GN_LIST      // the list of the tiles: the slots of their x,
         mov     x25, x24                // their code (as a group's first, later), outputs
-        ADR_L   x26, q8b_xq
-        ADR_L   x27, q8b_xs
         mov     x21, #0
         mov     x28, x23
 5:
@@ -1345,6 +1395,8 @@ gn_q8_0:
         lsr     x2, x2, #6              // pairs of blocks
         ADR_L   x20, g_mm_m4
         ldr     x20, [x20]
+        ADR_L   x26, q8b_xq
+        ADR_L   x27, q8b_xs
         ADR_L   x12, gn_const
         add     x23, x9, #5             // tiles of up to 6 tokens
         mov     x6, #6
@@ -1359,8 +1411,6 @@ gn_q8_0:
         csel    x22, x21, x22, eq
         add     x24, x29, #GN_LIST      // the list of the tiles: the slots of their x,
         mov     x25, x24                // their code (as a group's first, later), outputs
-        ADR_L   x26, q8b_xq
-        ADR_L   x27, q8b_xs
         mov     x21, #0
         mov     x28, x23
 5:
@@ -1460,6 +1510,8 @@ gn_q6_0:
         lsr     x2, x2, #6              // pairs of blocks
         ADR_L   x20, g_mm_m4
         ldr     x20, [x20]
+        ADR_L   x26, q8b_xq
+        ADR_L   x27, q8b_xs
         ADR_L   x12, gn_const
         add     x23, x9, #5             // tiles of up to 6 tokens
         mov     x6, #6
@@ -1469,8 +1521,6 @@ gn_q6_0:
         ADR_L   x19, gn_tab_d
         add     x24, x29, #GN_LIST      // the list of the tiles: the slots of their x,
         mov     x25, x24                // their code (as a group's first, later), outputs
-        ADR_L   x26, q8b_xq
-        ADR_L   x27, q8b_xs
         mov     x21, #0
         mov     x28, x23
 5:
@@ -1635,6 +1685,8 @@ gn_q5_0:
         lsr     x2, x2, #6              // pairs of blocks
         ADR_L   x20, g_mm_m4
         ldr     x20, [x20]
+        ADR_L   x26, q8b_xq
+        ADR_L   x27, q8b_xs
         ADR_L   x12, gn_const
         add     x23, x9, #5             // tiles of up to 6 tokens
         mov     x6, #6
@@ -1644,8 +1696,6 @@ gn_q5_0:
         ADR_L   x19, gn_tab_d
         add     x24, x29, #GN_LIST      // the list of the tiles: the slots of their x,
         mov     x25, x24                // their code (as a group's first, later), outputs
-        ADR_L   x26, q8b_xq
-        ADR_L   x27, q8b_xs
         mov     x21, #0
         mov     x28, x23
 5:

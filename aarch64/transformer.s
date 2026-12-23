@@ -462,8 +462,9 @@ model_init:
         ldr     x5, [x19, #CTX_N_USED]
         mul     x1, x3, x5
         ldr     x5, [x19, #CTX_N_EXP]
-        add     x1, x1, x5, lsl #1
-        add     x1, x1, #17
+        add     x1, x1, x1, lsr #3      // (mo_order's groups: 8 bytes each)
+        add     x1, x1, x5, lsl #2
+        add     x1, x1, #25
         lsl     x1, x1, #2
         cmp     x2, #0
         csel    x1, x1, xzr, ne

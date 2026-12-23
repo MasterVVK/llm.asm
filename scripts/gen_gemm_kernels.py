@@ -579,17 +579,18 @@ def unpack_q5_0():
 # The kernels
 # ---------------------------------------------------------------------------------------------------------
 class Kind:
-    def __init__(self, key, quarters, tokens, tiles, unpack=None, blocks=1, copy=0, table=0):
+    def __init__(self, key, quarters, tokens, tiles, unpack=None, blocks=1, copy=0, table=0, own=False):
         self.key, self.quarters = key, quarters         # a group of 4 rows: quarters * K / 4 bytes
         self.tokens, self.tiles = tokens, tiles         # of the largest tile; the tiles: a group's first (or
                                                         # only one), the later ones
         self.unpack, self.blocks = unpack, blocks       # the loop that writes the copy, pairs a round
         self.copy, self.table = copy, table             # bytes on the stack a pair: the copy, the f32 scales
+        self.own = own                                  # with the entry for a thread's own slots
 
 
-KINDS = [Kind('iq4xs', 9, 8, ['s'], unpack_iq4xs, 4, 288),
-         Kind('q4k', 9, 8, ['sm'], unpack_q4k, 4, 320),
-         Kind('q5k', 11, 8, ['sm'], unpack_q5k, 4, 320),
+KINDS = [Kind('iq4xs', 9, 8, ['s'], unpack_iq4xs, 4, 288, own=True),
+         Kind('q4k', 9, 8, ['sm'], unpack_q4k, 4, 320, own=True),
+         Kind('q5k', 11, 8, ['sm'], unpack_q5k, 4, 320, own=True),
          Kind('q8_0', 17, 6, ['f', 'e', 'd'], table=32),
          Kind('q6_0', 13, 6, ['d'], unpack_q6_0, 1, 272, 32),
          Kind('q5_0', 11, 6, ['d'], unpack_q5_0, 1, 272, 32)]
@@ -620,7 +621,10 @@ def kernel(k):
           'lsr     x4, x4, #2',
           'sub     x4, x4, x3              // groups',
           'lsr     x2, x2, #6              // pairs of blocks',
-          'ADR_L   x20, g_mm_m4', 'ldr     x20, [x20]', 'ADR_L   x12, gn_const',
+          *(['cbz     x5, 7f', 'ldp     x20, x26, [x5, #8]      // a call\'s own slots and outputs',
+             'ldr     x27, [x5, #24]', 'b       8f', '7:'] if k.own else []),
+          'ADR_L   x20, g_mm_m4', 'ldr     x20, [x20]', 'ADR_L   x26, q8b_xq', 'ADR_L   x27, q8b_xs',
+          *(['8:'] if k.own else []), 'ADR_L   x12, gn_const',
           f'add     x23, x9, #{k.tokens - 1}'.ljust(32) + f'// tiles of up to {k.tokens} tokens']
     if k.tokens == 8:
         o += ['lsr     x23, x23, #3']
@@ -636,7 +640,7 @@ def kernel(k):
         o += [f'ADR_L   x22, gn_tab_{k.tiles[1]}', f'ADR_L   x21, gn_tab_{k.tiles[0]}', 'csel    x22, x21, x22, eq']
     o += ['add     x24, x29, #GN_LIST      // the list of the tiles: the slots of their x,',
           'mov     x25, x24                // their code (as a group\'s first, later), outputs',
-          'ADR_L   x26, q8b_xq', 'ADR_L   x27, q8b_xs', 'mov     x21, #0', 'mov     x28, x23',
+          'mov     x21, #0', 'mov     x28, x23',
           '5:', 'cmp     x7, #0', 'cinc    x3, x6, ne', 'csetm   x9, ne', 'add     x7, x7, x9',
           'stp     x26, x27, [x25]',
           f'ldr     x11, [{"x22" if many else "x19"}, x3, lsl #3]', 'ldr     x13, [x19, x3, lsl #3]',
@@ -679,13 +683,17 @@ THREADS = ('1', 12288, 6144), ('2', 6144, 3072), ('3', 4096, 1536), ('', 3072, '
 
 
 def entries(name, key, direct=None, alone=False):
-    """name{1,2,3,}; direct: the kernels for up to 4 tokens; alone: with tiles that are a group's only one"""
+    """name{1,2,3,}; direct: the kernels for up to 4 tokens, with them also name_c, a call with slots and outputs
+    of its own; alone: with tiles that are a group's only one"""
     out = []
+    if direct:
+        out += [f'.global {name[:-1]}c', f'{name[:-1]}c:', 'ldr     x9, [x5]', f'mov     x8, #{THREADS[-1][1]}',
+                f'b       gn_{key}']
     for th, ahead, one in THREADS:
         out += [f'.global {name}{th}', f'{name}{th}:', 'ADR_L   x9, g_mm_b', 'ldr     x9, [x9]', f'mov     x8, #{ahead}']
         out += [f'mov     x7, #{one}'] * alone
         if direct:
-            out += ['cmp     x9, #4', f'b.ls    {direct}{th}']
+            out += ['cmp     x9, #4', f'b.ls    {direct}{th}', 'mov     x5, #0']
         out += [f'b       gn_{key}']
     return text(out + [''])
 
@@ -703,6 +711,11 @@ HEAD = '''// ===================================================================
 // t's outputs at out + t * g_mm_m4. The first three pass up to 4 tokens on to
 // matmul_*_4x4b_pf*; the callers of the last do. Clobbers x5-x17, v0-v31
 // (v8-v15 whole), x30; up to 88 KiB of stack below its frame.
+// void matmul_{iq4xs,q4k,q5k}_4x4b_c(w x0, out x1, K x2, r0 x3, r1 x4, const
+// uint64 own[4] x5): the same for own[0] tokens, 5 or more, whose slots start
+// at own[2] (int8, XQ_STRIDE apart) and own[3] (scales, XS_STRIDE apart, and
+// Q8B_XF_OFF bytes on the sums), token t's outputs at out + t * own[1]:
+// threads that run matrix products of their own at a time (moe.s).
 // ============================================================================
         .include "constants.s"
 

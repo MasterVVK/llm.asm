@@ -1225,7 +1225,7 @@ iq4xs_x_kernels:
         .equ ML_G,      104
         .equ ML_GX,     112                     // experts the GPU took (gpux.s)
         .equ ML_PASS,   120                     // 0: the others, 1: the GPU's here
-        .equ ML_WHOLE,  128                     // 1: an expert an item (moe_exp_item)
+        .equ ML_WHOLE,  128                     // 1: groups on one thread (moe_own_item)
         .equ ML_SZ,     144
 moe_layer_batch:
         stp     x29, x30, [sp, #-ML_SZ]!
@@ -1288,14 +1288,10 @@ moe_layer_batch:
         lsr     x1, x1, #2
         bl      tp_for
         bl      gpux_rcheck                     // --gpu-check: the GPU's logits
-        mov     x0, x20                         // each token's row quantized once
-        mov     x1, x21
-        bl      mx_open
+        mov     x0, x20
+        bl      mo_open
         str     x0, [sp, #ML_WHOLE]
-        cmp     x0, #0
-        ADR_L   x0, moe_q8_item
-        ADR_L   x9, mx_q8_item
-        csel    x0, x0, x9, eq
+        ADR_L   x0, moe_q8_item                 // each token's row quantized once
         mov     x1, x21
         bl      tp_for
         ldr     x22, [x19, #CTX_BUF_MGRP]       // start
@@ -1352,17 +1348,7 @@ moe_layer_batch:
         add     x0, x0, #1
         b       6b
 8:      MPROF   0
-        ldr     x9, [sp, #ML_WHOLE]
-        cbz     x9, 9f
-        mov     x0, x22                         // the experts one by one, each on
-        mov     x1, x25                         // one thread for all its tokens
-        bl      mx_order
-        mov     x1, x0
-        ADR_L   x0, moe_exp_item
-        bl      tp_for
-        MPROF   2
-        b       .Lml_acc
-9:      ldr     x9, [x19, #CTX_MOE_TAB]         // the layer's entry; the types of
+        ldr     x9, [x19, #CTX_MOE_TAB]         // the layer's entry; the types of
         add     x9, x9, x20, lsl #5             // its matrices for fb_mm (as
         str     x9, [sp, #ML_ENTRY]             // projections 4 and 6)
         ldr     w10, [x9, #MOE_TAB_TGU]
@@ -1379,7 +1365,23 @@ moe_layer_batch:
         mov     x1, x21
         bl      gpux_select
         str     x0, [sp, #ML_GX]
-12:     mov     x26, #0                         // expert e
+12:     ldr     x9, [sp, #ML_WHOLE]
+        cbz     x9, 14f
+.Lml_own:
+        mov     x0, x22                         // groups of an expert's pairs, each
+        mov     x1, x25                         // on one thread; with the GPU of the
+        ADR_L   x2, gx_sel                      // experts of this pass only
+        ldr     x9, [sp, #ML_GX]
+        cmp     x9, #0
+        csel    x2, x2, xzr, ne
+        ldr     x3, [sp, #ML_PASS]
+        bl      mo_order
+        mov     x1, x0
+        ADR_L   x0, moe_own_item
+        bl      tp_for
+        MPROF   2
+        b       .Lml_end
+14:     mov     x26, #0                         // expert e
 .Lml_exp:
         cmp     x26, x23
         b.hs    .Lml_end
@@ -1481,6 +1483,8 @@ moe_layer_batch:
         cbnz    x0, .Lml_acc
         mov     x9, #1
         str     x9, [sp, #ML_PASS]
+        ldr     x9, [sp, #ML_WHOLE]
+        cbnz    x9, .Lml_own
         mov     x26, #0
         b       .Lml_exp
 .Lml_chk:
@@ -1499,43 +1503,55 @@ moe_layer_batch:
         ldp     x29, x30, [sp], #ML_SZ
         ret
 
-// The experts of a short prompt (moe_layer_batch), an expert an item of one job
-// of the pool: moe_exp_item runs gate/up, SwiGLU and down of an expert for all
-// its (token, choice) pairs on one thread, up to MX_G of them at a time, by
-// matmulxn.s's kernels for up to four x at once, and writes each output to
-// buf_my[t][j]. A prompt of a few dozen tokens reads each expert for one to a
-// few of them, and a job per expert and step (several hundred a layer) costs
-// as much as the work in it. Every value is moe_ffn's bit for bit.
-        .equ MX_NMAX,   128                     // tokens of a prompt at most
-        .equ MX_G,      16                      // pairs at a time, a multiple of 4
-        .equ MX_LV,     64                      // mx_order: counts told apart
-        .equ MX_LIST,   0                       // mx_st: the experts' pairs (buf_mgrp)
-        .equ MX_START,  8                       //   where each expert's begin
-        .equ MX_GUW,    16                      //   the layer's repacked gate/up rows
-        .equ MX_GUB,    24                      //   bytes of an expert's
-        .equ MX_DNW,    32                      //   down's
-        .equ MX_DNB,    40
-        .equ MX_GUK,    48                      //   the kernels of gate/up
-        .equ MX_SZ,     64
-        .equ MXF_TG,    0                       // the item's frame: gate/up's table of x,
-        .equ MXF_TD,    (MXF_TG + 24 * MX_G)    // down's,
-        .equ MXF_SF,    (MXF_TD + 24 * MX_G)    // a row's scales and sums before mf_zip,
-        .equ MXF_BUF,   (MXF_SF + MD_KMAX / 4)  // [MX_G] rows of gate/up, int8 x, zips
+// The experts of a prompt on four A76 or more: an expert's (token, choice)
+// pairs, up to MO_B of them at a time, are one item of the pool: gate/up,
+// SwiGLU and down of all of them on one thread, in an area of its own. The
+// threads meet once a layer, not at every step of every expert, and what a
+// step wrote is still in the core's caches for the next. Five pairs and more
+// run by matmulgn.s's kernels (matmul_*_4x4b_c), fewer by matmulxn.s's, which
+// read an expert from memory once for up to four x. Every value is moe_ffn's
+// bit for bit.
+//
+// With few pairs an expert is read as fast as the memory gives it, with many
+// the kernels work on it for longer than that. So one thread at a time
+// (MO_FEWT) takes the groups of at most MO_FEW pairs, from the list's end, and
+// the others those with the most, from its start: together they use both.
+        .equ MO_B,      32                      // pairs of a group at most
+        .equ MO_AREAS,  8                       // threads at most
+        .equ MO_FEW,    3
+        .equ MO_FEWT,   1
+        .equ MO_DR,     256                     // down's rows at a time
+        .equ MO_DS,     (MO_DR * 4 + 64)        // from pair to pair: not all in the
+        .equ MO_GPAD,   320                     // same sets of L1 (gate/up's rows)
+        .if     MO_B != MAX_BATCH || (MO_DR & 15) != 0
+        .error  "moe_own_item: the slots, down's rows"
+        .endif
+        .equ MO_LIST,   0                       // mo_st: the layer's pairs (buf_mgrp)
+        .equ MO_GRP,    8                       //   the groups: u32 first pair, u16
+                                                //   pairs, u16 expert; the most first
+        .equ MO_GUW,    16                      //   the repacked gate/up rows
+        .equ MO_GUB,    24                      //   bytes of an expert's
+        .equ MO_DNW,    32                      //   down's
+        .equ MO_DNB,    40
+        .equ MO_GUC,    48                      //   the kernels of 5 pairs and more:
+        .equ MO_DNC,    56                      //   gate/up's, down's
+        .equ MO_GUX,    64                      //   of up to 4: their tables
+        .equ MO_DNX,    72
+        .equ MO_SZ,     80
+        .equ MOA_XQ,    0                       // an area: the slots of x (int8)
+        .equ MOA_XS,    (MO_B * XQ_STRIDE)      // their scales, sums
+        .equ MOA_GU,    (MOA_XS + 2 * MO_B * XS_STRIDE)         // gate/up's rows
+        .equ MOA_DN,    (MOA_GU + MO_B * (8 * MD_KMAX + MO_GPAD)) // down's; with up
+        .equ MOA_SZ,    ((MOA_DN + MO_B * MO_DS + 4095) & ~4095)  // to 4 pairs tables
 
-// uint64 mx_open(uint64 l x0, uint64 n x1) -> x0 = 1 when layer l's experts for
-// a prompt of n tokens run by moe_exp_item (mx_st filled in), else 0: the GPU
-// has its share, more tokens, other kinds of weights, not four A76. Leaf but
-// for moe_rowbytes.
-mx_open:
+// uint64 mo_open(uint64 l x0) -> x0 = 1 when layer l's experts run by
+// moe_own_item (mo_st filled in but for the lists), else 0: other kinds of
+// weights, fewer threads or other cores. Leaf but for moe_rowbytes.
+mo_open:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         str     x21, [sp, #32]
         ADR_L   x19, g_ctx
-        cmp     x1, #MX_NMAX
-        b.hi    8f
-        ADR_L   x9, gx_on
-        ldr     x9, [x9]
-        cbnz    x9, 8f
         ADR_L   x9, g_mm_delta
         ldr     x9, [x9]
         cbz     x9, 8f
@@ -1546,54 +1562,58 @@ mx_open:
         ldr     x9, [x9]
         cmp     x9, #4
         b.ne    8f
+        ADR_L   x9, tp_n_threads
+        ldr     x9, [x9]
+        cmp     x9, #MO_AREAS
+        b.hi    8f
         ldr     x20, [x19, #CTX_MOE_TAB]
         add     x20, x20, x0, lsl #5            // the layer's entry
         ldr     w10, [x20, #MOE_TAB_TGU]
-        cmp     w10, #2                         // Q4_K or IQ4_XS
-        ccmp    w10, #3, #4, ne
-        b.ne    8f
-        ldr     w10, [x20, #MOE_TAB_TDOWN]
-        cmp     w10, #4                         // Q5_K
-        b.ne    8f
+        sub     w10, w10, #2                    // Q4_K, IQ4_XS or Q5_K
+        cmp     w10, #2
+        b.hi    8f
+        ldr     w11, [x20, #MOE_TAB_TDOWN]
+        sub     w11, w11, #2
+        cmp     w11, #2
+        b.hi    8f
         ldr     x9, [x19, #CTX_EXP_DIM]
         cmp     x9, #MD_KMAX
         b.hi    8f
         ldr     x9, [x19, #CTX_DIM]
         cmp     x9, #MF_KMAX
         b.hi    8f
-        ldr     x9, [x19, #CTX_N_EXP]
-        cmp     x9, #MF_EXP
-        b.hi    8f
-        ADR_L   x21, mx_st
+        ADR_L   x21, mo_st
+        ADR_L   x9, mo_kern
+        add     x12, x9, #24
+        ldr     x13, [x9, x10, lsl #3]
+        ldr     x14, [x9, x11, lsl #3]
+        stp     x13, x14, [x21, #MO_GUC]
+        ldr     x13, [x12, x10, lsl #3]
+        ldr     x14, [x12, x11, lsl #3]
+        stp     x13, x14, [x21, #MO_GUX]
         ldr     x0, [x19, #CTX_DIM]
         ldr     w1, [x20, #MOE_TAB_TGU]
         bl      moe_rowbytes
         ldr     x9, [x19, #CTX_EXP_DIM]
         lsl     x9, x9, #1
         mul     x0, x0, x9
-        str     x0, [x21, #MX_GUB]
+        str     x0, [x21, #MO_GUB]
         ldr     x0, [x19, #CTX_EXP_DIM]
         ldr     w1, [x20, #MOE_TAB_TDOWN]
         bl      moe_rowbytes
         ldr     x9, [x19, #CTX_DIM]
         mul     x0, x0, x9
-        str     x0, [x21, #MX_DNB]
+        str     x0, [x21, #MO_DNB]
         ldr     x9, [x19, #CTX_MMAP_BASE]       // the repacked copies
         ADR_L   x10, g_mm_delta
         ldr     x10, [x10]
         add     x9, x9, x10
         ldr     x10, [x20, #MOE_TAB_GU]
         add     x10, x10, x9
-        str     x10, [x21, #MX_GUW]
+        str     x10, [x21, #MO_GUW]
         ldr     x10, [x20, #MOE_TAB_DOWN]
         add     x10, x10, x9
-        str     x10, [x21, #MX_DNW]
-        ldr     w10, [x20, #MOE_TAB_TGU]
-        ADR_L   x11, q4k_xn_kernels
-        ADR_L   x12, iq4xs_xn_kernels
-        cmp     w10, #2
-        csel    x11, x11, x12, eq
-        str     x11, [x21, #MX_GUK]
+        str     x10, [x21, #MO_DNW]
         mov     x0, #1
         b       9f
 8:      mov     x0, #0
@@ -1602,132 +1622,90 @@ mx_open:
         ldp     x29, x30, [sp], #48
         ret
 
-// uint64 mx_order(const uint32 *start x0, const uint32 *list x1) -> x0 = the
-// experts with a pair, in mx_ord by falling count of pairs (from MX_LV - 1 on
-// as they come): the long items first, so that the threads end together. Leaf.
-mx_order:
-        ADR_L   x9, mx_st
-        str     x1, [x9, #MX_LIST]
-        str     x0, [x9, #MX_START]
+// uint64 mo_order(const uint32 *start x0, uint32 *list x1, const uint8 *sel x2,
+// uint64 want x3) -> x0 = the groups of the experts with pairs, by falling
+// size, behind the list: an expert's pairs in ceil(pairs / MO_B) groups of
+// about the same size. sel != 0: only the experts whose byte there is != 0
+// (want 1) or 0 (want 0). Leaf.
+mo_order:
         ADR_L   x9, g_ctx
-        ldr     x1, [x9, #CTX_N_EXP]
-        ADR_L   x10, mx_lv                      // how many of each count
+        ldr     x4, [x9, #CTX_N_EXP]
+        ldr     w5, [x0, x4, lsl #2]            // the layer's pairs
+        add     x5, x1, x5, lsl #2
+        add     x5, x5, #15
+        and     x5, x5, #~15                    // the groups' list
+        ADR_L   x9, mo_st
+        stp     x1, x5, [x9]                    // MO_LIST, MO_GRP
+        ADR_L   x6, mo_lv                       // groups of each size
         mov     x9, #0
-1:      str     wzr, [x10, x9, lsl #2]
+1:      str     wzr, [x6, x9, lsl #2]
         add     x9, x9, #1
-        cmp     x9, #MX_LV
-        b.lo    1b
-        mov     x9, #0
-        mov     w15, #(MX_LV - 1)
-        ldr     w11, [x0]
-2:      add     x9, x9, #1
-        ldr     w12, [x0, x9, lsl #2]
-        sub     w13, w12, w11
-        mov     w11, w12
-        cmp     w13, w15
-        csel    w13, w13, w15, lo
-        ldr     w14, [x10, x13, lsl #2]
-        add     w14, w14, #1
-        str     w14, [x10, x13, lsl #2]
-        cmp     x9, x1
-        b.lo    2b
-        mov     w12, #0                         // the first place of each, the
-        mov     x9, #(MX_LV - 1)                // largest first
-3:      ldr     w13, [x10, x9, lsl #2]
-        str     w12, [x10, x9, lsl #2]
+        cmp     x9, #(MO_B + 1)
+        b.ls    1b
+        mov     x7, #0                          // first the counts, then the places
+2:      mov     x9, #0                          // e
+3:      ldr     w10, [x0, x9, lsl #2]           // its first pair
+        add     x11, x9, #1
+        ldr     w11, [x0, x11, lsl #2]
+        subs    w11, w11, w10                   // its pairs
+        b.eq    6f
+        cbz     x2, 4f
+        ldrb    w12, [x2, x9]
+        cmp     w12, #0
+        cset    x12, ne
+        cmp     x12, x3
+        b.ne    6f
+4:      add     w12, w11, #(MO_B - 1)
+        lsr     w12, w12, #5                    // groups
+        .if     MO_B != 32
+        .error  "mo_order: groups of 32 pairs"
+        .endif
+        udiv    w13, w11, w12                   // pairs of each,
+        msub    w14, w13, w12, w11              // the first w14 of them one more
+5:      cmp     w14, #0
+        cinc    w15, w13, ne                    // this one's
+        csetm   w16, ne
+        add     w14, w14, w16
+        ldr     w16, [x6, x15, lsl #2]
+        add     w17, w16, #1
+        str     w17, [x6, x15, lsl #2]
+        cbz     x7, 51f
+        orr     x17, x10, x15, lsl #32
+        orr     x17, x17, x9, lsl #48
+        str     x17, [x5, x16, lsl #3]
+51:     add     w10, w10, w15
+        subs    w12, w12, #1
+        b.ne    5b
+6:      add     x9, x9, #1
+        cmp     x9, x4
+        b.lo    3b
+        cbnz    x7, 8f
+        mov     w12, #0                         // the first place of each size, the
+        mov     x9, #MO_B                       // largest first
+7:      ldr     w13, [x6, x9, lsl #2]
+        str     w12, [x6, x9, lsl #2]
         add     w12, w12, w13
         subs    x9, x9, #1
-        b.ne    3b
-        ADR_L   x2, mx_ord
-        ldr     w11, [x0]
-4:      add     x9, x9, #1                      // (from 0)
-        ldr     w14, [x0, x9, lsl #2]
-        sub     w13, w14, w11
-        mov     w11, w14
-        cbz     w13, 5f
-        cmp     w13, w15
-        csel    w13, w13, w15, lo
-        ldr     w14, [x10, x13, lsl #2]
-        sub     x3, x9, #1
-        str     w3, [x2, x14, lsl #2]
-        add     w14, w14, #1
-        str     w14, [x10, x13, lsl #2]
-5:      cmp     x9, x1
-        b.lo    4b
-        mov     w0, w12
+        b.ne    7b
+        mov     x7, #1
+        mov     w8, w12
+        b       2b
+8:      mov     w0, w8
+        ADR_L   x9, mo_ends                     // none taken yet
+        lsl     x10, x0, #16
+        str     x10, [x9]
         ret
 
-// void mx_q8_item(uint64 t x0): moe_q8_item with the scales and sums of the
-// row's blocks in turn (mf_zip), as matmulxn.s takes them
-mx_q8_item:
-        stp     x29, x30, [sp, #-32]!
-        str     x19, [sp, #16]
-        sub     sp, sp, #(MF_KMAX / 4)
-        ADR_L   x9, g_ctx
-        ldr     x1, [x9, #CTX_DIM]
-        ldr     x10, [x9, #CTX_BUF_MBXB]
-        mul     x11, x0, x1
-        add     x12, x1, x1, lsr #2             // bytes of a quantized row
-        ldr     x13, [x9, #CTX_BUF_MQ8]
-        madd    x19, x0, x12, x13               // its int8
-        add     x0, x10, x11, lsl #2            // the row
-        mov     x2, x19
-        mov     x3, sp
-        add     x5, x3, x1, lsr #3
-        bl      quantize_core
-        ADR_L   x9, g_ctx
-        ldr     x3, [x9, #CTX_DIM]
-        mov     x0, sp
-        add     x1, x0, x3, lsr #3
-        add     x2, x19, x3
-        bl      mf_zip
-        add     sp, sp, #(MF_KMAX / 4)
-        ldr     x19, [sp, #16]
-        ldp     x29, x30, [sp], #32
-        ret
-
-// mx_rows: rows 0 .. x26 of the matrix x23 (K = x27) for the x22 x of the table
-// x28, four at a time by the kernels x25; with more than four in chunks of an
-// eighth of the rows, which stay in L2 for the next four. Keeps x19-x28.
-mx_rows:
-        stp     x29, x30, [sp, #-48]!
-        stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
-        lsr     x21, x26, #3                    // rows a chunk (a multiple of 4)
-        cmp     x22, #4
-        csel    x21, x21, x26, hi
-        mov     x19, #0                         // r0
-1:      mov     x20, #0                         // k
-2:      sub     x9, x22, x20
-        cmp     x9, #4
-        mov     x10, #4
-        csel    x9, x9, x10, lo
-        add     x10, x25, x9, lsl #3
-        ldur    x10, [x10, #-8]
-        mov     x11, #24
-        mov     x0, x23
-        madd    x1, x20, x11, x28
-        mov     x2, x27
-        mov     x3, x19
-        add     x4, x19, x21
-        blr     x10
-        add     x20, x20, #4
-        cmp     x20, x22
-        b.lo    2b
-        add     x19, x19, x21
-        cmp     x19, x26
-        b.lo    1b
-        ldr     x21, [sp, #32]
-        ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
-        ret
-
-// void moe_exp_item(uint64 i x0): expert mx_ord[i] for all its pairs
-        .equ MXS_DN,    96                      // its down rows
-        .equ MXS_LEFT,  104                     // pairs left
-        .equ MXS_SZ,    112
-moe_exp_item:
-        stp     x29, x30, [sp, #-MXS_SZ]!
+// void moe_own_item(uint64 i x0): one of mo_order's groups.
+// i only counts the calls: the group is the first or the last of those left
+// (mo_ends: u16 the first, u16 the end, u16 the threads with one of the few)
+        .equ MOS_OWN,   96                      // the kernels' own[4]
+        .equ MOS_AREA,  128                     // the area's bit
+        .equ MOS_FEW,   136                     // 1: one of the few
+        .equ MOS_DN,    144                     // the expert's down rows
+        .equ MOS_SZ,    160
+moe_own_item:
+        stp     x29, x30, [sp, #-MOS_SZ]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -1735,118 +1713,276 @@ moe_exp_item:
         stp     x27, x28, [sp, #80]
         mov     x29, sp
         ADR_L   x19, g_ctx
-        ADR_L   x20, mx_st
-        ADR_L   x9, mx_ord
-        ldr     w9, [x9, x0, lsl #2]            // e
-        ldr     x10, [x20, #MX_START]
-        add     x10, x10, x9, lsl #2
-        ldp     w11, w12, [x10]
-        sub     w12, w12, w11
-        str     x12, [x29, #MXS_LEFT]
-        ldr     x10, [x20, #MX_LIST]
-        add     x24, x10, x11, lsl #2           // its pairs
-        ldp     x10, x11, [x20, #MX_GUW]
-        madd    x23, x9, x11, x10               // its gate/up rows
-        ldp     x10, x11, [x20, #MX_DNW]
-        madd    x10, x9, x11, x10
-        str     x10, [x29, #MXS_DN]
-        ldr     x9, [x19, #CTX_EXP_DIM]         // the frame: MX_G rows of gate and
-        add     x10, x9, x9, lsr #2             // up, of x for down with its zip
-        add     x10, x10, x9, lsl #3
-        lsl     x10, x10, #4
-        add     x10, x10, #(MXF_BUF + 64)
-        sub     x10, sp, x10
-        and     sp, x10, #~63
-        .if     MX_G != 16 || (MXF_BUF & 63) != 0
-        .error  "moe_exp_item's frame"
-        .endif
-        mov     x21, sp
-.Lmx_group:
-        ldr     x22, [x29, #MXS_LEFT]
-        cmp     x22, #MX_G
-        mov     x9, #MX_G
-        csel    x22, x22, x9, lo                // pairs now
-        ldr     x0, [x19, #CTX_DIM]             // the tables of x
-        ldr     x1, [x19, #CTX_EXP_DIM]
-        ldr     x2, [x19, #CTX_BUF_MQ8]
-        ldr     x3, [x19, #CTX_BUF_MY]
-        ldr     x4, [x19, #CTX_N_USED]
-        add     x5, x0, x0, lsr #2              // bytes of a quantized row
-        add     x6, x21, #MXF_TG
-        add     x7, x21, #MXF_TD
-        add     x8, x21, #MXF_BUF               // gate/up rows
-        add     x9, x8, x1, lsl #7              // x for down (16 x 2 x 4 bytes)
-        add     x10, x9, x1, lsl #4             // its scales and sums
-        mov     x11, x22
-1:      ldr     w12, [x24], #4
-        lsr     w13, w12, #4                    // t
-        and     w12, w12, #15                   // j
-        madd    x14, x13, x5, x2                // the token's x
-        add     x15, x14, x0
-        stp     x14, x15, [x6], #16
-        str     x8, [x6], #8
-        madd    x12, x13, x4, x12
-        mul     x12, x12, x0
-        add     x12, x3, x12, lsl #2            // buf_my[t][j]
-        stp     x9, x10, [x7], #16
-        str     x12, [x7], #8
-        add     x8, x8, x1, lsl #3
-        add     x9, x9, x1
-        add     x10, x10, x1, lsr #2
-        subs    x11, x11, #1
+        ADR_L   x20, mo_st
+        ldr     x14, [x20, #MO_GRP]
+        ADR_L   x13, mo_ends
+        ldr     x9, [x13]
+1:      and     x10, x9, #0xFFFF                // the first group left
+        ubfx    x11, x9, #16, #16               // their end
+        ubfx    x12, x9, #32, #16
+        cmp     x12, #MO_FEWT
+        b.hs    2f
+        sub     x11, x11, #1                    // the last of them, with few pairs
+        ldr     x22, [x14, x11, lsl #3]
+        ubfx    x15, x22, #32, #16
+        cmp     x15, #MO_FEW
+        b.hi    2f
+        mov     x15, #1
+        sub     x10, x9, #0x10000
+        add     x10, x10, x15, lsl #32
+        b       3f
+2:      ldr     x22, [x14, x10, lsl #3]
+        mov     x15, #0
+        add     x10, x9, #1
+3:      mov     x11, x9
+        casal   x11, x10, [x13]
+        cmp     x11, x9
+        mov     x9, x11
         b.ne    1b
-        ldr     x25, [x20, #MX_GUK]             // gate/up: 2 expert_dim rows
-        mov     x27, x0
-        lsl     x26, x1, #1
-        add     x28, x21, #MXF_TG
-        bl      mx_rows
-        mov     x26, #0                         // SwiGLU and its x for down
-        add     x28, x21, #MXF_TD
-2:      add     x27, x21, #MXF_BUF
+        str     x15, [x29, #MOS_FEW]
+        ADR_L   x10, mo_used                    // an area: there are as many as
+4:      ldr     x9, [x10]                       // threads
+        mvn     x11, x9                         // the first free one
+        rbit    x11, x11
+        clz     x11, x11
+        mov     x12, #1
+        lsl     x12, x12, x11
+        ldseta  x12, x13, [x10]
+        tst     x13, x12
+        b.ne    4b
+        str     x12, [x29, #MOS_AREA]
+        ADR_L   x21, mo_area
+        ldr     x9, =MOA_SZ
+        madd    x21, x11, x9, x21
+        lsr     x23, x22, #48                   // e
+        ldr     x24, [x20, #MO_LIST]
+        add     x24, x24, w22, uxtw #2          // its pairs
+        ubfx    x22, x22, #32, #16              // how many
+        ldp     x10, x11, [x20, #MO_DNW]
+        madd    x10, x23, x11, x10
+        str     x10, [x29, #MOS_DN]
+        ldp     x10, x11, [x20, #MO_GUW]
+        madd    x23, x23, x11, x10              // its gate/up rows
+        ldr     x9, [x19, #CTX_EXP_DIM]
+        lsl     x25, x9, #3
+        add     x25, x25, #MO_GPAD              // from one's gate/up rows to the next's
+        cmp     x22, #4
+        b.ls    .Lmo_few
+        // five pairs or more: their rows into the slots
+        ldr     x0, [x19, #CTX_DIM]
+        ldr     x10, [x19, #CTX_BUF_MQ8]
+        add     x11, x0, x0, lsr #2             // bytes of a quantized row
+        add     x12, x21, #MOA_XQ
+        ldr     x13, =MOA_XS
+        add     x13, x21, x13
+        str     x22, [x29, #MOS_OWN]
+        stp     x12, x13, [x29, #(MOS_OWN + 16)]
+        mov     x9, #0
+5:      ldr     w14, [x24, x9, lsl #2]
+        lsr     x14, x14, #4                    // t
+        madd    x14, x14, x11, x10              // its int8, scales, sums
+        mov     x15, x12
+        mov     x16, x0
+6:      ldp     q0, q1, [x14], #32
+        stp     q0, q1, [x15], #32
+        subs    x16, x16, #32
+        b.ne    6b
+        mov     x15, x13
+        lsr     x16, x0, #3
+        add     x17, x14, x16
+        ldr     x1, =Q8B_XF_OFF
+        add     x1, x13, x1
+7:      ldp     q0, q1, [x14], #32              // (K a multiple of 256)
+        stp     q0, q1, [x15], #32
+        ldp     q2, q3, [x17], #32
+        stp     q2, q3, [x1], #32
+        subs    x16, x16, #32
+        b.ne    7b
+        ldr     x15, =XQ_STRIDE
+        add     x12, x12, x15
+        ldr     x15, =XS_STRIDE
+        add     x13, x13, x15
+        add     x9, x9, #1
+        cmp     x9, x22
+        b.lo    5b
+        ldr     x26, =MOA_GU                    // gate/up: 2 expert_dim rows
+        add     x26, x21, x26
+        str     x25, [x29, #(MOS_OWN + 8)]
+        mov     x0, x23
+        mov     x1, x26
+        ldr     x2, [x19, #CTX_DIM]
+        mov     x3, #0
+        ldr     x4, [x19, #CTX_EXP_DIM]
+        lsl     x4, x4, #1
+        add     x5, x29, #MOS_OWN
+        ldr     x9, [x20, #MO_GUC]
+        blr     x9
+        mov     x27, #0                         // SwiGLU, and its rows into the slots
+        ldp     x23, x28, [x29, #(MOS_OWN + 16)]
+8:      mov     x0, x26
         ldr     x2, [x19, #CTX_EXP_DIM]
-        lsl     x9, x2, #3
-        madd    x27, x26, x9, x27
-        mov     x0, x27
         add     x1, x0, x2, lsl #2
         bl      silu_mul
+        mov     x0, x26
         ldr     x1, [x19, #CTX_EXP_DIM]
-        mov     x0, x27
-        ldr     x2, [x28]
-        add     x3, x21, #MXF_SF
+        mov     x2, x23
+        mov     x3, x28
+        ldr     x5, =Q8B_XF_OFF
+        add     x5, x28, x5
+        bl      quantize_core
+        add     x26, x26, x25
+        ldr     x9, =XQ_STRIDE
+        add     x23, x23, x9
+        ldr     x9, =XS_STRIDE
+        add     x28, x28, x9
+        add     x27, x27, #1
+        cmp     x27, x22
+        b.lo    8b
+        mov     x9, #MO_DS                      // down, MO_DR of its rows at a time
+        str     x9, [x29, #(MOS_OWN + 8)]
+        ldr     x26, =MOA_DN
+        add     x26, x21, x26
+        mov     x27, #0                         // the first of them
+9:      ldr     x0, [x29, #MOS_DN]
+        sub     x1, x26, x27, lsl #2
+        ldr     x2, [x19, #CTX_EXP_DIM]
+        mov     x3, x27
+        add     x4, x27, #MO_DR
+        ldr     x9, [x19, #CTX_DIM]
+        cmp     x4, x9
+        csel    x4, x4, x9, lo
+        sub     x28, x4, x3
+        add     x5, x29, #MOS_OWN
+        ldr     x9, [x20, #MO_DNC]
+        blr     x9
+        ldr     x9, [x19, #CTX_BUF_MY]          // to buf_my[t][j]
+        ldr     x10, [x19, #CTX_N_USED]
+        ldr     x11, [x19, #CTX_DIM]
+        mov     x12, #0
+        mov     x13, x26
+10:     ldr     w14, [x24, x12, lsl #2]
+        lsr     x15, x14, #4                    // t
+        and     x14, x14, #15                   // j
+        madd    x14, x15, x10, x14
+        madd    x14, x14, x11, x27
+        add     x0, x9, x14, lsl #2
+        mov     x1, x13
+        lsl     x2, x28, #2
+        bl      moe_copy
+        add     x13, x13, #MO_DS
+        add     x12, x12, #1
+        cmp     x12, x22
+        b.lo    10b
+        add     x27, x27, x28
+        ldr     x9, [x19, #CTX_DIM]
+        cmp     x27, x9
+        b.lo    9b
+        b       .Lmo_done
+        // up to 4: the kernels take tables of x, scales and sums in turn
+.Lmo_few:
+        ldr     x28, =MOA_DN
+        add     x28, x21, x28                   // gate/up's table, 96 on down's
+        mov     x26, #0
+11:     ldr     w12, [x24, x26, lsl #2]
+        lsr     x13, x12, #4                    // t
+        and     x12, x12, #15                   // j
+        ldr     x3, [x19, #CTX_DIM]
+        ldr     x10, [x19, #CTX_BUF_MQ8]
+        add     x11, x3, x3, lsr #2
+        madd    x14, x13, x11, x10              // the token's int8
+        add     x0, x14, x3
+        add     x1, x0, x3, lsr #3
+        ldr     x15, =MOA_XS
+        add     x15, x21, x15
+        mov     x9, #(MF_KMAX / 4)
+        madd    x15, x26, x9, x15               // both
+        ldr     x16, =MOA_GU
+        add     x16, x21, x16
+        madd    x16, x26, x25, x16              // its gate/up rows
+        mov     x9, #24
+        madd    x9, x26, x9, x28
+        stp     x14, x15, [x9]
+        str     x16, [x9, #16]
+        ldr     x17, =XQ_STRIDE
+        madd    x17, x26, x17, x21              // its x for down
+        stp     x17, x15, [x9, #96]
+        ldr     x16, [x19, #CTX_N_USED]
+        madd    x12, x13, x16, x12
+        mul     x12, x12, x3
+        ldr     x16, [x19, #CTX_BUF_MY]
+        add     x12, x16, x12, lsl #2           // buf_my[t][j]
+        str     x12, [x9, #112]
+        mov     x2, x15
+        bl      mf_zip
+        add     x26, x26, #1
+        cmp     x26, x22
+        b.lo    11b
+        ldr     x9, [x20, #MO_GUX]              // the kernel of so many x
+        add     x9, x9, x22, lsl #3
+        ldur    x9, [x9, #-8]
+        mov     x0, x23
+        mov     x1, x28
+        ldr     x2, [x19, #CTX_DIM]
+        mov     x3, #0
+        ldr     x4, [x19, #CTX_EXP_DIM]
+        lsl     x4, x4, #1
+        blr     x9
+        mov     x26, #0                         // SwiGLU and its x for down
+12:     mov     x9, #24
+        madd    x27, x26, x9, x28
+        ldr     x0, [x27, #16]
+        ldr     x2, [x19, #CTX_EXP_DIM]
+        add     x1, x0, x2, lsl #2
+        bl      silu_mul
+        ldr     x0, [x27, #16]
+        ldr     x1, [x19, #CTX_EXP_DIM]
+        ldr     x2, [x27, #96]
+        add     x3, x28, #192                   // a row's scales and sums
         add     x5, x3, x1, lsr #3
         bl      quantize_core
         ldr     x3, [x19, #CTX_EXP_DIM]
-        add     x0, x21, #MXF_SF
+        add     x0, x28, #192
         add     x1, x0, x3, lsr #3
-        ldr     x2, [x28, #8]
+        ldr     x2, [x27, #104]
         bl      mf_zip
-        add     x28, x28, #24
         add     x26, x26, #1
         cmp     x26, x22
-        b.lo    2b
-        ADR_L   x25, q5k_xn_kernels             // down: dim rows
-        ldr     x27, [x19, #CTX_EXP_DIM]
-        ldr     x26, [x19, #CTX_DIM]
-        add     x28, x21, #MXF_TD
-        mov     x9, x23
-        ldr     x23, [x29, #MXS_DN]
-        str     x9, [x29, #MXS_DN]
-        bl      mx_rows
-        mov     x9, x23
-        ldr     x23, [x29, #MXS_DN]
-        str     x9, [x29, #MXS_DN]
-        ldr     x9, [x29, #MXS_LEFT]
-        subs    x9, x9, x22
-        str     x9, [x29, #MXS_LEFT]
-        b.ne    .Lmx_group
-        mov     sp, x29
-        ldp     x27, x28, [sp, #80]
+        b.lo    12b
+        ldr     x9, [x20, #MO_DNX]              // down: dim rows, to buf_my
+        add     x9, x9, x22, lsl #3
+        ldur    x9, [x9, #-8]
+        ldr     x0, [x29, #MOS_DN]
+        add     x1, x28, #96
+        ldr     x2, [x19, #CTX_EXP_DIM]
+        mov     x3, #0
+        ldr     x4, [x19, #CTX_DIM]
+        blr     x9
+.Lmo_done:
+        ldr     x12, [x29, #MOS_AREA]
+        ADR_L   x10, mo_used
+        stclrl  x12, [x10]
+        ldr     x12, [x29, #MOS_FEW]
+        cbz     x12, 13f
+        mov     x12, #-1
+        lsl     x12, x12, #32
+        ADR_L   x10, mo_ends
+        staddl  x12, [x10]
+13:     ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #MXS_SZ
+        ldp     x29, x30, [sp], #MOS_SZ
         ret
+
+        .section .rodata
+        .balign 8
+mo_kern:                                        // by type - 2
+        .quad   matmul_q4k_4x4b_c, matmul_iq4xs_4x4b_c, matmul_q5k_4x4b_c
+        .quad   q4k_xn_kernels, iq4xs_xn_kernels, q5k_xn_kernels
+        .text
+        .ltorg
+
 
 // void moe_items(void (*fn)(uint64 i) x0, uint64 n x1): fn(i) for i < n of
 // moe_layer_batch's group, as a job of the pool from MOE_POOL_MIN items, else
@@ -2697,9 +2833,12 @@ md:        .skip MG_SZ                  // its Q5_K down job (moe_down_item)
 md_xq:     .skip MOE_MAX_USED * MD_KMAX         // the experts' x for down: int8,
 md_xs:     .skip MOE_MAX_USED * MD_KMAX / 8     // a scale and a scaled sum per
 md_xf:     .skip MOE_MAX_USED * MD_KMAX / 8     // block of 32
-mx_st:     .skip MX_SZ                  // moe_exp_item's
-mx_ord:    .skip MF_EXP * 4             // its experts in turn
-mx_lv:     .skip MX_LV * 4
+mo_st:     .skip MO_SZ                  // moe_own_item's
+mo_ends:   .skip 8                      // the groups left, threads with a small one
+mo_used:   .skip 8                      // the areas taken: a bit each
+mo_lv:     .skip (MO_B + 2) * 4
+        .balign 4096
+mo_area:   .skip MO_AREAS * MOA_SZ
         .balign 64
 mf_st:     .skip MF_SZ                  // moe_few: its jobs' parameters
 mf_lg:     .skip MOE_SMALL * MF_EXP * 4         // each token's router logits,
