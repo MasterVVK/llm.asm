@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""serve_check.py [serve.py]: clients that leave scripts/serve.py in the middle of an answer do not shift the answers
+of the others. The engine is a stand-in (this file, run by serve.py), whose tokens carry the mark of their request.
+
+Each way of leaving is followed by three requests of others, at once or when the engine has long been done: each has to
+get its own answer, all of it. The ways: the connection reset (RST) or closed (FIN) before the first token, in the middle
+of the answer, while waiting for another's turn; with a stream and without; in a chat that goes on (the engine's KEEP
+flag). Then many clients at once, a third of which leave. Last, an engine that does not end an answer nobody wants: the
+server has to give up, not to go on."""
+import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
+KEEP = 1 << 13
+PROMPT_S, TOKEN_S, TOKENS = 0.12, 0.01, 12
+
+
+def engine():
+    """The stand-in: `asm-llm --serve` as serve.py sees it (main.s: .Lsrv_loop, srv_stopped). An answer is TOKENS times " mark", its prompt takes PROMPT_S.
+    The mark is the last [...] of the text. FAKE_LOG: a line for every request, with the number of tokens it sent."""
+    i, o, log = sys.stdin.buffer.raw, sys.stdout.buffer, open(os.environ["FAKE_LOG"], "a", buffering=1)
+
+    def take(n):
+        b = b""
+        while len(b) < n:
+            c = i.read(n - len(b))
+            if not c:
+                sys.exit(0)
+            b += c
+        return b
+    o.write(struct.pack("<6I", READY, 248320, 2048, 0, 0, 4)); o.flush()
+    had = 0
+    while True:
+        while take(1) != b"R":      # (a stop that came after the end of its answer)
+            pass
+        if take(3) != b"EQ1":
+            sys.exit(1)             # out of step with the client
+        n, limit, flags = struct.unpack("<III", take(12))
+        text = take(n)
+        if flags & KEEP:
+            kept = struct.unpack("<I", text[:4])[0]
+            text = text[4:]
+            if kept > had:
+                o.write(struct.pack("<IIII", ERROR, 4, 0, 0)); o.flush()
+                continue
+        mark = re.findall(rb"\[([a-z0-9-]+)\]", text)[-1]
+        time.sleep(PROMPT_S)
+        sent, why = 0, 0
+        while sent < min(limit or TOKENS, TOKENS):
+            if select.select([i], [], [], 0)[0] and not mark.startswith(b"deaf"):
+                take(1)             # (any byte is a stop)
+                why = 3
+                break
+            b = b" " + mark
+            o.write(struct.pack("<II", 1000 + sent, len(b)) + b); o.flush()
+            sent += 1
+            time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
+        had = len(text) + sent
+        o.write(struct.pack("<IIIIQQII", END, why, len(text), sent, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
+        log.write("%s %d %s\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole"))
+
+
+class Server:
+    def __init__(self, serve, left_s=None):
+        self.dir = tempfile.TemporaryDirectory()
+        d = self.dir.name
+        with open(d + "/model", "wb") as f:
+            f.write(struct.pack("<4sI", b"ASML", 7))
+        with open(d + "/engine", "w") as f:
+            f.write("#!/bin/sh\nexec %s %s engine\n" % (sys.executable, os.path.abspath(__file__)))
+        os.chmod(d + "/engine", 0o755)
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
+        self.log, self.err = d + "/log", open(d + "/err", "w+")
+        code = "import sys; sys.argv[0] = %r; sys.path.insert(0, %r); import serve\n" % (serve, os.path.dirname(serve))
+        if left_s:
+            code += "serve.LEFT_S = %r\n" % left_s
+        self.p = subprocess.Popen([sys.executable, "-c", code + "serve.main()", "--engine", d + "/engine", "--model",
+                                   d + "/model", "--port", str(self.port)], stderr=self.err, cwd=os.path.dirname(serve),
+                                  env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1"))
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        sys.exit("serve_check: the server has not started")
+
+    def body(self, mark, stream, turns=()):
+        m = [t for q, a in turns for t in ({"role": "user", "content": q}, {"role": "assistant", "content": a})]
+        return json.dumps({"messages": m + [{"role": "user", "content": "[%s]" % mark}], "stream": stream}).encode()
+
+    def ask(self, *a, **k):
+        """answer(), or what went wrong."""
+        try:
+            return self.answer(*a, **k)
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+            return "no answer: %r" % e
+
+    def answer(self, mark, stream=True, turns=()):
+        """The whole answer to a question with this mark."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("POST", "/v1/chat/completions", self.body(mark, stream, turns), {"Content-Type": "application/json"})
+        b = c.getresponse().read().decode()
+        c.close()
+        if not stream:
+            return json.loads(b)["choices"][0]["message"]["content"]
+        return "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "") for l in b.split("\n")
+                       if l.startswith("data: {"))
+
+    def leave(self, mark, how, after, stream=True, turns=()):
+        """Asks and leaves after so many seconds: how = "rst" or "fin"."""
+        try:
+            s = socket.create_connection(("127.0.0.1", self.port), 5)
+        except OSError:
+            return                  # (the server has ended: ask() will tell)
+        b = self.body(mark, stream, turns)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
+        time.sleep(after)
+        if how == "rst":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()
+
+    def close(self):
+        self.p.send_signal(signal.SIGINT)
+        try:
+            self.p.wait(5)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+        self.dir.cleanup()
+
+
+def main():
+    serve = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "../scripts/serve.py"))
+    bad = []
+
+    def right(what, mark, got):
+        want = (" " + mark) * TOKENS
+        if got.strip() != want.strip():
+            bad.append("%s: %r in place of %d times %r" % (what, got[:60], TOKENS, mark))
+
+    s = Server(serve)
+    n = 0
+    ways = [(pause, stream, how, when, after) for pause in (0.4, 0) for stream in (True, False) for how in ("rst", "fin")
+            for when, after in (("before the first token", 0.03), ("in the middle", PROMPT_S + 5 * TOKEN_S))]
+    for pause, stream, how, when, after in ways:
+        n += 1
+        if s.p.poll() is not None:
+            bad.append("the server has ended")
+            s.close()
+            s = Server(serve)
+        s.leave("left-%d" % n, how, after, stream)
+        time.sleep(pause)
+        for k in range(3):
+            m = "after-%d-%d" % (n, k)
+            right("%s %s, stream %s, the next after %.1f s, request %d" % (how, when, stream, pause, k + 1), m, s.ask(m, k != 1))
+    # while it waits for its turn: it is not run at all
+    for how in ("rst", "fin"):
+        t = threading.Thread(target=lambda: right("the one before", "first-" + how, s.ask("first-" + how)))
+        t.start(); time.sleep(0.04)
+        s.leave("queued-" + how, how, 0.03)
+        right("after one that left the queue", "next-" + how, s.ask("next-" + how)); t.join()
+        if "queued-" + how in open(s.log).read():
+            bad.append("%s in the queue: it was run all the same" % how)
+    # a chat that goes on after one that left it: with its whole answer, and with the part that the client had
+    a = s.ask("chat-a")
+    s.leave("chat-b", "rst", 0.03, True, [("[chat-a]", a)])
+    right("the chat again", "chat-c", s.ask("chat-c", True, [("[chat-a]", a)]))
+    s.leave("chat-d", "fin", PROMPT_S + 5 * TOKEN_S, True, [("[chat-a]", a)])
+    right("the chat with a part of an answer", "chat-e", s.ask("chat-e", True, [("[chat-a]", a), ("[chat-d]", " chat-d chat-d")]))
+    # many at once
+    random.seed(1)
+
+    def client(k):
+        for j in range(4):
+            m = "many-%d-%d" % (k, j)
+            if random.random() < 0.35:
+                s.leave("x" + m, random.choice(("rst", "fin")), random.random() * 0.4, random.random() < 0.7)
+            else:
+                right("many at once", m, s.ask(m, random.random() < 0.7))
+    ts = [threading.Thread(target=client, args=(k,)) for k in range(8)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    s.close()
+    # an engine that is deaf: the server ends, nobody gets the rest of that answer
+    s = Server(serve, left_s=1)
+    s.leave("deaf-1", "rst", 0.03)
+    got = s.ask("after-deaf")
+    if not got.startswith("no answer"):
+        bad.append("a deaf engine: an answer all the same, %r" % got[:60])
+    if s.p.poll() is None:
+        time.sleep(0.5)
+        if s.p.poll() is None:
+            bad.append("a deaf engine: the server goes on")
+    s.close()
+    print("\n".join(bad[:40]) if bad else "serve_check: every answer went to the one who had asked")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    engine() if sys.argv[1:2] == ["engine"] else main()

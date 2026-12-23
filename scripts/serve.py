@@ -43,8 +43,11 @@ reference encoder keeps them as text).
 
 import argparse
 import codecs
+import contextlib
 import json
 import os
+import select
+import socket
 import struct
 import subprocess
 import sys
@@ -56,6 +59,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MAGIC_READY, MAGIC_END, MAGIC_ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
 REQ = b"REQ1"
 STOP_BYTE = b"S"
+LEFT_S = 900                    # an engine that does not stop in this time is lost (it does so after the prompt at the
+                                # earliest, and a long one takes minutes)
 KEEP = 1 << 13                  # request flag: the text goes on after the first tokens of the last request's
 STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
 ERRORS = {1: "the prompt has no tokens",
@@ -81,6 +86,7 @@ class Engine:
         if magic != MAGIC_READY:
             raise EngineGone("no ready frame from the engine")
         self.lock = threading.Lock()
+        self.lost = None        # stop()'s timer
         self.waiting = 0
         self.served = 0
         self.said = ""          # the last chat's text with its answer, as the template renders them
@@ -96,28 +102,47 @@ class Engine:
         """Yields ("token", id, bytes) and then ("end", stats) or
         ("error", code, prompt_tokens). The caller holds self.lock. text:
         a str, or bytes as they go (with flags bit 16, u32 token IDs);
-        flags as the engine's request frame (aarch64/main.s, "--serve")."""
+        flags as the engine's request frame (aarch64/main.s, "--serve").
+        Closed before its end, it stops the engine and reads the rest of the
+        answer: what stays in the pipe would be the next request's."""
         data = text if isinstance(text, bytes) else text.encode("utf-8")
         self.marks = []
+        ended = False
         try:
             self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags) + data)
             self.p.stdin.flush()
         except (BrokenPipeError, OSError) as e:
             raise EngineGone(str(e))
-        while True:
-            a, b = struct.unpack("<II", self.read(8))
-            if a == MAGIC_END:
-                n_prompt, n_gen, t_prompt, t_gen, npu, cached = struct.unpack("<IIQQII", self.read(32))
-                self.served += 1
-                yield ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
-                               "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
-                               "cached_tokens": cached})
-                return
-            if a == MAGIC_ERROR:
-                n_prompt, _ = struct.unpack("<II", self.read(8))
-                yield ("error", b, n_prompt)
-                return
-            yield ("token", a, self.read(b))
+        try:
+            while not ended:
+                ev = self.event()
+                ended = ev[0] != "token"
+                yield ev
+        except EngineGone:
+            ended = True
+            raise
+        finally:
+            if not ended:
+                self.stop()
+                while self.event()[0] == "token":
+                    pass
+            if self.lost:
+                self.lost.cancel()
+                self.lost = None
+
+    def event(self):
+        """The engine's next frame, as run() yields it."""
+        a, b = struct.unpack("<II", self.read(8))
+        if a == MAGIC_END:
+            n_prompt, n_gen, t_prompt, t_gen, npu, cached = struct.unpack("<IIQQII", self.read(32))
+            self.served += 1
+            return ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
+                            "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
+                            "cached_tokens": cached})
+        if a == MAGIC_ERROR:
+            n_prompt, _ = struct.unpack("<II", self.read(8))
+            return ("error", b, n_prompt)
+        return ("token", a, self.read(b))
 
     def run_chat(self, text, max_tokens):
         """run() of a chat's text (self.lock held). When it goes on from a
@@ -128,12 +153,15 @@ class Engine:
         if marks:
             chars, tokens, _ = marks[-1]
             it = self.run(struct.pack("<I", tokens) + text[chars:].encode("utf-8"), max_tokens, KEEP)
-            ev = next(it)
-            if ev[:2] != ("error", 4):
-                self.marks = marks
-                yield ev
-                yield from it
-                return
+            try:
+                ev = next(it)
+                if ev[:2] != ("error", 4):
+                    self.marks = marks
+                    yield ev
+                    yield from it
+                    return
+            finally:
+                it.close()
         yield from self.run(text, max_tokens)
 
     def mark(self, text, answer, prompt_tokens, completion_tokens):
@@ -146,12 +174,18 @@ class Engine:
             self.marks.append((len(self.said), prompt_tokens + completion_tokens, "<|im_end|>"))
 
     def stop(self):
-        """Stops the request in progress after its current token."""
+        """Stops the request in progress after its current token. An engine
+        that does not end it in LEFT_S is killed: then event() raises
+        EngineGone, and nobody gets what it still had to say."""
+        if not self.lost:
+            self.lost = threading.Timer(LEFT_S, self.p.kill)
+            self.lost.daemon = True
+            self.lost.start()
         try:
             self.p.stdin.write(STOP_BYTE)
             self.p.stdin.flush()
-        except (BrokenPipeError, OSError):
-            pass
+        except OSError:
+            self.p.kill()
 
 
 def text_of(content):
@@ -374,32 +408,38 @@ class Handler(BaseHTTPRequestHandler):
         eng.waiting += 1
         with eng.lock:
             eng.waiting -= 1
+            if self.gone():
+                self.close_connection = True
+                sys.stderr.write("%s left before its turn\n" % rid)
+                return
             t_start = time.time()
             first, end, client = None, None, True
             try:
-                for ev in eng.run_chat(text, max_tokens) if chat else eng.run(text, max_tokens):
-                    if ev[0] == "error":
-                        msg = ERRORS.get(ev[1], "engine error %d" % ev[1])
-                        if ev[1] == 2:
-                            msg += " (%d tokens, %d positions)" % (ev[2], eng.ctx)
-                        return self.error(400, msg, ecode="context_length_exceeded" if ev[1] == 2 else None)
-                    if ev[0] == "end":
-                        end = ev[1]
-                        break
-                    if first is None:
-                        first = time.time()
-                        if stream:
-                            self.start_stream()
-                            if chat:
-                                self.chunk(rid, created, kind, {"role": "assistant", "content": ""}, None)
-                    hit = out.hit
-                    r, c = out.add(ev[1], ev[2])
-                    if out.hit and not hit:
-                        eng.stop()
-                    if stream and client and (r or c):
-                        client = self.delta(rid, created, kind, chat, r, c)
-                        if not client:
+                with contextlib.closing(eng.run_chat(text, max_tokens) if chat else
+                                        eng.run(text, max_tokens)) as events:   # (whatever goes wrong in here)
+                    for ev in events:
+                        if ev[0] == "error":
+                            msg = ERRORS.get(ev[1], "engine error %d" % ev[1])
+                            if ev[1] == 2:
+                                msg += " (%d tokens, %d positions)" % (ev[2], eng.ctx)
+                            return self.error(400, msg, ecode="context_length_exceeded" if ev[1] == 2 else None)
+                        if ev[0] == "end":
+                            end = ev[1]
+                            break
+                        if first is None:
+                            first = time.time()
+                            if stream:
+                                client = self.start_stream(rid, created, kind, chat)
+                                if not client:
+                                    eng.stop()
+                        hit = out.hit
+                        r, c = out.add(ev[1], ev[2])
+                        if out.hit and not hit:
                             eng.stop()
+                        if stream and client and (r or c):
+                            client = self.delta(rid, created, kind, chat, r, c)
+                            if not client:
+                                eng.stop()
             except EngineGone as e:
                 sys.stderr.write("engine gone: %s\n" % e)
                 os._exit(1)
@@ -424,10 +464,8 @@ class Handler(BaseHTTPRequestHandler):
         if stream:
             if not client:
                 return
-            if first is None:
-                self.start_stream()
-                if chat:
-                    self.chunk(rid, created, kind, {"role": "assistant", "content": ""}, None)
+            if first is None and not self.start_stream(rid, created, kind, chat):
+                return
             if (r or c) and not self.delta(rid, created, kind, chat, r, c):
                 return
             last = {"id": rid, "object": kind + ".chunk" if chat else kind, "created": created, "model": cfg.name,
@@ -449,13 +487,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"id": rid, "object": kind, "created": created, "model": cfg.name,
                              "choices": [choice], "usage": usage, "timings": timings})
 
-    def start_stream(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
+    def gone(self):
+        """Whether the client has closed its end of the connection."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) and \
+                not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
+    def start_stream(self, rid, created, kind, chat):
+        """The stream's headers, and the first chunk of a chat's. This and the
+        functions below: False when the client is gone."""
         self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        except OSError:
+            return False
+        return not chat or self.chunk(rid, created, kind, {"role": "assistant", "content": ""}, None)
 
     def event_raw(self, b):
         try:
