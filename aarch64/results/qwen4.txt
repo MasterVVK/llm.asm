@@ -1306,3 +1306,22 @@
 # --gpu-check at 128 tokens found the GPU's outputs equal to the threads' in all 40 layers. 555 MiB pinned
 # for the NPU in the first settings, and 267 in these, without the A55 beside the pool. Most SoC 77.6 C, A76
 # 82.2 C, min available 7934 MB.
+#
+# A shorter start (window 155), the build of commit afc35ac against that of b8cea18: the model's file is
+# asked for ahead, 16 MiB at a time (before, its page faults read 128 KiB each), its pages go back to the
+# system once the threads have their copies, and the NPU's weights are made from these copies and no longer
+# from the file. --serve --npu --npu-mem 0 -c 2048 -t 4 on cpu0-7, the overlay and three drafts as above:
+#                                        before    now
+# the model's file, 23.1 GB, loaded      128.2 s   78.4 s    180 and 294 MB/s
+# the NPU's weights, 3520 MiB in fp16    10.90 s   0.10 s
+# from the start to the first request    139 s     79 s
+# The eMMC alone gives 182 MB/s in reads of 512 KiB one after the other, past the page cache, and 252 in
+# reads of 4 MiB. The same tokens and logits in all 13 requests; seconds of a prompt, before | now, means
+# of three runs: 556 tokens 5.619 (least 5.073) | 5.045 (4.975), 128 tokens 1.584 | 1.595; one run each: 34
+# tokens 1.028 | 0.880, 64 1.310 | 1.063, 250 2.659 | 2.893, 886 8.003 | 7.762; answers of 128 tokens,
+# tok/s: code 19.46 | 19.09, Russian 14.46 | 14.25. 555 MiB pinned for the NPU in both, most SoC 77.6 C, A76
+# 83.1 C, min available 6561 MB.
+# Tried in the same window and left out: while an answer is generated, the threads on the A55 (one a core,
+# they help with a prompt) take items of the A76's jobs too, as long as the A76 need longer for the rest than
+# an A55 for the one it takes. An answer of 128 tokens took longer in every arrangement: the experts' items
+# open to them 17%, the dense rows' as well 26%, those of the heads, the router and the codes too 23 to 24%.
