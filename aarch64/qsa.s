@@ -46,9 +46,9 @@
 // of each), the bitmap of a group's rows, its
 // union (or decode's rows), its tokens' block bitmaps and masks, and the
 // blocks' keys of each layer with an indexer (max_seq / QSA_B + 1 blocks).
-        .macro  QALLOC sym, bytes
-        ADR_L   x9, \sym
-        str     x24, [x9]
+        .macro  QALLOC sym, bytes       // bytes: a register, not x15
+        ADR_L   x15, \sym
+        str     x24, [x15]
         add     x24, x24, \bytes
         add     x24, x24, #63
         and     x24, x24, #~63
