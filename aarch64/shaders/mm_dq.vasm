@@ -1,0 +1,447 @@
+; SPDX-License-Identifier: MIT
+; mm_dq: the prompt's expert matmul straight from the CPU's packed Q4_K or Q5_K rows
+; (repack_q4k_4x4, repack_q5k_4x4, aarch64/matmulq4.s), without tiles: out[p][i] for every
+; pair slot p of a batch and row i of its expert's matrix, with the float steps of the
+; CPU's batch kernels in their order, so the outputs have their bits.
+;
+; Weights: per group of 4 rows and super-block (256 weights) 576 bytes: 64 of headers
+; (+ 4 j: sc_j | (m_j >> 4) << 6 of rows 0..3, j = 0..7; + 32 + 4 j: (m_j & 15) |
+; (m_(j+4) & 15) << 4, j = 0..3; + 48: fp16 d of rows 0..3; + 56: fp16 dmin), then 4 pairs of
+; sub-blocks x 8 k-groups x (rows 0..3 x 4 bytes): the low nibbles are the pair's first
+; sub-block, the high ones its second. Q5_K: 704 bytes, each pair followed by its fifth
+; bits H0, H1 (rows 0..3 x 4 bytes each): that of code byte b of k-group 4 h + k is in
+; byte b of H_h, at bit 2 k for the first sub-block and at 2 k + 1 for the second.
+;
+; Two lanes share a group of 4 rows and a group of 4 slots. Lane parity p = L & 1 reads
+; the k-groups of parity p of the pair (64 of its 128 bytes) and computes their part of
+; the 4 slots' sums; its own two slots are 2 p and 2 p + 1. It swaps the parts of the other
+; two slots for its partner's parts of its own (CLPER xor 1), goes on from them, and does
+; the float steps of its own slots. A warp takes, by its entry's mode,
+;   1: 32 rows x 4 slots (lane L: rows 4 (L >> 1) ..)
+;   2: 16 rows x 8 slots (lane L: rows 4 (L >> 2) .., the second group of 4 slots for
+;      lanes with bit 1 set): the weights' lines are read by twice the lanes at once
+; Per pair of sub-blocks: 128 IDPADD a lane, 16 swaps, and 32 unpacks and 16 or 17 loads
+; (Q4_K) or 64 and 21 (Q5_K).
+;
+; Assembled per matrix kind: -DTYPE=q4k or q5k and -DK=... (the matrix's input length, a
+; multiple of 256).
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r55 and
+;         r57 (word 1 = 0x0280)
+;   WG    64 x 1 x 1, one workgroup per 4 work-list entries (at most 65536 entries)
+;   FAU   u0 = out (f32 [slots][M]), u1 = the weights' base (64-byte aligned),
+;         u2 = the rows: per group of 4 slots 5 K bytes, per pair of sub-blocks 320: for
+;         parity p (+ 160 p): the first sub-block's int8 of k-groups p, p + 2, p + 4, p + 6
+;         of slots 2 p, 2 p + 1, 2 - 2 p, 3 - 2 p (4 x 16 bytes; q5k: 4 x 8 bytes of k-groups
+;         p, p + 2, then 4 x 8 of p + 4, p + 6), the second's (+ 64), then (+ 128) xs, xf of
+;         slots 2 p, 2 p + 1 (f32) of the first and of the second,
+;         u3 = the work list (16 bytes per warp: u32 the matrix's offset / 64, first slot
+;         (a multiple of 4), mode (1, 2, or 0 for the padding of the last workgroup),
+;         first row (a multiple of 32 or 16)),
+;         u4 = M (a multiple of 32; of 16 with mode 2 alone) | 0x10101010 << 32,
+;         u5 = 0x0F0F0F0F | 0x3F3F3F3F << 32, u6 = 576 (q5k: 704) | 1280 << 32 (the steps
+;         of a super-block in the weights and in the rows)
+; -DOUT=scatter (KERNELS.md section 13): slot p's output row goes to row
+; rowtab[p] of u0 (f32 rows of M) instead of row p, u7 = rowtab (u32 per slot).
+; Check: scripts/valhall_dq.py runs it in the emulator against a NumPy reference
+; of the CPU kernels, bit for bit.
+
+.regs 64
+.preload r55 r57
+.wg_size 64
+.ifndef TYPE
+.set TYPE "q4k"
+.endif
+.ifndef K
+.set K 2048
+.endif
+.if K % 256 != 0 or K < 256
+.error K must be a multiple of 256
+.endif
+.ifndef OUT
+.set OUT "slots"
+.endif
+.fau 0 out f32 outputs [slots][M]
+.fau 1 weights the CPU's packed matrices
+.fau 2 rows groups of 4 slots' rows, split between the two lanes of a pair
+.fau 3 work the work list, 16 bytes per warp
+.fau 4 dims w0 = M, w1 = 0x10101010 (q5k)
+.fau 5 masks w0 = 0x0F0F0F0F, w1 = 0x3F3F3F3F
+.fau 6 steps w0 = weight bytes of a super-block and 4 rows, w1 = 1280
+.if OUT == "scatter"
+.fau 7 rowtab the output row of each slot, u32
+.else
+.if OUT != "slots"
+.error OUT must be slots or scatter
+.endif
+.endif
+; bytes of a super-block and 4 rows; the register of the count and the entry's index
+.if TYPE == "q4k"
+.set SB 576
+.set CNT 55
+.else
+.if TYPE == "q5k"
+.set SB 704
+.set CNT 57
+.else
+.error TYPE must be q4k or q5k
+.endif
+.endif
+.meta K {K}
+.meta type {TYPE}
+.meta superblock {SB}
+.meta out {OUT}
+
+; registers (q4k)
+;   r0-r7   f32 accumulators: own slot t, row r in r(4 t + r)
+;   r8-r23  codes: k-group i (of parity p), row r in r(8 + 4 i + r)
+;   r24-r39 int8 of a sub-block: slot j (0, 1 the lane's own, 2, 3 its partner's), k-group i in
+;           r(24 + 4 j + i); r28-r31 the scale table during the float steps
+;   r40-r47 sums of the sub-block: row r, own slot t in r(40 + 2 r + t)
+;   r48-r51 the unpacked codes of a row (low pass); then the headers' words: sc of the pair's
+;           two sub-blocks (r48, r49), m (r50, r51)
+;   r52, r53 the partner's sums; temporaries of the float steps; the codes' address
+;   r54 p   r55 super-blocks left << 16 | the entry's index
+;   r56-r59 fp16 d of rows 0-3, dmin of rows 0-3
+;   r60:r61 weights of the super-block   r62:r63 rows of the super-block (of parity p)
+; registers (q5k), where they differ
+;   r24-r31 the fifth bits: H0 of rows 0-3, H1 of rows 0-3
+;   r32-r39 int8 of a half (k-groups p + 4 h, p + 2 + 4 h): slot j in r(32 + 2 j), r(33 + 2 j)
+;   r48-r55 the partner's sums: row r, its slot t in r(48 + 2 r + t); in the float steps
+;           the scale table (r48-r51), fp16 d of rows 0-3, dmin of rows 0-3 (r52-r55)
+;   r56     shifts in bytes: 2 p, 2 p + 1, 3 - 2 p, 4 - 2 p   r57 as r55 of q4k
+;   r58, r59 the unpacked codes of a row (low pass); then sc of the pair's two sub-blocks
+;   float steps: r36, r37 temporaries, r38 m; between passes r36:r37 also the codes' address
+
+; what the entry in r48-r51 means for this lane: r54 = p, r41 = the row group in the matrix,
+; r43 = the group of 4 slots
+.macro PLACE
+    MOV.i32 r40, lane_id.w0
+    RSHIFT_AND.i32 r54, 0x1000000, 0x1B1A1918.b00, r40     ; p = lane & 1
+    RSHIFT_AND.i32 r41, r40, r50.b00, 0xFFFFFFFF           ; lane >> mode
+    RSHIFT_AND.i32 r42, r51, 0x3020100.b22, 0xFFFFFFFF
+    IADD.u32 r41, r41, r42                                 ; + row0 / 4
+    RSHIFT_AND.i32 r42, r50, 0x3020100.b11, 0xFFFFFFFF
+    RSHIFT_AND.i32 r42, r40, 0x3020100.b11, r42            ; mode 2: bit 1 of the lane
+    RSHIFT_AND.i32 r43, r49, 0x3020100.b22, 0xFFFFFFFF
+    IADD.u32 r43, r43, r42                                 ; + p0 / 4
+.endm
+
+; on to the next super-block (temporaries r\a:r\b); after the last one the steps are 0: the
+; loads that follow read this one's first pair again, not past the end of the weights or rows
+.macro STEP a, b
+    IADD_IMM.i32 r{CNT}, r{CNT}, #0xFFFF0000
+    RSHIFT_AND.i32 r\b, r{CNT}, 0x13121110.b00, 0xFFFFFFFF
+    MUX.i32.int_zero r\a, 0x0, steps.w0, r\b
+    SHADDX.u64 [r60:r61], [r60:r61], [r\a:r\b].w0, shift:0x0
+    MUX.i32.int_zero r\a, 0x0, steps.w1, r\b
+    SHADDX.u64 [r62:r63], [r62:r63], [r\a:r\b].w0, shift:0x0
+.endm
+
+; ---- q4k
+
+; the loads of pair \g of the super-block at r60 and r62: its codes (slot 1), the first
+; sub-block's int8 of slots 0, 2, 3 (slot 1)
+.macro NEXT g
+    SHADDX.u64 [r52:r53], [r60:r61], [r54:r55].w0, shift:0x4
+.irp i, 0, 1, 2, 3
+    LOAD.i128.unsigned.slot1 @r{8 + 4 * \i}:r{9 + 4 * \i}:r{10 + 4 * \i}:r{11 + 4 * \i}, [r52:r53], offset:{64 + 128 * \g + 32 * \i}
+.endr
+    XLOAD \g, 0
+.endm
+
+; the int8 of sub-block \s of pair \g, but slot 1's
+.macro XLOAD g, s
+.irp j, 0, 2, 3
+    LOAD.i128.unsigned.slot1 @r{24 + 4 * \j}:r{25 + 4 * \j}:r{26 + 4 * \j}:r{27 + 4 * \j}, [r62:r63], offset:{320 * \g + 64 * \s + 16 * \j}
+.endr
+.endm
+
+; slot 1's (its registers held the scale table until now), and the wait for the others
+.macro XLOAD1 g, s
+    LOAD.i128.unsigned.slot2.wait1 @r28:r29:r30:r31, [r62:r63], offset:{320 * \g + 64 * \s + 16}
+.endm
+
+; the sums of a sub-block, row by row: unpack 4 code words, the partner's two slots, the swap,
+; the lane's own two on top of what came
+.macro PASS s
+.irp r, 0, 1, 2, 3
+.if \s == 0
+.set U 48
+.set US 1
+.irp i, 0, 1, 2, 3
+    LSHIFT_AND.i32 r{48 + \i}, r{8 + 4 * \i + \r}, 0x0.b00, masks.w0
+.endr
+.else
+.set U {8 + \r}
+.set US 4
+.irp i, 0, 1, 2, 3
+    RSHIFT_AND.v4i8 r{8 + 4 * \i + \r}, r{8 + 4 * \i + \r}, 0x07060504.b00, 0xFFFFFFFF
+.endr
+.endif
+    IDPADD.v4s8 r52, r{U}, r32, 0x0
+    IDPADD.v4s8 r53, r{U}, r36, 0x0
+.irp i, 1, 2, 3
+    IDPADD.v4s8 r52, r{U + US * \i}, r{32 + \i}, r52
+    IDPADD.v4s8 r53, r{U + US * \i}, r{36 + \i}, r53
+.endr
+    CLPER.i32.xor r52, r52, 0x3020100.b11
+.if \r == 0
+    CLPER.i32.xor.wait2 r53, r53, 0x3020100.b11
+.else
+    CLPER.i32.xor r53, r53, 0x3020100.b11
+.endif
+    IDPADD.v4s8 r{40 + 2 * \r}, r{U}, r24, r52
+    IDPADD.v4s8 r{41 + 2 * \r}, r{U}, r28, r53
+.irp i, 1, 2, 3
+    IDPADD.v4s8 r{40 + 2 * \r}, r{U + US * \i}, r{24 + \i}, r{40 + 2 * \r}
+    IDPADD.v4s8 r{41 + 2 * \r}, r{U + US * \i}, r{28 + \i}, r{41 + 2 * \r}
+.endr
+.endr
+.endm
+
+; the sums to f32, and the wait for the scale table (and the headers)
+.macro CONVERT
+.irp n, 40, 41, 42, 43, 44, 45, 46
+    S32_TO_F32 r\n, r\n
+.endr
+    S32_TO_F32.wait0 r47, r47
+.endm
+
+; the float steps of sub-block \s of pair \g: per row r, for the lane's slots a and b in the
+; CPU kernel's order: S = sc * d, acc += sum * (S * xs); then M = m * dmin, acc -= M * xf
+.macro FLOATS g, s
+    RSHIFT_AND.v4i8 r52, r{48 + \s}, 0x3020100.b22, 0xFFFFFFFF
+.if \g > 1
+    RSHIFT_AND.v4i8 r{50 + \s}, r{50 + \s}, 0x07060504.b00, 0xFFFFFFFF
+.endif
+    MUX.i32.bit r{50 + \s}, r{50 + \s}, r52, masks.w0      ; m of rows 0-3
+    LSHIFT_AND.i32 r{48 + \s}, r{48 + \s}, 0x0.b00, masks.w1   ; sc of rows 0-3
+.irp r, 0, 1, 2, 3
+    U8_TO_F32 r52, r{48 + \s}.b\r
+    FMA.f32 r52, r52, r{56 + (\r >> 1)}.h{\r % 2}, 0x0.neg   ; S
+    FMA.f32 r53, r52, r28, 0x0.neg
+    FMA.f32 r\r, r{40 + 2 * \r}, r53, r\r
+    FMA.f32 r53, r52, r30, 0x0.neg
+    FMA.f32 r{4 + \r}, r{41 + 2 * \r}, r53, r{4 + \r}
+    U8_TO_F32 r52, r{50 + \s}.b\r
+    FMA.f32 r52, r52, r{58 + (\r >> 1)}.h{\r % 2}, 0x0.neg   ; M
+    FMA.f32 r\r, r52.neg, r29, r\r
+    FMA.f32 r{4 + \r}, r52.neg, r31, r{4 + \r}
+.endr
+.endm
+
+; pair \g of the super-block; its codes and its first sub-block's int8 are in or on their way
+.macro PAIR g
+    PASS 0
+    LOAD.i128.unsigned.slot0 @r28:r29:r30:r31, [r62:r63], offset:{320 * \g + 128}
+    LOAD.i64.unsigned.slot0 @r48:r49, [r60:r61], offset:{8 * \g}
+    LOAD.i64.unsigned.slot0 @r50:r51, [r60:r61], offset:{32 + 8 * (\g % 2)}
+.if \g == 0
+    LOAD.i128.unsigned.slot0 @r56:r57:r58:r59, [r60:r61], offset:48
+.endif
+    XLOAD \g, 1
+    CONVERT
+    FLOATS \g, 0
+    XLOAD1 \g, 1
+    PASS 1
+    LOAD.i128.unsigned.slot0 @r28:r29:r30:r31, [r62:r63], offset:{320 * \g + 144}
+.if \g == 3
+    STEP 52, 53
+.endif
+    NEXT {(\g + 1) % 4}
+    CONVERT
+    FLOATS \g, 1
+    XLOAD1 {(\g + 1) % 4}, 0
+.endm
+
+; ---- q5k
+
+; the loads of pair \g of the super-block at r60 and r62: its codes and fifth bits, the int8
+; of the lane's own slots for the first half of its first sub-block
+.macro NEXT5 g
+    SHADDX.u64 [r36:r37], [r60:r61], [r56:r57].b0, shift:0x3   ; + 16 p
+.irp i, 0, 1, 2, 3
+    LOAD.i128.unsigned.slot1 @r{8 + 4 * \i}:r{9 + 4 * \i}:r{10 + 4 * \i}:r{11 + 4 * \i}, [r36:r37], offset:{64 + 160 * \g + 32 * \i}
+.endr
+    LOAD.i128.unsigned.slot1 @r24:r25:r26:r27, [r60:r61], offset:{192 + 160 * \g}
+    LOAD.i128.unsigned.slot1 @r28:r29:r30:r31, [r60:r61], offset:{208 + 160 * \g}
+    LOAD.i128.unsigned.slot1 @r32:r33:r34:r35, [r62:r63], offset:{320 * \g}
+.endm
+
+; the sums of sub-block \s of pair \g, half by half and row by row: unpack 2 code words with
+; their fifth bits, 2 x 4 IDPADD; then the swap of the partner's sums
+.macro PASS5 g, s
+.irp h, 0, 1
+.irp r, 0, 1, 2, 3
+.set C0 {8 + 8 * \h + \r}
+.set C1 {12 + 8 * \h + \r}
+.set HR {24 + 4 * \h + \r}
+.if \s == 0
+    LSHIFT_AND.i32 r58, r{HR}, r56.b33, dims.w1            ; bit 2 p of each byte -> 4
+    RSHIFT_AND.i32 r59, r{HR}, r56.b00, dims.w1            ; bit 2 p + 4 -> 4
+    MUX.i32.bit r58, r{C0}, r58, masks.w0
+    MUX.i32.bit r59, r{C1}, r59, masks.w0
+.set U0 58
+.set U1 59
+.else
+    LSHIFT_AND.i32 r58, r{HR}, r56.b22, dims.w1            ; bit 2 p + 1 -> 4
+    RSHIFT_OR.v4i8 r{C0}, r{C0}, 0x07060504.b00, r58
+    RSHIFT_AND.i32 r58, r{HR}, r56.b11, dims.w1            ; bit 2 p + 5 -> 4
+    RSHIFT_OR.v4i8 r{C1}, r{C1}, 0x07060504.b00, r58
+.set U0 C0
+.set U1 C1
+.endif
+.irp j, 0, 1, 2, 3
+.set SUM {(40 if \j < 2 else 48) + 2 * \r + \j % 2}
+.if \h == 0
+    IDPADD.v4s8 r{SUM}, r{U0}, r{32 + 2 * \j}, 0x0
+.else
+    IDPADD.v4s8 r{SUM}, r{U0}, r{32 + 2 * \j}, r{SUM}
+.endif
+.endr
+.irp j, 0, 1, 2, 3
+.set SUM {(40 if \j < 2 else 48) + 2 * \r + \j % 2}
+    IDPADD.v4s8 r{SUM}, r{U1}, r{33 + 2 * \j}, r{SUM}
+.endr
+.endr
+.if \h == 0
+    LOAD.i128.unsigned.slot2 @r32:r33:r34:r35, [r62:r63], offset:{320 * \g + 64 * \s + 32}
+    LOAD.i128.unsigned.slot2.wait2 @r36:r37:r38:r39, [r62:r63], offset:{320 * \g + 64 * \s + 48}
+.endif
+.endr
+.endm
+
+.macro SWAP5
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    CLPER.i32.xor r{48 + \n}, r{48 + \n}, 0x3020100.b11
+.endr
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    IADD.u32 r{40 + \n}, r{40 + \n}, r{48 + \n}
+.endr
+.endm
+
+; the float steps of sub-block \s of pair \g, as FLOATS
+.macro FLOATS5 g, s
+    RSHIFT_AND.v4i8 r36, r{58 + \s}, 0x3020100.b22, 0xFFFFFFFF
+.if \g > 1
+    RSHIFT_AND.v4i8 r38, r38, 0x07060504.b00, 0xFFFFFFFF
+.endif
+    MUX.i32.bit r38, r38, r36, masks.w0                    ; m of rows 0-3
+    LSHIFT_AND.i32 r{58 + \s}, r{58 + \s}, 0x0.b00, masks.w1   ; sc of rows 0-3
+.irp r, 0, 1, 2, 3
+    U8_TO_F32 r36, r{58 + \s}.b\r
+    FMA.f32 r36, r36, r{52 + (\r >> 1)}.h{\r % 2}, 0x0.neg   ; S
+    FMA.f32 r37, r36, r48, 0x0.neg
+    FMA.f32 r\r, r{40 + 2 * \r}, r37, r\r
+    FMA.f32 r37, r36, r50, 0x0.neg
+    FMA.f32 r{4 + \r}, r{41 + 2 * \r}, r37, r{4 + \r}
+    U8_TO_F32 r36, r38.b\r
+    FMA.f32 r36, r36, r{54 + (\r >> 1)}.h{\r % 2}, 0x0.neg   ; M
+    FMA.f32 r\r, r36.neg, r49, r\r
+    FMA.f32 r{4 + \r}, r36.neg, r51, r{4 + \r}
+.endr
+.endm
+
+; the scale table and d, dmin of sub-block \s of pair \g
+.macro FLOAD5 g, s
+    LOAD.i128.unsigned.slot0 @r48:r49:r50:r51, [r62:r63], offset:{320 * \g + 128 + 16 * \s}
+    LOAD.i128.unsigned.slot0 @r52:r53:r54:r55, [r60:r61], offset:48
+.endm
+
+; pair \g of the super-block; its codes and its first half's int8 are in
+.macro PAIR5 g
+    PASS5 \g, 0
+    LOAD.i64.unsigned.slot0 @r58:r59, [r60:r61], offset:{8 * \g}
+    LOAD.i32.unsigned.slot0 @r38, [r60:r61], offset:{32 + 8 * (\g % 2)}
+    LOAD.i128.unsigned.slot1 @r32:r33:r34:r35, [r62:r63], offset:{320 * \g + 64}
+    SWAP5
+    FLOAD5 \g, 0
+    CONVERT
+    FLOATS5 \g, 0
+    LOAD.i128.unsigned.slot1.wait1 @r36:r37:r38:r39, [r62:r63], offset:{320 * \g + 80}
+    PASS5 \g, 1
+    LOAD.i32.unsigned.slot0 @r38, [r60:r61], offset:{36 + 8 * (\g % 2)}
+    SWAP5
+    FLOAD5 \g, 1
+.if \g == 3
+    STEP 36, 37
+.endif
+    NEXT5 {(\g + 1) % 4}
+    CONVERT
+    FLOATS5 \g, 1
+    LOAD.i128.unsigned.slot1.wait1 @r36:r37:r38:r39, [r62:r63], offset:{320 * ((\g + 1) % 4) + 16}
+.endm
+
+    ; the warp's entry (4 workgroup + w): the matrix, first slot p0, mode (0: none), row0
+    RSHIFT_AND.i32 r54, r55, 0x07060504.b00, 0xFFFFFFFF    ; warp w = local id >> 4
+    LSHIFT_AND.i32 r52, r57, 0x3020100.b22, 0xFFFFFFFF
+    IADD.u32 r52, r52, r54
+    SHADDX.u64 [r56:r57], work, [r52:r53].w0, shift:0x4
+    LOAD.i128.unsigned.slot0.wait0 @r48:r49:r50:r51, [r56:r57], offset:0
+    BRANCHZ.eq.reconverge r50, offset:idle                 ; the padding of the last workgroup
+    IADD_IMM.i32 r{CNT}, r52, #{(K >> 8) << 16}
+    PLACE
+    ; weights: base + (offset + group * K / 256 * SB / 64) * 64
+    IADD_IMM.i32 r44, 0x0, #{(K >> 8) * (SB >> 6)}
+    IMUL.i32 r44, r41, r44
+    IADD.u32 r44, r44, r48
+    SHADDX.u64 [r60:r61], weights, [r44:r45].w0, shift:0x6
+    ; rows: base + slot group * 5 K + 160 p
+    IADD_IMM.i32 r44, 0x0, #{5 * K}
+    IMUL.i32 r44, r43, r44
+    IADD_IMM.i32 r45, 0x0, #160
+    IMUL.i32 r45, r54, r45
+    IADD.u32 r44, r44, r45
+    SHADDX.u64 [r62:r63], rows, [r44:r45].w0, shift:0x0
+.irp a, 0, 1, 2, 3, 4, 5, 6, 7
+    MOV.i32 r\a, 0x0
+.endr
+.if TYPE == "q4k"
+    NEXT 0
+    XLOAD1 0, 0
+.else
+    IADD_IMM.i32 r52, 0x0, #0x04030100
+    IADD_IMM.i32 r53, 0x0, #0x02010302
+    MUX.i32.int_zero r56, r52, r53, r54
+    NEXT5 0
+    LOAD.i128.unsigned.slot1.wait1 @r36:r37:r38:r39, [r62:r63], offset:16
+.endif
+    NOP.reconverge                      ; the loop head is a join point
+loop:
+.irp g, 0, 1, 2, 3
+.if TYPE == "q4k"
+    PAIR \g
+.else
+    PAIR5 \g
+.endif
+.endr
+    BRANCHZ.reconverge r{CNT}.h1, offset:loop
+    ; outputs: the entry again (the count is 0: its index is left), row group r41 of slots
+    ; 4 r43 + 2 p, + 1
+    MOV.i32 r52, r{CNT}
+    SHADDX.u64 [r56:r57], work, [r52:r53].w0, shift:0x4
+    LOAD.i128.unsigned.slot0.wait02 @r48:r49:r50:r51, [r56:r57], offset:0
+    PLACE
+    LSHIFT_AND.i32 r43, r43, 0x3020100.b11, 0xFFFFFFFF
+    IADD.u32 r43, r43, r54
+    LSHIFT_AND.i32 r44, r43, 0x3020100.b11, 0xFFFFFFFF     ; the lane's first slot
+    MOV.i32 r46, dims.w0
+    RSHIFT_AND.i32 r46, r46, 0x3020100.b22, 0xFFFFFFFF     ; M / 4
+.if OUT == "scatter"
+    SHADDX.u64 [r56:r57], rowtab, [r44:r45].w0, shift:0x2
+    LOAD.i64.unsigned.slot0.wait0 @r48:r49, [r56:r57], offset:0
+.else
+    MOV.i32 r48, r44
+    IADD_IMM.i32 r49, r44, #1
+.endif
+.irp t, 0, 1
+    IMUL.i32 r{48 + \t}, r{48 + \t}, r46
+    IADD.u32 r{50 + 2 * \t}, r{48 + \t}, r41               ; in 16 bytes: 4 rows
+    SHADDX.u64 [r{56 + 2 * \t}:r{57 + 2 * \t}], out, [r{50 + 2 * \t}:r{51 + 2 * \t}].w0, shift:0x4
+.endr
+    STORE.i128.slot0.wait0 @r0:r1:r2:r3, [r56:r57], offset:0
+    STORE.i128.slot0.end @r4:r5:r6:r7, [r58:r59], offset:0
+idle:
+    NOP.end

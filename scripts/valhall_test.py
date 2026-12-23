@@ -13,7 +13,7 @@ Offline tests of the Valhall tool chain (no GPU, no network, no Docker):
    before it, a missing .reconverge, r20 with .regs 32, ...) are rejected;
 3. shaders: every variant of aarch64/shaders/shaders.txt assembles, and runs in
    scripts/valhall_emu.py with results checked against Python (the expert kernels
-   against scripts/valhall_qk.py, swq8 against valhall_swq8.py, mvb against
+   against scripts/valhall_qk.py and valhall_dq.py, swq8 against valhall_swq8.py, mvb against
    valhall_mvb.py, aqk against valhall_aqk.py, dnh against valhall_dnh.py);
 4. emulator: a missing wait is caught at run time ("poison").
 """
@@ -390,6 +390,10 @@ IQ4_CASES = [(64, 256, [1, 4], 2, False, None), (128, 512, [7, 2], 3, False, Non
              (128, 512, [6], 6, True, None), (64, 2048, [3], 7, True, None),
              (64, 512, [3], 8, False, (0, 0))]
 
+# mm_dq, per variant: (M, K or None for the variant's own, slots, seed, extreme, modes)
+DQ_CASES = [(64, None, [5, 12, 1], 1, False, '21'), (32, 512, [6, 3], 2, True, '21'),
+            (32, 256, [9, 2], 3, True, '1'), (48, 256, [9, 2], 4, False, '2')]
+
 
 def test_shaders(r):
     import numpy as np
@@ -429,6 +433,15 @@ def test_shaders(r):
                     r.check(fails == 0, f'{name} (K {K}, M {M}, slots {slots}, seed {seed}'
                                         f'{", extreme" if extreme else ""}{", u5 = u6 = 0" if u56 else ""}): '
                                         'kernel vs the reference of the CPU kernel')
+            continue
+        if name.startswith('dq'):
+            import valhall_dq as vdq
+            for M, K, slots, seed, extreme, modes in DQ_CASES:
+                K = K or defines['K']
+                fails = vdq.check(defines['TYPE'], M, K, slots, seed, extreme, defines.get('OUT') == 'scatter', modes,
+                                  verbose=False)
+                r.check(fails == 0, f'{name} (K {K}, M {M}, slots {slots}, seed {seed}, modes {modes}'
+                                    f'{", extreme" if extreme else ""}): kernel vs the reference of the CPU kernels')
             continue
         if name.startswith('mvb'):
             import valhall_mvb as vm
