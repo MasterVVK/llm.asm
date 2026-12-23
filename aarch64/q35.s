@@ -1230,9 +1230,18 @@ q35_prefill:
         ldr     x9, [sp, #QF_START]             // --gpu: a short prompt without it
         sub     x9, x20, x9
         bl      gpux_hold
-        ldr     x0, [sp, #QF_START]             // the router's logits of the
-        mov     x1, x20                         // prompt on the GPU? (gpux.s)
+        ldr     x9, [sp, #QF_PASS]              // the router's logits of the
+        ldr     x10, [sp, #QF_PASS2]            // prompt on the NPU, or on the GPU?
+        orr     x9, x9, x10                     // (gpux.s)
+        ADR_L   x10, npu_nrt
+        ldr     x10, [x10]
+        cmp     x9, #0
+        ccmp    x10, #0, #4, ne
+        b.ne    71f
+        ldr     x0, [sp, #QF_START]
+        mov     x1, x20
         bl      gpux_rbegin
+71:
         ldr     x0, [sp, #QF_START]             // its attention's scores?
         mov     x1, x20
         bl      gpux_abegin
@@ -1951,10 +1960,29 @@ q35_prefill:
         mov     x2, x24
         mov     x3, #0
         bl      npu_mm_in
-        ADR_L   x0, npu_silu_item
         add     x1, x26, #3
-        lsr     x1, x1, #2
-        lsl     x1, x1, #2
+        lsr     x1, x1, #2                      // groups of four tokens
+        lsl     x2, x1, #2
+        ADR_L   x9, npu_nrt                     // with the router's logits: each
+        ldr     x9, [x9]                        // token's experts too
+        cbz     x9, 21f
+        add     x2, x2, x1
+        ADR_L   x9, mr_router                   // (its rows, for the best ones)
+        ldr     x10, [x27, #D_ROUTER]
+        add     x10, x10, x22
+        str     x10, [x9]
+        R16     x10, x24, R16_ROUTER, x11
+        str     x10, [x9, #16]
+        ADR_L   x9, mr_npu                      // (the tokens from the prompt's
+        ldr     x10, [x9]                       // first that have them)
+        ldr     x11, [sp, #QF_START]
+        add     x11, x11, x10
+        cmp     x11, x25
+        b.ne    21f
+        add     x10, x10, x26
+        str     x10, [x9]
+21:     ADR_L   x0, q35_shsel_item
+        mov     x1, x2
         bl      tp_for
         mov     x0, x24
         bl      npu_mm_run
@@ -2000,10 +2028,6 @@ q35_prefill:
         bl      q35_mixn
         cbnz    x0, .Lqp_npu_err
         MPROF   12
-        mov     x0, x24                         // the router's logits of the
-        mov     x1, x25                         // pass to the GPU (gpux.s)
-        mov     x2, x26
-        bl      gpux_rpost
         b       .Lqp_npu_sh
 .Lqp_npu_err:
         mov     x0, #2
@@ -2528,6 +2552,18 @@ q35_mnp_item:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
+
+// void q35_shsel_item(uint64 i x0): npu_silu_item of the shared expert for the
+// four quarters of each group of four tokens, then moe_nsel_item for each group
+q35_shsel_item:
+        ADR_L   x9, tp_ab_b
+        ldr     x9, [x9]
+        add     x9, x9, #3
+        and     x9, x9, #~3
+        subs    x9, x0, x9
+        b.lo    npu_silu_item
+        mov     x0, x9
+        b       moe_nsel_item
 
 // void q35_pack_item(uint64 g x0): the rows of tokens 4 g .. 4 g + 3 of the
 // pass (fewer in the last group; QP_PD, QP_PS bytes apart, QP_PK values a

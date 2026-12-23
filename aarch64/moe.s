@@ -24,7 +24,7 @@
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
-        .global moe_dot4_a16
+        .global moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -1212,7 +1212,9 @@ iq4xs_x_kernels:
 // loop runs those experts here, so the sums keep the same order. The router's
 // logits may come from the GPU too (q35_prefill posts a job per pass): when
 // gpux_rwait says they are there for every token, moe_rsel_item makes the
-// choices and weights from them, the same as moe_router_item's.
+// choices and weights from them, the same as moe_router_item's. A pass on the
+// NPU makes them itself (moe_nsel_item): mr_npu says for how many tokens from
+// the prompt's first one.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
 // At most MOE_SMALL tokens (the passes of --mtp-spec) run as decode's moe_ffn
 // each, on their rows copied into buf_xb and buf_x: the same choices, weights
@@ -1277,7 +1279,21 @@ moe_layer_batch:
         stp     x1, x21, [x9]
         R16     x10, x20, R16_ROUTER, x11       // or its BF16 rows (q4_rows_bf16)
         str     x10, [x9, #16]
-        mov     x0, x20                         // the GPU's logits of the layer
+        ADR_L   x9, mr_npu                      // chosen in the passes on the NPU?
+        ldr     x10, [x9]
+        str     xzr, [x9]
+        lsr     x11, x10, #2
+        str     x11, [x9, #8]
+        cbz     x10, 100f
+        subs    x1, x21, x10
+        b.ls    101f
+        ADR_L   x0, moe_rrest_item              // but for the last tokens
+        add     x1, x21, #3
+        lsr     x1, x1, #2
+        sub     x1, x1, x11
+        bl      tp_for
+        b       101f
+100:    mov     x0, x20                         // the GPU's logits of the layer
         mov     x1, x21                         // (gpux.s), else the CPU's
         bl      gpux_rwait
         ADR_L   x9, moe_router_item
@@ -1288,7 +1304,7 @@ moe_layer_batch:
         lsr     x1, x1, #2
         bl      tp_for
         bl      gpux_rcheck                     // --gpu-check: the GPU's logits
-        mov     x0, x20
+101:    mov     x0, x20
         bl      mo_open
         str     x0, [sp, #ML_WHOLE]
         ADR_L   x0, moe_q8_item                 // each token's row quantized once
@@ -2281,6 +2297,135 @@ moe_rsel_item:
         b.lo    1b
         b       .Lmr_sel
 
+// void moe_rrest_item(uint64 i x0): moe_router_item of the groups after those
+// chosen on the NPU's logits (a group that they fill in part again)
+moe_rrest_item:
+        ADR_L   x9, mr_npu
+        ldr     x9, [x9, #8]
+        add     x0, x0, x9
+        b       moe_router_item
+
+// void moe_nsel_item(uint64 g x0): moe_router_item for tokens 4 g .. 4 g + 3 of
+// a pass on the NPU (fewer in the last group), whose logits are the last rows
+// of the shared expert's gate/up matmul there (npu.s: npu_nrt); buf_msel's
+// rows from the pass's first position (tp_pos) on. Those logits are fp16 and
+// so choose wrongly between experts that are nearly equal: they give MR_MORE
+// experts more than a token has, whose logits are then computed here from its
+// row of buf_mbxb, bit for bit moe_router_item's, and the choice is made from
+// these
+        .equ MR_MORE,   4
+        .equ MR_CMAX,   ((MOE_MAX_USED + MR_MORE + 3) & ~3)
+moe_nsel_item:
+        stp     x29, x30, [sp, #-MR_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x29, sp
+        ADR_L   x19, g_ctx
+        lsl     x24, x0, #2                     // t0 in the pass
+        ADR_L   x9, tp_ab_b
+        ldr     x27, [x9]
+        sub     x27, x27, x24
+        cmp     x27, #4
+        mov     x9, #4
+        csel    x27, x27, x9, lo                // tokens of the group
+        ADR_L   x9, tp_pos
+        ldr     x20, [x9]
+        add     x20, x20, x24                   // their first row of buf_msel
+        ldr     x21, [x19, #CTX_N_EXP]
+        lsl     x28, x21, #2                    // bytes of a token's logits
+        lsl     x9, x28, #2
+        sub     sp, sp, x9
+        mov     x22, sp                         // logits [4][experts]
+        ldr     x23, [x19, #CTX_SH_DIM]
+        lsr     x23, x23, #1                    // after gate and up (planes of 4)
+        cmp     x27, #4
+        b.lo    1f
+        mov     x0, x24
+        mov     x1, x23
+        lsr     x2, x21, #2
+        mov     x3, x22
+        mov     x4, x28
+        mov     x5, #0
+        bl      npu_gather4
+        b       3f
+1:      mov     x25, #0                         // the last group: one at a time
+2:      add     x0, x24, x25
+        mov     x1, x23
+        lsr     x2, x21, #2
+        madd    x3, x25, x28, x22
+        mov     x4, #0
+        bl      npu_gather
+        add     x25, x25, #1
+        cmp     x25, x27
+        b.lo    2b
+3:      sub     sp, sp, #(MR_CMAX * 8)          // a token's candidates, their logits
+        ldr     x24, [x19, #CTX_N_USED]
+        add     x24, x24, #(MR_MORE + 3)
+        and     x24, x24, #~3                   // how many
+        mov     x25, #0                         // token of the group
+4:      madd    x23, x25, x28, x22              // its logits
+        mov     x26, #0
+5:      mov     x0, x23                         // the largest, in turn
+        mov     x1, x21
+        bl      argmax_f32
+        str     w0, [sp, x26, lsl #2]
+        movz    w1, #0xff80, lsl #16            // -inf
+        str     w1, [x23, x0, lsl #2]
+        add     x26, x26, #1
+        cmp     x26, x24
+        b.lo    5b
+        dup     v0.4s, w1                       // no other expert
+        mov     x9, x23
+        mov     x10, x21
+6:      stp     q0, q0, [x9], #32
+        subs    x10, x10, #8
+        b.ne    6b
+        mov     x26, #0                         // the candidates' logits, four a
+7:      ldr     x5, [x19, #CTX_DIM]             // time
+        ldr     x0, [x19, #CTX_BUF_MBXB]
+        add     x9, x20, x25
+        mul     x9, x9, x5
+        add     x0, x0, x9, lsl #2              // the token's row
+        ADR_L   x9, mr_router
+        ldr     x10, [x9, #16]                  // BF16 rows, or F32
+        ldr     x11, [x9]
+        cmp     x10, #0
+        csel    x10, x10, x11, ne
+        lsl     x11, x5, #1
+        cset    x12, eq
+        lsl     x11, x11, x12                   // bytes of a row
+        add     x12, sp, x26, lsl #2
+        ldp     w1, w2, [x12]
+        ldp     w3, w4, [x12, #8]
+        madd    x1, x1, x11, x10
+        madd    x2, x2, x11, x10
+        madd    x3, x3, x11, x10
+        madd    x4, x4, x11, x10
+        add     x6, x12, #(MR_CMAX * 4)
+        mov     x7, #4
+        b.eq    8f
+        bl      moe_dot4_bf16
+        b       9f
+8:      bl      moe_dot4
+9:      add     x26, x26, #4
+        cmp     x26, x24
+        b.lo    7b
+        mov     x26, #0
+10:     ldr     w9, [sp, x26, lsl #2]
+        add     x10, sp, x26, lsl #2
+        ldr     w10, [x10, #(MR_CMAX * 4)]
+        str     w10, [x23, x9, lsl #2]
+        add     x26, x26, #1
+        cmp     x26, x24
+        b.lo    10b
+        add     x25, x25, #1
+        cmp     x25, x27
+        b.lo    4b
+        b       .Lmr_sel
+
 // void moe_acc_item(uint64 t x0): buf_mbx[t] += w_tj buf_my[t][j] for j = 0,
 // 1, .. n_used - 1 in turn (moe_ffn's order)
 moe_acc_item:
@@ -2838,6 +2983,7 @@ tokp_n:   .skip 8                       // tok_prof_mark: marks so far
 tokp_t:   .skip TOKP_MAX * 8            // their counter values
         .endif
 mr_router: .skip 24                     // the router of moe_layer_batch's layer, n, its BF16 rows
+mr_npu:    .skip 16                     // tokens of the layer chosen on the NPU's logits, their groups
 mlb:       .skip 16                     // its group: the pairs' list entries, their count
 mrd:       .skip 16                     // moe_ffn's router (moe_rdot_item), its BF16 rows
 mg:        .skip MG_SZ                  // moe_ffn's gate/up job (moe_gu_item)

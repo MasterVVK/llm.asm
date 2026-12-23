@@ -84,7 +84,10 @@
 //   with zero rows, NK_NR). The threads pack the rows of the mixers, of the
 //   fused projection and of gate/up into the inputs and unpack the outputs of
 //   O and of the mixers (q35_prefill, q35_mixn); the mixers' norms, silu and
-//   gated means stay on the threads.
+//   gated means stay on the threads. The rows of the experts' router follow
+//   those of gate/up in the same matmul, which has the router's input
+//   (npu_nrt); the threads choose the experts from its logits (moe.s:
+//   moe_nsel_item).
 // - Their prompt runs layer by layer, every pass of a layer before the next,
 //   so only the layers whose blocks fit --npu-mem (NPU_MEM_DEF MiB without
 //   it) and the memory keep blocks of their own (npu_nres) and the others
@@ -179,6 +182,7 @@
         .equ NPU_KC_SH, 4                       // K of 16 N and more: the cores share
                                                 // the parts of K, not the rows
         .equ NPU_TASK_COST, 90000               // a core's task, npu_kind_cost: 6 us
+        .equ NPU_M_RT,  10                      // npu_conv_rec: the router's rows
 
         // the attention (npa_*): a half of a pass in a slot
         .equ NPA_PT,    1024                    // positions of a QK^T task, at most
@@ -361,7 +365,7 @@
         .global npu_finite, npu_prompt_save, npu_prompt_reset, npa_rewind
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
-        .global npu_mem_cap
+        .global npu_mem_cap, npu_nrt
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
         .endif
@@ -1235,7 +1239,13 @@ npu_init:
         ldr     x9, [x9]
         cmp     x23, x9
         b.lo    3b
-        ADR_L   x0, npu_wbufs           // the layer's weights to memory
+        ADR_L   x9, npu_nrt             // the router's rows
+        ldr     x9, [x9]
+        cbz     x9, 31f
+        mov     x0, x22
+        mov     x1, #NPU_M_RT
+        bl      npu_conv_mm
+31:     ADR_L   x0, npu_wbufs           // the layer's weights to memory
         mov     x9, #NB_SZ
         madd    x0, x22, x9, x0
         ldr     x0, [x0, #NB_PTR]
@@ -1364,7 +1374,8 @@ npu_init:
 .Lni_kinds6:
         // v6, the matmuls of a layer from its descriptor's offsets (NK_PROJ):
         // 0 the fused projection of a DeltaNet layer (q, k, v, z), 1 the
-        // output projection, 2 the shared expert's gate/up, 3 its down, and
+        // output projection, 2 the shared expert's gate/up (and the router's
+        // rows: npu_nrt), 3 its down, and
         // 4 the fused projection of an attention layer (q, k, v, gate), which
         // takes the place of 0 in the layer's block: no more rows than it
         mov     x0, x20
@@ -1387,7 +1398,12 @@ npu_init:
         add     x0, x20, #(2 * NK_SZ)
         ldr     x1, [x19, #CTX_DIM]
         ldr     x2, [x19, #CTX_SH_DIM]
-        lsl     x2, x2, #1
+        ldr     x9, [x19, #CTX_N_EXP]   // and after them the router's rows
+        tst     x9, #31
+        csel    x9, x9, xzr, eq
+        ADR_L   x10, npu_nrt
+        str     x9, [x10]
+        add     x2, x9, x2, lsl #1
         mov     x3, #D_SHGU
         mov     x4, x22
         bl      npu_kind
@@ -1816,6 +1832,7 @@ npu_conv_item:
         add     x6, x6, #1
         cmp     x6, #16
         b.lo    1b
+.Lnc_clean:
         add     x10, x2, x16            // the group's lines to memory, part
         sub     x10, x10, #1            // by part: 16 lines a block of 32
         udiv    x10, x10, x16           // channels
@@ -1837,10 +1854,79 @@ npu_conv_item:
         dsb     sy
         ret
 
-// void npu_conv_gitem(uint64 g x0): npu_conv_item of the matmul in npu_cv
+// void npu_conv_gitem(uint64 i x0): npu_conv_item of group i of those in npu_cv
 npu_conv_gitem:
         ADR_L   x1, npu_cv
+        ldr     x9, [x1, #64]
+        add     x0, x0, x9
         b       npu_conv_item
+
+// npu_conv_f: npu_conv_item (x9 = rec, x10 = the type) for rows of K values in
+// BF16 (type 3) or F32 (4), rounded to fp16
+npu_conv_f:
+        sub     x7, x10, #2
+        lsl     x4, x2, x7              // row stride
+        lsl     x5, x0, #4
+        madd    x1, x5, x4, x1          // row 16 g
+        mul     x12, x5, x16
+        add     x3, x3, x12, lsl #1     // group g of part 0
+        ldr     x9, [x9, #48]           // K_l
+        mul     x15, x15, x16
+        lsl     x15, x15, #1            // bytes of a part
+        lsr     x17, x16, #5            // blocks of a part
+        sub     x11, x16, x9
+        mul     x0, x0, x11
+        lsl     x0, x0, #5              // (npu_conv_item)
+        lsr     x11, x9, #5
+        mov     x9, x10
+        mov     x6, #0
+1:      madd    x12, x6, x4, x1         // row r of the group
+        add     x8, x3, x6, lsl #6      // its 64 bytes in block 0 of part 0
+        add     x10, x2, x16
+        sub     x10, x10, #1
+        udiv    x10, x10, x16           // parts
+2:      mov     x14, x8
+        mov     x7, x17
+        cmp     x10, #1
+        b.ne    3f
+        sub     x14, x8, x0             // the last part
+        mov     x7, x11
+3:      tbz     x9, #0, 4f
+        ldp     q0, q1, [x12], #32      // 32 values in BF16
+        ldp     q2, q3, [x12], #32
+        shll    v16.4s, v0.4h, #16
+        shll2   v17.4s, v0.8h, #16
+        shll    v18.4s, v1.4h, #16
+        shll2   v19.4s, v1.8h, #16
+        shll    v20.4s, v2.4h, #16
+        shll2   v21.4s, v2.8h, #16
+        shll    v22.4s, v3.4h, #16
+        shll2   v23.4s, v3.8h, #16
+        b       5f
+4:      ldp     q16, q17, [x12], #32    // or F32
+        ldp     q18, q19, [x12], #32
+        ldp     q20, q21, [x12], #32
+        ldp     q22, q23, [x12], #32
+5:      fcvtn   v0.4h, v16.4s
+        fcvtn   v1.4h, v18.4s
+        fcvtn   v2.4h, v20.4s
+        fcvtn   v3.4h, v22.4s
+        fcvtn2  v0.8h, v17.4s
+        fcvtn2  v1.8h, v19.4s
+        fcvtn2  v2.8h, v21.4s
+        fcvtn2  v3.8h, v23.4s
+        stp     q0, q1, [x14]
+        stp     q2, q3, [x14, #32]
+        add     x14, x14, #1024
+        subs    x7, x7, #1
+        b.ne    3b
+        add     x8, x8, x15             // the next part
+        subs    x10, x10, #1
+        b.ne    2b
+        add     x6, x6, #1
+        cmp     x6, #16
+        b.lo    1b
+        b       .Lnc_clean
 
 // npu_conv_q4: npu_conv_item (x9 = rec) for Q4_0 (type 1) and Q4_K (2) rows of
 // K / 2 packed bytes (byte i of group g of 32: weight 64 g + i in its low,
@@ -1851,6 +1937,8 @@ npu_conv_gitem:
 // w = d * sc_j * q - dmin * m_j in fp32 (exact products), rounded once to
 // fp16. Registers as npu_conv_item; one block of 32 weights at a time.
 npu_conv_q4:
+        cmp     x10, #3
+        b.hs    npu_conv_f
         stp     x19, x20, [sp, #-48]!
         stp     x21, x22, [sp, #16]
         stp     x23, x24, [sp, #32]
@@ -1977,15 +2065,21 @@ npu_conv_q4:
         ldp     x19, x20, [sp], #48
         ret
 
-// (uint8 *w x0, uint64 bytes x1, uint64 g x2, uint64 groups x3)
-// npu_conv_rec(uint64 layer x0, uint64 m x1, uint64 *rec x2): the record of
-// npu_conv_item for matmul m of the layer (not 4, the fused projection of an
-// attention layer in v6 and v7: 0 of such a layer is that): its rows in the
-// file, K, its fp16 place in the layer's block (npu_wbufs), N, K', type, K of
-// the last part, rows in the file; -> x0 its groups of 16 rows. Leaf.
+// (x0, x1) npu_conv_rec(uint64 layer x0, uint64 m x1, uint64 *rec x2): the
+// record of npu_conv_item for matmul m of the layer (not 4, the fused
+// projection of an attention layer in v6 and v7: 0 of such a layer is that):
+// its rows in the file, K, its fp16 place in the layer's block (npu_wbufs), N,
+// K', type, K of the last part, rows in the file; -> x0 its groups of 16 rows,
+// x1 the first of them. m = NPU_M_RT: the router's rows in matmul 2, which
+// without them has those before; their address is that of the matmul's row 0,
+// were all its rows such as theirs. Leaf.
 npu_conv_rec:
         ADR_L   x10, g_ctx
         NK_TAB  x11, x0, x9
+        ADR_L   x13, npu_nrt
+        ldr     x13, [x13]
+        cmp     x1, #NPU_M_RT
+        b.eq    4f
         mov     x9, #NK_SZ
         madd    x12, x1, x9, x11        // the matmul
         ldr     x9, [x10, #CTX_IS_HYB]
@@ -2030,8 +2124,35 @@ npu_conv_rec:
         ldr     x3, [x12, #NK_KL]
         ldr     x5, [x12, #NK_NR]
         stp     x3, x5, [x2, #48]
-        lsr     x0, x4, #4
+        cmp     x1, #2
+        ccmp    x1, #NPU_M_RT, #4, ne
+        csel    x13, x13, xzr, eq       // the router's rows among them
+        sub     x4, x4, x13
+        lsr     x4, x4, #4
+        lsr     x13, x13, #4
+        cmp     x1, #NPU_M_RT
+        csel    x0, x13, x4, eq
+        csel    x1, x4, xzr, eq
         ret
+4:      add     x12, x11, #(2 * NK_SZ)
+        ldr     x3, [x10, #CTX_LAYERS_PTR]
+        add     x3, x3, x0, lsl #7
+        ldr     x5, [x3, #D_ROUTER]
+        ldr     x4, [x10, #CTX_MMAP_BASE]
+        add     x5, x5, x4              // its rows, F32
+        R16     x3, x0, R16_ROUTER, x9  // or their BF16 copy
+        cmp     x3, #0
+        csel    x5, x5, x3, eq
+        mov     w6, #4                  // the type
+        cset    w9, ne
+        sub     w6, w6, w9
+        ldp     x3, x4, [x12, #NK_K]
+        sub     x4, x4, x13
+        mul     x4, x4, x3              // the values of the rows before them
+        sub     w9, w6, #2              // 4 bytes each, or 2
+        lsl     x4, x4, x9
+        sub     x5, x5, x4
+        b       3b
 
 // void npu_conv_mm(uint64 layer x0, uint64 m x1): the fp16 weights of matmul m
 // of the layer into its block by the thread pool, one item per group of 16
@@ -2041,6 +2162,8 @@ npu_conv_mm:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x2, npu_cv
         bl      npu_conv_rec
+        ADR_L   x9, npu_cv
+        str     x1, [x9, #64]           // the first group
         mov     x1, x0
         ADR_L   x0, npu_conv_gitem
         bl      tp_for
@@ -2075,7 +2198,7 @@ npu_conv_mm:
         .endif                                  // converts nothing (the fused
                                                 // projections: they read the most
                                                 // bytes a second)
-        .equ RM_FIRST,  0                       // npu_rm: a matmul's first item,
+        .equ RM_FIRST,  0                       // npu_rm: the item of group 0,
         .equ RM_END,    8                       // the item after its last,
         .equ RM_REC,    16                      // its record (npu_conv_rec)
         .equ RM_SZ,     80
@@ -2205,13 +2328,21 @@ npu_ring_open:
         add     x2, x21, #RM_REC
         bl      npu_conv_rec
         add     x9, x22, x0
-        stp     x22, x9, [x21], #RM_SZ
+        sub     x10, x22, x1            // (the item of its group 0)
+        stp     x10, x9, [x21], #RM_SZ
         mov     x22, x9
 2:      add     x20, x20, #1
         ADR_L   x9, npu_nmm
         ldr     x9, [x9]
         cmp     x20, x9
         b.lo    1b
+        cmp     x20, #NPU_M_RT          // and the router's rows
+        b.hi    3f
+        mov     x20, #NPU_M_RT
+        ADR_L   x9, npu_nrt
+        ldr     x9, [x9]
+        cbnz    x9, 1b
+3:
         mov     x9, #-1                 // the entry that ends nowhere
         stp     x22, x9, [x21]
         ADR_L   x9, npu_rj
@@ -4754,7 +4885,8 @@ npu_hok:   .skip 8                      // the helper thread runs
 npu_hreq:  .skip 64                     // generation kicked (futex word of the helper)
 npu_hdone: .skip 64                     // generation done (futex word of the main thread)
 npu_cmj:   .skip 24                     // npu_cm: start, end, op
-npu_cv:    .skip 64                     // npu_conv_mm's record (npu_conv_rec)
+npu_cv:    .skip 72                     // npu_conv_mm's record, its first group (npu_conv_rec)
+npu_nrt:   .skip 8                      // the router's rows in matmul 2 (0: none)
 npu_zrow:  .skip NPU_ZROW               // zeros: the rows past a matmul's in the file
 npu_mem_cap: .skip 8                    // --npu-mem: MiB + 1 (0: none)
 npu_ring:  .skip 8                      // layers take turns in the last two blocks
