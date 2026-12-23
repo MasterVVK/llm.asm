@@ -895,15 +895,12 @@ layer_layout:
 9:      mov     w0, #1
         ret
 
-// repack_proj(src x0, dst x1, M x2, K x3, projection x4): the repack of the
+// repack_proj(src x0, dst x1, M x2, K x3, projection x4): repack_rows with the
 // weight type of projection x4 (g_wt)
 repack_proj:
         ADR_L   x9, g_wt
-        ldr     w9, [x9, x4, lsl #2]
-        cbz     w9, repack_q8_0_4x4
-        cmp     w9, #2
-        b.eq    repack_q4k_4x4
-        b       repack_q4_0_4x4
+        ldr     w4, [x9, x4, lsl #2]
+        b       repack_rows
 
 // emb_row(row x0, out x1, K x2): dequant_row_q8_0 / _q4_0 by g_emb_wt
 emb_row:
@@ -963,7 +960,9 @@ emb_random:
 // int64 repack_model(int hugepages x0) — copy every matrix (Q8_0, Q4_0 or
 // Q4_K, by g_wt / g_lmh_wt) into a 4-row interleaved buffer at the same offsets
 // as in the file; sets g_mm_delta. The LM head is the embedding when tied; an
-// untied model reads its embedding by rows only, so that is not repacked.
+// untied model reads its embedding by rows only, so that is not repacked. The
+// matrices are taken as they follow each other in the file: every layer's dense
+// ones, then every layer's experts, the LM head (repack_rows reads ahead).
 repack_model:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -1023,9 +1022,6 @@ repack_model:
         bl      repack_proj
         ldr     x0, [x19, #CTX_IS_MOE]  // experts in place of gate/up and down
         cbz     x0, 21f
-        mov     x0, x23
-        mov     x1, x20
-        bl      moe_repack_layer
         add     x23, x23, #1
         b       2b
 21:     ADR_L   x9, g_proj_off          // gate + up
@@ -1066,30 +1062,34 @@ repack_model:
         add     x0, x0, x24
         add     x1, x0, x20
         mov     x3, x21
-        bl      repack_q8_0_4x4
+        mov     w4, #0
+        bl      repack_rows
         ldr     x0, [x25, #(8 * 8)]     // o_proj / out_proj, K = q_dim = dim
         add     x0, x0, x24
         add     x1, x0, x20
         mov     x2, x21
         mov     x3, x21
-        bl      repack_q8_0_4x4
+        mov     w4, #0
+        bl      repack_rows
         ldr     x0, [x25, #(8 * 10)]    // gate + up
         add     x0, x0, x24
         add     x1, x0, x20
         ldr     x2, [x19, #CTX_HIDDEN_DIM]
         lsl     x2, x2, #1
         mov     x3, x21
-        bl      repack_q8_0_4x4
+        mov     w4, #0
+        bl      repack_rows
         ldr     x0, [x25, #(8 * 12)]    // down
         add     x0, x0, x24
         add     x1, x0, x20
         mov     x2, x21
         ldr     x3, [x19, #CTX_HIDDEN_DIM]
-        bl      repack_q8_0_4x4
+        mov     w4, #0
+        bl      repack_rows
         add     x23, x23, #1
         b       20b
 25:     // v6: the Q8_0 matrices of each layer's descriptor (moe_repack: their
-        // pages out of the page cache after the copy), its experts
+        // pages out of the page cache after the copy)
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x23, x0
         b.hs    3f
@@ -1140,9 +1140,6 @@ repack_model:
         ADR_L   x9, g_wt                // Q8_0, or in 6 or 5 bits (Q4F_D*);
         ldr     w4, [x9, #(4 * WTI_SH)] // the file's pages out after
         bl      moe_repack
-        mov     x0, x23
-        mov     x1, x20
-        bl      moe_repack_layer
         ldr     x0, [x19, #CTX_IS_Q4]   // v7: the layer's two mixers
         cbz     x0, 26f
         mov     x0, x23
@@ -1154,22 +1151,24 @@ repack_model:
         cbz     x0, 34f
         mov     x0, x20
         bl      q4_repack_final
-34:     ADR_L   x9, g_lmh_ptr       // LM head
+34:     ldr     x0, [x19, #CTX_IS_MOE]  // the experts
+        cbz     x0, 36f
+        mov     x23, #0
+35:     mov     x0, x23
+        mov     x1, x20
+        bl      moe_repack_layer
+        add     x23, x23, #1
+        ldr     x0, [x19, #CTX_N_LAYERS]
+        cmp     x23, x0
+        b.lo    35b
+36:     ADR_L   x9, g_lmh_ptr       // LM head
         ldr     x0, [x9]
         add     x1, x0, x20
         ldr     x2, [x19, #CTX_VOCAB_SIZE]
         mov     x3, x21
-        ADR_L   x9, g_lmh_wt
-        ldr     w9, [x9]
-        cbz     w9, 31f
-        cmp     w9, #5
-        b.eq    35f
-        bl      repack_q4_0_4x4
-        b       32f
-35:     bl      repack_q6k_4x4          // v7: Q6_K
-        b       32f
-31:     bl      repack_q8_0_4x4
-32:
+        ADR_L   x9, g_lmh_wt            // Q8_0, Q4_0, or in v7 Q6_K
+        ldr     w4, [x9]
+        bl      repack_rows
         ADR_L   x0, g_mm_delta
         str     x20, [x0]
         ldr     x0, [x19, #CTX_IS_MOE]  // experts: the file's pages out of this

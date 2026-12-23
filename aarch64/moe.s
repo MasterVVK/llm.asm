@@ -24,6 +24,7 @@
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
+        .global repack_rows
         .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
@@ -190,74 +191,20 @@ moe_repack_layer:
         ldp     x29, x30, [sp], #48
         ret
 
-// moe_repack(src x0, dst x1, M x2, K x3, type w4): the repack of the type,
-// then the source rows' pages out of the process and out of the page cache
+// moe_repack(src x0, dst x1, M x2, K x3, type w4): repack_rows, then the source
+// rows' pages out of the process and out of the page cache
 // (MADV_PAGEOUT): a 20 GB file in the cache (just written, or read for the
 // copy) and the 20 GB copy filled the memory, and reclaim swapped out GBs of
 // the copy even with the cache left; the first request then waited for them
 moe_repack:
-        stp     x29, x30, [sp, #-64]!
-        stp     x19, x20, [sp, #16]
-        stp     x21, x22, [sp, #32]
-        stp     x23, x24, [sp, #48]
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
         mov     x19, x0                         // src
-        mov     x20, x1                         // dst
-        mov     x21, x2                         // M
-        mov     x22, x3                         // K
-        mov     w23, w4                         // type
-        mov     x0, x3
-        cmp     w4, #WT_Q6_0                    // (6- and 5-bit codes: Q8_0 rows in
-        csel    w1, w4, wzr, lo                 // the file)
-        bl      moe_rowbytes
-        mul     x24, x21, x0                    // bytes of the source rows
-        mov     x0, x19
-        mov     x1, x20
-        mov     x2, x21
-        mov     x3, x22
-        cmp     w23, #2
-        b.eq    1f
-        cmp     w23, #3
+        bl      repack_rows
+        and     x1, x0, #~4095                  // from the page of the first row to
+        and     x0, x19, #~4095                 // that of the last one's end: the
+        subs    x1, x1, x0                      // next matrix begins in it
         b.eq    3f
-        cmp     w23, #4
-        b.eq    4f
-        cmp     w23, #WT_Q6_0
-        b.eq    6f
-        b.hi    5f
-        bl      repack_q8_0_4x4
-        b       2f
-6:      mov     x1, x21                         // the flag's promise, checked: a
-        mov     x2, x22                         // code out of 6 bits would become
-        bl      fits_q6_0                       // another one
-        cbz     x0, 7f
-        mov     x0, x19
-        mov     x1, x20
-        mov     x2, x21
-        mov     x3, x22
-        bl      repack_q6_0_4x4
-        b       2f
-5:      mov     x1, x21
-        mov     x2, x22
-        bl      fits_q5_0
-        cbz     x0, 7f
-        mov     x0, x19
-        mov     x1, x20
-        mov     x2, x21
-        mov     x3, x22
-        bl      repack_q5_0_4x4
-        b       2f
-7:      mov     x0, #2
-        ADR_L   x1, msg_not6
-        bl      write_cstr
-        mov     x0, #1
-        b       sys_exit_group
-4:      bl      repack_q5k_4x4
-        b       2f
-3:      bl      repack_iq4xs_4x4
-        b       2f
-1:      bl      repack_q4k_4x4
-2:      and     x0, x19, #~4095                 // from the page of the first row
-        sub     x1, x19, x0
-        add     x1, x1, x24
         stp     x0, x1, [sp, #-16]!
         mov     x2, #MADV_PAGEOUT               // out of the page cache too
         bl      sys_madvise
@@ -268,11 +215,149 @@ moe_repack:
         mov     x1, x10                         // of this process)
         mov     x2, #MADV_DONTNEED
         bl      sys_madvise
-3:
+3:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// const void *repack_rows(const void *src x0, void *dst x1, uint64 M x2,
+// uint64 K x3, uint32 type w4) -> the end of the source rows: a matrix of the
+// file into the 4-row interleaved copy, by its type there (WT_Q6_0, WT_Q5_0:
+// Q8_0 rows in the file). In parts of up to LD_PART bytes, the reads of the
+// file's next LD_AHEAD bytes started before each (load_ask): the page faults
+// alone would read 128 KiB at a time.
+        .equ LD_PART,   2 << 20
+        .equ LD_AHEAD,  16 << 20
+        .equ LD_PIECE,  512 << 10
+repack_rows:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x19, x0                         // src
+        mov     x20, x1                         // dst
+        mov     x21, x2                         // the rows left
+        mov     x22, x3                         // K
+        ADR_L   x23, repack_tab
+        ubfiz   x9, x4, #5, #3
+        add     x23, x23, x9                    // the type's entry
+        ldrh    w24, [x23, #16]
+        ldrh    w25, [x23, #18]
+        mul     x24, x24, x22
+        lsr     x24, x24, #8                    // bytes of a row in the file
+        mul     x25, x25, x22
+        lsr     x25, x25, #8                    // and in the copy
+        mov     x9, #LD_PART
+        udiv    x26, x9, x24
+        and     x26, x26, #~3
+        cmp     x26, #4
+        mov     x9, #4
+        csel    x26, x26, x9, hs                // rows of a part
+        madd    x27, x21, x24, x19              // the end of the source rows
+1:      cbz     x21, 9f
+        cmp     x21, x26
+        csel    x28, x21, x26, lo
+        mov     x0, x19
+        mov     x1, x27
+        bl      load_ask
+        ldr     x9, [x23, #8]                   // 6 and 5 bits: the flag's promise,
+        cbz     x9, 2f                          // checked: a code out of them would
+        mov     x0, x19                         // become another one
+        mov     x1, x28
+        mov     x2, x22
+        blr     x9
+        cbz     x0, 7f
+2:      mov     x0, x19
+        mov     x1, x20
+        mov     x2, x28
+        mov     x3, x22
+        ldr     x9, [x23]
+        blr     x9
+        madd    x19, x28, x24, x19
+        madd    x20, x28, x25, x20
+        sub     x21, x21, x28
+        b       1b
+7:      mov     x0, #2
+        ADR_L   x1, msg_not6
+        bl      write_cstr
+        mov     x0, #1
+        b       sys_exit_group
+9:      mov     x0, x27
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #64
+        ldp     x29, x30, [sp], #96
+        ret
+
+        .macro  REPACK fn, file, copy, fits=0   // bytes of 256 weights in each
+        .quad   \fn, \fits
+        .hword  \file, \copy
+        .skip   12
+        .endm
+        .section .rodata
+        .balign 8
+repack_tab:                                     // by type
+        REPACK  repack_q8_0_4x4, 272, 272
+        REPACK  repack_q4_0_4x4, 144, 144
+        REPACK  repack_q4k_4x4, 144, 144
+        REPACK  repack_iq4xs_4x4, 144, 144
+        REPACK  repack_q5k_4x4, 176, 176
+        REPACK  repack_q6k_4x4, 210, 210
+        REPACK  repack_q6_0_4x4, 272, 208, fits_q6_0
+        REPACK  repack_q5_0_4x4, 272, 176, fits_q5_0
+        .if     WT_Q6_0 != 6 || WT_Q5_0 != 7
+        .error  "repack_tab: the types' order"
+        .endif
+        .text
+
+// void load_ask(const void *p x0, const void *end x1): the reads of the file's
+// LD_AHEAD bytes from p on started, but for those asked for already (the parts
+// follow each other): up to the end of the model's file, in another file (the
+// MTP block's) up to end. LD_PIECE at a time, as one MADV_WILLNEED starts no
+// more than the disk's largest request.
+load_ask:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_MMAP_BASE]
+        ldr     x11, [x9, #CTX_MMAP_SIZE]
+        sub     x12, x0, x10
+        cmp     x12, x11
+        add     x10, x10, x11
+        csel    x22, x10, x1, lo
+        add     x22, x22, #4095
+        and     x22, x22, #~4095                // the end's page
+        mov     x9, #LD_AHEAD
+        add     x20, x0, x9
+        cmp     x20, x22
+        csel    x20, x20, x22, lo               // as far as this
+        and     x19, x0, #~4095
+        ADR_L   x21, ld_asked
+        ldp     x9, x10, [x21]                  // [from, to) was asked for: go on
+        cmp     x19, x9                         // from its end if p lies in it
+        ccmp    x19, x10, #2, hs
+        csel    x9, x9, x19, ls
+        csel    x19, x10, x19, ls
+        str     x9, [x21]
+1:      cmp     x19, x20
+        b.hs    2f
+        mov     x0, x19
+        sub     x1, x22, x19
+        mov     x9, #LD_PIECE
+        cmp     x1, x9
+        csel    x1, x1, x9, lo
+        add     x19, x19, x1
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        b       1b
+2:      str     x19, [x21, #8]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void moe_ffn(uint64 l x0, const float *router x1): layer l's experts for
@@ -3038,6 +3123,7 @@ moe_prof: .skip MPROF_LAST + 8          // MPROF: ticks per slot, the last mark
 tokp_n:   .skip 8                       // tok_prof_mark: marks so far
 tokp_t:   .skip TOKP_MAX * 8            // their counter values
         .endif
+ld_asked:  .skip 16                     // load_ask: the file's part asked for, from and to
 mr_router: .skip 24                     // the router of moe_layer_batch's layer, n, its BF16 rows
 mr_npu:    .skip 16                     // tokens of the layer chosen on the NPU's logits, their groups
 mlb:       .skip 16                     // its group: the pairs' list entries, their count
