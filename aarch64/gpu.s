@@ -40,7 +40,7 @@
 //   gpu_import (MEM_IMPORT), gpu_import_mmap, gpu_import_map,
 //   gpu_import_unmap and gpu_import_free are separate calls so that each
 //   phase can be timed; gpu_import_drop undoes whatever stage was reached.
-//   Two imports can be live, one per slot (GS_IMP_SLOTS): gpu_import_slot
+//   Many imports can be live, one per slot (GS_IMP_SLOTS): gpu_import_slot
 //   chooses the one those calls work on (slot 0 unless chosen).
 // - gpu_close: the canonical teardown, whatever stage was reached: unmap the
 //   I/O pages (unbinds the queue), QUEUE_TERMINATE, GROUP_TERMINATE, release
@@ -1989,7 +1989,7 @@ gpu_alloc_limit: .quad GPU_ALLOC_LIMIT   // bytes of GPU memory at most
         .bss
         .balign 64
 gpu_st:         .skip GS_SIZE
-gpu_imp_sel:    .skip 8                 // the import slot of gpu_import* (0, 1)
+gpu_imp_sel:    .skip 8                 // the import slot of gpu_import*
         .balign 64
 gpu_ioc:        .skip 128               // ioctl arguments
 gpu_note:       .skip NOTE_SIZE         // a notification (or the DDK version)
