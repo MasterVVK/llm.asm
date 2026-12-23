@@ -24,7 +24,7 @@
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
-        .global moe_own_item, mo_st, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
+        .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -1309,6 +1309,14 @@ moe_layer_batch:
 101:    mov     x0, x20
         bl      mo_open
         str     x0, [sp, #ML_WHOLE]
+        ADR_L   x9, nx_go                       // (for nx_select below; the GPU
+        ldr     x9, [x9]                        // reads the f32 rows)
+        ADR_L   x10, gx_on
+        ldr     x10, [x10]
+        cmp     x10, #0
+        csel    x9, x9, xzr, eq
+        ADR_L   x10, nx_hf
+        str     x9, [x10]
         ADR_L   x0, moe_q8_item                 // each token's row quantized once
         mov     x1, x21
         bl      tp_for
@@ -1391,16 +1399,18 @@ moe_layer_batch:
         cbz     x10, .Lml_own
         ldr     x9, [sp, #ML_GX]                // (unless the GPU has some)
         cbnz    x9, .Lml_own
-        ldr     x9, [sp, #ML_ENTRY]
-        ldr     w2, [x9, #MOE_TAB_TGU]
-        ldr     w3, [x9, #MOE_TAB_TDOWN]
-        sub     w2, w2, #2
-        sub     w3, w3, #2
-        orr     x2, x2, x3, lsl #32
         mov     x0, x22
         mov     x1, x25
+        mov     x2, x20
         bl      nx_select
         cbz     x0, .Lml_own
+        ADR_L   x9, nx_hf                       // its inputs in fp16, if they are
+        ldr     x9, [x9]                        // not yet
+        cbnz    x9, 13f
+        ADR_L   x0, nx_half_item
+        mov     x1, x21
+        bl      tp_for
+13:
         mov     x0, x22                         // the others' groups
         mov     x1, x25
         ADR_L   x2, nx_sel
@@ -2078,7 +2088,8 @@ moe_items:
 
 // void moe_q8_item(uint64 t x0): token t's row of buf_mbxb quantized into
 // its row of buf_mq8 (int8, scales, Q4_K sums: the bytes quantize_x_slot
-// writes), once a layer for all its experts (moe_slots)
+// writes), once a layer for all its experts (moe_slots); for experts on the
+// NPU (nx_hf, npux.s) then the row itself in fp16, in its first half
 moe_q8_item:
         ADR_L   x9, g_ctx
         ldr     x1, [x9, #CTX_DIM]
@@ -2091,7 +2102,15 @@ moe_q8_item:
         add     x3, x2, x1                      // its scales
         add     x5, x3, x1, lsr #3              // its sums
         mov     x0, x10
-        b       quantize_core
+        ADR_L   x9, nx_hf
+        ldr     x9, [x9]
+        cbz     x9, quantize_core
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x1, [sp, #16]
+        bl      quantize_core
+        ldp     x0, x1, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        b       nx_half
 
 // void moe_slots(void): the q8b slots of moe_layer_batch's group (mlb: its
 // pairs, their count) from buf_mq8: slot i the quantized row of pair i's

@@ -2013,7 +2013,19 @@ q35_prefill:
 21:     ADR_L   x0, q35_shsel_item
         mov     x1, x2
         bl      tp_for
+        add     x9, x25, x26                    // tokens to come, and the
+        cmp     x9, x20                         // experts of all so far known:
+        b.hs    22f                             // the weights of those with the
+        ldr     x1, [sp, #QF_START]             // most for the NPU, ahead (npux.s)
+        sub     x2, x9, x1
+        ADR_L   x9, mr_npu
+        ldr     x9, [x9]
+        cmp     x9, x2
+        b.ne    22f
         mov     x0, x24
+        sub     x3, x20, x1
+        bl      nx_plan
+22:     mov     x0, x24
         bl      npu_mm_run
         cbnz    x0, .Lqp_npu_err
         ADR_L   x0, q35_shadd_item

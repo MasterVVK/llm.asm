@@ -1213,7 +1213,7 @@ npu_init:
         ADR_L   x12, npu_ring
         mov     x13, #1
         str     x13, [x12]
-        ADR_L   x13, npu_ring_bg        // the side threads' work between jobs
+        ADR_L   x13, npu_bg             // the side threads' work between jobs
         ADR_L   x12, tp_n_side
         ldr     x12, [x12]
         cmp     x12, #0
@@ -1717,7 +1717,13 @@ npu_nx_alloc:
         mov     x3, #0
         bl      npu_alloc
         cbnz    x0, 3f
-        mov     x0, #1
+        ADR_L   x9, tp_n_side           // the side threads' work between jobs
+        ldr     x9, [x9]
+        cbz     x9, 21f
+        ADR_L   x9, npu_bg
+        ADR_L   x10, tp_side_bg
+        str     x9, [x10]
+21:     mov     x0, #1
         b       4f
 3:      ADR_L   x9, npu_nx
         str     xzr, [x9]
@@ -2373,7 +2379,7 @@ npu_conv_mm:
 // other. Threads claim them (npu_ring_take) while they have nothing else to
 // do:
 // - the side threads (threads.s: the A55 beside a pool on A76), between the
-//   jobs open to them (npu_ring_bg);
+//   jobs open to them (npu_bg), and in the experts' (npux.s: nx_work);
 // - the pool while it waits for the NPU (npu_ring_chunk, in npu_mm_end): all
 //   the time without side threads, with them only as much as the layers before
 //   were short of (npu_rq): its threads slow the NPU's own reads down more
@@ -2464,7 +2470,15 @@ npu_ring_take:
         .endif
         ret
 
-// uint64 npu_ring_bg(void): what a side thread does between jobs (tp_side_bg)
+// uint64 npu_bg(void): what a side thread does between jobs (tp_side_bg): the
+// weights of experts to come (npux.s), then the ring's
+npu_bg:
+        stp     x29, x30, [sp, #-16]!
+        bl      nx_ahead
+        ldp     x29, x30, [sp], #16
+        cbz     x0, npu_ring_bg
+        ret
+// uint64 npu_ring_bg(void): the ring's part of it, 0 when no item is left
 npu_ring_bg:
         mov     x0, #NPU_RSIDE
         .ifdef MOE_PROF
