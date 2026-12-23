@@ -34,7 +34,7 @@
 
         .text
         .global q4_validate, q4_ple_open, q4_streams, q4_pre, q4_pre_mlp, q4_add, q4_final, q4_ple_prefetch
-        .global q4_pf_ple_prefetch
+        .global q4_pf_ple_prefetch, emb_warm
         .global q4_repack_layer, q4_repack_final, q4_mv, q4_bmm, q4_ple_bf16
         .global q4_rows_bf16, q4_r16, q4_mix, q4_ple_ctx, q4_ple_ask
         .global q4_e, q4_e_rows, q4_ctx_at, q4_pkv16
@@ -831,11 +831,23 @@ q4_e_rows:
         b.lo    1b
         ret
 
+// ---- the asker -------------------------------------------------------------
+// A token's 16 rows lie on as many pages of the n-gram table, and those of a
+// new text are on the disk. MADV_WILLNEED starts a page's read and returns, but
+// each call costs its thread 13 us on an A76, and 58 while the eMMC's queue is
+// full. So the main thread only writes down the token, and a thread on a CPU
+// that the pool leaves (the A55 of a mask like 0-7) makes the calls: one keeps
+// the eMMC at its 17,000 pages a second. Without such a CPU it runs where the
+// kernel puts it and asks for the prompts' rows alone; decode's are asked for
+// by the thread that calls. In an idle server it also reads the embedding.
+        .equ    Q4ASK_LOG,   6                  // tokens the ring holds (log2)
+        .equ    Q4ASK_PIECE, 131072             // of the embedding at a time
+        .equ    Q4ASK_STACK, 4096
+
 // void q4_ple_prefetch(uint32 token w0): decode, before the first layer: the
 // pages of the 16 table rows that this token's PLE (q4_ple, on its layer)
-// will read are asked for at once (MADV_WILLNEED starts their reads), so the
-// random reads of the n-gram table run while the first layers do instead of
-// one after the other inside q4_row.
+// will read are asked for at once, so the random reads of the n-gram table run
+// while the first layers do instead of one after the other inside q4_row.
 q4_ple_prefetch:
         ADR_L   x9, g_ctx
         add     x9, x9, #CTX_PLE_CTX            // the context of this token
@@ -846,47 +858,66 @@ q4_ple_prefetch:
 // eos): --mtp-spec asks for the rows of a pass's tokens as each is known,
 // while the MTP block makes the drafts after it (the PLE layer is the second:
 // asked for at the pass's start, reads from the eMMC are waited for there).
+// The token's row of the embedding comes first: the MTP block reads it next,
+// and if it is on the disk as well, it would wait there behind the 16.
 q4_ple_ask:
-        stp     x29, x30, [sp, #-176]!
+        stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
-        ADR_L   x19, g_ctx
-        ldr     x9, [x19, #CTX_Q4F]
-        tbz     x9, #1, 9f                      // Q4F_PLE
-        ldr     x9, [x19, #CTX_PLE_TAB]
-        cbz     x9, 9f
-        ldr     x9, [x19, #CTX_MMAP_BASE]
+        str     x21, [sp, #32]
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_Q4F]
+        tbz     x10, #1, 9f                     // Q4F_PLE
+        ldr     x10, [x9, #CTX_PLE_TAB]
+        cbz     x10, 9f
+        ldr     x9, [x9, #CTX_MMAP_BASE]
         ldr     w9, [x9, #(HDR7_PLE + 16)]      // eos
         cmp     w1, w9
-        csel    w2, w9, w2, eq
-        add     x3, sp, #32
-        bl      q4_e_rows
-        mov     x20, #0
-1:      add     x9, sp, #32
-        ldr     x0, [x9, x20, lsl #3]
-        mov     x10, #72
-        ldr     x9, [x19, #CTX_PLE_TAB]
-        madd    x0, x0, x10, x9                 // the row's bytes
-        add     x1, x0, #72
-        and     x0, x0, #~4095
-        sub     x1, x1, x0
-        mov     x2, #MADV_WILLNEED
-        bl      sys_madvise
-        add     x20, x20, #1
-        cmp     x20, #16
-        b.lo    1b
-9:      ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #176
+        csel    w21, w9, w2, eq
+        mov     w19, w0
+        mov     w20, w1
+        str     w0, [sp, #40]
+        add     x0, sp, #40
+        mov     x1, #0
+        mov     x2, #1
+        bl      emb_ask
+        bl      q4_ask_start
+        cmp     x0, #2
+        b.ne    5f
+        ADR_L   x9, q4ask_post
+        ldr     w10, [x9]                       // (written here alone)
+        ADR_L   x11, q4ask_took
+        ldar    w11, [x11]
+        sub     w11, w10, w11
+        cmp     w11, #(1 << (Q4ASK_LOG - 1))
+        b.hs    5f                              // half full: the disk is behind
+        ubfiz   x11, x10, #4, #Q4ASK_LOG
+        ADR_L   x12, q4ask_ring
+        add     x12, x12, x11
+        stp     w19, w20, [x12]
+        str     w21, [x12, #8]
+        add     w10, w10, #1
+        stlr    w10, [x9]
+        bl      q4_ask_wake
+        b       9f
+5:      mov     w0, w19
+        mov     w1, w20
+        mov     w2, w21
+        bl      q4_ask_rows
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void q4_pf_ple_prefetch(const uint32 *toks x0, uint64 n x1, uint64 start
-// x2): before a prompt's first layer, a thread of its own asks for the pages
-// of the n-gram table's rows that the PLE of tokens start .. n - 1 will read
-// (MADV_WILLNEED for each token's 16 rows, as q4_ple_prefetch in decode).
-// Their random reads from the eMMC then queue up together and run behind the
-// layers before the PLE layer, where q4_pf_ple finds them in the page cache;
-// a full queue blocks that thread, not the prompt. One thread at a time: while
-// the last one still asks, a new prompt asks for nothing. Leaf here.
+// x2): before a prompt's first layer, the asker gets the tokens start .. n - 1
+// whose PLE will read the n-gram table. Their random reads from the eMMC then
+// queue up together and run behind the layers before the PLE layer, where
+// q4_pf_ple finds them in the page cache; a full queue blocks the asker, not
+// the prompt. What it had left of the last prompt is dropped.
 q4_pf_ple_prefetch:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_Q4F]
         tbz     x10, #1, 9f                     // Q4F_PLE
@@ -895,77 +926,201 @@ q4_pf_ple_prefetch:
         cbz     x0, 9f
         cmp     x2, x1
         b.hs    9f
-        ADR_L   x9, q4pf_busy
-        ldar    x10, [x9]
-        cbnz    x10, 9f                         // the last one still asks
-        mov     x10, #1
-        str     x10, [x9]
-        ADR_L   x9, q4pf_args
-        stp     x0, x1, [x9]
-        str     x2, [x9, #16]
-        ADR_L   x1, q4pf_stack
-        add     x1, x1, #Q4PF_STACK             // the top of its stack
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        bl      q4_ask_start
+        cbz     x0, 9f                          // no thread: not asked for
+        ADR_L   x9, q4ask_job
+        stlr    xzr, [x9]
+        str     x19, [x9, #8]
+        orr     x10, x21, x20, lsl #32          // the end << 32 | the next one
+        stlr    x10, [x9]
+        bl      q4_ask_wake
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void emb_warm(void): --serve, v6 and v7: the asker reads the embedding (540
+// MB) into the page cache while it has nothing else to do. A word that is used
+// for the first time then does not wait for the disk.
+emb_warm:
+        str     x30, [sp, #-16]!
+        bl      q4_ask_start
+        cbz     x0, 9f
+        ADR_L   x9, g_ctx
+        ldr     x0, [x9, #CTX_EMB_PTR]
+        ldr     x1, [x9, #CTX_VOCAB_SIZE]
+        ADR_L   x9, g_emb_rs
+        ldr     x9, [x9]
+        madd    x1, x1, x9, x0
+        and     x0, x0, #~4095
+        ADR_L   x9, q4ask_emb
+        str     x0, [x9], #8
+        stlr    x1, [x9]                        // its end: the asker may start
+        bl      q4_ask_wake
+9:      ldr     x30, [sp], #16
+        ret
+
+// void q4_ask_wake(void): there is work for the asker. x0-x3, x8.
+q4_ask_wake:
+        ADR_L   x0, q4ask_gen
+        mov     w1, #1
+        ldaddal w1, w2, [x0]
+        dmb     ish                             // before the read of q4ask_idle
+        ADR_L   x1, q4ask_idle
+        ldr     w1, [x1]
+        cbz     w1, 1f
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #1
+        SYSCALL SYS_futex
+1:      ret
+
+// uint64 q4_ask_start(void) -> x0: 2 the asker runs, on CPUs without a thread
+// of the pool, 1 it runs where the kernel puts it, 0 there is none. The first
+// call starts it (after tp_init; the main thread's calls only).
+q4_ask_start:
+        ADR_L   x9, q4ask_up
+        ldr     x0, [x9]
+        cbz     x0, 1f
+        sub     x0, x0, #1
+        ret
+1:      ADR_L   x9, tp_cpu_list                 // the CPUs without a thread of
+        ADR_L   x10, tp_cpu_count               // the pool, else all of the mask
+        ldr     x10, [x10]
+        ADR_L   x11, tp_n_threads
+        ldr     x11, [x11]
+        mov     x12, #0
+        mov     x13, #0
+        mov     x14, #0
+2:      cmp     x14, x10
+        b.hs    3f
+        ldrb    w15, [x9, x14]
+        mov     x16, #1
+        lsl     x16, x16, x15
+        orr     x13, x13, x16
+        cmp     x14, x11
+        csel    x16, x16, xzr, hs
+        orr     x12, x12, x16
+        add     x14, x14, #1
+        b       2b
+3:      cmp     x12, #0
+        csel    x13, x12, x13, ne
+        cset    x12, ne
+        add     x12, x12, #1                    // 2, or 1
+        ADR_L   x9, q4ask_mask
+        str     x13, [x9]
+        ADR_L   x1, q4ask_stack
+        add     x1, x1, #Q4ASK_STACK            // the top of its stack
         mov     x0, #(CLONE_THREAD_FLAGS & 0xffff)
         movk    x0, #(CLONE_THREAD_FLAGS >> 16), lsl #16
         mov     x2, #0
         mov     x3, #0
         mov     x4, #0
-        mov     x8, #SYS_clone
-        svc     #0
-        cbz     x0, q4_pf_ple_thread            // the child, on its stack
+        SYSCALL SYS_clone
+        cbz     x0, q4_asker                    // the child, on its stack
         cmp     x0, #0
-        b.ge    9f
-        ADR_L   x9, q4pf_busy                   // no thread: nothing asked for
-        str     xzr, [x9]
-9:      ret
+        csel    x0, xzr, x12, lt
+        add     x9, x0, #1
+        ADR_L   x10, q4ask_up
+        str     x9, [x10]
+        ret
 
-// The prefetch thread: each token of q4pf_args, its context as in
-// q4_pe_item, its 16 rows' pages asked for; then q4pf_busy = 0 and the
-// thread exits. It never returns.
-q4_pf_ple_thread:
-        ADR_L   x9, q4pf_args
-        ldp     x19, x20, [x9]                  // toks, n
-        ldr     x21, [x9, #16]                  // p
-        ADR_L   x9, g_ctx
-        ldr     x10, [x9, #CTX_MMAP_BASE]
-        ldr     w22, [x10, #(HDR7_PLE + 16)]    // eos
-        ldr     x23, [x9, #CTX_PLE_TAB]
-        sub     sp, sp, #128                    // the 16 rows
-1:      cmp     x21, x20
-        b.hs    8f
-        mov     w1, w22                         // E1 = the token before, or eos
-        mov     w2, w22                         // E2 = the one before that, unless
-        cbz     x21, 2f                         // the token before is eos
-        sub     x9, x21, #1
-        ldr     w1, [x19, x9, lsl #2]
-        cmp     x21, #2
-        b.lo    2f
-        cmp     w1, w22
-        b.eq    2f
-        sub     x9, x21, #2
-        ldr     w2, [x19, x9, lsl #2]
-2:      ldr     w0, [x19, x21, lsl #2]
-        mov     x3, sp
+// The asker: a token of decode's ring, else one of the prompt, else a piece of
+// the embedding, else asleep on q4ask_gen. It never returns.
+q4_asker:
+        mov     x0, #0                          // off the CPU it was born on
+        mov     x1, #8
+        ADR_L   x2, q4ask_mask
+        SYSCALL SYS_sched_setaffinity
+        ADR_L   x19, q4ask_gen
+1:      ldar    w20, [x19]                      // before the looks below
+2:      ADR_L   x21, q4ask_took
+        ldr     w22, [x21]                      // (written here alone)
+        ADR_L   x9, q4ask_post
+        ldar    w9, [x9]
+        cmp     w22, w9
+        b.eq    3f
+        ubfiz   x9, x22, #4, #Q4ASK_LOG
+        ADR_L   x10, q4ask_ring
+        add     x10, x10, x9
+        ldp     w0, w1, [x10]
+        ldr     w2, [x10, #8]
+        bl      q4_ask_rows
+        add     w22, w22, #1
+        stlr    w22, [x21]
+        b       2b
+3:      ADR_L   x9, q4ask_job
+        ldar    x10, [x9]
+        lsr     x11, x10, #32
+        cmp     w10, w11
+        b.hs    4f
+        ldr     x0, [x9, #8]
+        add     x11, x10, #1
+        mov     x12, x10
+        casal   x12, x11, [x9]
+        cmp     x12, x10
+        b.ne    3b                              // another prompt came
+        mov     w1, w10
+        bl      q4_ctx_at
+        bl      q4_ask_rows
+        b       2b
+4:      ADR_L   x21, q4ask_emb
+        add     x9, x21, #8
+        ldar    x9, [x9]                        // the end, before the next byte
+        ldr     x0, [x21]
+        cmp     x0, x9
+        b.hs    5f
+        add     x22, x0, #Q4ASK_PIECE
+        cmp     x22, x9
+        csel    x22, x22, x9, lo
+        sub     x1, x22, x0
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        ldurb   w9, [x22, #-1]                  // here once it has been read
+        str     x22, [x21]
+        b       2b
+5:      ADR_L   x21, q4ask_idle
+        mov     w9, #1
+        str     w9, [x21]
+        dmb     ish                             // before the read of q4ask_gen
+        ldr     w9, [x19]
+        cmp     w9, w20
+        b.ne    6f
+        mov     x0, x19
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        mov     w2, w20
+        mov     x3, #0
+        SYSCALL SYS_futex
+6:      str     wzr, [x21]
+        b       1b
+
+// void q4_ask_rows(uint32 token w0, uint32 E1 w1, uint32 E2 w2): the pages of
+// q4_e's 16 rows asked for
+q4_ask_rows:
+        stp     x29, x30, [sp, #-160]!
+        stp     x19, x20, [sp, #16]
+        add     x3, sp, #32
         bl      q4_e_rows
-        mov     x24, #0
-3:      ldr     x0, [sp, x24, lsl #3]
+        ADR_L   x9, g_ctx
+        ldr     x20, [x9, #CTX_PLE_TAB]
+        mov     x19, #0
+1:      add     x9, sp, #32
+        ldr     x0, [x9, x19, lsl #3]
         mov     x10, #72
-        madd    x0, x0, x10, x23                // the row's bytes
+        madd    x0, x0, x10, x20                // the row's bytes
         add     x1, x0, #72
         and     x0, x0, #~4095
         sub     x1, x1, x0
         mov     x2, #MADV_WILLNEED
         bl      sys_madvise
-        add     x24, x24, #1
-        cmp     x24, #16
-        b.lo    3b
-        add     x21, x21, #1
-        b       1b
-8:      ADR_L   x9, q4pf_busy
-        stlr    xzr, [x9]
-        mov     x0, #0
-        mov     x8, #SYS_exit
-        svc     #0
+        add     x19, x19, #1
+        cmp     x19, #16
+        b.lo    1b
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #160
+        ret
 
 // void q4_ple_bf16(void): the PLE layer's key and value projections (F32 in
 // the file, BF16 in the GGUF they came from) as BF16 rows in memory of their
@@ -3355,8 +3510,16 @@ q4pp:   .skip   184
 q4_bf16: .skip  16 * (Q4BF_MAX + 1)             // pairs of F32 rows, their BF16 copy (PLE's key and
                                                 // value, the indexer's); a zero pair ends them
 q4_r16: .skip   16 * Q4R16_MAX                  // per layer: the router's BF16 rows, b and a's (R16)
-q4pf_busy: .skip 8                              // 1 while a prefetch thread asks
-q4pf_args: .skip 24                             // its tokens, n, the first
-        .equ    Q4PF_STACK, 16384
+q4ask_up:   .skip 8                             // the asker: 0 not started, 1 none, else
+                                                // q4_ask_start's answer + 1
+q4ask_mask: .skip 8                             // its CPUs
+        .p2align 6
+q4ask_gen:  .skip 4                             // a futex word: more work each time
+q4ask_idle: .skip 4                             // 1: asleep on it
+q4ask_post: .skip 4                             // the ring: tokens written
+q4ask_took: .skip 4                             // and taken
         .p2align 4
-q4pf_stack: .skip Q4PF_STACK
+q4ask_job:  .skip 16                            // a prompt: end << 32 | the next token; its IDs
+q4ask_emb:  .skip 16                            // the embedding: the next byte to read, its end
+q4ask_ring: .skip 16 << Q4ASK_LOG               // a token, the one before, the one before that
+q4ask_stack: .skip Q4ASK_STACK

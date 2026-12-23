@@ -1613,7 +1613,10 @@ _start:
         mov     x23, #0
         b       .Lnpu_setup
 .Lsrv_ready:
-        ADR_L   x9, gx_share            // the GPU's settings given at start
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: the embedding's rows into the
+        cbz     x0, 1f                  // page cache, behind the requests
+        bl      emb_warm
+1:      ADR_L   x9, gx_share            // the GPU's settings given at start
         ldr     x0, [x9]
         ADR_L   x9, gx_check
         ldr     x1, [x9]
