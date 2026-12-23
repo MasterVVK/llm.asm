@@ -10,6 +10,9 @@
 # Sections 1-6: the CPU only; section 7: the prompt's projections on the NPU (--npu); section 8: the
 # mixers there too; section 9: their weights in a ring (--npu-mem); section 10: --serve's last prompt;
 # section 11: the LM head in Q6_K and where decode spends its time.
+# Heat (a note of 23 December): the board's fan was found to stick. At times it does not start, even at the
+# full command, until it is turned by hand, and the board reports the command, not the speed. So the remarks on
+# heat below (sections 12, 13 and 25, "85 C at most" elsewhere) may be those of a board whose fan stood still.
 #
 # 1. Conversion: 21.10 GiB, 40 layers, 354 s on one A76; the same file by md5 on an
 # x86-64 host (277 s; NumPy 2.4.1 on the board, 1.21.5 on the host):
