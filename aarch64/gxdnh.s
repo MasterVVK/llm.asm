@@ -94,6 +94,7 @@
 
         .text
         .global gx_dinit, gx_dbegin, gx_dheads, gx_dlend, gx_dend, gx_dq_drain
+        .global gx_dact
         .global gx_dsave, gx_dsync
         .global gx_dnh
 

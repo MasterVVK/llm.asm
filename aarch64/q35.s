@@ -1032,7 +1032,9 @@ dn_slot_bytes:
 // input of the next matmul, q35_rows_item its outputs into buf_dnb,
 // dnb_qn_item the gated buf_batt into the input of O, npu_silu_item and
 // q35_shadd_item the shared expert); DeltaNet, the attention and the
-// experts stay on the threads. While the NPU runs the fused projection the
+// experts stay on the threads, DeltaNet by key heads from the outputs of the
+// one matmul to the input of the other (dnb_kh_item) when none of its value
+// heads runs on the GPU. While the NPU runs the fused projection the
 // threads compute what reads only its input rows of buf_bxb: DeltaNet's b,
 // a and gates (QP_DNBA), the indexer's raw keys and queries (qsa_pf_pre).
 // In v7 (q4.s) gated residuals over the streams of every token take the
@@ -1874,7 +1876,22 @@ q35_prefill:
         bl      qsa_pf_pre
 42:     bl      npu_mm_end
         cbnz    x0, .Lqp_npu_err
-        ldr     x0, [x28, #QP_DNB]
+        ldr     x0, [x27, #D_KIND]              // a DeltaNet layer by key heads,
+        cbnz    x0, 43f                         // from the projection's outputs to
+        bl      dnb_kh_ok                       // the input of O
+        cbz     x0, 43f
+        MPROF   16
+        mov     x0, #1
+        mov     x1, x26
+        mov     x2, x24
+        mov     x3, #0
+        bl      npu_mm_in
+        ADR_L   x0, dnb_kh_item
+        ldr     x1, [x19, #CTX_NKH]
+        bl      tp_for
+        MPROF   18
+        b       .Lqp_npu_o
+43:     ldr     x0, [x28, #QP_DNB]
         ldr     x1, [x28, #QP_ROW]
         ldr     x2, [x28, #QP_M]
         stp     x0, x1, [x28, #QP_UD]
@@ -1897,6 +1914,7 @@ q35_prefill:
         add     x1, x26, #3
         lsr     x1, x1, #2
         bl      tp_for
+.Lqp_npu_o:
         mov     x0, x24
         bl      npu_mm_run
         cbnz    x0, .Lqp_npu_err
@@ -2943,6 +2961,872 @@ dnb_head_item:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #96
+        ret
+
+// ---------------------------------------------------------------------------
+// A DeltaNet layer of a prompt's pass on the NPU, by key heads: four tokens at
+// a time from the outputs of the fused projection (fp16 planes) to the input
+// of O (dnb_kh_item).
+// ---------------------------------------------------------------------------
+
+// DNN_SILU a, b: silu of two vectors in place as dn_conv computes it (the
+// constants of EXP_CONSTS in v20-v31). Clobbers v0-v11.
+        .macro  DNN_SILU a, b
+        fabs    v0.4s, \a\().4s
+        fabs    v6.4s, \b\().4s
+        fneg    v0.4s, v0.4s
+        fneg    v6.4s, v6.4s
+        EXP2    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11
+        cmlt    v1.4s, \a\().4s, #0
+        cmlt    v7.4s, \b\().4s, #0
+        bsl     v1.16b, v0.16b, v30.16b         // a < 0 ? e : 1
+        bsl     v7.16b, v6.16b, v30.16b
+        fadd    v0.4s, v0.4s, v30.4s
+        fadd    v6.4s, v6.4s, v30.4s
+        fmul    v1.4s, v1.4s, \a\().4s
+        fmul    v7.4s, v7.4s, \b\().4s
+        fdiv    \a\().4s, v1.4s, v0.4s
+        fdiv    \b\().4s, v7.4s, v6.4s
+        .endm
+
+// DNN_HALF l, ll, h: channels 0-3 (fcvtl, .4h) or 4-7 (fcvtl2, .8h) of the
+// plane's line in v16-v19 for its four tokens: the convolution over the last
+// three tokens' values and these, silu, into their rows (x12-x15) at x10. x11 =
+// the four channels' record: their 4 taps, the 3 tokens before (the oldest
+// first).
+        .macro  DNN_HALF l, h
+        \l      v0.4s, v16.\h
+        \l      v1.4s, v17.\h
+        \l      v2.4s, v18.\h
+        \l      v3.4s, v19.\h
+        ldp     q8, q9, [x11]
+        ldp     q10, q11, [x11, #32]
+        ldp     q4, q5, [x11, #64]
+        ldr     q6, [x11, #96]
+        fmul    v12.4s, v8.4s, v4.4s
+        fmul    v13.4s, v8.4s, v5.4s
+        fmul    v14.4s, v8.4s, v6.4s
+        fmul    v15.4s, v8.4s, v0.4s
+        fmla    v12.4s, v9.4s, v5.4s
+        fmla    v13.4s, v9.4s, v6.4s
+        fmla    v14.4s, v9.4s, v0.4s
+        fmla    v15.4s, v9.4s, v1.4s
+        fmla    v12.4s, v10.4s, v6.4s
+        fmla    v13.4s, v10.4s, v0.4s
+        fmla    v14.4s, v10.4s, v1.4s
+        fmla    v15.4s, v10.4s, v2.4s
+        fmla    v12.4s, v11.4s, v0.4s
+        fmla    v13.4s, v11.4s, v1.4s
+        fmla    v14.4s, v11.4s, v2.4s
+        fmla    v15.4s, v11.4s, v3.4s
+        stp     q1, q2, [x11, #64]
+        str     q3, [x11, #96]
+        add     x11, x11, #128
+        DNN_SILU v12, v13
+        DNN_SILU v14, v15
+        str     q12, [x12, x10]
+        str     q13, [x13, x10]
+        str     q14, [x14, x10]
+        str     q15, [x15, x10]
+        add     x10, x10, #16
+        .endm
+
+
+// void dnb_conv4(const uint16 *line x0, uint64 plane x1, float *table x2,
+// float *rows x3, uint64 row x4): 128 channels of four tokens of the NPU's
+// outputs (their 16 planes' lines from x0, plane bytes apart: npu_lines4)
+// through the convolution and silu into the tokens' rows, row bytes apart:
+// dn_conv's operations on the same values, so its bits. The table: for each
+// four channels their 4 taps, then the values of the three tokens before (the
+// oldest first), which become these tokens' last three; 128 bytes. Leaf,
+// clobbers x0, x2, x9-x15, v0-v31.
+dnb_conv4:
+        EXP_CONSTS
+        mov     x11, x2
+        mov     x12, x3
+        add     x13, x12, x4
+        add     x14, x13, x4
+        add     x15, x14, x4
+        mov     x10, #0
+1:      ldp     q16, q17, [x0]
+        ldp     q18, q19, [x0, #32]
+        prfm    pldl2keep, [x0, #64]            // the next four tokens'
+        add     x0, x0, x1
+        DNN_HALF fcvtl, 4h
+        DNN_HALF fcvtl2, 8h
+        cmp     x10, #512
+        b.lo    1b
+        ret
+
+// DNN_SUMS: v0.s[t] = the sum of the squares of the 128 values of row t of
+// four, from x12, x1 bytes apart (x12-x15 the rows then), added as dn_l2norm
+// and dn_gnorm do. Clobbers x9, x10, v0-v7, v16, v17.
+        .macro  DNN_SUMS
+        add     x13, x12, x1
+        add     x14, x13, x1
+        add     x15, x14, x1
+        .irp    r, v0.4s, v1.4s, v2.4s, v3.4s, v4.4s, v5.4s, v6.4s, v7.4s
+        movi    \r, #0
+        .endr
+        mov     x10, #0
+31:     add     x9, x12, x10
+        ldp     q16, q17, [x9]
+        fmla    v0.4s, v16.4s, v16.4s
+        fmla    v1.4s, v17.4s, v17.4s
+        add     x9, x13, x10
+        ldp     q16, q17, [x9]
+        fmla    v2.4s, v16.4s, v16.4s
+        fmla    v3.4s, v17.4s, v17.4s
+        add     x9, x14, x10
+        ldp     q16, q17, [x9]
+        fmla    v4.4s, v16.4s, v16.4s
+        fmla    v5.4s, v17.4s, v17.4s
+        add     x9, x15, x10
+        ldp     q16, q17, [x9]
+        fmla    v6.4s, v16.4s, v16.4s
+        fmla    v7.4s, v17.4s, v17.4s
+        add     x10, x10, #32
+        cmp     x10, #512
+        b.lo    31b
+        fadd    v0.4s, v0.4s, v1.4s
+        fadd    v2.4s, v2.4s, v3.4s
+        fadd    v4.4s, v4.4s, v5.4s
+        fadd    v6.4s, v6.4s, v7.4s
+        faddp   v0.4s, v0.4s, v2.4s
+        faddp   v4.4s, v4.4s, v6.4s
+        faddp   v0.4s, v0.4s, v4.4s
+        .endm
+
+// void dnb_l2n4(float *rows x0, uint64 row x1, float scale s0): dn_l2norm of
+// four rows of 128 values, row bytes apart. Leaf, clobbers x9, x10, x12-x15,
+// v0-v7, v16-v21.
+dnb_l2n4:
+        dup     v20.4s, v0.s[0]
+        ADR_L   x9, dn_consts
+        ldr     s21, [x9, #16]
+        dup     v21.4s, v21.s[0]
+        mov     x12, x0
+        DNN_SUMS
+        fadd    v0.4s, v0.4s, v21.4s
+        fsqrt   v0.4s, v0.4s
+        fdiv    v0.4s, v20.4s, v0.4s
+        mov     x10, #0
+32:     add     x9, x12, x10
+        ldp     q16, q17, [x9]
+        fmul    v16.4s, v16.4s, v0.s[0]
+        fmul    v17.4s, v17.4s, v0.s[0]
+        stp     q16, q17, [x9]
+        add     x9, x13, x10
+        ldp     q16, q17, [x9]
+        fmul    v16.4s, v16.4s, v0.s[1]
+        fmul    v17.4s, v17.4s, v0.s[1]
+        stp     q16, q17, [x9]
+        add     x9, x14, x10
+        ldp     q16, q17, [x9]
+        fmul    v16.4s, v16.4s, v0.s[2]
+        fmul    v17.4s, v17.4s, v0.s[2]
+        stp     q16, q17, [x9]
+        add     x9, x15, x10
+        ldp     q16, q17, [x9]
+        fmul    v16.4s, v16.4s, v0.s[3]
+        fmul    v17.4s, v17.4s, v0.s[3]
+        stp     q16, q17, [x9]
+        add     x10, x10, #32
+        cmp     x10, #512
+        b.lo    32b
+        ret
+
+// void dnb_gn4(const float *o x0, uint64 row x1, const uint16 *z x2, uint64
+// plane x3, uint16 *in x4, uint64 plane x5, const float *w x6): dn_gnorm of
+// four tokens' outputs of a value head (rows row bytes apart), their z from
+// the 16 planes' lines at x2 of the NPU's outputs, the results in fp16 (as
+// npu_scatter4 rounds them) into the lines at x4 of the next matmul's input:
+// the same operations on the same values. Leaf, clobbers x2, x4, x6, x9-x15,
+// v0-v31.
+        .macro  DNN_GN4 sig
+2:      ldp     q16, q17, [x6], #32             // w
+        .irp    t, 0, 1, 2, 3
+        ldr     q12, [x2, #(16 * \t)]
+        fcvtl2  v13.4s, v12.8h                  // z
+        fcvtl   v12.4s, v12.4h
+        fabs    v0.4s, v12.4s
+        fabs    v6.4s, v13.4s
+        fneg    v0.4s, v0.4s
+        fneg    v6.4s, v6.4s
+        EXP2    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11
+        cmlt    v1.4s, v12.4s, #0
+        cmlt    v7.4s, v13.4s, #0
+        bsl     v1.16b, v0.16b, v30.16b
+        bsl     v7.16b, v6.16b, v30.16b
+        fadd    v0.4s, v0.4s, v30.4s
+        fadd    v6.4s, v6.4s, v30.4s
+        .if     \sig == 0
+        fmul    v1.4s, v1.4s, v12.4s            // v6: silu(z)
+        fmul    v7.4s, v7.4s, v13.4s
+        .endif
+        fdiv    v1.4s, v1.4s, v0.4s
+        fdiv    v7.4s, v7.4s, v6.4s
+        .if     \t == 0
+        add     x9, x12, x10
+        .elseif \t == 1
+        add     x9, x13, x10
+        .elseif \t == 2
+        add     x9, x14, x10
+        .else
+        add     x9, x15, x10
+        .endif
+        ldp     q14, q15, [x9]                  // o
+        fmul    v14.4s, v14.4s, v18.s[\t]
+        fmul    v15.4s, v15.4s, v18.s[\t]
+        fmul    v14.4s, v14.4s, v16.4s
+        fmul    v15.4s, v15.4s, v17.4s
+        fmul    v14.4s, v14.4s, v1.4s
+        fmul    v15.4s, v15.4s, v7.4s
+        fcvtn   v14.4h, v14.4s
+        fcvtn2  v14.8h, v15.4s
+        str     q14, [x4, #(16 * \t)]
+        .endr
+        prfm    pldl2keep, [x2, #64]
+        add     x2, x2, x3
+        add     x4, x4, x5
+        add     x10, x10, #32
+        cmp     x10, #512
+        b.lo    2b
+        .endm
+dnb_gn4:
+        mov     x12, x0
+        DNN_SUMS
+        ADR_L   x10, dn_consts
+        ldr     s1, [x10, #20]                  // 1/128
+        fmul    v0.4s, v0.4s, v1.s[0]
+        ADR_L   x10, g_ctx
+        add     x9, x10, #CTX_RMS_EPS
+        ld1r    {v1.4s}, [x9]
+        fadd    v0.4s, v0.4s, v1.4s
+        fsqrt   v0.4s, v0.4s
+        fmov    v1.4s, #1.0
+        fdiv    v18.4s, v1.4s, v0.4s            // 1 / rms
+        ldr     x11, [x10, #CTX_Q4F]
+        EXP_CONSTS
+        mov     x10, #0
+        tst     x11, #Q4F_SIG
+        b.eq    5f
+        DNN_GN4 1
+        ret
+5:      DNN_GN4 0
+        ret
+
+// The frame of a key head's four tokens: k and q, values i .. i + 3 of the
+// four in one line, their dot products; per value head the coefficients and
+// the deltas of a block's columns, scaled for S.
+        .equ    H4_C,   0                       // f32 [7][4]
+        .equ    H4_D,   128                     // f32 [2][4 tokens][16 columns]
+        .equ    H4_P,   640                     // f32 [4][4], dnb_pack4
+        .equ    H4_K,   704                     // f32 [32][4 tokens][4]
+        .equ    H4_Q,   (H4_K + 2048)
+        .equ    H4_SZ,  (H4_Q + 2048)
+
+
+// void dnb_pack4(const float *q x2, const float *k x3, uint64 row x7, void
+// *frame x15): the four tokens' q and k (rows row bytes apart) into the
+// frame's H4_Q and H4_K, and the products of k_i with k_j (i < j) and q_j (i
+// <= j) into H4_P: k1k2 k1k3 k1k4 k2k3, k2k4 k3k4 k1q1 k1q2, k2q2 k1q3 k2q3
+// k3q3, k1q4 k2q4 k3q4 k4q4. Leaf, clobbers x1, x10-x14, x16, x17, v0-v23.
+dnb_pack4:
+        add     x10, x2, x7                     // q of tokens 2, 3, 4
+        add     x11, x10, x7
+        add     x12, x11, x7
+        add     x13, x3, x7                     // k
+        add     x14, x13, x7
+        add     x1, x14, x7
+        .irp    r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        movi    v\r\().4s, #0
+        .endr
+        mov     x16, #0
+        add     x17, x15, #H4_Q
+        add     x15, x15, #H4_K
+1:      ldr     q16, [x3, x16]
+        ldr     q17, [x13, x16]
+        ldr     q18, [x14, x16]
+        ldr     q19, [x1, x16]
+        ldr     q20, [x2, x16]
+        ldr     q21, [x10, x16]
+        ldr     q22, [x11, x16]
+        ldr     q23, [x12, x16]
+        stp     q16, q17, [x15], #32
+        stp     q18, q19, [x15], #32
+        stp     q20, q21, [x17], #32
+        stp     q22, q23, [x17], #32
+        fmla    v0.4s, v16.4s, v17.4s           // k1 . k2
+        fmla    v1.4s, v16.4s, v18.4s           // k1 . k3
+        fmla    v2.4s, v16.4s, v19.4s           // k1 . k4
+        fmla    v3.4s, v17.4s, v18.4s           // k2 . k3
+        fmla    v4.4s, v17.4s, v19.4s           // k2 . k4
+        fmla    v5.4s, v18.4s, v19.4s           // k3 . k4
+        fmla    v6.4s, v16.4s, v20.4s           // k1 . q1
+        fmla    v7.4s, v16.4s, v21.4s           // k1 . q2
+        fmla    v8.4s, v17.4s, v21.4s           // k2 . q2
+        fmla    v9.4s, v16.4s, v22.4s           // k1 . q3
+        fmla    v10.4s, v17.4s, v22.4s          // k2 . q3
+        fmla    v11.4s, v18.4s, v22.4s          // k3 . q3
+        fmla    v12.4s, v16.4s, v23.4s          // k1 . q4
+        fmla    v13.4s, v17.4s, v23.4s          // k2 . q4
+        fmla    v14.4s, v18.4s, v23.4s          // k3 . q4
+        fmla    v15.4s, v19.4s, v23.4s          // k4 . q4
+        add     x16, x16, #16
+        cmp     x16, #512
+        b.lo    1b
+        sub     x15, x15, #(2048 + H4_K)
+        faddp   v0.4s, v0.4s, v1.4s
+        faddp   v2.4s, v2.4s, v3.4s
+        faddp   v4.4s, v4.4s, v5.4s
+        faddp   v6.4s, v6.4s, v7.4s
+        faddp   v8.4s, v8.4s, v9.4s
+        faddp   v10.4s, v10.4s, v11.4s
+        faddp   v12.4s, v12.4s, v13.4s
+        faddp   v14.4s, v14.4s, v15.4s
+        faddp   v0.4s, v0.4s, v2.4s             // k1k2 k1k3 k1k4 k2k3
+        faddp   v1.4s, v4.4s, v6.4s             // k2k4 k3k4 k1q1 k1q2
+        faddp   v2.4s, v8.4s, v10.4s            // k2q2 k1q3 k2q3 k3q3
+        faddp   v3.4s, v12.4s, v14.4s           // k1q4 k2q4 k3q4 k4q4
+        add     x10, x15, #H4_P
+        stp     q0, q1, [x10]
+        stp     q2, q3, [x10, #32]
+        ret
+
+// void dnb_head4(const float *v x4, float *S x5, float *o x6, uint64 row x7,
+// uint64 orow x8, const float *gates x9, void *frame x15): a value head's step
+// (dn_head_core up to the gated norm) for four tokens in turn, after
+// dnb_pack4: v in rows row bytes apart, the outputs orow, their gates (beta,
+// and 256 bytes on decay) 512. The same recurrence with the state S read and
+// written once: with d_j, b_j the tokens' decays and betas, D_ij = d_i+1 ..
+// d_j and D_0j = d_1 .. d_j,
+//   delta_j = (v_j - D_0j S^T k_j - sum i<j D_ij (k_i . k_j) delta_i) b_j
+//   o_j = D_0j S^T q_j + sum i<=j D_ij (k_i . q_j) delta_i
+//   S = D_04 S + sum i D_i4 k_i delta_i^T
+// For each vector of S 13 multiply-adds and a store where token by token takes
+// 16 and four. Rounded in another order: the results differ from
+// dn_head_core's in the last bits. Leaf, clobbers x1-x3, x7-x14, x16, x17,
+// v0-v31.
+dnb_head4:
+        ldr     s16, [x9, #256]                 // d1 .. d4
+        ldr     s20, [x9]                       // b1 .. b4
+        add     x9, x9, #512
+        ldr     s17, [x9, #256]
+        ldr     s21, [x9]
+        add     x9, x9, #512
+        ldr     s18, [x9, #256]
+        ldr     s22, [x9]
+        add     x9, x9, #512
+        ldr     s19, [x9, #256]
+        ldr     s23, [x9]
+        fmov    s31, #1.0
+        fmul    s24, s17, s18                   // D13
+        fmul    s25, s18, s19                   // D24
+        fmul    s26, s24, s19                   // D14
+        fmul    s27, s16, s17                   // D02
+        fmul    s28, s27, s18                   // D03
+        fmul    s29, s28, s19                   // D04
+        ins     v16.s[1], v27.s[0]              // D01 D02 D03 D04
+        ins     v16.s[2], v28.s[0]
+        ins     v16.s[3], v29.s[0]
+        ins     v20.s[1], v21.s[0]              // b1 b2 b3 b4
+        ins     v20.s[2], v22.s[0]
+        ins     v20.s[3], v23.s[0]
+        mov     v4.16b, v17.16b                 // D12 D13 D14 D23
+        ins     v4.s[1], v24.s[0]
+        ins     v4.s[2], v26.s[0]
+        ins     v4.s[3], v18.s[0]
+        mov     v5.16b, v25.16b                 // D24 D34 1 D12
+        ins     v5.s[1], v19.s[0]
+        ins     v5.s[2], v31.s[0]
+        ins     v5.s[3], v17.s[0]
+        mov     v6.16b, v31.16b                 // 1 D13 D23 1
+        ins     v6.s[1], v24.s[0]
+        ins     v6.s[2], v18.s[0]
+        ins     v6.s[3], v31.s[0]
+        mov     v7.16b, v26.16b                 // D14 D24 D34 1
+        ins     v7.s[1], v25.s[0]
+        ins     v7.s[2], v19.s[0]
+        ins     v7.s[3], v31.s[0]
+        add     x10, x15, #H4_P
+        ldp     q0, q1, [x10]
+        ldp     q2, q3, [x10, #32]
+        fmul    v0.4s, v0.4s, v4.4s
+        fmul    v1.4s, v1.4s, v5.4s
+        fmul    v2.4s, v2.4s, v6.4s
+        fmul    v3.4s, v3.4s, v7.4s
+        stp     q16, q20, [x15, #H4_C]
+        stp     q0, q1, [x15, #(H4_C + 32)]
+        stp     q2, q3, [x15, #(H4_C + 64)]
+        str     q7, [x15, #(H4_C + 96)]
+        add     x10, x4, x7                     // v of tokens 2, 3, 4
+        add     x11, x10, x7
+        add     x12, x11, x7
+        add     x13, x6, x8                     // o
+        add     x14, x13, x8
+        add     x1, x14, x8
+        mov     x16, #0                         // the columns' first byte
+2:      add     x8, x5, x16, lsl #7             // a block of 32: 16 KiB of S
+        mov     x9, #0                          // 8 columns at a time: S^T k (v0-v7)
+21:     .irp    r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        movi    v\r\().4s, #0                   // and S^T q (v8-v15) of the four
+        .endr
+        add     x2, x15, #H4_K
+        add     x3, x15, #H4_Q
+        add     x7, x8, x9
+        mov     x17, #32
+22:     ldp     q24, q25, [x2], #32
+        ldp     q26, q27, [x2], #32
+        ldp     q28, q29, [x3], #32
+        ldp     q30, q31, [x3], #32
+        .irp    l, 0, 1, 2, 3
+        ldp     q16, q17, [x7, #(128 * \l)]
+        fmla    v0.4s, v16.4s, v24.s[\l]
+        fmla    v1.4s, v17.4s, v24.s[\l]
+        fmla    v2.4s, v16.4s, v25.s[\l]
+        fmla    v3.4s, v17.4s, v25.s[\l]
+        fmla    v4.4s, v16.4s, v26.s[\l]
+        fmla    v5.4s, v17.4s, v26.s[\l]
+        fmla    v6.4s, v16.4s, v27.s[\l]
+        fmla    v7.4s, v17.4s, v27.s[\l]
+        fmla    v8.4s, v16.4s, v28.s[\l]
+        fmla    v9.4s, v17.4s, v28.s[\l]
+        fmla    v10.4s, v16.4s, v29.s[\l]
+        fmla    v11.4s, v17.4s, v29.s[\l]
+        fmla    v12.4s, v16.4s, v30.s[\l]
+        fmla    v13.4s, v17.4s, v30.s[\l]
+        fmla    v14.4s, v16.4s, v31.s[\l]
+        fmla    v15.4s, v17.4s, v31.s[\l]
+        .endr
+        add     x7, x7, #512
+        subs    x17, x17, #1
+        b.ne    22b
+        ldp     q24, q25, [x15, #H4_C]          // D0j; b
+        ldp     q26, q27, [x15, #(H4_C + 32)]   // D_ij times the products of
+        ldp     q28, q29, [x15, #(H4_C + 64)]   // k and k, k and q
+        ldr     q30, [x15, #(H4_C + 96)]        // D_i4
+        add     x17, x16, x9
+        add     x2, x4, x17
+        ldp     q16, q17, [x2]
+        add     x2, x10, x17
+        ldp     q18, q19, [x2]
+        add     x2, x11, x17
+        ldp     q20, q21, [x2]
+        add     x2, x12, x17
+        ldp     q22, q23, [x2]
+        .irp    h, 0, 1
+        .if     \h == 0
+        fmls    v16.4s, v0.4s, v24.s[0]
+        fmls    v18.4s, v2.4s, v24.s[1]
+        fmls    v20.4s, v4.4s, v24.s[2]
+        fmls    v22.4s, v6.4s, v24.s[3]
+        fmul    v0.4s, v16.4s, v25.s[0]         // delta_1
+        fmls    v18.4s, v0.4s, v26.s[0]
+        fmls    v20.4s, v0.4s, v26.s[1]
+        fmls    v22.4s, v0.4s, v26.s[2]
+        fmul    v2.4s, v18.4s, v25.s[1]         // delta_2
+        fmls    v20.4s, v2.4s, v26.s[3]
+        fmls    v22.4s, v2.4s, v27.s[0]
+        fmul    v4.4s, v20.4s, v25.s[2]         // delta_3
+        fmls    v22.4s, v4.4s, v27.s[1]
+        fmul    v6.4s, v22.4s, v25.s[3]         // delta_4
+        fmul    v8.4s, v8.4s, v24.s[0]
+        fmul    v10.4s, v10.4s, v24.s[1]
+        fmul    v12.4s, v12.4s, v24.s[2]
+        fmul    v14.4s, v14.4s, v24.s[3]
+        fmla    v8.4s, v0.4s, v27.s[2]          // o_1
+        fmla    v10.4s, v0.4s, v27.s[3]
+        fmla    v12.4s, v0.4s, v28.s[1]
+        fmla    v14.4s, v0.4s, v29.s[0]
+        fmla    v10.4s, v2.4s, v28.s[0]         // o_2
+        fmla    v12.4s, v2.4s, v28.s[2]
+        fmla    v14.4s, v2.4s, v29.s[1]
+        fmla    v12.4s, v4.4s, v28.s[3]         // o_3
+        fmla    v14.4s, v4.4s, v29.s[2]
+        fmla    v14.4s, v6.4s, v29.s[3]         // o_4
+        fmul    v0.4s, v0.4s, v30.s[0]
+        fmul    v2.4s, v2.4s, v30.s[1]
+        fmul    v4.4s, v4.4s, v30.s[2]
+        .else
+        fmls    v17.4s, v1.4s, v24.s[0]         // the other four columns
+        fmls    v19.4s, v3.4s, v24.s[1]
+        fmls    v21.4s, v5.4s, v24.s[2]
+        fmls    v23.4s, v7.4s, v24.s[3]
+        fmul    v1.4s, v17.4s, v25.s[0]
+        fmls    v19.4s, v1.4s, v26.s[0]
+        fmls    v21.4s, v1.4s, v26.s[1]
+        fmls    v23.4s, v1.4s, v26.s[2]
+        fmul    v3.4s, v19.4s, v25.s[1]
+        fmls    v21.4s, v3.4s, v26.s[3]
+        fmls    v23.4s, v3.4s, v27.s[0]
+        fmul    v5.4s, v21.4s, v25.s[2]
+        fmls    v23.4s, v5.4s, v27.s[1]
+        fmul    v7.4s, v23.4s, v25.s[3]
+        fmul    v9.4s, v9.4s, v24.s[0]
+        fmul    v11.4s, v11.4s, v24.s[1]
+        fmul    v13.4s, v13.4s, v24.s[2]
+        fmul    v15.4s, v15.4s, v24.s[3]
+        fmla    v9.4s, v1.4s, v27.s[2]
+        fmla    v11.4s, v1.4s, v27.s[3]
+        fmla    v13.4s, v1.4s, v28.s[1]
+        fmla    v15.4s, v1.4s, v29.s[0]
+        fmla    v11.4s, v3.4s, v28.s[0]
+        fmla    v13.4s, v3.4s, v28.s[2]
+        fmla    v15.4s, v3.4s, v29.s[1]
+        fmla    v13.4s, v5.4s, v28.s[3]
+        fmla    v15.4s, v5.4s, v29.s[2]
+        fmla    v15.4s, v7.4s, v29.s[3]
+        fmul    v1.4s, v1.4s, v30.s[0]
+        fmul    v3.4s, v3.4s, v30.s[1]
+        fmul    v5.4s, v5.4s, v30.s[2]
+        .endif
+        .endr
+        add     x2, x6, x17
+        stp     q8, q9, [x2]
+        add     x2, x13, x17
+        stp     q10, q11, [x2]
+        add     x2, x14, x17
+        stp     q12, q13, [x2]
+        add     x2, x1, x17
+        stp     q14, q15, [x2]
+        and     x2, x9, #32                     // D_i4 delta_i for S
+        and     x3, x9, #64
+        add     x2, x2, x3, lsl #2
+        add     x3, x15, #H4_D
+        add     x2, x2, x3
+        stp     q0, q1, [x2]
+        stp     q2, q3, [x2, #64]
+        stp     q4, q5, [x2, #128]
+        stp     q6, q7, [x2, #192]
+        add     x9, x9, #32
+        cmp     x9, #128
+        b.lo    21b
+        mov     x9, #0                          // S, 16 columns at a time
+        add     x2, x15, #H4_D
+        ldr     q28, [x15, #H4_C]
+23:     ldp     q0, q1, [x2], #32
+        ldp     q2, q3, [x2], #32
+        ldp     q4, q5, [x2], #32
+        ldp     q6, q7, [x2], #32
+        ldp     q8, q9, [x2], #32
+        ldp     q10, q11, [x2], #32
+        ldp     q12, q13, [x2], #32
+        ldp     q14, q15, [x2], #32
+        add     x3, x15, #H4_K
+        add     x7, x8, x9
+        mov     x17, #32
+24:     ldp     q24, q25, [x3], #32
+        ldp     q26, q27, [x3], #32
+        .irp    l, 0, 1, 2, 3
+        ldp     q16, q17, [x7, #(128 * \l)]
+        ldp     q18, q19, [x7, #(128 * \l + 32)]
+        fmul    v16.4s, v16.4s, v28.s[3]
+        fmul    v17.4s, v17.4s, v28.s[3]
+        fmul    v18.4s, v18.4s, v28.s[3]
+        fmul    v19.4s, v19.4s, v28.s[3]
+        fmla    v16.4s, v0.4s, v24.s[\l]
+        fmla    v17.4s, v1.4s, v24.s[\l]
+        fmla    v18.4s, v2.4s, v24.s[\l]
+        fmla    v19.4s, v3.4s, v24.s[\l]
+        fmla    v16.4s, v4.4s, v25.s[\l]
+        fmla    v17.4s, v5.4s, v25.s[\l]
+        fmla    v18.4s, v6.4s, v25.s[\l]
+        fmla    v19.4s, v7.4s, v25.s[\l]
+        fmla    v16.4s, v8.4s, v26.s[\l]
+        fmla    v17.4s, v9.4s, v26.s[\l]
+        fmla    v18.4s, v10.4s, v26.s[\l]
+        fmla    v19.4s, v11.4s, v26.s[\l]
+        fmla    v16.4s, v12.4s, v27.s[\l]
+        fmla    v17.4s, v13.4s, v27.s[\l]
+        fmla    v18.4s, v14.4s, v27.s[\l]
+        fmla    v19.4s, v15.4s, v27.s[\l]
+        stp     q16, q17, [x7, #(128 * \l)]
+        stp     q18, q19, [x7, #(128 * \l + 32)]
+        .endr
+        add     x7, x7, #512
+        subs    x17, x17, #1
+        b.ne    24b
+        add     x9, x9, #64
+        cmp     x9, #128
+        b.lo    23b
+        add     x16, x16, #128
+        cmp     x16, #512
+        b.lo    2b
+        ret
+
+
+// The frame of dnb_kh_item: a block's table (dnb_conv4) for q, k and the v of
+// up to two value heads, the four tokens' rows of the same, their outputs of a
+// value head, dnb_pack4's frame.
+        .equ    KH_T,   0                       // [4][4096]
+        .equ    KH_R,   16384                   // f32 [4: q, k, v, v][4 tokens][128]
+        .equ    KH_O,   24576                   // f32 [4 tokens][128]
+        .equ    KH_H,   26624
+        .equ    KH_SZ,  (KH_H + H4_SZ)
+        .equ    KH_LN,  96                      // the record under x29: npu_lines4's
+        .equ    KH_VH,  128                     // x0-x3; the value head, its v's
+        .equ    KH_REC, 144                     // table and row
+
+// void dnb_kh_item(uint64 jk x0): a DeltaNet layer of a pass on the NPU for
+// key head jk and its value heads (jk and jk + nkh, at most two): from the
+// planes of the fused projection's outputs (npu_up) to those of O's input
+// (npk), four tokens at a time: q, k and v through the convolution and silu
+// (dnb_conv4), q and k with their L2 norms (dnb_l2n4), the heads' recurrence
+// (dnb_pack4, dnb_head4), the gated norm with z from its planes (dnb_gn4).
+// Nothing but the planes and S goes through memory: step by step for all heads
+// (q35_rows_item, dnb_conv_item, dnb_norm_item, dnb_head_item, dnb_qn_item)
+// the rows in f32 did several times, 48 MB a layer for 186 tokens instead of
+// 6. The last B mod 4 tokens one by one, with those items' functions.
+dnb_kh_item:
+        stp     x29, x30, [sp, #-KH_REC]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x29, sp
+        sub     x9, sp, #(KH_SZ & ~4095)
+        sub     x9, x9, #(KH_SZ & 4095)
+        and     sp, x9, #~63
+        mov     x19, x0                         // jk
+        ADR_L   x20, qp
+        mov     x21, #0                         // token t
+        ldr     x22, [x20, #QP_B]
+        mov     x23, sp                         // the tables
+        add     x24, sp, #KH_R                  // the rows
+        add     x25, sp, #(KH_H & ~4095)
+        add     x25, x25, #(KH_H & 4095)        // dnb_pack4's frame
+        ldr     x28, [x20, #QP_NKH]
+        mov     x27, #0                         // the tables: taps, history
+1:      bl      .Lkh_block                      // x9, x10: the block's history and
+        cbz     x9, 2f                          // taps, x11: a plane's bytes
+        add     x12, x23, x27, lsl #12
+        mov     x13, #32
+11:     add     x14, x10, x11, lsl #1
+        ldr     q0, [x10]
+        ldr     q1, [x10, x11]
+        ldr     q2, [x14]
+        ldr     q3, [x14, x11]
+        add     x14, x9, x11, lsl #1
+        ldr     q4, [x9]
+        ldr     q5, [x9, x11]
+        ldr     q6, [x14]
+        stp     q0, q1, [x12]
+        stp     q2, q3, [x12, #32]
+        stp     q4, q5, [x12, #64]
+        str     q6, [x12, #96]
+        add     x9, x9, #16
+        add     x10, x10, #16
+        add     x12, x12, #128
+        subs    x13, x13, #1
+        b.ne    11b
+        add     x27, x27, #1
+        b       1b
+2:      add     x9, x21, #4                     // four tokens
+        cmp     x9, x22
+        b.hi    5f
+        mov     x0, x21
+        bl      npu_lines4
+        stp     x0, x1, [x29, #KH_LN]
+        stp     x2, x3, [x29, #(KH_LN + 16)]
+        mov     x27, #0                         // q, k, the v's
+3:      bl      .Lkh_block
+        cbz     x9, 31f
+        ldp     x0, x1, [x29, #KH_LN]
+        madd    x0, x12, x1, x0                 // the block's first plane
+        add     x2, x23, x27, lsl #12
+        add     x3, x24, x27, lsl #11
+        mov     x4, #512
+        bl      dnb_conv4
+        cmp     x27, #1
+        b.hi    30f
+        ADR_L   x9, dn_consts                   // q (its scale) or k: the norms
+        ldr     s0, [x9]
+        fmov    s1, #1.0
+        fcsel   s0, s0, s1, lo
+        add     x0, x24, x27, lsl #11
+        mov     x1, #512
+        bl      dnb_l2n4
+30:     add     x27, x27, #1
+        b       3b
+31:     mov     x2, x24
+        add     x3, x24, #2048
+        mov     x7, #512
+        mov     x15, x25
+        bl      dnb_pack4
+        mov     x26, x19                        // value head j
+        mov     x27, #2
+4:      ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_NVH]
+        cmp     x26, x9
+        b.hs    45f
+        add     x4, x24, x27, lsl #11
+        ldr     x5, [x20, #QP_S]
+        add     x5, x5, x26, lsl #16
+        add     x6, x24, #(KH_O - KH_R)
+        mov     x7, #512
+        mov     x8, #512
+        ADR_L   x9, qp_gates
+        add     x9, x9, x21, lsl #9
+        add     x9, x9, x26, lsl #2
+        mov     x15, x25
+        bl      dnb_head4
+        add     x0, x24, #(KH_O - KH_R)
+        mov     x1, #512
+        ldp     x2, x3, [x29, #KH_LN]           // z's lines
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_NVH]
+        add     x9, x9, x28, lsl #1
+        add     x9, x9, x26
+        lsl     x9, x9, #4
+        madd    x2, x9, x3, x2
+        ldp     x4, x5, [x29, #(KH_LN + 16)]    // the input of O
+        lsl     x9, x26, #4
+        madd    x4, x9, x5, x4
+        ldr     x6, [x20, #QP_QN]
+        bl      dnb_gn4
+        add     x26, x26, x28
+        add     x27, x27, #1
+        b       4b
+45:     add     x21, x21, #4
+        b       2b
+5:      mov     x27, #0                         // the history back
+51:     bl      .Lkh_block
+        cbz     x9, 6f
+        add     x12, x23, x27, lsl #12
+        mov     x13, #32
+52:     ldp     q4, q5, [x12, #64]
+        ldr     q6, [x12, #96]
+        add     x14, x9, x11, lsl #1
+        str     q4, [x9]
+        str     q5, [x9, x11]
+        str     q6, [x14]
+        add     x9, x9, #16
+        add     x12, x12, #128
+        subs    x13, x13, #1
+        b.ne    52b
+        add     x27, x27, #1
+        b       51b
+6:      cmp     x21, x22                        // the last tokens, one by one
+        b.hs    9f
+        mov     x27, #0
+61:     bl      .Lkh_block
+        cbz     x9, 62f
+        stp     x9, x10, [x29, #KH_LN]
+        str     x11, [x29, #(KH_LN + 16)]
+        mov     x0, x21
+        lsl     x1, x12, #1                     // (planes of 4 values)
+        mov     x2, #32
+        add     x3, x24, x27, lsl #11
+        mov     x4, #0
+        bl      npu_gather
+        add     x0, x24, x27, lsl #11
+        ldp     x1, x2, [x29, #KH_LN]
+        mov     x3, #128
+        ldr     x4, [x29, #(KH_LN + 16)]
+        bl      dn_conv
+        cmp     x27, #1
+        b.hi    60f
+        ADR_L   x9, dn_consts
+        ldr     s0, [x9]
+        fmov    s1, #1.0
+        fcsel   s0, s0, s1, lo
+        add     x0, x24, x27, lsl #11
+        mov     x1, #1
+        bl      dn_l2norm
+60:     add     x27, x27, #1
+        b       61b
+62:     mov     x26, x19
+        mov     x27, #2
+7:      ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_NVH]
+        cmp     x26, x9
+        b.hs    75f
+        add     x10, x9, x28, lsl #1            // z
+        add     x10, x10, x26
+        mov     x0, x21
+        lsl     x1, x10, #5
+        mov     x2, #32
+        add     x3, x24, #(KH_O - KH_R)
+        add     x3, x3, #512
+        mov     x4, #0
+        bl      npu_gather
+        mov     x2, x24
+        add     x3, x24, #2048
+        add     x4, x24, x27, lsl #11
+        ldr     x5, [x20, #QP_S]
+        add     x5, x5, x26, lsl #16
+        add     x6, x24, #(KH_O - KH_R)
+        add     x12, x6, #512
+        ldr     x13, [x20, #QP_QN]
+        ADR_L   x9, qp_gates
+        add     x9, x9, x21, lsl #9
+        add     x9, x9, x26, lsl #2
+        ldr     s27, [x9]
+        ldr     s26, [x9, #256]
+        bl      dn_head_core
+        mov     x0, x21
+        add     x1, x24, #(KH_O - KH_R)
+        lsl     x2, x26, #4
+        mov     x3, #16
+        bl      npu_scatter
+        add     x26, x26, x28
+        add     x27, x27, #1
+        b       7b
+75:     add     x21, x21, #1
+        b       6b
+9:      mov     sp, x29
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #KH_REC
+        ret
+// the item's block x27 (q, k, v of its first value head, of its second): x9 =
+// its history (0: no such block), x10 = its taps, x11 = bytes of their planes,
+// x12 = the first of its planes of 8 channels. Leaf, x13.
+.Lkh_block:
+        ADR_L   x13, g_ctx
+        ldr     x13, [x13, #CTX_NVH]
+        add     x11, x13, x28, lsl #1
+        lsl     x11, x11, #9
+        madd    x12, x27, x28, x19              // the block's number: jk + x27 nkh
+        lsr     x9, x11, #9
+        cmp     x12, x9
+        b.hs    1f
+        ldr     x9, [x20, #QP_S]
+        add     x9, x9, x13, lsl #16
+        add     x9, x9, x12, lsl #9
+        ldr     x10, [x20, #QP_CONV]
+        add     x10, x10, x12, lsl #9
+        lsl     x12, x12, #4
+        ret
+1:      mov     x9, #0
+        ret
+
+// uint64 dnb_kh_ok(void) -> 1 when a DeltaNet layer of a pass on the NPU goes
+// by key heads (dnb_kh_item): no value heads on the GPU in this prompt
+// (gx_dheads reads the rows of buf_dnb), no pass of drafts (dn_delta), the
+// projection's outputs in one copy (npu_copies), at most two value heads per
+// key head.
+dnb_kh_ok:
+        stp     x29, x30, [sp, #-16]!
+        bl      npu_copies
+        ADR_L   x9, gx_dact
+        ldr     x9, [x9]
+        orr     x0, x0, x9
+        ADR_L   x9, dn_delta
+        ldr     x9, [x9]
+        orr     x0, x0, x9
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_NVH]
+        ldr     x9, [x9, #CTX_NKH]
+        cmp     x10, x9, lsl #1
+        ccmp    x0, #0, #0, ls
+        cset    x0, eq
+        ldp     x29, x30, [sp], #16
         ret
 
 // ---------------------------------------------------------------------------
