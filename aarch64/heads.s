@@ -277,19 +277,6 @@ hq_open:
         b.hs    9f
         subs    x10, x10, #1
         b.ne    1b
-        ldr     x9, [x19, #HQ_ORDER]            // the order: rows of the head,
-        mov     x10, x21                        // their sum that of each once
-        mov     x12, #0
-2:      ldr     w11, [x9], #4
-        cmp     x11, x21
-        b.hs    9f
-        add     x12, x12, x11
-        subs    x10, x10, #1
-        b.ne    2b
-        sub     x9, x21, #1
-        mul     x9, x9, x21
-        cmp     x12, x9, lsr #1
-        b.ne    9f
         ADR_L   x10, hq_thr                     // the factors
         ldp     q0, q1, [x20, #32]
         ldp     q2, q3, [x20, #64]
@@ -337,6 +324,17 @@ hq_open:
         mov     x10, #(32 * HQ_CMAX)
         HQ_MEM  HQ_CL, x10
         str     x0, [x19, #HQ_AT]
+        ldr     x9, [x19, #HQ_ORDER]            // the order: each row of the
+        mov     x10, x21                        // head once (marked in HQ_AT,
+        mov     w12, #1                         // all 0 so far)
+2:      ldr     w11, [x9], #4
+        cmp     x11, x21
+        b.hs    9f
+        ldr     w13, [x0, x11, lsl #2]
+        cbnz    w13, 9f
+        str     w12, [x0, x11, lsl #2]
+        subs    x10, x10, #1
+        b.ne    2b
         add     x0, x0, x21, lsl #2
         str     x0, [x19, #HQ_COPY]
         ADR_L   x9, g_lmh_ptr

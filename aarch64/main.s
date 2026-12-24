@@ -592,7 +592,7 @@ _start:
         bl      q4_rows_bf16            // the routers', the indexer's
 2:      ADR_L   x9, mtp_on              // with the MTP block only:
         ldr     x9, [x9]
-        cbz     x9, 3f
+        cbz     x9, .Lhpq_idle
         ldr     x0, [x24, #O_MTPPQ]     // --mtp-pq: the draft head's PQ file
         cbz     x0, 5f
         mov     x1, #0
@@ -606,8 +606,15 @@ _start:
         orr     x9, x9, x10
         ldr     x10, [x24, #O_MTPS]
         orr     x9, x9, x10
-        cbz     x9, 3f
-        mov     x1, #1
+        cbnz    x9, 7f
+.Lhpq_idle:
+        ldr     x0, [x24, #O_HEADPQ]
+        cbz     x0, 3f
+        mov     x0, #2
+        ADR_L   x1, msg_hpq_idle
+        bl      write_cstr
+        b       3f
+7:      mov     x1, #1
         bl      mtp_pq_open
         cbz     x0, 3f
         ERR     msg_err_hpq
@@ -3529,6 +3536,8 @@ msg_err_ovl: .asciz "error: cannot use the --overlay file: not readable, or not 
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
 msg_err_keep: .asciz "error: no memory for --keep-script\n"
+msg_hpq_idle: .ascii "[asm-llm] mtp    : --head-pq needs --mtp and passes with "
+        .asciz "drafts (--mtp-spec, --lookup): not read\n"
 msg_err_hpq: .asciz "error: cannot use the --head-pq file (a second layer: made with --after of the --mtp-pq file?)\n"
 msg_hq1:    .asciz " heads by the short codes: "
 msg_hq2:    .asciz " rows scored in full, "

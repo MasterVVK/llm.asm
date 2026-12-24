@@ -2971,7 +2971,8 @@ hn_xf:      .skip SPEC_BMAX * HN_XS
 hn_st:      .skip 8                     // the logits of x 1 .., the x rows
 hn_m:       .skip 8                     // the rows
 hn_tok:     .skip 8 * SPEC_BMAX         // their tokens
-mtp_dr:     .skip 8 * SPEC_DMAX         // mtp_chain: the drafts of a pass
+mtp_dr:     .skip 8 * SPEC_BMAX         // mtp_chain: the drafts of a pass, and a
+                                        // place that hq_trunk reads after them
 mtp_prob:   .skip 8                     // mtp_draft_tok: the draft's probability
 mtp_wantp:  .skip 8                     // 1: also without --mtp-pq
 mtp_csteps: .skip 8                     // mtp_chain's steps (entries b + 1 ..)
