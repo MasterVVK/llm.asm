@@ -170,7 +170,7 @@ def score(task):
     top = blocks.max(axis=2)
     pick = np.argsort(-top, axis=1, kind="stable")[:, :FIRST]
     first = pick * BLOCK + blocks[row[:, None], pick].argmax(axis=2)
-    rows = (order[first][:, :, None] // 4 * 4 + np.arange(4)).reshape(n, -1)
+    rows = order[first]
     best, known = P["best"][a:b], P["known"][a:b]
     it = rows == best[:, None]
     L = np.where(it & ~known[:, None], -np.inf, np.einsum("nd,nkd->nk", x, W[rows])).max(axis=1)

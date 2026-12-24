@@ -3532,7 +3532,7 @@ msg_err_keep: .asciz "error: no memory for --keep-script\n"
 msg_err_hpq: .asciz "error: cannot use the --head-pq file (a second layer: made with --after of the --mtp-pq file?)\n"
 msg_hq1:    .asciz " heads by the short codes: "
 msg_hq2:    .asciz " rows scored in full, "
-msg_hq3:    .asciz " groups of 4 exact, "
+msg_hq3:    .asciz " exact, "
 msg_hq4:    .asciz " whole heads\n"
         .balign 4
 msg_hq:     .word msg_hq1 - msg_hq, msg_hq2 - msg_hq, msg_hq3 - msg_hq, msg_hq4 - msg_hq

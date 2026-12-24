@@ -258,8 +258,8 @@ pick_token:
 // uint64 pick_list(const void *list x0, uint64 n x1, uint64 pos x2) -> x0: the
 // token at position pos, as pick_token takes it after scr_on, from a list
 // instead of all logits: n entries of 32 bytes in any order, the logits of four
-// tokens (f32) and the first token / 4 (u32). An entry may be there more than
-// once. -1: no logit above -inf. smp_val: the largest as it counts here
+// tokens (f32), then the tokens (u32). One may be there more than once. -1: no
+// logit above -inf. smp_val: the largest as it counts here
 pick_list:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -284,8 +284,6 @@ pick_list:
         shrn    v4.4h, v4.4s, #16               // 16 bits a token
         fmov    x8, d4
         cbz     x8, 1b
-        ldur    w5, [x6, #-16]
-        lsl     w5, w5, #2
         sub     x21, x6, #32
 2:      rbit    x9, x8
         clz     x9, x9
@@ -293,8 +291,9 @@ pick_list:
         lsl     x10, x10, x9
         bic     x8, x8, x10
         lsr     x9, x9, #4
-        ldr     s1, [x21, x9, lsl #2]
-        add     w9, w5, w9
+        add     x9, x21, x9, lsl #2
+        ldr     s1, [x9]
+        ldr     w9, [x9, #16]
         bl      smp_put
         cbnz    x8, 2b
         b       1b

@@ -31,8 +31,8 @@
         .text
         .global repack_q6k_4x4
         .global matmul_q6k_4x4_a55, matmul_q6k_4x4_pf1, matmul_q6k_4x4_pf2
-        .global matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf, matmul_q6k_4x4b_none, matmul_q6k_4x4_x
-        .global lmh_call, matmul_q6k_file, lf_order
+        .global matmul_q6k_4x4_pf3, matmul_q6k_4x4_pf, matmul_q6k_4x4b_none
+        .global lmh_call, matmul_q6k_file, lf_order, lf_list
         .global matmul_q6k_4x4_2x_a55, matmul_q6k_4x4_2x_pf1, matmul_q6k_4x4_2x_pf2
         .global matmul_q6k_4x4_2x_pf3, matmul_q6k_4x4_2x_pf, q6h2
         .global matmul_q6k_h3_a55, matmul_q6k_h3_pf1, matmul_q6k_h3_pf2, matmul_q6k_h3_pf3
@@ -193,10 +193,8 @@ repack_q6k_4x4:
         lsr     x4, x4, #2              // groups
         mov     x9, #72
         mul     x9, x9, x5              // the headers' bytes in a group
-        .ifnc   \xq, x14               // (or given there)
         ADR_L   x14, \xq
         ADR_L   x15, \xs
-        .endif
         movi    v25.16b, #0x0F
         movi    v26.16b, #0x30
         movi    v29.16b, #32
@@ -270,7 +268,6 @@ repack_q6k_4x4:
         MM4X4Q6K matmul_q6k_4x4_pf2, PLDL2KEEP, 3072
         MM4X4Q6K matmul_q6k_4x4_pf3, PLDL1STRM, 1536
         MM4X4Q6K matmul_q6k_4x4_pf, PLDL1STRM, PF4
-        MM4X4Q6K matmul_q6k_4x4_x, PLDL1KEEP, 512, x14, x15    // heads.s
 
 // ----------------------------------------------------------------------------
 // The LM head without a repacked copy (g_lmh_late: lmh_settle in transformer.s):
@@ -287,6 +284,9 @@ repack_q6k_4x4:
 // and 3, and an ADDP makes the four sums. The codes stay 0 .. 63: the sums start
 // at -32 times those of x, which lie behind each 64 of its bytes. The int32 sums
 // of the blocks of 32 wait on the stack; the floats of the 4 rows are done together.
+//
+// lf_rows takes rows one after another, of the whole head, lf_list any rows (of
+// heads.s) by their addresses.
 //
 // lmh_call: the head's rows r0 x3 .. r1 x4 - 1 (multiples of 4) by the kernel
 // x16 of this file on the copy, its other arguments as it takes them; without a
@@ -381,7 +381,6 @@ lmh_file:
         add     x5, x5, x9
         add     x6, x6, x9
         add     x7, x7, x9
-        cbz     x17, 1f
         ADR_L   x14, q8_xq
         ADR_L   x15, q8_xs
         cmp     x17, #LMX_Q8B
@@ -429,8 +428,6 @@ lmh_file:
 4:      mov     x0, x3
         mov     x1, x4
         add     x3, sp, #16
-        mov     x4, x13                 // (heads.s's x is in order)
-        cbz     x17, 6f
         ADR_L   x9, g_ctx               // the x in order, 64 weights of each in
         ldr     x10, [x9, #CTX_DIM]     // turn: 3/2 K bytes each, on the stack
         add     x9, x10, x10, lsr #1
@@ -451,7 +448,7 @@ lmh_file:
         add     x11, x11, #1
         cmp     x11, x2
         b.lo    5b
-6:      bl      lf_rows
+        bl      lf_rows
         mov     sp, x29
         ldp     x29, x30, [sp], #LC_SZ
         ret
@@ -462,6 +459,30 @@ lf_order:
         mov     x3, #0
         LF_ORDER 0, 2, 3, 1
         ret
+
+// LF_FLOATS: the logits of 4 rows for one x into v24: the sums of their blocks at
+// x11, for each 64 weights 2 int32 of every row, x16 bytes on to the next ones; d of
+// the rows at x5, the x's scales at x9, x12 super-blocks. Clobbers these but x16,
+// v20-v23, v28-v31.
+        .macro  LF_FLOATS
+        movi    v24.4s, #0
+66:     ldr     q31, [x5], #16
+        .rept   4
+        ldp     q20, q22, [x11]         // rows 0, 1 and 2, 3: the two blocks' sums
+        add     x11, x11, x16
+        ldr     d30, [x9], #8           // the blocks' x scales
+        uzp1    v21.4s, v20.4s, v22.4s
+        uzp2    v23.4s, v20.4s, v22.4s
+        scvtf   v21.4s, v21.4s
+        scvtf   v23.4s, v23.4s
+        fmul    v28.4s, v31.4s, v30.s[0]
+        fmul    v29.4s, v31.4s, v30.s[1]
+        fmla    v24.4s, v21.4s, v28.4s
+        fmla    v24.4s, v23.4s, v29.4s
+        .endr
+        subs    x12, x12, #1
+        b.ne    66b
+        .endm
 
 // void lf_rows(uint64 r0 x0, uint64 r1 x1, uint64 m x2, const void *a x3,
 //              const void *x x4): the logits of the head's rows r0 .. r1 - 1 for
@@ -569,23 +590,7 @@ lf_rows:
         mov     x11, x13
         mov     x5, x28
         mov     x12, x21
-        movi    v24.4s, #0
-6:      ldr     q31, [x5], #16
-        .rept   4
-        ldp     q20, q22, [x11]         // rows 0, 1 and 2, 3: the two blocks' sums
-        add     x11, x11, x16
-        ldr     d30, [x9], #8           // the blocks' x scales
-        uzp1    v21.4s, v20.4s, v22.4s
-        uzp2    v23.4s, v20.4s, v22.4s
-        scvtf   v21.4s, v21.4s
-        scvtf   v23.4s, v23.4s
-        fmul    v28.4s, v31.4s, v30.s[0]
-        fmul    v29.4s, v31.4s, v30.s[1]
-        fmla    v24.4s, v21.4s, v28.4s
-        fmla    v24.4s, v23.4s, v29.4s
-        .endr
-        subs    x12, x12, #1
-        b.ne    6b
+        LF_FLOATS
         str     q24, [x10, x26]
         add     x13, x13, #32
         subs    x15, x15, #1
@@ -599,6 +604,116 @@ lf_rows:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #96
+9:      ret
+
+// void lf_list(const void *const *rows x0, uint64 n x1, const void *x x2,
+//              const float *scales x3, float *out x4): the logits of the n rows of
+// the head that lie at rows[0 .. n - 1], anywhere and in any order, for one x: in
+// lf_order's order at x2, its scales at x3. The sums and the floats of lf_rows. out
+// is written in whole fours: up to 3 numbers after the last row's mean nothing.
+        .equ    LL_P, 96                // its frame: where a group's 4 rows lie
+        .equ    LL_SZ, 128
+lf_list:
+        cbz     x1, 9f
+        stp     x29, x30, [sp, #-LL_SZ]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x20, x0                 // the next row
+        mov     x23, x1                 // rows left
+        mov     x27, x2
+        mov     x25, x3
+        mov     x26, x4
+        ADR_L   x9, g_ctx
+        ldr     x19, [x9, #CTX_DIM]     // K
+        lsr     x21, x19, #8            // super-blocks a row
+        sub     x22, x19, x19, lsr #2   // a row's codes, its headers after them
+        sub     x10, sp, x21, lsl #4    // d of 4 rows, below it their sums
+        and     x28, x10, #~63
+        sub     x9, x28, x19, lsr #1
+        mov     sp, x9
+        movi    v25.16b, #0x33
+        movi    v26.16b, #0x0F
+        mov     x11, #0                 // the first rows' lines
+1:      ldr     x9, [x20, x11, lsl #3]
+        add     x10, x9, x22
+        add     x10, x10, x21, lsl #4
+        add     x10, x10, x21, lsl #1
+0:      prfm    pldl1keep, [x9]
+        add     x9, x9, #64
+        cmp     x9, x10
+        b.lo    0b
+        add     x11, x11, #1
+        cmp     x11, #LF_AHEAD
+        ccmp    x11, x23, #2, lo
+        b.lo    1b
+2:      ldr     x9, [x20]               // a group: (rows that are not there: any d)
+        stp     x9, x9, [x29, #LL_P]
+        stp     x9, x9, [x29, #(LL_P + 16)]
+        mov     x24, #0
+3:      ldr     x5, [x20]               // low bits
+        add     x9, x29, #LL_P
+        str     x5, [x9, x24, lsl #3]
+        add     x6, x5, x19, lsr #1     // high bits
+        add     x7, x5, x22             // headers
+        mov     x8, x27
+        mov     x9, sp
+        add     x9, x9, x24, lsl #3
+        mov     x10, #0                 // the row LF_AHEAD on (none: this one again)
+        cmp     x23, #LF_AHEAD
+        b.ls    4f
+        ldr     x10, [x20, #(8 * LF_AHEAD)]
+        sub     x10, x10, x5
+4:      add     x20, x20, #8
+        mov     x12, x21
+5:      LF_STEP 1, 5
+        LF_STEP 1, 6
+        LF_STEP 1, 5
+        LF_STEP 1, 7
+        add     x7, x7, #2              // past d
+        subs    x12, x12, #1
+        b.ne    5b
+        sub     x23, x23, #1
+        add     x24, x24, #1
+        cmp     x24, #4
+        ccmp    x23, #0, #4, lo
+        b.ne    3b
+        ldp     x5, x6, [x29, #LL_P]    // d of the 4 rows
+        ldp     x7, x8, [x29, #(LL_P + 16)]
+        add     x9, x22, #16
+        add     x5, x5, x9
+        add     x6, x6, x9
+        add     x7, x7, x9
+        add     x8, x8, x9
+        mov     x9, #18
+        mov     x10, x28
+        mov     x12, x21
+6:      ld1     {v0.h}[0], [x5], x9
+        ld1     {v0.h}[1], [x6], x9
+        ld1     {v0.h}[2], [x7], x9
+        ld1     {v0.h}[3], [x8], x9
+        fcvtl   v0.4s, v0.4h
+        str     q0, [x10], #16
+        subs    x12, x12, #1
+        b.ne    6b
+        mov     x5, x28
+        mov     x9, x25
+        mov     x11, sp
+        mov     x12, x21
+        mov     x16, #32
+        LF_FLOATS
+        str     q24, [x26], #16
+        cbnz    x23, 2b
+        mov     sp, x29
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #LL_SZ
 9:      ret
 
 // Q6PAIR2: Q6PAIR with a second x (\ya, \yb, its sums \accc, \accd): each code

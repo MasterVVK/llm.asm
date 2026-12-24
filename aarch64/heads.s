@@ -31,7 +31,7 @@
 // With a temperature (sample.s) the trunk's token is not the largest logit's but
 // one drawn from those near it. The thresholds then are those for L - smp_span
 // instead of L, so that a row with that logit passes as the best one does
-// otherwise, and the groups that have one so large go into the x's list, from
+// otherwise, and the rows that have one so large go into the x's list, from
 // which pick_list draws. Here too the codes can miss a row, and a token further
 // below is left out: how often another one is drawn than from the whole head
 // is in results/qwen4.txt.
@@ -42,9 +42,11 @@
 // counts, less smp_span: where the list does not reach there, the x is looked at
 // once more, with one that does (hq_again).
 //
-// The exact logits are the head's GEMV on groups of 4 rows, bit for bit those
-// of the whole head. The rest is integer sums and fixed orders: the same x
-// gives the same token whatever thread takes which item.
+// The exact logits are those of the rows found and no others (lf_list), bit for
+// bit those of the whole head. The H frequent rows, nine tenths of these, are read
+// from a copy side by side in memory (hq_fill), the others as they lie in the
+// model's file. The rest is integer sums and fixed orders: the same x gives the
+// same token whatever thread takes which item.
 //
 // The file (little-endian; its parts in turn, each whole lines of 64 bytes):
 //    0  u32 "APQ3", vocab, dim, H, NA, NT (short codes a row: the drafts take
@@ -74,9 +76,10 @@
         .equ    HQ_SB, 8                        // blocks a scan before the next x
         .equ    HQ_FB, 32                       // blocks an item of hq_first
         .equ    HQ_CR, 32                       // rows an item of hq_rows
-        .equ    HQ_CG, 8                        // or frequent ones
+        .equ    HQ_CGS, 4
+        .equ    HQ_CG, 1 << HQ_CGS              // or frequent ones
         .equ    HQ_Q, 8                         // frequent rows tried first
-        .equ    HQ_CSH, 13                      // groups in an x's list at most
+        .equ    HQ_CSH, 13                      // fours of rows in an x's list at most
         .equ    HQ_CMAX, 1 << HQ_CSH
 
         .equ    HQ_DIM, 0                       // hq: the file's sizes and parts
@@ -107,9 +110,13 @@
         .equ    HQ_GL, 200                      // the frequent ones, u32 [m][H]
         .equ    HQ_RES, 208                     // hq_rows' results [items][RS_SZ]
         .equ    HQ_DRAW, 216                    // 1: the tokens are drawn, and the
-        .equ    HQ_CL, 224                      // groups for it [m][HQ_CMAX][32],
+        .equ    HQ_CL, 224                      // rows for it [m][HQ_CMAX][32],
         .equ    HQ_SPAN, 232                    // f32: how far below L they reach
-        .equ    HQ_SZ, 240
+        .equ    HQ_COPY, 240                    // the H frequent rows' copy, a
+        .equ    HQ_ROWB, 248                    // row's bytes, the head's rows in
+        .equ    HQ_HEAD, 256                    // the model's file
+        .equ    HQ_AT, 264                      // u32 [vocab]: each row's place
+        .equ    HQ_SZ, 272                      // among the H (-1: none)
 
         .equ    HX_UR, 0                        // per x: what 1 in a row's score
         .equ    HX_BR, 4                        // stands for (f32), and 0
@@ -128,19 +135,27 @@
         .equ    HX_LOW, 60                      // drawn: the least logit that counts
         .equ    HX_SZ, 64
 
+        .equ    RL_MAX, HQ_CR                   // a list of rows for hq_run:
+        .equ    RL_N, 0                         // u64: how many
+        .equ    RL_OUT, 16                      // f32 [RL_MAX]: their logits
+        .equ    RL_ID, RL_OUT + 4 * RL_MAX      // u32 [RL_MAX]: the rows
+        .equ    RL_P, RL_ID + 4 * RL_MAX        // u64 [RL_MAX]: where they lie
+        .equ    RL_SZ, RL_P + 8 * RL_MAX
+
         .equ    ST_SUM, 0                       // the scores' sum, their squares'
         .equ    ST_SQ, 8                        // sum, the largest
         .equ    ST_MAX, 16
         .equ    ST_SZ, 24
 
         .equ    RS_BEST, 0                      // as HX_BEST, HX_ROW, HX_SUM; the
-        .equ    RS_ROW, 4                       // groups that got exact logits
+        .equ    RS_ROW, 4                       // rows that got exact logits
         .equ    RS_SUM, 8
         .equ    RS_N, 12
         .equ    RS_SZ, 16
 
         .text
-        .global hq_open, hq_draft, hq_trunk, hq_map, hq_nx, hq_nr, hq_ng, hq_nw
+        .global hq_open, hq_fill, hq_draft, hq_trunk
+        .global hq_map, hq_nx, hq_nr, hq_ng, hq_nw
 
 // HQ_OFFS a, b: the scores \a, \b (u16) of 16 rows plus their offsets (f16 in
 // v2, v3) times v31. Clobbers v2-v7.
@@ -163,27 +178,6 @@
         sqxtn2  v6.8h, v7.4s
         usqadd  \a\().8h, v4.8h
         usqadd  \b\().8h, v6.8h
-        .endm
-
-// HQ_TAKE ptr, row, best, brow: the 4 logits at \ptr of rows \row .. against
-// the largest so far (its bits in w\best, its row in w\brow): the first of
-// the largest stays. Clobbers x9, x10, s0, s1.
-        .macro  HQ_TAKE ptr, row, best, brow
-        mov     x9, #0
-        fmov    s0, w\best
-91:     ldr     s1, [\ptr, x9, lsl #2]
-        add     w10, w\row, w9
-        fcmp    s1, s0
-        b.gt    92f
-        b.ne    93f
-        cmp     w10, w\brow
-        b.hs    93f
-92:     fmov    s0, s1
-        mov     w\brow, w10
-93:     add     x9, x9, #1
-        cmp     x9, #4
-        b.lo    91b
-        fmov    w\best, s0
         .endm
 
 // HQ_PART off, bytes: the file's next part, \bytes (a register) long: its
@@ -303,7 +297,7 @@ hq_open:
         and     x24, x24, #~15
         lsl     x24, x24, #2
         lsr     x25, x26, #5                    // the results: V - H / HQ_CR + 1
-        add     x25, x25, x23, lsr #3           // items, H / HQ_CG + 1
+        add     x25, x25, x23, lsr #HQ_CGS      // items, H / HQ_CG + 1
         add     x25, x25, #2
         lsl     x25, x25, #4                    // RS_SZ = 16
         lsl     x9, x22, #2                     // the x, the scores, the sums,
@@ -311,11 +305,17 @@ hq_open:
         add     x9, x9, x23, lsr #3             // ones (H / 256 ST_SZ < H / 8)
         add     x9, x9, x26, lsl #2
         add     x9, x9, x23, lsl #2
-        add     x9, x9, x24                     // the groups to draw from
+        add     x9, x9, x24                     // the rows to draw from
         add     x9, x9, x25
         add     x9, x9, #(32 * HQ_CMAX)
         mov     x10, #SPEC_BMAX
         mul     x0, x9, x10
+        lsr     x9, x22, #8                     // once: the places, the copy of
+        mov     x10, #210                       // the frequent rows
+        mul     x9, x9, x10
+        str     x9, [x19, #HQ_ROWB]
+        madd    x0, x9, x23, x0
+        add     x0, x0, x21, lsl #2
         bl      sys_mmap_anon
         cmn     x0, #4096
         b.hi    9f
@@ -333,6 +333,12 @@ hq_open:
         HQ_MEM  HQ_RES, x25
         mov     x10, #(32 * HQ_CMAX)
         HQ_MEM  HQ_CL, x10
+        str     x0, [x19, #HQ_AT]
+        add     x0, x0, x21, lsl #2
+        str     x0, [x19, #HQ_COPY]
+        ADR_L   x9, g_lmh_ptr
+        ldr     x9, [x9]
+        str     x9, [x19, #HQ_HEAD]
         ADR_L   x9, hq_map
         str     x20, [x9]
         mov     x0, #0
@@ -343,6 +349,44 @@ hq_open:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #80
+        ret
+
+// void hq_fill(void): the places of the frequent rows in the order of their codes,
+// and their copy in that order, read from the model's file from its start to its
+// end. Leaf.
+hq_fill:
+        ADR_L   x8, hq
+        ldr     x0, [x8, #HQ_AT]
+        ldr     x1, [x8, #HQ_V]                 // (a multiple of 32)
+        mov     x9, x0
+        mov     x10, x1
+        movi    v0.16b, #0xff
+1:      stp     q0, q0, [x9], #32
+        subs    x10, x10, #8
+        b.ne    1b
+        ldr     x2, [x8, #HQ_ORDER]
+        ldr     x6, [x8, #HQ_H]
+        mov     x7, #0
+2:      ldr     w9, [x2, x7, lsl #2]
+        str     w7, [x0, x9, lsl #2]
+        add     x7, x7, #1
+        cmp     x7, x6
+        b.lo    2b
+        ldp     x3, x4, [x8, #HQ_COPY]          // (and HQ_ROWB)
+        ldr     x5, [x8, #HQ_HEAD]
+3:      ldr     w9, [x0], #4
+        cmn     w9, #1
+        b.eq    5f
+        madd    x9, x9, x4, x3
+        mov     x10, x5
+        mov     x11, x4
+4:      ldrh    w12, [x10], #2
+        strh    w12, [x9], #2
+        subs    x11, x11, #2
+        b.ne    4b
+5:      add     x5, x5, x4
+        subs    x1, x1, #1
+        b.ne    3b
         ret
 
 // hq_lut(const float *x x0, const float *cent x1, uint8 *lut x2, float *tmp
@@ -481,10 +525,7 @@ hq_tables:
         ADR_L   x5, hq_xsum
         add     x5, x5, x20, lsl #9
         bl      quantize_core
-        ADR_L   x9, g_lmh_late                  // (no copy of the head: hq_exact's
-        ldr     x9, [x9]                        // x in the order of lf_rows)
-        cbz     x9, 9f
-        ADR_L   x0, hq_xq
+        ADR_L   x0, hq_xq                       // (in the order of lf_list)
         mov     x9, #HQ_DMAX
         madd    x0, x20, x9, x0
         ldr     x1, [x19, #HQ_DIM]
@@ -649,61 +690,120 @@ hq_over:
 9:      mov     x0, x10
         ret
 
-// hq_exact(uint64 group x0, uint64 x x1, float *out x2): the logits of the
-// head's rows 4 group .. for x x1
-hq_exact:
-        ADR_L   x14, hq_xq
-        mov     x9, #HQ_DMAX
-        madd    x14, x1, x9, x14
-        ADR_L   x15, hq_xs
-        add     x15, x15, x1, lsl #9
-        ADR_L   x13, hq_xo
-        mov     x9, #(HQ_DMAX * 3 / 2)
-        madd    x13, x1, x9, x13
-        lsl     x3, x0, #2
-        add     x4, x3, #4
-        sub     x1, x2, x3, lsl #2              // out[r0] at x2
-        ADR_L   x9, hq
-        ldr     x2, [x9, #HQ_DIM]
-        ADR_L   x16, matmul_q6k_4x4_x
-        mov     x17, #LMX_GIVEN
-        b       lmh_call
+// hq_add: the row at place x9 of the order to the list at x12. x19: hq. Leaf,
+// x9-x11, x13, x14.
+hq_add:
+        ldr     x10, [x19, #HQ_ORDER]
+        ldr     w10, [x10, x9, lsl #2]          // the row
+        ldp     x13, x14, [x19, #HQ_COPY]       // (and HQ_ROWB)
+        ldr     x11, [x19, #HQ_H]
+        cmp     x9, x11
+        b.lo    hq_add2
+        mov     x9, x10                         // not copied: in the file
+        ldr     x13, [x19, #HQ_HEAD]
+hq_add2:
+        madd    x13, x9, x14, x13
+        ldr     x9, [x12]                       // RL_N
+        add     x14, x12, x9, lsl #3
+        str     x13, [x14, #RL_P]
+        add     x14, x12, x9, lsl #2
+        str     w10, [x14, #RL_ID]
+        add     x9, x9, #1
+        str     x9, [x12]
+        ret
 
-// hq_keep(uint64 group x0, uint64 x x1, const float *logits x2): when tokens
-// are drawn, the group into x x1's list, unless all of its logits are below the
-// least one that counts. x19: hq. Leaf, x9-x11, v0-v2.
-hq_keep:
-        ldr     x9, [x19, #HQ_DRAW]
-        cbz     x9, 1f
-        ldr     q0, [x2]
+// hq_add_id: the row w10 of the head to the list at x12. The same registers.
+hq_add_id:
+        ldr     x9, [x19, #HQ_AT]
+        ldr     w9, [x9, w10, uxtw #2]          // its place among the copied ones
+        ldp     x13, x14, [x19, #HQ_COPY]
+        cmn     w9, #1
+        b.ne    hq_add2
+        mov     x9, x10
+        ldr     x13, [x19, #HQ_HEAD]
+        b       hq_add2
+
+// hq_run: the logits of the rows in the list at x0, against the largest so far of
+// x x20 (the bits of its logit in w25, its row in w26; of equal ones the first row
+// stays). When tokens are drawn, those that count into the x's list, by fours: a
+// four with one that does. The list is empty then (its logits stay). x19: hq, x21:
+// the x's record. Clobbers x0-x17, v0-v7, v16-v31.
+hq_run:
+        ldr     x1, [x0]
+        cbz     x1, 9f
+        stp     x29, x30, [sp, #-32]!
+        str     x22, [sp, #16]
+        mov     x22, x0
+        ADR_L   x2, hq_xo
+        mov     x9, #(HQ_DMAX * 3 / 2)
+        madd    x2, x20, x9, x2
+        ADR_L   x3, hq_xs
+        add     x3, x3, x20, lsl #9
+        add     x4, x0, #RL_OUT
+        add     x0, x0, #RL_P
+        bl      lf_list
+        ldr     x10, [x22]
+        str     xzr, [x22]
+        add     x11, x22, #RL_OUT
+        add     x12, x22, #RL_ID
+        mov     x9, #0
+        fmov    s0, w25
+1:      ldr     s1, [x11, x9, lsl #2]
+        ldr     w13, [x12, x9, lsl #2]
+        fcmp    s1, s0
+        b.gt    2f
+        b.ne    3f
+        cmp     w13, w26
+        b.hs    3f
+2:      fmov    s0, s1
+        mov     w26, w13
+3:      add     x9, x9, #1
+        cmp     x9, x10
+        b.lo    1b
+        fmov    w25, s0
+        ldr     x14, [x19, #HQ_DRAW]
+        cbz     x14, 8f
+4:      tst     x9, #3                          // whole fours: the last row again
+        b.eq    5f
+        str     s1, [x11, x9, lsl #2]
+        str     w13, [x12, x9, lsl #2]
+        add     x9, x9, #1
+        b       4b
+5:      ldr     s2, [x21, #HX_LOW]
+        ADR_L   x15, hq_nc
+        add     x15, x15, x20, lsl #6
+6:      ldr     q0, [x11], #16
+        ldr     q3, [x12], #16
         fmaxnmv s1, v0.4s
-        ADR_L   x9, hq_x
-        add     x9, x9, x1, lsl #6
-        ldr     s2, [x9, #HX_LOW]
         fcmp    s1, s2
-        b.lt    1f                              // (or no number)
-        ADR_L   x9, hq_nc
-        add     x9, x9, x1, lsl #6
-        mov     x10, #1
-        ldadd   x10, x10, [x9]
-        cmp     x10, #HQ_CMAX                   // no room: hq_drawn sees it
-        b.hs    1f
-        ldr     x11, [x19, #HQ_CL]
-        add     x10, x10, x1, lsl #HQ_CSH
-        add     x11, x11, x10, lsl #5
-        str     q0, [x11]
-        str     w0, [x11, #16]
-1:      ret
+        b.lt    7f                              // (or no number)
+        mov     x13, #1
+        ldadd   x13, x13, [x15]
+        cmp     x13, #HQ_CMAX                   // no room: hq_drawn sees it
+        b.hs    7f
+        ldr     x14, [x19, #HQ_CL]
+        add     x13, x13, x20, lsl #HQ_CSH
+        add     x14, x14, x13, lsl #5
+        stp     q0, q3, [x14]
+7:      subs    x9, x9, #4
+        b.ne    6b
+8:      ldr     x22, [sp, #16]
+        ldp     x29, x30, [sp], #32
+9:      ret
 
 // void hq_bound(uint64 i x0): x i's bound L, thresholds and frequent rows (the
 // head of this file)
+        .equ    HB_L, 112                       // its frame: mean, s; the rows
+        .equ    HB_SZ, HB_L + RL_SZ
 hq_bound:
-        stp     x29, x30, [sp, #-128]!
+        sub     sp, sp, #HB_SZ
+        stp     x29, x30, [sp]
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
-        stp     x27, x28, [sp, #80]             // 96: 4 logits, 112: mean, s
+        stp     x27, x28, [sp, #80]
+        str     xzr, [sp, #HB_L]
         ADR_L   x19, hq
         mov     x20, x0
         ADR_L   x21, hq_x
@@ -721,7 +821,7 @@ hq_bound:
         mov     w26, #-1                        // no row
         mov     x9, #-1                         // no thresholds, no lists
         stp     x9, xzr, [x21, #HX_T0]          // (HX_TR, HX_NR, HX_NG)
-        str     w25, [x21, #HX_LOW]             // (every group until L is known)
+        str     w25, [x21, #HX_LOW]             // (every row until L is known)
         ADR_L   x9, hq_nc
         add     x9, x9, x20, lsl #6
         str     xzr, [x9]
@@ -750,7 +850,7 @@ hq_bound:
         fsqrt   d1, d1
         fcvt    s0, d0
         fcvt    s1, d1
-        stp     s0, s1, [sp, #112]
+        stp     s0, s1, [sp, #96]
         mov     x27, #HQ_Q                      // the best row of each of the
 2:      mov     x9, #0                          // HQ_Q best items
         mov     x10, #0                         // the item, its score
@@ -773,31 +873,20 @@ hq_bound:
         b.eq    45f
         add     x10, x10, #1
         b       4b
-45:     ldr     x9, [x19, #HQ_ORDER]
-        ldr     w28, [x9, x10, lsl #2]
-        lsr     w0, w28, #2
-        mov     x1, x20
-        add     x2, sp, #96
-        bl      hq_exact
-        lsr     w0, w28, #2
-        mov     x1, x20
-        add     x2, sp, #96
-        bl      hq_keep
-        and     w28, w28, #~3
-        add     x11, sp, #96
-        HQ_TAKE x11, 28, 25, 26
+45:     mov     x9, x10
+        add     x12, sp, #HB_L
+        bl      hq_add
         subs    x27, x27, #1
         b.ne    2b
-5:      str     w25, [x21, #HX_L]               // L (the factors are fitted on it)
-        ldr     x28, [x21, #HX_DR]              // the row given
-        tbnz    x28, #63, 6f
-        lsr     x0, x28, #2
-        mov     x1, x20
-        add     x2, sp, #96
-        bl      hq_exact
-        and     w28, w28, #~3
-        add     x11, sp, #96
-        HQ_TAKE x11, 28, 25, 26
+5:      add     x0, sp, #HB_L
+        bl      hq_run
+        str     w25, [x21, #HX_L]               // L (the factors are fitted on it)
+        ldr     x10, [x21, #HX_DR]              // the row given
+        tbnz    x10, #63, 6f
+        add     x12, sp, #HB_L
+        bl      hq_add_id
+        add     x0, sp, #HB_L
+        bl      hq_run
 6:      ADR_L   x9, hq_thr                      // the thresholds in units, up to
         ldr     x10, [x19, #HQ_USE]             // the next whole one
         mov     x11, #24
@@ -805,7 +894,7 @@ hq_bound:
         ldp     s16, s17, [x9]
         ldp     s18, s19, [x9, #8]
         ldp     s20, s21, [x9, #16]
-        ldp     s0, s1, [sp, #112]
+        ldp     s0, s1, [sp, #96]
         ldp     s2, s3, [x21, #HX_UR]
         ldp     s4, s5, [x21, #HX_U0]
         ldr     s6, [x21, #HX_M0]
@@ -853,7 +942,8 @@ hq_bound:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #128
+        ldp     x29, x30, [sp]
+        add     sp, sp, #HB_SZ
         ret
 
 // HQ_SUM2 c0, c1, t0, t1, t2, t3: 32 bytes of codes (2 pairs of subspaces of 16
@@ -1090,25 +1180,24 @@ hq_list:
 // void hq_rows(uint64 j x0): item j: HQ_CR of an x's listed rows (their scores
 // by all their codes; those at the threshold or above get exact logits), or
 // HQ_CG of its frequent rows; the result into hq's RES
-        .equ    RW_OUT, 96                      // its frame: 4 logits, the item,
-        .equ    RW_J, 112                       // the last group with logits,
-        .equ    RW_G, 120                       // the sum and the groups, the
-        .equ    RW_SUM, 128                     // batch's offsets, its rows'
-        .equ    RW_N, 132                       // codes
-        .equ    RW_OFF, 144
-        .equ    RW_P, 176
-        .equ    RW_SZ, 304
+        .equ    RW_J, 96                        // its frame: the item, the sum
+        .equ    RW_SUM, 104                     // and the rows of its result, a
+        .equ    RW_N, 108                       // batch's offsets, where its
+        .equ    RW_OFF, 112                     // rows' codes are, the rows that
+        .equ    RW_P, 144                       // get exact logits
+        .equ    RW_L, 272
+        .equ    RW_SZ, RW_L + RL_SZ
 hq_rows:
-        stp     x29, x30, [sp, #-RW_SZ]!
+        sub     sp, sp, #RW_SZ
+        stp     x29, x30, [sp]
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
         ADR_L   x19, hq
-        mov     x9, #-1
-        stp     x0, x9, [sp, #RW_J]
-        str     xzr, [sp, #RW_SUM]
+        stp     x0, xzr, [sp, #RW_J]            // (RW_SUM, RW_N)
+        str     xzr, [sp, #RW_L]
         ADR_L   x9, hq_cum                      // its x
         mov     x20, #0
 1:      add     x10, x20, #1
@@ -1212,14 +1301,15 @@ hq_rows:
         ldr     w9, [x24, x9, lsl #2]
         ldr     x10, [x19, #HQ_H]
         add     x9, x9, x10
-        bl      hq_try
+        add     x12, sp, #RW_L
+        bl      hq_add
         cbnz    x27, 7b
 8:      add     x22, x22, #16
         cmp     x22, x23
         b.lo    3b
-        b       30f
-20:     lsl     x22, x11, #3                    // its frequent rows: [x22, x23)
-        add     x23, x22, #HQ_CG                // (HQ_CG = 8)
+        b       22f
+20:     lsl     x22, x11, #HQ_CGS               // its frequent rows: [x22, x23)
+        add     x23, x22, #HQ_CG
         ldr     w9, [x21, #HX_NG]
         cmp     x23, x9
         csel    x23, x23, x9, lo
@@ -1228,10 +1318,29 @@ hq_rows:
         mul     x9, x9, x20
         add     x24, x24, x9, lsl #2
 21:     ldr     w9, [x24, x22, lsl #2]
-        bl      hq_try
+        add     x12, sp, #RW_L
+        bl      hq_add
         add     x22, x22, #1
         cmp     x22, x23
         b.lo    21b
+22:     add     x0, sp, #RW_L                   // their exact logits
+        ldr     x22, [x0]
+        str     w22, [sp, #RW_N]
+        bl      hq_run
+        ldr     x9, [x19, #HQ_USE]              // a draft: exp(logit - L) of
+        cbz     x9, 30f                         // each to the sum
+        cbz     x22, 30f
+        EXP_CONSTS
+        add     x9, sp, #(RW_L + RL_OUT)
+        ldr     s6, [x21, #HX_L]
+        movi    v7.4s, #0
+23:     ldr     s0, [x9], #4
+        fsub    s0, s0, s6
+        EXP1    v0, v1, v2, v3, v4, v5
+        fadd    s7, s0, s7
+        subs    x22, x22, #1
+        b.ne    23b
+        str     s7, [sp, #RW_SUM]
 30:     ldr     x9, [sp, #RW_J]
         ldr     x10, [x19, #HQ_RES]
         add     x9, x10, x9, lsl #4             // RS_SZ = 16
@@ -1243,50 +1352,8 @@ hq_rows:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #RW_SZ
-        ret
-
-// hq_try (hq_rows): the row at place x9 of the order: its group's exact logits
-// (unless it is the last one's) against the largest so far, and for a draft
-// exp(its logit - L) to the sum
-        .equ    TR_SZ, 32
-hq_try:
-        stp     x29, x30, [sp, #-TR_SZ]!
-        str     x28, [sp, #16]
-        ldr     x10, [x19, #HQ_ORDER]
-        ldr     w28, [x10, x9, lsl #2]
-        lsr     w0, w28, #2
-        ldr     x9, [sp, #(RW_G + TR_SZ)]
-        cmp     x0, x9
-        b.eq    1f
-        str     x0, [sp, #(RW_G + TR_SZ)]
-        mov     x1, x20
-        add     x2, sp, #(RW_OUT + TR_SZ)
-        bl      hq_exact
-        lsr     w0, w28, #2
-        mov     x1, x20
-        add     x2, sp, #(RW_OUT + TR_SZ)
-        bl      hq_keep
-        and     w11, w28, #~3
-        add     x12, sp, #(RW_OUT + TR_SZ)
-        HQ_TAKE x12, 11, 25, 26
-        ldr     w9, [sp, #(RW_N + TR_SZ)]
-        add     w9, w9, #1
-        str     w9, [sp, #(RW_N + TR_SZ)]
-1:      ldr     x9, [x19, #HQ_USE]
-        cbz     x9, 2f
-        and     x9, x28, #3
-        add     x9, x9, #((RW_OUT + TR_SZ) / 4)
-        ldr     s0, [sp, x9, lsl #2]
-        ldr     s1, [x21, #HX_L]
-        fsub    s0, s0, s1
-        EXP_CONSTS
-        EXP1    v0, v1, v2, v3, v4, v5
-        ldr     s1, [sp, #(RW_SUM + TR_SZ)]
-        fadd    s0, s0, s1
-        str     s0, [sp, #(RW_SUM + TR_SZ)]
-2:      ldr     x28, [sp, #16]
-        ldp     x29, x30, [sp], #TR_SZ
+        ldp     x29, x30, [sp]
+        add     sp, sp, #RW_SZ
         ret
 
 // HQ_ZIP p, q, r, s: a pair of one of the 4 steps that turn 16 rows of 16 bytes
@@ -1461,7 +1528,7 @@ hq_heads:
         add     x9, x9, #(HQ_CR - 1)
         add     x11, x11, x9, lsr #5
         add     x14, x14, #(HQ_CG - 1)
-        add     x11, x11, x14, lsr #3
+        add     x11, x11, x14, lsr #HQ_CGS
         str     wzr, [x12, #HX_SUM]
         add     x12, x12, #HX_SZ
         subs    x13, x13, #1
@@ -1475,7 +1542,7 @@ hq_heads:
         ldr     x9, [x19, #HQ_RES]
         mov     x11, #0                         // x
         ldr     x12, [x10], #8                  // item
-        mov     x17, #0                         // groups
+        mov     x17, #0                         // rows
 4:      ldr     x13, [x10], #8
         add     x14, x21, x11, lsl #6
         ldp     s0, s2, [x14, #HX_BEST]
@@ -1751,13 +1818,13 @@ hq_qmax:    .single 127.0, 63.0         // a table entry at most: two in a byte
 hq:         .skip HQ_SZ
 hq_map:     .skip 8                     // the file (0: none)
 hq_nx:      .skip 8                     // --mtp-stats: x, rows scored by all
-hq_nr:      .skip 8                     // their codes, groups of 4 rows with
+hq_nr:      .skip 8                     // their codes, rows with
 hq_ng:      .skip 8                     // exact logits, x by the whole head
 hq_nw:      .skip 8
 hq_wide:    .skip 8                     // hq_again's call: its span (f32), else 0
         .balign 64
 hq_x:       .skip HX_SZ * SPEC_BMAX
-hq_nc:      .skip 64 * SPEC_BMAX        // u64 a line: the groups for each x's list
+hq_nc:      .skip 64 * SPEC_BMAX        // u64 a line: the fours in each x's list
 hq_cum:     .skip 8 * (SPEC_BMAX + 1)   // hq_rows' items before each x
 hq_act:     .skip 8 * (SPEC_BMAX + 1)   // hq_first's x, then -1
 hq_nact:    .skip 8

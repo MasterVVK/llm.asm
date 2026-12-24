@@ -15,7 +15,7 @@
         .global moe_prefill, fb_mm, mm_item, fb_rows, fb_m
         .global fb_t0
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, g_lmh_wt, emb_row, g_emb_rs
-        .global g_lmh_kt, g_lmh_late, lmh_settle
+        .global g_lmh_kt, g_lmh_late, g_lmh_lazy, lmh_settle
         .global emb_ask
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
         .global msg_npu_err, g_ovl_path
@@ -1209,20 +1209,24 @@ lmh_copy:
 
 // void lmh_settle(void): after the files of --mtp-pq and --head-pq: the LM head
 // that repack_model left out (g_lmh_late, set by main before it). With heads.s's
-// codes for the trunk's tokens and the drafts' only some groups of 4 rows a token
-// are asked for their exact logits. A copy of all of them would take a sixtieth
-// of the model's memory for these: there is none, the rows are used as they lie in
-// the file (lf_rows, matmulq6.s), whose pages the system can take back and read
-// again. They are read now, all of them, as the copy would have done. (Not under
-// MADV_RANDOM: when Linux 6.3 or later is short of memory, a page of such a
-// mapping counts as not used, however often it is.) Without such codes: the copy
-// after all.
+// codes for the trunk's tokens and the drafts' only some hundred rows a token are
+// asked for their exact logits. A copy of all of them would take a sixtieth of the
+// model's memory for these: there is none, the rows are used as they lie in the
+// file (matmulq6.s), whose pages the system can take back and read again. Without
+// such codes: the copy after all.
+//
+// heads.s has its rows from the file in either case. Those asked for most get a
+// copy of their own (hq_fill). All pages are read now, as repacking would have
+// done. (Not under MADV_RANDOM: when Linux 6.3 or later is short of memory, a page
+// of such a mapping counts as not used, however often it is.) With g_lmh_lazy, for a
+// system with little memory: only hq_fill's now, and under MADV_RANDOM, so that a
+// row asked for later is read alone.
 lmh_settle:
         stp     x29, x30, [sp, #-32]!
         str     x19, [sp, #16]
         ADR_L   x19, g_lmh_late
         ldr     x9, [x19]
-        cbz     x9, 9f
+        cbz     x9, 3f
         ADR_L   x9, g_mm_delta          // (--norepack, --tokenize: no copies)
         ldr     x9, [x9]
         cbz     x9, 1f
@@ -1238,13 +1242,10 @@ lmh_settle:
         mov     x2, #MADV_DONTNEED      // repack_model did with the others
         bl      sys_madvise
 1:      str     xzr, [x19]
-        b       9f
+        b       3f
 2:      ADR_L   x9, g_lmh_kt
         mov     x10, #KT_LMH_FILE
         str     x10, [x9]
-        bl      lmh_span
-        add     x1, x0, x1
-        bl      load_all
         mov     x0, #2
         ADR_L   x1, msg_lmh_1
         bl      write_cstr
@@ -1255,6 +1256,19 @@ lmh_settle:
         mov     x0, #2
         ADR_L   x1, msg_lmh_2
         bl      write_cstr
+3:      ADR_L   x9, hq_map
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        bl      lmh_span
+        ADR_L   x9, g_lmh_lazy
+        ldr     x9, [x9]
+        cbz     x9, 4f
+        mov     x2, #MADV_RANDOM
+        bl      sys_madvise
+        b       5f
+4:      add     x1, x0, x1
+        bl      load_all
+5:      bl      hq_fill
 9:      ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -6840,5 +6854,6 @@ g_lmh_wt: .skip 4                       // the LM head's weight type
         .balign 8
 g_lmh_kt: .skip 8                       // its kernels in gemv_kernels (g_ktab)
 g_lmh_late: .skip 8                     // 1: no copy of it (lmh_settle)
+g_lmh_lazy: .skip 8                     // 1: nor all of it read at the start
 g_lmh_off: .skip 8                      // file offset of an untied LM head (0 = tied)
 g_lmh_ptr: .skip 8                      // the LM head (the embedding when tied)
