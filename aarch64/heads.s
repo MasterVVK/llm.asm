@@ -36,9 +36,11 @@
 // below is left out: how often another one is drawn than from the whole head
 // is in results/qwen4.txt.
 //
-// With --keep-script (script.s) some tokens count less at some positions. Where
-// the largest logit is one of these, the next token may be that much further
-// down: the x is looked at once more, with a list that reaches there (hq_again).
+// With --keep-script (script.s) some tokens count less at some positions, with a
+// penalty (0 or more) those that the answer has. The next token may be that much
+// further down then. What counts in the end is above the largest logit as it
+// counts, less smp_span: where the list does not reach there, the x is looked at
+// once more, with one that does (hq_again).
 //
 // The exact logits are the head's GEMV on groups of 4 rows, bit for bit those
 // of the whole head. The rest is integer sums and fixed orders: the same x
@@ -1389,17 +1391,16 @@ hq_heads:
         ADR_L   x21, hq_x
         mov     x20, x0
         stp     x0, x1, [x19, #HQ_M]
-        ADR_L   x9, smp_on                      // (hq_trunk: 1, without a penalty)
+        ADR_L   x9, smp_on
         ldr     x9, [x9]
         ADR_L   x10, smp_span
-        ldr     s0, [x10]
-        ADR_L   x10, hq_wide
-        ldr     x10, [x10]
-        cbz     x10, 1f
-        mov     x9, #1
-        ADR_L   x10, scr_b
-        ldr     s1, [x10]
+        ldp     s0, s1, [x10]                   // (and smp_more)
         fadd    s0, s0, s1
+        ADR_L   x10, hq_wide
+        ldr     w10, [x10]
+        cbz     w10, 1f
+        mov     x9, #1
+        fmov    s0, w10
 1:      str     s0, [x19, #HQ_SPAN]
         cmp     x1, #0
         csel    x9, x9, xzr, eq
@@ -1616,23 +1617,26 @@ hq_trunk:
         mov     x1, #0
         bl      hq_heads
         mov     x22, #0
-1:      add     x0, x20, x22                    // does the largest logit's token
-        bl      scr_on                          // count less here?
-        ldr     w0, [x24, #HX_ROW]
-        tbnz    w0, #31, 12f
-        bl      scr_pen
-        cbz     x0, 12f
-        mov     x0, x22
-        add     x1, x20, x22
-        bl      hq_again
-        b       2f
-12:     ldr     w0, [x24, #HX_ROW]
+1:      add     x0, x20, x22
+        bl      scr_on
         ADR_L   x9, smp_on
         ldr     x9, [x9]
-        cbz     x9, 2f
+        cbz     x9, 12f
         mov     x0, x22
         add     x1, x20, x22
         bl      hq_drawn
+        b       2f
+12:     ldr     w0, [x24, #HX_ROW]              // does the largest logit's token
+        tbnz    w0, #31, 2f                     // count less here?
+        bl      scr_pen
+        mov     x9, x0
+        ldr     w0, [x24, #HX_ROW]
+        cbz     x9, 2f
+        mov     x0, x22
+        add     x1, x20, x22
+        ADR_L   x9, scr_b
+        ldr     s0, [x9]
+        bl      hq_again
 2:      ADR_L   x9, hn_tok
         str     x0, [x9, x22, lsl #3]
         add     x24, x24, #HX_SZ
@@ -1645,13 +1649,15 @@ hq_trunk:
         ldp     x29, x30, [sp], #64
         ret
 
-// uint32 hq_again(uint64 i x0, uint64 pos x1) -> x0: the token at position pos
-// after scr_on, from x i looked at once more, its list scr_b longer. In the
-// place of x 0, whose token is known by now
+// uint32 hq_again(uint64 i x0, uint64 pos x1, float span s0) -> x0: the token at
+// position pos after scr_on, from x i looked at once more, its list reaching
+// span (above 0) below L. In the place of x 0, whose token is known by now
 hq_again:
         stp     x29, x30, [sp, #-32]!
         str     x19, [sp, #16]
         mov     x19, x1
+        ADR_L   x9, hq_wide
+        str     s0, [x9]
         ADR_L   x10, hq
         cbz     x0, 1f
         ldr     x2, [x10, #HQ_DIM]
@@ -1663,24 +1669,22 @@ hq_again:
 1:      ADR_L   x9, hq_x
         mov     x10, #-1
         str     x10, [x9, #HX_DR]
-        ADR_L   x9, hq_wide
-        mov     x10, #1
-        str     x10, [x9]
         mov     x0, #1
         mov     x1, #0
         bl      hq_heads
-        ADR_L   x9, hq_wide
-        str     xzr, [x9]
         mov     x0, #0
         mov     x1, x19
         bl      hq_drawn
+        ADR_L   x9, hq_wide
+        str     wzr, [x9]
         ldr     x19, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 
 // uint32 hq_drawn(uint64 i x0, uint64 pos x1) -> x0: the token at position pos
-// drawn from x i's list, or from the whole head's logits if the list has none or
-// has no room for all
+// from x i's list, or from the whole head's logits if the list has none or has
+// no room for all. Where the logits that count may go on below the list
+// (penalties, --keep-script): from a longer one, once
 hq_drawn:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -1696,7 +1700,29 @@ hq_drawn:
         add     x0, x9, x0, lsl #(HQ_CSH + 5)
         mov     x2, x20
         bl      pick_list
-        tbz     x0, #63, 2f
+        tbnz    x0, #63, 1f
+        ADR_L   x9, hq_wide
+        ldr     w9, [x9]
+        cbnz    w9, 2f
+        ADR_L   x9, smp_val                     // the least that counts
+        ldr     s0, [x9]
+        ADR_L   x9, smp_span
+        ldr     s1, [x9]
+        fsub    s0, s0, s1
+        ADR_L   x9, hq_x
+        add     x9, x9, x19, lsl #6
+        ldr     s1, [x9, #HX_LOW]               // the list's least
+        fcmp    s0, s1
+        b.ge    2f
+        ldr     s1, [x9, #HX_L]                 // (and a little more: the
+        fsub    s0, s1, s0                      // differences are rounded)
+        mov     w9, #0x3a800000
+        fmov    s1, w9
+        fadd    s0, s0, s1
+        mov     x0, x19
+        mov     x1, x20
+        bl      hq_again
+        b       2f
 1:      ADR_L   x9, hq
         ldr     x1, [x9, #HQ_XF]
         ldr     x9, [x9, #HQ_DIM]
@@ -1728,7 +1754,7 @@ hq_nx:      .skip 8                     // --mtp-stats: x, rows scored by all
 hq_nr:      .skip 8                     // their codes, groups of 4 rows with
 hq_ng:      .skip 8                     // exact logits, x by the whole head
 hq_nw:      .skip 8
-hq_wide:    .skip 8                     // 1: hq_again's call
+hq_wide:    .skip 8                     // hq_again's call: its span (f32), else 0
         .balign 64
 hq_x:       .skip HX_SZ * SPEC_BMAX
 hq_nc:      .skip 64 * SPEC_BMAX        // u64 a line: the groups for each x's list

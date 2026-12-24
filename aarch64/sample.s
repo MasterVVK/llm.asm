@@ -17,9 +17,11 @@
 // With --keep-script (script.s) the logits of some tokens count less at some
 // positions: in step 2, and where the largest is taken.
 //
-// With the codes of --head-pq (heads.s) and no penalty the logits do not have
-// to be all there: pick_list does the same from the tokens that may be among
-// those of step 2, the ones at most smp_span below the largest.
+// With the codes of --head-pq (heads.s) the logits do not have to be all there:
+// pick_list does the same from the tokens that may be among those of step 2,
+// the ones at most smp_span below the largest. A penalty of 0 or more only
+// lowers logits: what is not in the list stays below it (hq_drawn looks how far
+// down the list must reach then). One below 0 takes the whole head.
 //
 // So a draft (--mtp-spec, --lookup) is checked as in greedy decode, against
 // the token drawn for its position: the text is the one that decode without
@@ -36,7 +38,7 @@
 
         .text
         .global pick_token, pick_list, smp_set, smp_on, smp_whole, smp_span
-        .global smp_cfg, smp_from
+        .global smp_cfg, smp_from, smp_more, smp_val
 
 // CONST64 r, v: the 64-bit constant v
         .macro  CONST64 r, v
@@ -59,11 +61,14 @@
 // (SMP_SZ bytes). A temperature that is not above 0 is greedy decode; a top-p
 // that is not below 1 takes all, a penalty that is no number is none. smp_on:
 // whether anything but the largest logit is asked for (--keep-script apart).
-// smp_whole: whether that takes the logits of the whole vocabulary: a penalty,
-// or no codes of heads.s (hence after hq_open and scr_open). smp_span: with a temperature T, how far below the
-// largest logit a token may be and still count: T ln(100 k), k the tokens that
-// top-k leaves, up to a power of two. All k together would have less than a
-// hundredth of the largest one's probability below that. Leaf.
+// smp_whole: whether that takes the logits of the whole vocabulary: a penalty
+// below 0, or no codes of heads.s (hence after hq_open and scr_open). smp_span:
+// with a temperature T, how far below the largest logit a token may be and still
+// count: T ln(100 k), k the tokens that top-k leaves, up to a power of two. All
+// k together would have less than a hundredth of the largest one's probability
+// below that. smp_more: how much further down pick_list's list reaches at first
+// for the penalties: what they take off a token that the answer has once, and a
+// sixteenth of it, as the differences are rounded. Leaf.
 smp_set:
         ADR_L   x9, smp_cfg
         ldp     q0, q1, [x0]
@@ -98,10 +103,16 @@ smp_set:
         orr     x11, x11, x10                   // 0: greedy and nothing more
         cmp     x11, #0
         csel    x12, x12, xzr, ne
-        cmp     x10, #2
-        csel    x12, x12, x10, ne
+        fcmp    s2, #0.0
+        fccmp   s3, s1, #8, ge
+        csinc   x12, x12, xzr, ge
         ADR_L   x11, smp_whole
         str     x12, [x11]
+        fadd    s2, s2, s3
+        fmov    s3, #1.0625
+        fmul    s2, s2, s3
+        ADR_L   x11, smp_more
+        str     s2, [x11]
         ldr     w10, [x9, #SMP_TOPK]
         SMP_K   w10, w11, w12
         sub     w10, w10, #1
@@ -245,10 +256,10 @@ pick_token:
         ret
 
 // uint64 pick_list(const void *list x0, uint64 n x1, uint64 pos x2) -> x0: the
-// token at position pos, as pick_token takes it (without a penalty) after
-// scr_on, from a list instead of all logits: n entries of 32 bytes in any order, the
-// logits of four tokens (f32) and the first token / 4 (u32). An entry may be
-// there more than once. -1: no logit above -inf
+// token at position pos, as pick_token takes it after scr_on, from a list
+// instead of all logits: n entries of 32 bytes in any order, the logits of four
+// tokens (f32) and the first token / 4 (u32). An entry may be there more than
+// once. -1: no logit above -inf. smp_val: the largest as it counts here
 pick_list:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -263,6 +274,8 @@ pick_list:
         csinc   w23, w23, wzr, gt               // (greedy: one)
         mov     x6, x0
         add     x7, x0, x1, lsl #5
+        mov     x9, #1
+        bl      smp_count
         bl      smp_empty
 1:      cmp     x6, x7
         b.hs    3f
@@ -285,7 +298,9 @@ pick_list:
         bl      smp_put
         cbnz    x8, 2b
         b       1b
-3:      cbz     x0, 4f
+3:      mov     x9, #0
+        bl      smp_count
+        cbz     x0, 4f
         ldr     s0, [x22, #SMP_TEMP]
         fcmp    s0, #0.0
         b.gt    .Lpk_draw
@@ -338,6 +353,33 @@ smp_penal:
         lsr     x15, x14, #6
         str     xzr, [x13, x15, lsl #3]
         b       4b
+9:      ret
+
+// smp_count: pick_list's penalties (x20 the position, x22 the settings): x9 = 1:
+// how often the answer has each token before the position into smp_cnt, for
+// smp_put (smp_pen); 0: that empty again. Without a penalty nothing. Leaf,
+// x9-x14, s2, s3.
+smp_count:
+        ldp     s2, s3, [x22, #SMP_PRES]
+        fadd    s2, s2, s3
+        fcmp    s2, #0.0
+        b.eq    9f
+        ADR_L   x10, smp_pen
+        str     x9, [x10]
+        ADR_L   x10, smp_from
+        ldp     x10, x11, [x10]
+        ADR_L   x12, smp_cnt
+1:      cmp     x10, x20
+        b.hs    9f
+        ldr     w13, [x11, x10, lsl #2]
+        add     x10, x10, #1
+        cmp     x13, #SEEN_MAX
+        b.hs    1b
+        ldrh    w14, [x12, x13, lsl #1]
+        add     w14, w14, #1
+        mul     w14, w14, w9
+        strh    w14, [x12, x13, lsl #1]
+        b       1b
 9:      ret
 
 // uint64 smp_top(void) -> x0: how many (x23 at most) of the x21 logits at x19
@@ -402,10 +444,26 @@ smp_empty:
         mov     x0, #0
         ret
 
-// smp_put: smp_ins of a logit as it counts at this position: scr_b less where
-// scr_pen says so. x10-x14, s1, s2.
+// smp_put: smp_ins of a logit as it counts at this position: with smp_count's
+// counts less the penalties, one after another as smp_penal takes them off, and
+// scr_b less where scr_pen says so. x10-x14, s1-s3.
 smp_put:
-        ADR_L   x10, scr_act
+        ADR_L   x10, smp_pen
+        ldr     x10, [x10]
+        cbz     x10, 2f
+        cmp     x9, #SEEN_MAX
+        b.hs    2f
+        ADR_L   x10, smp_cnt
+        ldrh    w11, [x10, x9, lsl #1]
+        cbz     w11, 2f
+        ldp     s2, s3, [x22, #SMP_PRES]
+        fsub    s1, s1, s3
+        fsub    s1, s1, s2
+1:      subs    w11, w11, #1
+        b.eq    2f
+        fsub    s1, s1, s3
+        b       1b
+2:      ADR_L   x10, scr_act
         ldr     x10, [x10]
         cbz     x10, smp_ins
         stp     x29, x30, [sp, #-32]!
@@ -472,8 +530,11 @@ smp_text: .skip 8                       // the text's tokens by position, u32
 smp_on:   .skip 8                       // 0: the largest logit is the token
 smp_whole: .skip 8                      // not 0: every token's logit is needed
 smp_span: .skip 4                       // the logits that count: largest - this
+smp_more: .skip 4                       // the list's further reach for penalties
+smp_pen:  .skip 8                       // 1: smp_put takes them off by smp_cnt
         .balign 16
 smp_val:  .skip 4 * SMP_KMAX            // smp_top: the logits, their tokens
 smp_id:   .skip 4 * SMP_KMAX
 smp_p:    .skip 4 * SMP_KMAX            // pick_token: exp((logit - largest) / T)
 smp_seen: .skip SEEN_MAX / 8            // smp_penal: a bit per token of the answer
+smp_cnt:  .skip SEEN_MAX * 2            // smp_count: how often it has each, u16

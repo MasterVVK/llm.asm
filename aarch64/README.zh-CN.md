@@ -600,7 +600,7 @@ Qwen3.6 和 Qwen4（`.asmbin` v6 和 v7）除了 KV 缓存之外，还在 token 
 
 不加选项时，每个 token 都取 logit 最大的那个。使用 `--temp T` 时则随机抽取：token 按 logit 排序，保留前 `--top-k` 个（20，最多 256 个）；在温度 T 下的概率从最大的开始累加，直到达到总和的 `--top-p`（0.95），其中不包括小于最大概率 `--min-p` 倍的 token（0）；再按各自的份额从中抽取一个。温度 1.0 配合 20 和 0.95，是 Qwen4 的作者在模型文件里给出的建议。`--presence-penalty` 和 `--frequency-penalty` 会降低答案中已有 token 的 logit，前者只降一次，后者每出现一次降一次；不设温度时它们同样有效。
 
-一个 token 的随机数只取决于 `--seed`（不给出时取自时钟，stderr 的 `tokens :` 一行会写出它）和该 token 在文本中的位置。所以同一个种子总是给出同样的文本，无论用了多少草稿：草稿正好等于按精确 logit 在该位置抽到的 token 时才算数。`--head-pq` 的短码在这里同样省去 LM 头的大部分读取：凡是 logit 可能比最大值低不到 T ln(100 k) 的 token（k 为 `--top-k` 向上取到 2 的幂）都会算出精确 logit，再从中抽取。低于这条界线的，就算 k 个 token 加在一起，概率也不到最可能 token 的百分之一。和贪心解码一样，短码可能漏掉某个 token：温度 1.0 时约有 about 0.004% 的 token、1.5 时约有 0.012% 的 token 会与读完整个 LM 头时抽到的不同（按 3,072 个位置计算，见 `results/qwen4.txt`）。设了惩罚时，每次前向中的每个 token 都要读完整的 LM 头。
+一个 token 的随机数只取决于 `--seed`（不给出时取自时钟，stderr 的 `tokens :` 一行会写出它）和该 token 在文本中的位置。所以同一个种子总是给出同样的文本，无论用了多少草稿：草稿正好等于按精确 logit 在该位置抽到的 token 时才算数。`--head-pq` 的短码在这里同样省去 LM 头的大部分读取：凡是 logit 可能比最大值低不到 T ln(100 k) 的 token（k 为 `--top-k` 向上取到 2 的幂）都会算出精确 logit，再从中抽取。低于这条界线的，就算 k 个 token 加在一起，概率也不到最可能 token 的百分之一。和贪心解码一样，短码可能漏掉某个 token：温度 1.0 时约有 about 0.004% 的 token、1.5 时约有 0.012% 的 token 会与读完整个 LM 头时抽到的不同（按 3,072 个位置计算，见 `results/qwen4.txt`）。不小于 0 的惩罚只会降低 logit：这时列表一直延伸到惩罚之后最好的 token 以下 T ln(100 k) 处。惩罚为负时，每次前向中的每个 token 都要读完整的 LM 头。
 
 服务器用 `temperature`、`top_p`、`top_k`、`min_p`、`seed`、`presence_penalty` 和 `frequency_penalty` 接收同样的设置；没有这些字段的请求是贪心的，或者按 `scripts/serve.py --temp` 及其相邻选项执行。`tests/sample_check.py` 用 Python 写了同样的规则并进行比较：多种设置和种子下的单个 token、带惩罚的答案逐个 token、以及有草稿与没有草稿的文本。
 

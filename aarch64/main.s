@@ -919,7 +919,10 @@ _start:
         ldr     x0, [x25, #CTX_IS_HYB]  // it, and its tokens (srv_snapshot)
         cbz     x0, 58f
         bl      srv_snapshot
-58:     mov     x0, x23                 // --keep-script: an answer begins
+58:     ADR_L   x9, smp_from            // the answer begins here: for the
+        ldr     x10, [x25, #CTX_BUF_PROMPT] // penalties (sample.s), of whose
+        stp     x23, x10, [x9]          // tokens there is none yet, and for
+        mov     x0, x23                 // --keep-script
         bl      scr_start
         ADR_L   x9, pr_how              // the first token by the codes
         ldr     x9, [x9]
@@ -954,8 +957,6 @@ _start:
         ADR_L   x9, pr_how
         ldr     x9, [x9]
         cbnz    x9, 64f
-        ADR_L   x9, smp_from            // pick_token: the answer begins here
-        str     x23, [x9]
         ldr     x0, [x25, #CTX_BUF_LOGITS]
         mov     x1, x23
         bl      pick_token
