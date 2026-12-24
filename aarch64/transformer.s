@@ -1234,6 +1234,9 @@ lmh_settle:
         ccmp    x10, #0, #4, ne
         b.ne    2f
         bl      lmh_copy
+        bl      lmh_span                // the file's pages out of this process, as
+        mov     x2, #MADV_DONTNEED      // repack_model did with the others
+        bl      sys_madvise
 1:      str     xzr, [x19]
         b       9f
 2:      ADR_L   x9, g_lmh_kt

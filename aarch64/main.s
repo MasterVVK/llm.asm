@@ -562,8 +562,12 @@ _start:
         ADR_L   x10, g_mtp_path
         str     x9, [x10]
         ldr     x9, [x24, #O_HEADPQ]    // with --head-pq a copy of the LM head
-        cmp     x9, #0                  // only after its file, if at all
-        cset    x9, ne                  // (lmh_settle)
+        ldr     x10, [x24, #O_MTPSPEC]  // only after its file, if at all
+        ldr     x11, [x24, #O_LOOKUP]   // (lmh_settle; decode without drafts
+        orr     x10, x10, x11           // reads the whole head)
+        cmp     x9, #0
+        ccmp    x10, #0, #4, ne
+        cset    x9, ne
         ADR_L   x10, g_lmh_late
         str     x9, [x10]
 2:      bl      model_init
@@ -596,7 +600,13 @@ _start:
         cbz     x0, 5f
         ERR     msg_err_pq
 5:      ldr     x0, [x24, #O_HEADPQ]    // --head-pq: its second layer, or the
-        cbz     x0, 3f                  // file for both heads
+        cbz     x0, 3f                  // file for both heads. Without drafts
+        ldr     x9, [x24, #O_MTPSPEC]   // (or their statistics) every token
+        ldr     x10, [x24, #O_LOOKUP]   // reads the whole head: no need of it
+        orr     x9, x9, x10
+        ldr     x10, [x24, #O_MTPS]
+        orr     x9, x9, x10
+        cbz     x9, 3f
         mov     x1, #1
         bl      mtp_pq_open
         cbz     x0, 3f
@@ -2609,8 +2619,8 @@ rows_free_ab:
 1:      ret
 
 // uint64 pr_nologits(void) -> x0: whether the prompt runs without logits, and
-// pr_how: 1 when its next token comes from the codes of --head-pq (v7 with
-// --mtp-spec; not with --dump-logits or --head-log, nor for a request that
+// pr_how: 1 when its next token comes from the codes of --head-pq (v7, decode
+// with drafts; not with --dump-logits or --head-log, nor for a request that
 // asks for the whole head). Leaf, x9, x10. x24, x25 as in main.
 pr_nologits:
         mov     x0, #0
