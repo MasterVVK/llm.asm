@@ -1538,3 +1538,13 @@
 # The gain of an answer: +3.9% (the error of the mean: 0.6).
 # First word: 1.01 to 2.82 s for questions of 53 to 236 tokens, the n-gram table's pages not in memory.
 # Least memory available: 8,318 MB.
+#
+# A prompt that comes once more (window 181; -c 65536 --talks 3 --kv f16, the 6-bit overlay, the short codes, --keep-script 2.5, three
+# drafts, by an MTP block trained further). Seconds to the first word of an answer of 40 tokens; the answers are the same word for word:
+#                                                      sent the first time    sent once more
+#   250 tokens                                                       2.95             0.047
+#   556 tokens, 250 of them kept from the one above                  3.40             0.035
+#   the next question of that chat: 626 tokens, 595 kept             0.86             0.043
+#   1,750 tokens                                                    14.61             0.039
+# Nothing is run the second time; before, the engine ran all that it had run the first time.
+# Least memory available after an answer: 8,113 MB.
