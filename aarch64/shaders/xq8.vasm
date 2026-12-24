@@ -1,0 +1,111 @@
+; SPDX-License-Identifier: MIT
+; xq8: the rows of x for mm_dq in Q4_K (its header: 10 K bytes per group of 8 slots, as
+; gx_split8 of aarch64/gxsplit.s writes them), gathered from the CPU's quantized rows of the
+; tokens: row t int8 [K], f32 xs [K/32], f32 xf [K/32], 5 K / 4 bytes each. The table says
+; which token's row a slot has. So the CPU copies nothing: it cleans each token's row out of
+; its caches once, whatever the number of slots that want it.
+;
+; Block b (32 k) of a group is 5 lines of 64 bytes at 320 b, each of them 16 bytes at
+; 32 h + 16 P for half h of the group and the lanes of parity P: lines 0-3 the k-groups (4
+; int8) P, P + 2, P + 4, P + 6 of the half's slot j ^ 2 P in line j, line 4 xs, xf of its
+; slots 2 P and 2 P + 1.
+;
+; Thread t does block (t >> 3) & (B - 1), B = K/32, of the slot 2 u + e of half h of group
+; t >> (log2(B) + 3), u = t & 1, h = (t >> 1) & 1, e = (t >> 2) & 1: the four lanes of a quad
+; store the four quarters of a line at once, and no line is written by two warps (as swq8
+; with these rows).
+;
+; Assembled with -DK=... (dim, 32 times a power of two).
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018), preload r60
+;         (word 1 = 0x1000)
+;   WG    64 x 1 x 1; groups of 8 slots * K / 256 workgroups
+;   FAU   u0 = the CPU's rows, u1 = out, u2 = the table: u32 per slot, its token
+; Per group of 8 slots: 8 K / 32 threads, 128 quads for K = 2048, each 17 lines loaded and
+; 3 stored.
+; Check: scripts/valhall_xq8.py runs it in the emulator against split_rows of valhall_dq.py.
+
+.regs 64
+.preload r60
+.wg_size 64
+.fau 0 in the CPU's quantized rows, 5 K / 4 bytes a token
+.fau 1 out mm_dq's rows, 10 K bytes per group of 8 slots
+.fau 2 table u32 per slot: its token
+.ifndef K
+.set K 2048
+.endif
+.set NB {K >> 5}
+.set LB 0
+.rept 12
+.if (1 << LB) < NB
+.set LB {LB + 1}
+.endif
+.endr
+.if (1 << LB) != NB or K < 256
+.error K must be 32 times a power of two, 256 or more
+.endif
+.meta E {K}
+.meta rows q4k
+.meta group_bytes {10 * K}
+.meta threads_per_slot {NB}
+
+; registers
+;   r0-r7   the block's 8 k-groups of 4 int8, then those of parity u (r8-r11), the others
+;           (r12-r15)
+;   r16, r17 xs, xf   r20-r27 addresses   r40 u, r41 h, r42 e, r43 b, r44 the group,
+;   r45 32 h + 16 u   r60 the thread
+    RSHIFT_AND.i32 r40, 0x1000000, 0x1B1A1918.b00, r60   ; u = t & 1
+    RSHIFT_AND.i32 r41, r60, 0x3020100.b11, 0xFFFFFFFF
+    RSHIFT_AND.i32 r41, 0x1000000, 0x1B1A1918.b00, r41   ; h
+    RSHIFT_AND.i32 r42, r60, 0x3020100.b22, 0xFFFFFFFF
+    RSHIFT_AND.i32 r42, 0x1000000, 0x1B1A1918.b00, r42   ; e
+    IADD_IMM.i32 r30, 0x0, #{NB - 1}
+    RSHIFT_AND.i32 r43, r60, 0x3020100.b33, r30          ; b
+    IADD_IMM.i32 r30, 0x0, #{LB + 3}
+    RSHIFT_AND.i32 r44, r60, r30.b00, 0xFFFFFFFF         ; the group
+    ; the slot 8 o + 4 h + 2 u + e, its token, the token's row
+    LSHIFT_OR.i32 r31, r44, 0x3020100.b11, r41           ; 2 o + h
+    LSHIFT_OR.i32 r31, r31, 0x3020100.b11, r40
+    LSHIFT_OR.i32 r31, r31, 0x3020100.b11, r42
+    LSHIFT_OR.i32 r32, r31, 0x3020100.b22, 0x0
+    SHADDX.u64 [r20:r21], table, [r32:r33].w0, shift:0x0
+    LOAD.i32.unsigned.slot0.wait0 @r34, [r20:r21], offset:0
+    IADD_IMM.i32 r30, 0x0, #{(5 * K) >> 2}
+    IMUL.i32 r34, r34, r30
+    SHADDX.u64 [r20:r21], in, [r34:r35].w0, shift:0x0
+    LSHIFT_OR.i32 r36, r43, 0x07060504.b11, 0x0          ; 32 b
+    SHADDX.u64 [r22:r23], [r20:r21], [r36:r37].w0, shift:0x0
+    LSHIFT_OR.i32 r38, r43, 0x3020100.b22, 0x0           ; 4 b
+    SHADDX.u64 [r24:r25], [r20:r21], [r38:r39].w0, shift:0x0
+    LOAD.i128.unsigned.slot0 @r0:r1:r2:r3, [r22:r23], offset:0
+    LOAD.i128.unsigned.slot0 @r4:r5:r6:r7, [r22:r23], offset:16
+    LOAD.i32.unsigned.slot0 @r16, [r24:r25], offset:{K}
+    LOAD.i32.unsigned.slot0.wait0 @r17, [r24:r25], offset:{K + (K >> 3)}
+    ; the k-groups of parity u, the others
+.irp i, 0, 1, 2, 3
+    CSEL.u32.eq r{8 + \i}, r40, 0x0, r{2 * \i}, r{2 * \i + 1}
+    CSEL.u32.eq r{12 + \i}, r40, 0x0, r{2 * \i + 1}, r{2 * \i}
+.endr
+    ; block b of the group at out + 10 K o + 320 b: line e at + 32 h + 16 u, line e + 2 at
+    ; + 32 h + 16 (1 - u); xs, xf: line 4 at + 32 h + 16 u + 8 e
+    IADD_IMM.i32 r30, 0x0, #{10 * K}
+    IMUL.i32 r30, r44, r30
+    IADD_IMM.i32 r31, 0x0, #320
+    IMUL.i32 r31, r43, r31
+    IADD.u32 r30, r30, r31
+    SHADDX.u64 [r26:r27], out, [r30:r31].w0, shift:0x0
+    LSHIFT_OR.i32 r45, r41, 0x3020100.b11, r40           ; 2 h + u
+    LSHIFT_OR.i32 r45, r45, 0x07060504.b00, 0x0          ; 32 h + 16 u
+    IADD_IMM.i32 r31, 0x0, #16
+    LSHIFT_XOR.i32 r46, r45, 0x0.b00, r31                ; 32 h + 16 (1 - u)
+    LSHIFT_OR.i32 r48, r42, 0x3020100.b33, r45           ; + 8 e
+    LSHIFT_OR.i32 r45, r42, 0x07060504.b22, r45          ; + 64 e
+    LSHIFT_OR.i32 r46, r42, 0x07060504.b22, r46
+    IADD.u32 r50, r45, 0x0
+    SHADDX.u64 [r20:r21], [r26:r27], [r50:r51].w0, shift:0x0
+    SHADDX.u64 [r22:r23], [r26:r27], [r46:r47].w0, shift:0x0
+    SHADDX.u64 [r24:r25], [r26:r27], [r48:r49].w0, shift:0x0
+    STORE.i128.slot0.wait0 @r8:r9:r10:r11, [r20:r21], offset:0
+    STORE.i128.slot0.wait0 @r12:r13:r14:r15, [r22:r23], offset:128
+    STORE.i64.slot0.end @r16:r17, [r24:r25], offset:256

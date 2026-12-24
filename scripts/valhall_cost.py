@@ -48,6 +48,9 @@ def jobs(name, src, d):
         import valhall_swq8 as vs
         n = 4 if d.get('ROWS', 'grouped') == 'grouped' else 8
         return [('E 512', '4 slots', n // 4, lambda: vs.check(d['E'], n, 1, False, d.get('ROWS', 'grouped')))]
+    if name.startswith('xq8'):
+        import valhall_xq8 as vx
+        return [('K 2048', '8 slots', 1, lambda: vx.check(d['K'], 8, 8, 1, verbose=False))]
     if name.startswith('mvb'):
         import valhall_mvb as vm
         return [('K 2048', '32 rows x 16 k', 4 * d['K'] // 16, lambda: vm.check(32, d['K'], 4, 1, code=code, verbose=False))]

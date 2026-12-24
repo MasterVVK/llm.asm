@@ -13,8 +13,9 @@ Offline tests of the Valhall tool chain (no GPU, no network, no Docker):
    before it, a missing .reconverge, r20 with .regs 32, ...) are rejected;
 3. shaders: every variant of aarch64/shaders/shaders.txt assembles, and runs in
    scripts/valhall_emu.py with results checked against Python (the expert kernels
-   against scripts/valhall_qk.py and valhall_dq.py, swq8 against valhall_swq8.py, mvb against
-   valhall_mvb.py, aqk against valhall_aqk.py, dnh against valhall_dnh.py);
+   against scripts/valhall_qk.py and valhall_dq.py, swq8 against valhall_swq8.py, xq8 against
+   valhall_xq8.py, mvb against valhall_mvb.py, aqk against valhall_aqk.py, dnh against
+   valhall_dnh.py);
 4. emulator: a missing wait is caught at run time ("poison").
 """
 
@@ -478,6 +479,13 @@ def test_shaders(r):
                 E = E or defines['E']
                 r.check(vs.check(E, slots, seed, verbose=False, rows=rows) == 0,
                         f'{name} (E {E}, {slots} slots, seed {seed}): kernel vs the CPU steps')
+            continue
+        if name.startswith('xq8'):
+            import valhall_xq8 as vx
+            for K, slots, tokens, seed in vx.TEST_CASES:
+                K = K or defines['K']
+                r.check(vx.check(K, slots, tokens, seed, verbose=False) == 0,
+                        f'{name} (K {K}, {slots} slots of {tokens} tokens, seed {seed}): kernel vs split_rows')
             continue
         if name.startswith('probe_kmix44'):
             mask, act_wrap, act_offset = 0x7FFF, 2047, 0x11000
