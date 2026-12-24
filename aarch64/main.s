@@ -71,7 +71,7 @@
 
 
         .text
-        .global _start, srv_entries, srv_save_slot, rows_free_ab
+        .global _start, srv_entries, srv_save_slot, rows_free_ab, srv_same
 
         .macro FLAG sym, target
         mov     x0, x22
@@ -791,7 +791,13 @@ _start:
         str     x0, [x24, #O_T0]
 .Lprompt:
 39:     mov     x26, #0
-        ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
+        ldr     x0, [x24, #O_START]     // --serve: the last prompt once more: the
+        cmp     x0, x23                 // state after it is in place (srv_same),
+        b.ne    390f                    // there is nothing to run
+        bl      pr_nologits
+        mov     x26, x23
+        b       5f
+390:    ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
         cmp     x0, #1
         b.ls    4f
         ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill, of a long prompt
@@ -1965,6 +1971,12 @@ _start:
         str     xzr, [x9]
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
+        bl      pr_nologits             // (may all of them need no run? Only
+        ldr     x9, [x24, #O_MTPSPEC]   // the loop of --mtp-spec keeps the last
+        cmp     x9, #0                  // token's streams for its next one)
+        csel    x0, x0, xzr, ne
+        ADR_L   x9, srv_same
+        str     x0, [x9]
         ADR_L   x9, srv_hdr             // its talk; O_START: the tokens that
         ldr     w0, [x9, #12]           // need no run, q35_cut: a snapshot
         ldr     x1, [x24, #O_MAX_TOK]   // inside the prompt
@@ -2095,7 +2107,11 @@ _start:
 // the first entry the MTP block makes. The rows of the KV cache, QSA's block
 // keys and the MTP block's entries stay valid for the tokens this prompt has in
 // common with those run last (srv_toks); so of the states after no more tokens
-// than those (and less than n) the one after the most is taken:
+// than those (and less than n) the one after the most is taken. With srv_same it
+// may be the one after all n, when the same prompt comes again: a client that did
+// not wait for the answer, or wants another one. Nothing is run then, as the next
+// token's scores come from the last one's streams, which are kept beside each
+// state (rows_back, tk_rows), and the snapshots stay as they are.
 //   the state in place, after the last answer (srv_live): it goes into
 //     SLOT_PREV as well, for a prompt that takes another turn from there;
 //   SLOT_LAST, after the last prompt: it becomes SLOT_PREV;
@@ -2176,13 +2192,16 @@ srv_reuse:
 21:     bl      srv_forget
         orr     x22, x22, #4            // bit 2: it goes on from the last
         b       6f                      // prompt
-3:      ADR_L   x9, srv_slot            // or the snapshot after the most tokens
+3:      ADR_L   x9, srv_same            // or the snapshot after the most tokens
+        ldr     x14, [x9]
+        add     x14, x14, x23
+        ADR_L   x9, srv_slot
         mov     x21, #SRV_SLOTS
         mov     x13, #0
 4:      add     x10, x9, x13, lsl #4
         ldr     x10, [x10, #8]
         cmp     x10, x19                // of no more than the ones in common,
-        ccmp    x23, x10, #0, ls        // less than n
+        ccmp    x14, x10, #0, ls        // less than n (or n: srv_same)
         b.ls    5f
         cmp     x10, x20
         csel    x20, x10, x20, hi
@@ -2208,7 +2227,11 @@ srv_reuse:
         ldr     x1, [x9]
         mov     x0, #1
         bl      q35_snap
-        cmp     x21, #SLOT_LAST
+        cmp     x20, x23                // the last prompt once more: SLOT_PREV
+        b.ne    55f                     // stays, no snapshot inside
+        orr     x22, x22, #4
+        b       9f
+55:     cmp     x21, #SLOT_LAST
         b.ne    6f
         orr     x22, x22, #4
         ADR_L   x9, srv_slot            // SLOT_LAST's buffer is SLOT_PREV's now
@@ -3677,6 +3700,7 @@ srv_byte: .skip 8
 srv_cut:  .skip 8                       // stopped between its parts: its tokens
 srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
 srv_kept: .skip 8                       // the tokens at its start not run
+srv_same: .skip 8                       // 1: that may be all of them (srv_reuse)
 mtp_from: .skip 8                       // the first MTP entry a prompt makes
 pr_how:   .skip 8                       // 1: the prompt ran without logits
 spec_ph:  .skip 8                       // --mtp-spec: 0 between two passes, 1

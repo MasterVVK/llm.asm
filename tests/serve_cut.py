@@ -5,7 +5,7 @@ gets without a stop. The token that the stop ends with is no part of the text: n
 
 ENGINE_CMD is a command line of `asm-llm ... --serve` with a v6 or v7 file (without --serve and --dump-logits; under QEMU as
 well); IDS names a file with 24 or more tokens, of which long texts are made. RUN: the tokens of a part (RUN_TOKENS of
-aarch64/main.s: 2048, less in a build made for this test); a text has RUNS (5) times as many, and -c must hold them."""
+aarch64/main.s: 2048, less in a build made for this test); a text has RUNS (5, at least 4) times as many, and -c must hold them."""
 import hashlib, os, random, select, struct, subprocess, sys, tempfile, time
 
 IDS, FROM0, KEEP, RUN, RUNS, N = 1 << 16, 1 << 14, 1 << 13, int(os.environ.get("RUN") or 2048), float(os.environ.get("RUNS") or 5), 4
@@ -58,8 +58,8 @@ got = ask(a[RUN + 1:], N, keep=RUN + 1)
 check("the rest of the text", got[0] == want[0] and got[4] == want[4] and got[3] == RUN + 1, got)
 t = want[5] * 0.45
 for _ in range(5):                                                  # a new text each time: when the machine reads much faster than
-    b = long(RUN * RUNS); got = ask(b, N, 0, t); k = got[2]         # it did before, the byte comes after the prompt's end
-    if got[1] == 4: break
+    b = long(RUN * RUNS); got = ask(b, N, 0, t); k = got[2]         # it did before, the byte comes after the prompt's end, or in its
+    if got[1] == 4 and k + RUN < len(b): break                      # last part but one: then the next stop would have none to end
     t /= 2
 check("another text, stopped on its way", got[1] == 4 and RUN < k < len(b) and (k - 1 - got[3]) % RUN == 0, got)
 got = ask(b, 1, 0, 0)

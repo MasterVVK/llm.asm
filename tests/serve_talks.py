@@ -2,27 +2,30 @@
 """serve_talks.py REFERENCE_CMD -- ENGINE_CMD: several conversations at once (--talks) in random order: chats that go on, whose
 last question is changed, whose answers lose their thoughts or their first tokens, a chat's first question asked by somebody
 else too, texts run from their beginning (flags bit 14), questions about one document, questions read while they are typed,
-answers that go on until the cache is full, requests stopped as soon as they are sent, requests that go on after k tokens of
-a talk (flags bits 13 and 19). Every answer and the logits after its prompt are
+answers that go on until the cache is full, requests stopped as soon as they are sent, a chat's last prompt sent once more,
+requests that go on after k tokens of a talk (flags bits 13 and 19). Every answer and the logits after its prompt are
 those of the reference engine, which runs the same tokens from position 0; which talk a request gets, where it starts and what
 all the talks hold after it are what the rules at the top of aarch64/talks.s say, written down here once more (Talks).
 
 Both are command lines of `asm-llm ... --serve` with a v6 or v7 file (without --serve and --dump-logits; under QEMU as well),
 ENGINE_CMD with --talks and -c. IDS names a file with the tokens of a chat's first prompt (<|im_start|>user .. <|im_end|> ..
 <|im_start|>assistant ..), of which the texts are made. RUNS (40): the requests; SEED; for an engine built with others: SNAP:
-SRV_SNAP_MIN of main.s (64), STATE: the tokens that a snapshot counts (talks.s: tk_cost). A context of 8 k + 7 tokens and rows
+SRV_SNAP_MIN of main.s (64), STATE: the tokens that a snapshot counts (talks.s: tk_cost). NOLOGITS=1: the answers alone are
+compared, as the engines are started without --dump-logits: for v7 with --mtp-spec and --head-pq, where a prompt sent once
+more starts after all of its tokens then (main.s: srv_same). A context of 8 k + 7 tokens and rows
 of 512 bytes (--kv f16, heads of 256) put the end of a head's rows at the end of a page."""
 import hashlib, os, random, struct, subprocess, sys, tempfile
 
 FROM0, KEEP, IDS, PART, TALK = 1 << 14, 1 << 13, 1 << 16, 1 << 18, 1 << 19
 N, RUNS, SNAP = 3, int(os.environ.get("RUNS") or 40), int(os.environ.get("SNAP") or 64)
+SAME = int(os.environ.get("NOLOGITS") or 0)                         # 1: srv_same
 LAST, PREV, SYS, LIVE = "last", "prev", "sys", "live"               # the states of a talk: after so many of its tokens
 
 
 class Engine:
     def __init__(self, cmd, name):
         self.lg = os.path.join(tempfile.gettempdir(), f"serve_talks.{os.getpid()}.{name}")
-        self.p = subprocess.Popen(cmd + ["--serve", "--dump-logits", self.lg], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.p = subprocess.Popen(cmd + ["--serve"] + ([] if SAME else ["--dump-logits", self.lg]), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.old = self.u32(1)[0] == 0xFFFFFFFD                     # (the reference may be an engine without --talks)
         ready = self.u32(5) + (0, 1) if self.old else self.u32(7)
         self.ctx, self.talks = ready[1], ready[4] >> 16
@@ -49,7 +52,7 @@ class Engine:
             if t == 0xFFFFFFFE: self.u32(2); return k
             if t == 0xFFFFFFFF: end = self.u32(8 if self.old else 12); break
             self.p.stdout.read(k); out.append(t)
-        return out, hashlib.md5(open(self.lg, "rb").read()).hexdigest(), end[7], end[6] >> 8, k, end[8:], end[0]
+        return out, None if SAME else hashlib.md5(open(self.lg, "rb").read()).hexdigest(), end[7], end[6] >> 8, k, end[8:], end[0]
 
     def end(self):
         self.p.stdin.close(); rc = self.p.wait()
@@ -129,7 +132,7 @@ class Talks:
         for t in self.at:
             if t: t["common"] = common(t["ids"], ids)
         alike = [(common(t["ids"], ids), t["used"], t) for t in self.at if t and not anew]
-        state = lambda t, c: max(((t[k] if t[k] <= c and t[k] < n else 0, i, k) for i, k in enumerate((LIVE, LAST, PREV, SYS))), key=lambda x: (x[0], -x[1]))[::2]
+        state = lambda t, c: max(((t[k] if t[k] <= c and t[k] < n + SAME else 0, i, k) for i, k in enumerate((LIVE, LAST, PREV, SYS))), key=lambda x: (x[0], -x[1]))[::2]
         for c, _, t in alike:
             s, sl = state(t, c)
             if s and (s, c) > (start, c0): best, start, slot, c0 = t, s, sl, c
@@ -163,10 +166,10 @@ class Talks:
             at, on = live, True
             if not was: t[PREV] = live
         else:
-            at, k = max(((t[k] if t[k] <= c and t[k] < n else 0), k) for k in (LAST, PREV, SYS))
-            on = bool(at) and at == t[LAST]
+            at, k = max(((t[k] if t[k] <= c and t[k] < n + SAME else 0), k) for k in (LAST, PREV, SYS))
+            on = bool(at) and at in (t[LAST], n)
         for k in (LAST, PREV, SYS): t[k] = t[k] if t[k] <= c else 0
-        if on and at != live and not (was and t[PREV]): t[PREV], t[LAST] = at, 0
+        if on and at not in (live, n) and not (was and t[PREV]): t[PREV], t[LAST] = at, 0
         self.snap = None
         if anew: return t["no"], at
         if user is not None and user >= SNAP and user >= at:
@@ -240,7 +243,7 @@ def ask(what, ids, flags=0, no=None, most=N, stop=False):
 
 for i in range(RUNS):
     kind = rnd.choice(("new", "new", "paper", "on", "on", "on", "other", "other", "changed", "changed", "short", "typed", "typed new", "again", "again", "anew",
-                       "full", "stopped")) if chats else "new"
+                       "full", "stopped") + ("resent",) * (1 + 3 * SAME)) if chats else "new"
     q = USER + [NL] + (some(3, 8) if rnd.random() < 0.7 else some(20, 30))
     if kind in ("new", "paper", "typed new"):
         sy, head = rnd.choice(systems), HEAD[:-1] if SHUT is not None and rnd.random() < 0.5 else HEAD       # (thinking)
@@ -252,6 +255,10 @@ for i in range(RUNS):
     elif kind == "full":
         ids = rnd.choice(systems) + USER + [NL]; ids += some(1, 1) * (eng.ctx - len(ids) - len(HEAD) - rnd.randint(2, 6)) + HEAD
         ask("an answer until the cache is full", ids, most=0)
+        continue
+    elif kind == "resent":
+        c = rnd.choice(chats[-6:])
+        if len(c["ids"]) < eng.ctx - 9: c["out"], _, _, c["no"] = ask("the last prompt once more", c["ids"], 0, c["no"], rnd.choice((1, N, 9)))[:4]
         continue
     elif kind == "anew":
         c = rnd.choice(chats[-6:]); ids = c["ids"] + c["out"]

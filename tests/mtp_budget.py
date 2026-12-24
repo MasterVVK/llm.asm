@@ -1,7 +1,10 @@
 """Check Qwen4 MTP output limits and per-request statistics in one server.
 
 Pass the engine command with its model, --ple, --mtp and --mtp-pq options.
-Use the four-layer Qwen4 fixture with the same vocabulary as the full model.
+Use the four-layer Qwen4 fixture with the same vocabulary as the full model;
+with --head-pq the full model: the codes are made for what its last layer
+gives, and the fixture's tokens by them, with drafts, need not be those of
+the whole head, without.
 """
 
 import re

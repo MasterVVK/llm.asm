@@ -13,8 +13,9 @@
 // most of its tokens, whichever talk has it. It is run in the place of a talk whose
 // whole last question it has: the talk goes on, or its answer is asked for again
 // (the thoughts of an answer are not in the next prompt, which then goes on from a
-// state before them). Of several it is the one with the most tokens in common, and
-// that one has the state itself or at least the rows up to it. While a question is
+// state before them; the same prompt once more starts after all of its tokens, and
+// nothing is run: main.s, srv_same). Of several it is the one with the most tokens in
+// common, and that one has the state itself or at least the rows up to it. While a question is
 // being typed its text may change: then its turn's beginning is enough, unless more
 // than a little would be lost. Else the prompt is a new talk, in a free place or in
 // that of the talk that is worth the least, and begins with a copy of the rows up to
@@ -209,16 +210,19 @@ talk_held:
 
         .macro  TK_STATE off, slot              // the state after the tokens at \off
         ldr     x12, [x26, #(\off)]             // of the talk x26: no more than the x0
-        cmp     x12, x0                         // in common, less than the prompt's,
-        ccmp    x23, x12, #0, ls                // more than the best so far (x10, its
-        ccmp    x12, x10, #0, hi                // slot x11)?
+        cmp     x12, x0                         // in common, less than x15, more than
+        ccmp    x15, x12, #0, ls                // the best so far (x10, its slot x11)?
+        ccmp    x12, x10, #0, hi
         mov     x13, #\slot
         csel    x10, x12, x10, hi
         csel    x11, x13, x11, hi
         .endm
 
         .macro  TK_STATES                       // the best of them all: x10 (0: none),
-        mov     x10, #0                         // x11
+        ADR_L   x15, srv_same                   // x11. After less than the prompt's
+        ldr     x15, [x15]                      // tokens, or all (main.s: srv_same)
+        add     x15, x15, x23
+        mov     x10, #0
         mov     x11, #0
         TK_STATE TK_SLOT + 16 * SLOT_SYS + 8, SLOT_SYS
         TK_STATE TK_SLOT + 16 * SLOT_PREV + 8, SLOT_PREV

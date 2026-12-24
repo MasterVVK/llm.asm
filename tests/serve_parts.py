@@ -4,7 +4,8 @@ answer that it gets when it is sent whole, also when its text was changed on the
 
 Both are command lines of `asm-llm ... --serve` (without --serve and --dump-logits; under QEMU as well); IDS names a file with
 the tokens of a first question, 24 or more of them. Two questions of a talk, in parts and whole, against the reference
-engine's answers to the same tokens from position 0: tokens, the logits after the question, and where each run started."""
+engine's answers to the same tokens from position 0: tokens, the logits after the question, and where each run started. With
+--talks among ENGINE_CMD's options the text before a change may be kept as another talk: a run may start later then."""
 import hashlib, os, random, struct, subprocess, sys, tempfile
 
 IDS, FROM0, KEEP, PART = 1 << 16, 1 << 14, 1 << 13, 1 << 18
@@ -52,11 +53,12 @@ class Engine:
 cut = sys.argv.index("--")
 first = [int(x) for x in open(os.environ["IDS"]).read().replace(",", " ").split()]
 ref, eng, bad = Engine(sys.argv[1:cut], "ref"), Engine(sys.argv[cut + 1:], "eng"), 0
+starts = lambda got, want: got == want or "--talks" in sys.argv[cut:] and got > want > 0
 
 
 def check(what, got, want, start=None):
     global bad
-    ok = got[0] == want[0] and got[2] == want[2] and (start is None or got[1] == start)
+    ok = got[0] == want[0] and got[2] == want[2] and (start is None or starts(got[1], start))
     bad += not ok
     print(f"{what}: {'as it has to be' if ok else 'WRONG'}, {got[1]} tokens not run" + ("" if ok else f"; {got} for {want}, start {start}"), flush=True)
 
@@ -70,11 +72,11 @@ q3 = q2[:-12] + [rnd.choice(first) for _ in range(9)]; w3 = ref.ask(q3, N, FROM0
 a = len(q1) + N - 1                                                 # the tokens run after the first answer
 for n in (len(q1) // 4, len(q1) // 2, len(q1) - 3): eng.ask(q1[:n], 1, PART)
 check("the first question, read in parts", eng.ask(q1, N), w1, len(q1) - 3)
-if eng.ask(q2[:a + 4], 1, PART)[1] != a: bad += 1; print("WRONG: the second question's first part does not go on from the first answer")
+if not starts(eng.ask(q2[:a + 4], 1, PART)[1], a): bad += 1; print("WRONG: the second question's first part does not go on from the first answer")
 eng.ask(q2[:a + 11], 1, PART, keep=a + 4)
 eng.ask(q2[:a + 7] + [q1[0], q1[1], q1[2]], 1, PART)                # its text was changed
 got = eng.ask(q2[:a + 16], 1, PART)
-if got[1] != a: bad += 1; print(f"WRONG: after a change it starts after {got[1]} tokens, not after the first answer's {a}")
+if not starts(got[1], a): bad += 1; print(f"WRONG: after a change it starts after {got[1]} tokens, not after the first answer's {a}")
 check("the second question, changed on the way", eng.ask(q2, N, keep=a + 16), w2, a + 16)
 check("the same again", eng.ask(q2, N), w2, a)
 check("another one in its place", eng.ask(q3, N), w3, a)
