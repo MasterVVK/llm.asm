@@ -193,6 +193,13 @@ qsa_init:
         mov     x11, #AH_G
         mul     x9, x9, x11
         QALLOC  ah_sc, x9                       // [AH_G][quads][rows][4]
+        lsr     x9, x9, #6
+        QALLOC  ah_fl, x9                       // [AH_G][quads][blocks]
+        ldr     x9, [x19, #CTX_N_HEADS]
+        lsl     x9, x9, #2
+        mov     x11, #AH_G
+        mul     x9, x9, x11
+        QALLOC  ah_nm, x9                       // [AH_G][quads][4]
 7:      ADR_L   x26, qsa_pk                     // the blocks' keys of each layer
         mov     x12, #0                         // with an indexer (0 without)
 1:      cmp     x12, x22
@@ -211,7 +218,7 @@ qsa_init:
         cmn     x0, #4096
         b.hi    9f
         mov     x25, x0
-        .irp    sym, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR", ah_q16, ah_k16, ah_sc
+        .irp    sym, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR", ah_q16, ah_k16, ah_sc, ah_fl, ah_nm
         QRELOC  \sym
         .endr
         ADR_L   x9, qsa_st
