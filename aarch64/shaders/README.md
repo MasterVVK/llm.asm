@@ -3,10 +3,8 @@
 Hand-written shaders for the GPU of the RK3588 (Mali-G610 MP4, Valhall arch 10),
 for a driver that talks to the kernel directly (no libmali, no Mesa at run
 time). The sources are assembled offline by `scripts/valhall_asm.py`. The
-probes and the expert kernel `mm_qk` have run on the board (`mm_qk` with the
-CPU kernels' bits); `swq8` and `mm_qk`'s scatter form have been checked in the
-emulator, against the CPU's steps, so far. So has `mm_iq4_gu` (IQ4_XS gate/up
-on G8 tiles, `KERNELS.md` section 14), which has not run on the board yet.
+probes and all the kernels have run on the board, the kernels with the bits of
+the CPU's (`../results/gpu.txt`, GPU windows 6 to 11).
 
 | File | Purpose |
 |---|---|
@@ -19,7 +17,7 @@ on G8 tiles, `KERNELS.md` section 14), which has not run on the board yet.
 | `probe_kmix44.vasm` | the same with 4 rows x 4 tokens per thread, the codes loaded once, and the CPU kernels' float steps |
 | `mm_qk.vasm` | the prompt's expert matmul on G4K / G5K / G8 weights (`KERNELS.md`), bit-identical to the CPU's Q4_K / Q5_K / IQ4_XS batch kernels (`-DTYPE=iq4`: IQ4_XS gate/up, `KERNELS.md` section 14); `-DOUT=scatter` writes each slot's row where a table says (`KERNELS.md` section 13) |
 | `swq8.vasm` | SwiGLU and its int8 quantization between gate/up and down, the bytes of the CPU's `silu_mul` and `quantize_core` (`KERNELS.md` section 12) |
-| `mvb.vasm` | BF16 weight rows x f32 activation rows with the bits of the CPU's `moe_dot4_a16` and `moe_dot4_bf16`: the router's logits, PLE's projections (`KERNELS.md` section 15); checked in the emulator and against the CPU's code, not yet run on the board |
+| `mvb.vasm` | BF16 weight rows x f32 activation rows with the bits of the CPU's `moe_dot4_a16` and `moe_dot4_bf16`: the router's logits, PLE's projections (`KERNELS.md` section 15); the CPU's bits on the board (GPU window 9); `gpux.s` runs it for both |
 | `aqk.vasm` | the prompt attention's scores q · K with the bits of the CPU's `ap_scores` and `ap_scores4`: a lane per FMA chain, the DOT4SUM adds as lane exchanges (`KERNELS.md` section 16); `-DXCH=rot16` builds the exchanges from whole-warp rotations only; on the board (GPU window 10) `aqk_d256` gave the CPU's bits at about 121 G FMA/s; `gpux.s` runs it for the prompt's attention |
 | `dnh.vasm` | Gated DeltaNet's heads over a prompt pass, the state in registers, with the bits of the CPU's `dn_head_core` before its gated norm (`KERNELS.md` section 17); `-DVARIANT=csel` (`dnh`) or `reload` (`dnh_rl`); the CPU's bits on the board (GPU window 11: 11.8 ms a pass of 256 tokens, 32 heads), half of the heads in the engine (`gxdnh.s`) |
 | `common.vinc` | clock reads and the probe record (included by the probes) |

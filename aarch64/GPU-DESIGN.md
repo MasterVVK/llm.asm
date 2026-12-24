@@ -204,7 +204,7 @@ In Qwen4's 10 attention layers the scores, q · K of every token, query head and
 **Per prompt** (`gpux_abegin`, after `gpux_rbegin`). The GPU takes the prompt's attention when it runs at least 16 tokens (GX_AMIN) from a start below S, and not with `--gpu-attn-cpu`. A prompt that extends the last one (`--serve`'s snapshots) starts past position 0: the K' rows of the positions before it come from the KV cache first (`gx_akfill_item`, a pool job per layer, kv head and 64 positions).
 
 **Per pass** (`gpux_apre`, before `qa_item`). After a token's K and V went into the cache, `qa_item` writes:
-- its K' rows (`aqk_kput`), from the cache rows that `kv_store` just wrote, so with `--kv f16` the f16 values widened exactly, as `ap_cvt` gives them to the CPU's kernels; every pass of the prompt writes them, the passes left to the CPU too, for the later passes;
+- its K' rows (`aqk_kput`), from the cache rows that `kv_store` just wrote, so where the GPU has the attention of an f16 cache (Qwen3.6's) the f16 values widened exactly, as `ap_cvt` gives them to the CPU's kernels; every pass of the prompt writes them, the passes left to the CPU too, for the later passes;
 - when the pass's scores go to the GPU, its Qmix (`aqk_qput`), from its q rows after QK-norm and RoPE, where `attn_pair_item` reads them;
 - each cleaned (DC CVAC).
 
@@ -223,6 +223,7 @@ A pass's scores go to the GPU when it has at least 16 tokens, all of them below 
 **Rates.** In GPU window 10 `aqk_d256` gave the CPU's bits in every case. Qwen4's last pass of 886 tokens (222 tokens over up to 886 positions, 708 M FMA lanes) took 5.79 ms in the order `band8`, 5.87-6.00 ms in `band16` (both groups of a kv head in each) and 23.9 ms token after token; the last pass of 2048 tokens 16.7 ms in both band orders and 140 ms token after token: about 121 G FMA/s. The threads compute the scores at about 42 G FMA/s on the four A76. So the GPU computes all 4 groups of a pass, and the pool should wait only for a pass's first job: each later group comes well before the pool is done with the softmax and the sums of the group before. The board has not run the engine's path yet.
 
 **The threads' scores** (the CPU's path) run instead:
+- for Qwen4 with `--kv f16`, whose attention `attnh.s` computes on the threads in half precision (`gx_ainit` then makes none of these buffers);
 - without `aqk_d256`, without `--gpu` or a device, with `--gpu-attn-cpu` (a `--serve` request: bit 9 of its flags with bit 15);
 - for prompts of fewer than 16 tokens (`--mtp-spec`'s passes among them), for passes of fewer than 16 tokens (a prompt's last tokens), and past S (QSA's sparse attention, or past 4096 positions);
 - with `--gpu-check`, which compares the two;

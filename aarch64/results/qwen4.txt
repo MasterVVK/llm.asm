@@ -1357,3 +1357,184 @@
 #   T 1.0    1141   3157  24934    73 of 3072    4.2e-5
 #   T 1.5    3288   9905  45789   373 of 3072    1.2e-4
 # With the thresholds of greedy decode it would be 7.9e-5, 1.2e-3 and 6.6e-3.
+# With penalties, computed in the same way for two draws of 200 of the 641 recorded answers (39,100 places; the
+# thresholds were fitted on these recordings): places where the codes miss the whole head's token in greedy decode:
+#   none, presence 0.2                                          0
+#   presence 0.5, 1.0, 1.5 and 2.0                              1 each
+#   frequency 0.5 and 1.0, presence 1.0 with frequency 0.5      2 each
+# and the likelihood that a token is drawn (top-k 20, top-p 0.95) which the list lacks: 1.5e-5 at T 0.7, 1.3e-5
+# at T 1.0, 2.4e-5 at T 0.7 with presence 1.5.
+#
+# The attention of a long text (window 166): its core alone on random rows of Qwen4's shape (16 query heads of
+# 256 values on 2 kv heads; past the budget 512 blocks of 4 rows a token, chosen by the indexer's 4 query heads,
+# the tokens' queries to it 60% the same; a head has some ten blocks with more than 1/64 of its weight, as in the
+# model's texts, 95% of them the same for the tokens of a pass), 64 tokens a pass, four A76 at 2304 MHz, the
+# DRAM's clock left to its governor after 0.6 s of this load, the SoC at 50 to 61 C; us a token and layer,
+# means of two runs: as published before (an f32 cache, groups of 8 tokens over the union of their rows; within
+# the budget of 2,048 rows all the pass at once), now with that cache (past the budget each token over its own
+# rows), and with an fp16 cache (in half precision, groups of 32 tokens):
+# first position               512   1536   3072   8192  20480  49152
+#   before                     100    290    598    930   1296   1575
+#   now, --kv f32              100    290    449    537    679    816
+#   now, --kv f16               74    169    220    245    299    370
+# In an answer, whose tokens went over their own rows before too, with the f32 and the fp16 cache: one token
+# after 20,480 positions 1240 and 756, a pass of 4 (3 drafts) 694 and 428; after 1,536, 314 and 180.
+# All 18 runs gave the emulator's outputs bit for bit.
+#
+# What the roundings cost, one at a time: the exact calculation of scripts/ref_q4.py with one thing changed,
+# against the exact one without it, 2,485 positions of the answers of ten of the chats above. Mean KL
+# divergence, and the share of positions with the same most likely token:
+#   K and V rounded to fp16                               0.0021 +-0.0009   99.4%
+#   and the attention computed in fp16, as --kv f16 does  0.0053 +-0.0028   98.8%
+#   the same with one fp16 sum for every score (in no
+#   release)                                              0.0097 +-0.0034   98.0%
+#   the shared expert's rows in 6 bits, not Q8_0          0.0176 +-0.0025   97.4%
+#   the fused projections' in 6 bits                      0.0211 +-0.0025   96.3%
+#   O's in 6 bits                                         0.0235 +-0.0021   96.5%
+#   the mixers' (down and up) in 6 bits                   0.0247 +-0.0025   96.8%
+#   all four in 6 bits, what the overlay holds            0.0296 +-0.0041   96.3%
+# A slice of 4 layers had shown next to nothing of what those sums cost (1.1e-5 against the f32 cache with the
+# rows alone, 1.5e-5 with both); the whole model did.
+# Over a plain text of 4,134 tokens (3,985 of its positions) the figures are larger and less sharp: an expert
+# chosen otherwise at a near tie moves everything after it. Mean KL divergence and the same most likely token:
+#   K and V with 7 bits more than fp16 has                0.034             94.9%
+#   K and V rounded to fp16                               0.075             92.7%
+#   and the attention computed in fp16                    0.087             92.2%
+#   the same with one fp16 sum for every score            0.307             85.8%
+#
+# A long text with the new attention (window 160, with the fp16 sums of window 161) and with the build before
+# it (window 158), both --serve --npu --npu-mem 0 --kv f16 -t 4 on cpu0-7, the overlay, the MTP block of window
+# 119, three drafts (-c 24576, before 65536). A Russian document in ten requests of about 2,000 new tokens, each
+# from 66 C (the waits are not counted; the board's fan stood still in 158, it seems):
+# tokens before              0    1971    3975    5892    7970    9939   11815   13584   15597   17744
+# new tokens              1971    2004    1917    2078    1969    1876    1769    2013    2147    2006
+# seconds, before        18.55   25.27   26.14   29.72   29.08   28.75   28.12   34.75   35.44   34.17
+#   now                  16.57   19.83   18.47   20.47   19.24   18.69   18.30   20.65   21.84   20.88
+# tok/s, before          106.2    79.3    73.3    69.9    67.7    65.3    62.9    57.9    60.6    58.7
+#   now                  119.0   101.1   103.8   101.5   102.3   100.3    96.7    97.5    98.3    96.1
+# 19,750 tokens in 194.9 s, before 290.0: 101.3 tok/s against 68.1.
+# Answers after 4 and 16 thousand tokens, tok/s, before in brackets: of 128 tokens 16.25 (15.95) and 14.04 (13.40), of
+# 23 and 30 tokens 17.06 (18.63) and 18.89 (18.61), of 28 and 31 16.91 (16.74) and 17.28 (17.04); the first word
+# after 0.92 to 0.99 s.
+# The build before read the document on to 51,781 tokens, 26 requests in 879 s: 56.6 tok/s from 20 to 32 thousand,
+# 53.2 from there; answers after 32 thousand 13.58 tok/s, the first word after 1.20 to 1.36 s. Six facts
+# hidden in the text at 4, 16 and 32 thousand tokens were asked for: all six answers were right. In use after a
+# request: 25 KB for each token of the text; what the passes had taken beside it was free again.
+#
+# Words in other letters (window 160): --keep-script 2.5 with the fp16 cache against the f32 cache without the
+# option (window 159), 20 questions in Russian (8 with a document full of part numbers), greedy, answers of at most
+# 160 tokens: 2,731 tokens at 16.13 tok/s, 2,696 at 16.37. 4 answers are the same token by token.
+# Five words in other letters that did not belong there stood in four of the answers without the option (credited,
+# workers, Acceptable, one glued to a Russian word, one in Chinese), none in the answers with it; names and terms
+# (Zabbix, NTC, WPA3) stay. All 60 part numbers and figures of the eight answers on documents are in the documents.
+# The fp16 cache alone changes answers too, so the texts that differ are not the option's work only.
+# The first version of the option's rules (window 159, the f32 cache, 40 questions with it and without): 32 answers the same token
+# by token; of six words that did not belong there one was left; an answer took 0.8% longer.
+# By the exact logits: 98 answers of the model (Russian chats and questions, code), 21,296 places where the option acts. There 40 tokens
+# of the texts count less; B = 2.5 changes 33 of them: 26 words that did not belong there, all that these answers have, and 7 right
+# ones (DevOps, Weather REST API, RuToken, email, embedded, Elite, WebAssembly). At 21 of the 26 places the word in other letters is
+# the likeliest token in the exact calculation too, 0.2 to 2.4 nats above the best one that does not count less.
+#
+# The LM head from the model's file (24 December; --head-pq and drafts: no copy of its 398 MiB). Half of the head, 123,904 rows, four
+# A76, ms, from a copy in memory and from the file's rows (in memory too): 648 groups of 4 rows 0.32 and 0.37, all rows for one x 8.9
+# and 10.2, for four x 13.4 and 16.9. The exact logits that a token needs, 4,022 places in the answers of 20 Russian chats: 146 rows,
+# 132 of them among the 16,384 most frequent ones (26 MiB).
+#
+# A question read while it is typed (window 160): the first word after the question sent whole, and after its last
+# part when the parts before it were read as they came:
+# tokens of the prompt      64      78     128     236     176
+# whole, s                 1.13    1.35    1.63    2.51    2.02
+# parts                       6      13      23       2       2
+# the longest part, s      0.88    0.89    0.90    1.60    1.49
+# the rest, tokens           10      10      12      40      20
+# after the rest, s        0.37    0.36    0.43    0.91    0.59
+# The 24 tokens of the answer are the same in 3 of 5.
+# Most SoC 83.1 C, A76 86.7 C, the A76 at 2304 MHz or more, min available 7327 MB.
+#
+# The same document with the attention's sums of now (window 162; --talks 3, -c 65536), and with those of window 160:
+# tokens before              0    1971    3975    5892    7970    9939   11815   13584   15597   17744
+# seconds, 160           16.57   19.83   18.47   20.47   19.24   18.69   18.30   20.65   21.84   20.88
+#   now                  19.78   21.03   19.26   21.27   19.88   20.73   19.00   21.25   23.71   22.91
+# tok/s now               99.7    95.3    99.5    97.7    99.1    90.5    93.1    94.7    90.6    87.6
+# 19,750 tokens in 208.8 s: 94.6 tok/s (194.9 s and 101.3 in window 160, 290.0 s and 68.1 in window 158).
+#
+# Several conversations (window 162, --talks 3): how long the first word of an answer takes when others have asked in between;
+# after it what is kept: conversations, tokens, MiB:
+#                                                              prompt    run  first word, s    kept
+#   a question about the document, nobody in between            19787     37    0.98   1  19815   579
+#   somebody else's text of 1,750 tokens                         1750   1750   14.47   2  21605   683
+#   the question about the document again                       19787     37    1.07   2  21605   683
+#   a chat with instructions                                      556    556    5.50   3  22185   823
+#   the next question about the document                        19845     30    1.27   3  22239   824
+#   the chat goes on                                              610     31    1.26   3  22293   889
+#   a new chat with the same instructions                         549     26    1.72   3  22232   824
+#   a short question of somebody else                              47     47    2.63   3  21730   749
+#   a question about the second text                             1821     32    1.54   3  21785   814
+#   the last question about the document again                  19845     30    0.96   3  21785   814
+# Without --talks the third line would read 19,787 tokens again: 209 s. Least memory available after an answer: 7,748 MB.
+#
+# Two texts that do not fit together (-c 4352 --talks 2, an f32 cache): the second one made the first be given up; asked for again
+# that one was read from its beginning, with the same logits.
+#
+# How close the engine comes to the exact calculation of the model with an f16 cache (window 162; the exact file, no overlay; the prompt by the NPU,
+# the answer by the CPU), beside the f32 cache: mean KL divergence, and the share of positions with the same most likely token:
+#                                                        f32 cache                  f16 cache
+#   the answers of 20 Russian chats, 4,002 positions      0.0271 +-0.0027  96.4%     0.0291 +-0.0033  96.1%
+#   a plain text of 4,134 tokens, within the budget       0.1537 +-0.0200  88.1%     0.1492 +-0.0184  87.8%
+#   the same text past the budget of 2,048 rows           0.1814 +-0.0342  88.9%     0.1741 +-0.0236  89.3%
+#   its last 128 tokens, by the CPU                       0.0196 +-0.0014  95.3%     0.0209 +-0.0039  96.1%
+#   the whole text by the NPU, 3,985 positions            0.1673 +-0.0206  88.5%     0.1614 +-0.0155  88.6%
+# The plain text is that hard for the model itself: the exact calculation with its inputs rounded as on the NPU's way (fp16, the experts'
+# in int8; the f32 cache) is as far from the one without: 0.1738 +-0.0181, 88.8%, and its errors go with the board's place by place
+# (a correlation of 0.79 between their logarithms).
+# By chats the f16 cache is +0.0026 +-0.0014 in KL and -0.28 +-0.32% in the most likely token from the f32 one (f32: window 156).
+#
+# With the frequent rows of the LM head in the engine's own memory (window 164; -c 65536 --talks 3 --kv f16, the 6-bit
+# overlay, the short codes, --keep-script 2.5, drafts by the model's own MTP block).
+# The document of windows 158 to 162 again:
+# tokens before              0    1971    3975    5892    7970    9939   11815   13584   15597   17744
+# seconds, 162           19.78   21.03   19.26   21.27   19.88   20.73   19.00   21.25   23.71   22.91
+#   now                  16.62   19.07   18.74   22.36   19.29   18.92   18.61   21.26   22.86   21.41
+# tok/s now              118.6   105.1   102.3    93.0   102.1    99.1    95.0    94.7    93.9    93.7
+# 19,750 tokens in 199.1 s: 99.2 tok/s. Before: 208.8 s and 94.6 in window 162 (its build read the LM head's
+# rows from the file: half of the requests waited 1 to 2 s for pages that had been taken back),
+# 194.9 s and 101.3 in window 160, 290.0 s and 68.1 in window 158.
+#
+# Prompts, seconds, one token out: the pages of the n-gram table not in memory (eMMC), and in it:
+# prompt tokens             34     250     556     886
+# table on the disk       0.87    2.84    5.35    7.56
+#   in memory             0.87    2.66    4.95    7.52
+# tok/s in memory         38.9    93.9   112.4   117.8
+#
+# A question about the document four times (at most 40 tokens of the answer):
+#   after the document                                             first word 1.00 s, 16.09 tok/s
+#   again                                                          first word 0.99 s, 17.30 tok/s
+#   after the pages of the model's file were put out of memory     first word 0.99 s, 12.72 tok/s
+#   once more                                                      first word 0.95 s, 17.48 tok/s
+#
+# Answers of 128 tokens, tok/s:
+#   Russian 12.82, again 13.76; code 18.80; English 14.17
+#   Russian after the file's pages were put out of memory: first word 1.01 s, 11.64 tok/s
+#   Russian after two minutes without a request: first word 0.95 s, 14.32 tok/s
+# Least memory available after an answer: 7,761 MB.
+#
+# The rows of the LM head that are not among the frequent ones asked for together (window 165; the settings of window 164).
+# Answers of 128 tokens, tok/s, by the build of window 164 and by the new one; the tokens are the same:
+#                                                                   before     now
+#   Russian, the pages of the model's file put out of memory (3)     11.86   13.47
+#   English, the same (2)                                            13.25   14.07
+#   code, the same                                                   17.99   18.67
+#   Russian, the pages in memory (2)                                 13.68   14.12
+#   English (2)                                                      14.12   14.48
+#   code                                                             18.91   19.39
+# Page faults that waited for the disk in an answer after the pages were put out: Russian 1,850 before, 180 now.
+#
+# 20 Russian questions of a chat (at most 160 tokens of an answer), drafts by the model's own MTP block and by one trained
+# further on answers of this model (not published); the tokens are the same:
+#                                   own block    trained further
+#   tokens a second, all answers        16.29        16.96
+#   the slowest answer                  14.11        14.95
+#   the fastest                         20.39        21.00
+# The gain of an answer: +3.9% (the error of the mean: 0.6).
+# First word: 1.01 to 2.82 s for questions of 53 to 236 tokens, the n-gram table's pages not in memory.
+# Least memory available: 8,318 MB.
