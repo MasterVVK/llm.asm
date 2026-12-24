@@ -49,7 +49,8 @@
         .equ O_SMP,     336             // --temp and the others: SMP_* (sample.s)
         .equ O_SEEDED,  368             // 1: --seed was given
         .equ O_KEEP,    376             // f32 --keep-script (script.s; 0: off)
-        .equ O_SIZE,    384
+        .equ O_TALKS,   384             // --talks (talks.s; 0: one)
+        .equ O_SIZE,    400
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
         .equ SMP_TOPK_DEF, 20           // --top-k's and --top-p's defaults (with
@@ -59,14 +60,10 @@
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
-        .equ SLOT_LAST, 0                       // srv_slot: after the last prompt,
-        .equ SLOT_PREV, 1                       // before it or in the middle of it,
-        .equ SLOT_SYS,  2                       // before the first turn of a user
-        .equ SRV_SLOTS, 3
         .equ SRV_SNAP_MIN, 64                   // a snapshot inside a prompt saves the
                                                 // next ones at least these tokens
-        .equ SRV_PART,  18                      // the flags' bit of a part of a question
-        .equ SRV_FLAGS, 19                      // the bits of the flags that are in use
+        .equ SRV_TALK,  19                      // that of a talk's number
+        .equ SRV_FLAGS, 20                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
         .equ RUN_TOKENS, 2048                   // pr_part: tokens of a long prompt run
@@ -74,7 +71,7 @@
 
 
         .text
-        .global _start
+        .global _start, srv_entries, srv_save_slot, rows_free_ab
 
         .macro FLAG sym, target
         mov     x0, x22
@@ -255,6 +252,7 @@ _start:
         FLAG    flg_freq, .Lopt_freq
         FLAG    flg_seed, .Lopt_seed
         FLAG    flg_keep, .Lopt_keep
+        FLAG    flg_talks, .Lopt_talks
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -505,6 +503,12 @@ _start:
 .Lopt_tokenize:
         mov     x0, #1
         str     x0, [x24, #O_TOKENIZE]
+        b       .Lnext
+.Lopt_talks: NEXT_INT                   // --talks <n>
+        sub     x9, x0, #1
+        cmp     x9, #TALKS_MAX
+        b.hs    .Lbad_num
+        str     x0, [x24, #O_TALKS]
         b       .Lnext
 .Lopt_kv: NEXT_ARG x22               // --kv f16 | f32
         mov     x0, x22
@@ -1706,7 +1710,10 @@ _start:
         // split for a full pass, the NPU's K and V for a prompt up to the KV
         // length); then each request read from stdin runs from position 0
         // through the prefill and decode above, its tokens streamed to
-        // stdout, until stdin closes. Frames of little-endian u32 (fields
+        // stdout, until stdin closes. In v6 and v7 only what follows the
+        // furthest state there is of an earlier prompt (srv_reuse), of one
+        // conversation or of several (--talks: talks.s), whose numbers the
+        // end frames give. Frames of little-endian u32 (fields
         // in the order given; scripts/serve.py):
         //   request  "REQ1", text bytes, max tokens (0: MAX_GEN_TOKENS),
         //            flags, the text: chat template applied, special
@@ -1722,7 +1729,9 @@ _start:
         //            bit 13: v6 and v7, the text begins with a u32 k: the
         //            prompt is the first k tokens of the last prompt and its
         //            answer (an end token not among them), then the text's;
-        //            bit 14: v6 and v7, from position 0 whatever states are
+        //            bit 19 with it: after the k comes the number of the talk
+        //            whose tokens they are; bit 14: v6 and v7, from position 0
+        //            whatever states are
         //            there; bit 17: before the text (not in its bytes) come
         //            SMP_SZ bytes, how its tokens are drawn (constants.s:
         //            SMP_*), else as given at start; bit 18: v6 and v7, the
@@ -1730,19 +1739,26 @@ _start:
         //            the most tokens): it is run for the longer one that comes
         //            next, and the state before the question stays for one that
         //            was changed
-        //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
-        //            attention on the NPU, threads (bits 0-7) and SRV_FLAGS,
-        //            the flags' bits it knows (bits 8-15): once, after start
+        //   ready    0xfffffffc (0xfffffffd: frames without what the talks
+        //            hold), vocabulary, KV length, NPU, the prompt's
+        //            attention on the NPU, threads (bits 0-7), SRV_FLAGS, the
+        //            flags' bits it knows (bits 8-15), and the talks it can
+        //            keep (from bit 16 on; v1 to v5: 0), the bytes of a
+        //            token's rows and of a snapshot: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
         //   end      0xffffffff, stop (0 end token, 1 max tokens, 2 KV
         //            cache full, 3 stopped, 4 stopped while the prompt was
         //            read), prompt tokens (4: those run), generated tokens,
-        //            prefill and decode ns (u64 each), NPU in the prompt, 0
-        //            (u32: the tokens at its start that were not run, as a
-        //            state after them was there: srv_reuse)
+        //            prefill and decode ns (u64 each), NPU in the prompt (bit
+        //            0) and the talk's number (from bit 8 on; v1 to v5: 0),
+        //            the tokens at its start that were not run, as a state
+        //            after them was there; the talks that are kept now, their
+        //            tokens, their snapshots, and how many had to go for this
+        //            prompt
         //   error    0xfffffffe, code (1 no tokens, 2 more than the KV cache
         //            holds, 3 text over SRV_TEXT_MAX bytes, 4 no k tokens to go
-        //            on from, 5 a flag it does not know), prompt tokens, 0
+        //            on from or no such talk, 5 a flag it does not know), prompt
+        //            tokens, 0
         // A byte written to stdin during decode stops it after that token, one
         // during a long prompt of v6 and v7 after the part that runs (pr_part;
         // any byte but 'R': one that comes after the end is skipped).
@@ -1764,27 +1780,12 @@ _start:
         ADR_L   x10, gx_noat
         ldr     x0, [x10]
         str     x0, [x9, #16]
-        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: the snapshots of the state
-        cbz     x0, 1f                  // (srv_slot) and the tokens whose rows
-        bl      q35_snap_bytes          // the KV cache holds
-        add     x19, x0, #63
-        and     x19, x19, #~63
-        mov     x0, #SRV_SLOTS
-        mul     x0, x0, x19
-        mov     x1, #(MAX_PROMPT_TOKENS * 4)
-        add     x0, x0, x1
-        bl      sys_mmap_anon
-        cmn     x0, #4096
-        b.hi    1f                      // no memory: every prompt from 0
-        ADR_L   x9, srv_slot
-        mov     x10, #0
-2:      stp     x0, xzr, [x9], #16
-        add     x0, x0, x19
-        add     x10, x10, #1
-        cmp     x10, #SRV_SLOTS
-        b.lo    2b
-        ADR_L   x9, srv_toks
-        str     x0, [x9]
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: the snapshots of the state and
+        cbz     x0, 1f                  // the tokens whose rows the KV cache
+        ldr     x0, [x24, #O_TALKS]     // has, for each talk
+        cmp     x0, #0
+        cinc    x0, x0, eq
+        bl      talk_init
 1:      ADR_L   x9, srv_save            // the state each prompt starts from
         ldr     x0, [x24, #O_BATCH]
         ldr     x1, [x24, #O_MERGE]
@@ -1797,7 +1798,7 @@ _start:
         cbz     x1, 1f
         bl      npu_prompt_save         // x0: the attention on the NPU
 1:      ADR_L   x9, srv_rec
-        movn    w10, #2
+        movn    w10, #3
         ldr     x11, [x25, #CTX_VOCAB_SIZE]
         stp     w10, w11, [x9]
         ldr     x11, [x25, #CTX_MAX_SEQ]
@@ -1808,10 +1809,17 @@ _start:
         ldr     x12, [x12]
         mov     w13, #(SRV_FLAGS << 8)
         orr     w12, w12, w13
+        ADR_L   x13, tk_n
+        ldr     x13, [x13]
+        orr     w12, w12, w13, lsl #16
         stp     w0, w12, [x9, #16]
+        ADR_L   x12, tk_cost
+        ldr     x11, [x12]
+        ldr     x12, [x12, #16]
+        stp     w11, w12, [x9, #24]
         mov     x0, #1
         mov     x1, x9
-        mov     x2, #24
+        mov     x2, #32
         bl      sys_write_all
 .Lsrv_loop:
         mov     x0, #0                  // up to the 'R' of a header (a stop
@@ -1864,9 +1872,6 @@ _start:
         ubfx    w11, w10, #11, #1       // --head-pq unless bit 11 with it
         and     w11, w11, w10, lsr #15
         ADR_L   x14, sure_off
-        str     x11, [x14]
-        ubfx    w11, w10, #13, #1       // the text after tokens of the last one
-        ADR_L   x14, srv_keep
         str     x11, [x14]
         ADR_L   x11, gx_share
         str     x12, [x11]
@@ -1936,8 +1941,12 @@ _start:
         str     xzr, [x9]
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
-        bl      srv_reuse               // O_START: the tokens that need no run,
-        ldr     x0, [x24, #O_START]     // q35_cut: a snapshot inside the prompt
+        ADR_L   x9, srv_hdr             // its talk; O_START: the tokens that
+        ldr     w0, [x9, #12]           // need no run, q35_cut: a snapshot
+        ldr     x1, [x24, #O_MAX_TOK]   // inside the prompt
+        bl      talk_pick
+        bl      srv_reuse
+        ldr     x0, [x24, #O_START]
         ADR_L   x9, srv_kept
         str     x0, [x9]
         ADR_L   x9, srv_cut
@@ -2032,12 +2041,19 @@ _start:
         stp     x0, x1, [x9, #16]
         ADR_L   x10, g_npu_on
         ldr     x10, [x10]
+        ADR_L   x11, tk_here            // the talk's number beside it
+        ldr     x11, [x11, #TK_NO]
+        orr     w10, w10, w11, lsl #8
         ADR_L   x11, srv_kept
         ldr     x11, [x11]
         stp     w10, w11, [x9, #32]
+        bl      talk_held
+        ADR_L   x9, srv_rec
+        stp     w0, w1, [x9, #40]
+        stp     w2, w3, [x9, #48]
         mov     x0, #1
         mov     x1, x9
-        mov     x2, #40
+        mov     x2, #56
         bl      sys_write_all
         bl      srv_trim
         b       .Lsrv_loop
@@ -2049,8 +2065,9 @@ _start:
         mov     x0, #0
         b       sys_exit_group
 
-// void srv_reuse(void): --serve, v6 and v7: O_START = the tokens at the start
-// of this prompt (n = x23 of them in CTX_BUF_PROMPT) that need no run, mtp_from
+// void srv_reuse(void): --serve, v6 and v7, in the talk that talk_pick has put in
+// place: O_START = the tokens at the start of this prompt (n = x23 of them in
+// CTX_BUF_PROMPT) that need no run, mtp_from
 // the first entry the MTP block makes. The rows of the KV cache, QSA's block
 // keys and the MTP block's entries stay valid for the tokens this prompt has in
 // common with those run last (srv_toks); so of the states after no more tokens
@@ -2069,7 +2086,7 @@ _start:
 // 16 of them into SLOT_PREV (prompts of one beginning). Flags bit 14: from
 // position 0, and no snapshots. While a question is being typed (flags bit 18:
 // this prompt is a part of it, srv_part: the last one was) SLOT_PREV stays what
-// it was before the first part. x23-x25 as in main.
+// it was before the first part, unless it has none. x23-x25 as in main.
 srv_reuse:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -2101,7 +2118,13 @@ srv_reuse:
 10:     ADR_L   x9, srv_slot
         ldr     x10, [x9, #(SLOT_LAST * 16 + 8)]
         cmp     x15, x10
-        csel    x14, x15, x10, hi       // the tokens whose rows are there
+        csel    x14, x15, x10, hi       // the tokens whose rows are there (in a
+        ldr     x10, [x9, #(SLOT_PREV * 16 + 8)] // new talk: up to the state that
+        cmp     x14, x10                // it begins with)
+        csel    x14, x14, x10, hi
+        ldr     x10, [x9, #(SLOT_SYS * 16 + 8)]
+        cmp     x14, x10
+        csel    x14, x14, x10, hi
         cmp     x14, x23
         csel    x14, x14, x23, lo
         ldr     x12, [x25, #CTX_BUF_PROMPT]
@@ -2163,12 +2186,14 @@ srv_reuse:
         bl      q35_snap
         cmp     x21, #SLOT_LAST
         b.ne    6f
+        orr     x22, x22, #4
         ADR_L   x9, srv_slot            // SLOT_LAST's buffer is SLOT_PREV's now
-        ldp     x10, x11, [x9, #(SLOT_LAST * 16)]
-        ldr     x12, [x9, #(SLOT_PREV * 16)]
+        ldp     x12, x13, [x9, #(SLOT_PREV * 16)]
+        cbz     x13, 61f                // (while a question is being typed when
+        tbnz    x22, #0, 6f             // that has none: a talk gives up one of two)
+61:     ldp     x10, x11, [x9, #(SLOT_LAST * 16)]
         stp     x10, x11, [x9, #(SLOT_PREV * 16)]
         stp     x12, xzr, [x9, #(SLOT_LAST * 16)]
-        orr     x22, x22, #4
 6:      ADR_L   x9, g_chat              // a snapshot before the first turn of a
         ldr     w10, [x9]               // user (<|im_start|>user)?
         ldr     w11, [x9, #16]
@@ -2198,6 +2223,10 @@ srv_reuse:
         mov     x1, x20
         bl      srv_save_slot
 8:      cbnz    x22, 9f
+        ADR_L   x9, tk_common           // (a new talk: with any other one)
+        ldr     x9, [x9]
+        cmp     x19, x9
+        csel    x19, x19, x9, hi
         mov     x13, #SRV_SNAP_MIN      // or at the end of the common ones, if
         mov     x16, #SLOT_PREV         // it does not end there?
         and     x15, x19, #~15
@@ -2244,42 +2273,47 @@ srv_save_slot:
         b       q35_snap
 
 // uint64 srv_front(void) -> x0: with flags bit 13 the first k tokens of the last
-// prompt and its answer into CTX_BUF_PROMPT and k, the text's first u32 (x22 and
-// x19 without it), or -1 when there are fewer; without it 0. x22 = the text. Leaf.
+// prompt and its answer (with bit SRV_TALK of the talk whose number comes next)
+// into CTX_BUF_PROMPT and k, the text's first u32 (x22 and x19 without them), or
+// -1 when there are fewer, or no such talk; without it 0. x22 = the text.
 srv_front:
+        stp     x29, x30, [sp, #-32]!
+        stp     x20, x21, [sp, #16]
         ADR_L   x22, srv_text
         mov     x0, #0
-        ADR_L   x9, srv_keep
-        ldr     x9, [x9]
-        cbz     x9, 9f
-        mov     x0, #-1
-        ADR_L   x9, srv_toks
-        ldr     x10, [x9]
-        cbz     x10, 9f
+        ADR_L   x9, srv_hdr
+        ldr     w20, [x9, #12]
+        tbz     w20, #13, 9f
+        ADR_L   x0, tk_here
         cmp     x19, #4
-        b.lo    9f
-        ldr     w11, [x22], #4
+        b.lo    8f
+        ldr     w21, [x22], #4
         sub     x19, x19, #4
-        ADR_L   x9, srv_slot            // the prompt's, and the answer's when
-        ldr     x12, [x9, #(SLOT_LAST * 16 + 8)] // its state is there
-        ADR_L   x9, srv_live_n
-        ldr     x13, [x9]
-        ADR_L   x9, srv_all_n
-        ldr     x9, [x9]
-        cmp     x13, #0
-        csel    x12, x9, x12, ne
-        cbz     x11, 9f
-        cmp     x11, x12
-        b.hi    9f
-        mov     x0, x11
+        tbz     w20, #SRV_TALK, 1f
+        cmp     x19, #4
+        b.lo    8f
+        ldr     w0, [x22], #4
+        sub     x19, x19, #4
+        bl      talk_find
+        cbz     x0, 8f
+1:      ldr     x10, [x0, #TK_TOKS]     // (0: no memory for them)
+        ldr     x12, [x0, #TK_ALL]
+        cbz     x10, 8f
+        cbz     x21, 8f
+        cmp     x21, x12
+        b.hi    8f
         ldr     x11, [x25, #CTX_BUF_PROMPT]
-        mov     x12, #0
-1:      ldr     w13, [x10, x12, lsl #2]
-        str     w13, [x11, x12, lsl #2]
-        add     x12, x12, #1
-        cmp     x12, x0
-        b.lo    1b
-9:      ret
+        mov     x0, #0
+2:      ldr     w13, [x10, x0, lsl #2]
+        str     w13, [x11, x0, lsl #2]
+        add     x0, x0, #1
+        cmp     x0, x21
+        b.lo    2b
+        b       9f
+8:      mov     x0, #-1
+9:      ldp     x20, x21, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
 
 // void srv_live(void): --serve, v6 and v7, at the end of an answer: the state
 // in place as after srv_live_n tokens, the last prompt's and all of the
@@ -2433,6 +2467,21 @@ srv_trim:
         add     x9, x23, x28            // the prompt's and the answer's rows
         cmp     x9, #ROWS_KEPT
         b.ls    9f
+        ADR_L   x9, srv_live_n
+        ldr     x0, [x9]                // (no state in place kept: the prompt's)
+        cmp     x0, #0
+        csel    x0, x0, x23, ne
+        bl      srv_entries
+        bl      rows_back
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// void srv_entries(uint64 n x0): --serve, v7 when the MTP block drafts: its
+// entries of the first n tokens of srv_toks (a state's) that are missing, but the
+// last one's, which waits for the next token
+srv_entries:
+        cbz     x0, 1f
+        sub     x2, x0, #1
         ADR_L   x9, srv_toks
         ldr     x0, [x9]
         ADR_L   x9, spec_mtp
@@ -2440,11 +2489,6 @@ srv_trim:
         cmp     x0, #0
         ccmp    x9, #0, #4, ne
         b.eq    1f
-        ADR_L   x9, srv_live_n          // up to the last token of the state in
-        ldr     x2, [x9]                // place, whose entry waits for the next
-        cmp     x2, #0                  // token (none kept: the prompt's)
-        csel    x2, x2, x23, ne
-        sub     x2, x2, #1
         ADR_L   x9, srv_mfrom
         ldr     x1, [x9]
         cmp     x1, x2
@@ -2454,10 +2498,8 @@ srv_trim:
         str     xzr, [x9]
         ADR_L   x9, tp_little_off       // (on every thread of the pool)
         str     xzr, [x9]
-        bl      mtp_prefill
-1:      bl      rows_back
-9:      ldp     x29, x30, [sp], #16
-        ret
+        b       mtp_prefill
+1:      ret
 
 // void rows_back(void): v6 and v7: the rows of the prompt's per-token buffers
 // from ROWS_KEPT on go back to the system. They are indexed by position and take
@@ -3114,7 +3156,9 @@ srv_snapshot:
         ADR_L   x9, srv_slot
         add     x9, x9, x11, lsl #4
         str     x10, [x9, #8]
-2:      mov     x0, #SLOT_LAST
+2:      ADR_L   x9, srv_all_n
+        str     x23, [x9]
+        mov     x0, #SLOT_LAST
         mov     x1, x23
         bl      srv_save_slot
         ADR_L   x9, srv_toks
@@ -3407,6 +3451,7 @@ flg_pres:  .asciz "--presence-penalty"
 flg_freq:  .asciz "--frequency-penalty"
 flg_seed:  .asciz "--seed"
 flg_keep:  .asciz "--keep-script"
+flg_talks: .asciz "--talks"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
@@ -3529,6 +3574,7 @@ msg_usage:
         .ascii "                       chunks of <n> tokens (default 32, at most 64; 0: on the CPU)\n"
         .ascii "  --hold <file>        Before the prompt (after the load), wait until <file> exists (at most 10 minutes)\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
+        .ascii "  --talks <n>          With --serve (.asmbin v6, v7): n conversations that take turns, none read again (1-16; 1)\n"
         .ascii "  --overlay <file>     Pages over the model file's, e.g. its dense weights in 6 bits (scripts/make_overlay.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"
@@ -3598,19 +3644,9 @@ srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_n
 srv_hdr:  .skip 16                      // a request's header
 srv_gpu0: .skip 24                      // gx_share, gx_check, gx_noat given at start
 srv_ids:  .skip 8                       // 1: the request's text is token IDs
-srv_rec:  .skip 48                      // ready, end and error frames
+srv_rec:  .skip 64                      // ready, end and error frames
 srv_ts0:  .skip 16                      // timeout 0 of srv_stopped
 srv_byte: .skip 8
-srv_slot: .skip SRV_SLOTS * 16          // v6, v7: snapshots of the state, each a
-                                        // buffer and its tokens (0: none):
-                                        // SLOT_LAST, SLOT_PREV, SLOT_SYS
-srv_toks: .skip 8                       // the tokens whose rows the KV cache has:
-                                        // the last prompt's, its answer's
-srv_live_n: .skip 8                     // srv_live: the tokens of the state in
-srv_all_n: .skip 8                      // place (0: none), all of srv_toks; the
-srv_mfrom: .skip 8                      // first entry the MTP block lacks
-srv_keep: .skip 8                       // flags bit 13
-srv_part: .skip 8                       // flags bit 18 of the last prompt
 srv_cut:  .skip 8                       // stopped between its parts: its tokens
 srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
 srv_kept: .skip 8                       // the tokens at its start not run

@@ -75,10 +75,11 @@ try:
     for part, whole in (("Почему неб ", Q[0]), ("Почему небо голубо ", Q[0]), ("Почему небо голубое?  ", Q[0]), ("П", "\n" + Q[0]), ("Почему небо ", "Почему небо\nголубое?")):
         ask([], "Другое."); w = ask([], whole); ask([], "Другое.")             # (as nobody had typed anything)
         r = typed([], part); b = ask([], whole)
-        check("ms" in r and b[:2] == w[:2], f"{part!r} was read, then the question is {whole[:24]!r}: {b[1]} tokens as without it ({w[1]}), the same answer")
+        known = "--talks" in sys.argv and r["read"] == len(part.rstrip()) * (" " in part)  # (another talk that is kept begins alike: nothing to run)
+        check(("ms" in r or known) and b[:2] == w[:2], f"{part!r} was read ({r}), then the question is {whole[:24]!r}: {b[1]} tokens as without it ({w[1]}), the same answer")
     a1 = ask([], Q[0]); a2 = ask(talk, Q[1])
     r = [typed(talk + [user(Q[1]), {"role": "assistant", "content": a2[0]}], "И"), typed([], "Как дела ", "127.0.0.2"), typed([], "К", "127.0.0.2")]
-    check("busy" not in r[0] and all(x == {"object": "chat.typing", "read": 0, "busy": True} for x in r[1:]), f"another client's typing leaves a talk alone: {r}")
+    check("ms" in r[0] and all(x["read"] == 0 and "ms" not in x for x in r[1:]), f"another client's typing leaves a talk alone: {r}")
     b2 = ask(talk + [user(Q[1]), {"role": "assistant", "content": a2[0]}], "И ещё?")
     check(b2[2] >= a2[1], f"so that it goes on: {b2[2]} of {b2[1]} tokens known")
     got = []; t = threading.Thread(target=lambda: got.append(typed(talk, Q[1]))); t.start(); time.sleep(0.3)

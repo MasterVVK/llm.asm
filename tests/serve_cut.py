@@ -34,7 +34,7 @@ def ask(ids, n, flags=0, stop=None, keep=None):
     while True:
         t, k = u32(2)
         if t == 0xFFFFFFFE: return [], -k, u32(2)[0], 0, "", time.time() - t0
-        if t == 0xFFFFFFFF: end = u32(8); break
+        if t == 0xFFFFFFFF: end = u32(12); break
         p.stdout.read(k); out.append(t)
     return out, k, end[0], end[7], hashlib.md5(open(lg, "rb").read()).hexdigest() if os.path.exists(lg) else "", time.time() - t0
 
@@ -45,7 +45,7 @@ def check(what, ok, got):
     print(f"{what}: {'as it has to be' if ok else 'WRONG'}; stop {got[1]}, prompt tokens {got[2]}, not run {got[3]}, answer {got[0]}, {got[5]:.0f} s", flush=True)
 
 
-if u32(6)[0] != 0xFFFFFFFD: sys.exit("no ready frame")
+if u32(8)[0] != 0xFFFFFFFC: sys.exit("no ready frame")
 first = [int(x) for x in open(os.environ["IDS"]).read().replace(",", " ").split()]
 rnd = random.Random(7); long = lambda n: first + [rnd.choice(first[3:]) for _ in range(int(n) - len(first))]
 a = long(RUN * RUNS); want = ask(a, N, FROM0)

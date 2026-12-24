@@ -23,7 +23,7 @@ def generate(proc, limit, stop=1):
     while True:
         token, size = read(proc.stdout, "<II")
         if token == 0xFFFFFFFF:
-            prompt, count, *_ = read(proc.stdout, "<IIQQII")
+            prompt, count, *_ = read(proc.stdout, "<IIQQ6I")
             assert (size, prompt, count) == (stop, 1, len(ids)), (size, prompt, count)
             assert stop == 2 or count == limit, (count, limit)
             return ids
@@ -40,8 +40,8 @@ def check(command):
         with subprocess.Popen(command + args, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=log) as proc:
             try:
-                ready = read(proc.stdout, "<6I")
-                assert ready[:2] == (0xFFFFFFFD, 248320), ready
+                ready = read(proc.stdout, "<8I")
+                assert ready[:2] == (0xFFFFFFFC, 248320), ready
                 outputs = [generate(proc, n) for n in limits]
             finally:
                 proc.stdin.close()
@@ -69,7 +69,7 @@ def check_context(command, context=12):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as proc:
             try:
-                read(proc.stdout, "<6I")
+                read(proc.stdout, "<8I")
                 outputs.append(generate(proc, 4 * context, stop=2))
             finally:
                 proc.stdin.close()

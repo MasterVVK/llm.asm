@@ -12,7 +12,7 @@ tokens that `asm-llm --serve` draws (aarch64/sample.s) against the same rules wr
 --runner: what runs the engine, such as qemu-aarch64-static with its options. Python's standard library only."""
 import argparse, math, os, shlex, struct, subprocess, sys, tempfile
 
-READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
+READY, END, ERROR = 0xFFFFFFFC, 0xFFFFFFFF, 0xFFFFFFFE
 FRESH, IDS, DRAW = 1 << 14, 1 << 16, 1 << 17            # request flags (aarch64/main.s): from position 0, token IDs, settings
 KMAX = 256
 
@@ -69,7 +69,7 @@ class Engine:
         self.dump = os.path.join(self.dir.name, "logits")
         self.p = subprocess.Popen(argv + ["--serve"] + (["--dump-logits", self.dump] if dump else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=open(os.path.join(self.dir.name, "err"), "w"))
-        magic, self.vocab = struct.unpack("<6I", self.read(24))[:2]
+        magic, self.vocab = struct.unpack("<8I", self.read(32))[:2]
         assert magic == READY
 
     def read(self, n):
@@ -93,7 +93,7 @@ class Engine:
         while True:
             a, b = struct.unpack("<II", self.read(8))
             if a == END:
-                return out, struct.unpack("<IIQQII", self.read(32))[0], b
+                return out, struct.unpack("<IIQQ6I", self.read(48))[0], b
             if a == ERROR:
                 sys.exit("error %d from the engine" % b)
             out.append(a)

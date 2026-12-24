@@ -20,7 +20,7 @@ ARGS_2 = {"text": "\na <b> </parameter> of 5\n", "tags": ["x", 2]}
 def engine():
     """`asm-llm --serve` as serve.py sees it (tests/serve_check.py has the whole of it)."""
     i, o = sys.stdin.buffer, sys.stdout.buffer
-    o.write(struct.pack("<6I", 0xFFFFFFFD, 248320, 2048, 0, 0, 19 << 8 | 4)); o.flush()
+    o.write(struct.pack("<8I", 0xFFFFFFFC, 248320, 2048, 0, 0, 1 << 16 | 20 << 8 | 4, 0, 0)); o.flush()
     while i.read(4) == b"REQ1":
         n, limit, flags = struct.unpack("<III", i.read(12))
         i.read(32 if flags >> 17 & 1 else 0)    # how the answer's tokens are drawn
@@ -30,7 +30,7 @@ def engine():
         k = 0
         for at in range(0, len(b), 7):          # (cuts characters too)
             o.write(struct.pack("<II", 1000, len(b[at:at + 7])) + b[at:at + 7]); k += 1
-        o.write(struct.pack("<IIIIQQII", 0xFFFFFFFF, 0, 50, k, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
+        o.write(struct.pack("<IIIIQQ6I", 0xFFFFFFFF, 0, 50, k, 10 ** 8, 10 ** 8, *[0] * 6)); o.flush()
 
 
 KEY = {"Authorization": "Bearer k"}

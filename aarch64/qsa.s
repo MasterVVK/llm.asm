@@ -42,6 +42,7 @@
         .text
         .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
         .global qsa_pf_pre, qsa_pass, qsa_keep, qsa_pk, qsa_sc, qsa_scs, qsa_q
+        .global qsa_k0, qsa_kn
 
 // int64 qsa_init(void) -> x0 = 0, or -1: the buffers of QSA (model_init,
 // after the arena, when Q4F_QSA), as offsets first and then one mapping: the
@@ -200,8 +201,10 @@ qsa_init:
         mov     x11, #AH_G
         mul     x9, x9, x11
         QALLOC  ah_nm, x9                       // [AH_G][quads][4]
-7:      ADR_L   x26, qsa_pk                     // the blocks' keys of each layer
-        mov     x12, #0                         // with an indexer (0 without)
+7:      ADR_L   x9, qsa_k0                      // the blocks' keys of each layer
+        str     x24, [x9]                       // with an indexer (0 without)
+        ADR_L   x26, qsa_pk
+        mov     x12, #0
 1:      cmp     x12, x22
         b.hs    2f
         add     x13, x23, x12, lsl #7
@@ -213,12 +216,17 @@ qsa_init:
 11:     str     x14, [x26, x12, lsl #3]
         add     x12, x12, #1
         b       1b
-2:      mov     x0, x24
+2:      ADR_L   x9, qsa_k0
+        ldr     x10, [x9]
+        sub     x10, x24, x10
+        ADR_L   x9, qsa_kn
+        str     x10, [x9]
+        mov     x0, x24
         bl      sys_mmap_anon
         cmn     x0, #4096
         b.hi    9f
         mov     x25, x0
-        .irp    sym, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR", ah_q16, ah_k16, ah_sc, ah_fl, ah_nm
+        .irp    sym, qsa_k0, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR", ah_q16, ah_k16, ah_sc, ah_fl, ah_nm
         QRELOC  \sym
         .endr
         ADR_L   x9, qsa_st
@@ -1336,6 +1344,8 @@ qsa_pre:  .skip 8               // qsa_pf_pre: 1 the raw keys of the pass made, 
 qsa_tmp:  .skip (QSA_D * 4)     // a block's mean
 qsa_cs:   .skip 512             // cos, sin of a block's first position
 qsa_pk:   .skip (8 * MAX_LAYERS)        // per layer: its blocks' keys [blocks][QSA_D]
+qsa_k0:   .skip 8               // the first layer's, and the bytes of all
+qsa_kn:   .skip 8
 qsa_cap:  .skip 8               // rows of a group's union, at most
 qsa_bw:   .skip 8               // words of a token's block bitmap
 qsa_rbm:  .skip 8               // the group's rows, a bit per position

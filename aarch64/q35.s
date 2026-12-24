@@ -56,7 +56,7 @@
 
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
-        .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
+        .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes, snp_copy
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm

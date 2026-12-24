@@ -328,6 +328,30 @@
         .equ PF_STEP_MIX,       4               // A76 (tp_for_steps)
         .endif
 
+// --- The talks of --serve (talks.s) ---
+        .equ SLOT_LAST, 0                       // srv_slot: after the last prompt,
+        .equ SLOT_PREV, 1                       // before it or in the middle of it,
+        .equ SLOT_SYS,  2                       // before the first turn of a user
+        .equ SRV_SLOTS, 3
+        .equ TALKS_MAX, 16                      // --talks: at most
+        .equ SRV_PART,  18                      // the bit of a request's flags that says:
+                                                // a part of a question
+        .equ TK_SLOT,   0                       // a talk's record: srv_slot
+        .equ TK_TOKS,   (16 * SRV_SLOTS)        // srv_toks
+        .equ TK_LIVE,   (TK_TOKS + 8)           // srv_live_n
+        .equ TK_ALL,    (TK_TOKS + 16)          // srv_all_n
+        .equ TK_MFROM,  (TK_TOKS + 24)          // srv_mfrom
+        .equ TK_PART,   (TK_TOKS + 32)          // srv_part
+        .equ TK_NO,     (TK_TOKS + 40)          // its number (0: no talk)
+        .equ TK_K,      (TK_TOKS + 48)          // its rows: K's, V's
+        .equ TK_V,      (TK_TOKS + 56)
+        .equ TK_QK,     (TK_TOKS + 64)          // its blocks' keys
+        .equ TK_LEVEL,  (TK_TOKS + 72)          // the level and the request when it
+        .equ TK_USED,   (TK_TOKS + 80)          // was used last
+        .equ TK_ASKED,  (TK_TOKS + 88)          // tk_asked of its last prompt
+        .equ TK_COMMON, (TK_TOKS + 96)          // its tokens that the prompt begins with
+        .equ TK_SZ,     (TK_TOKS + 112)
+
 // --- Runtime context (g_ctx) ---
         .equ CTX_MMAP_BASE,     0
         .equ CTX_MMAP_SIZE,     8

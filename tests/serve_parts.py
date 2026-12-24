@@ -15,7 +15,7 @@ class Engine:
     def __init__(self, cmd, name):
         self.lg = os.path.join(tempfile.gettempdir(), f"serve_parts.{os.getpid()}.{name}")
         self.p = subprocess.Popen(cmd + ["--serve", "--dump-logits", self.lg], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        if self.u32(6)[0] != 0xFFFFFFFD: sys.exit(name + ": no ready frame")
+        if self.u32(8)[0] != 0xFFFFFFFC: sys.exit(name + ": no ready frame")
 
     def u32(self, n):
         b = self.p.stdout.read(4 * n)
@@ -32,7 +32,7 @@ class Engine:
         while True:
             t, k = self.u32(2)
             if t == 0xFFFFFFFE: sys.exit(f"refused, error {k}")
-            if t == 0xFFFFFFFF: cached = self.u32(8)[7]; break
+            if t == 0xFFFFFFFF: cached = self.u32(12)[7]; break
             self.p.stdout.read(k); out.append(t)
         return out, cached, hashlib.md5(open(self.lg, "rb").read()).hexdigest()
 
@@ -61,7 +61,7 @@ def check(what, got, want, start=None):
     print(f"{what}: {'as it has to be' if ok else 'WRONG'}, {got[1]} tokens not run" + ("" if ok else f"; {got} for {want}, start {start}"), flush=True)
 
 
-codes = [eng.refused(1 << 19), eng.refused(1 << 31 | 1 << 17 | KEEP, bytes(32))]    # (what comes after them shows that it is in step)
+codes = [eng.refused(1 << 20), eng.refused(1 << 31 | 1 << 17 | KEEP, bytes(32))]    # (what comes after them shows that it is in step)
 if codes != [5, 5]: bad += 1; print(f"WRONG: errors {codes} for flags that no engine knows yet, not 5")
 rnd = random.Random(5)
 q1 = first; w1 = ref.ask(q1, N, FROM0)

@@ -10,12 +10,15 @@ where nothing is written to it for long (no stream, a call of a tool), and when 
 nothing (as one that has lost its network). Who leaves while a long text is read stops that too; an engine that has to
 read such a text to its end takes its time for it, and the others get their answers after that. Then an engine that does
 not end an answer nobody wants: the server has to give up, not to go on. Last, how a request's tokens are to be drawn
-("temperature" and its neighbours): the engine gets these settings with every request, and a wrong one is refused."""
+("temperature" and its neighbours): the engine gets these settings with every request, and a wrong one is refused. And an
+engine that keeps several conversations (--talks): each goes on in its own, one that the engine has given up is sent whole,
+and a question that is being typed takes no place from the others' chats."""
 import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
-KEEP, DRAW = 1 << 13, 1 << 17
+READY, END, ERROR = 0xFFFFFFFC, 0xFFFFFFFF, 0xFFFFFFFE
+KEEP, DRAW, TALK = 1 << 13, 1 << 17, 1 << 19
+ROW, SNAP = 24000, 60 << 20         # the bytes of a token of a chat, and of a snapshot (here every chat has one)
 PROMPT_S, TOKEN_S, TOKENS = 0.12, 0.01, 12
 LONG = {b"long": (400, b" word"), b"call": (400, b" word"), b"flood": (30000, b" " + b"word" * 256)}
 READ_S = 30                         # of a prompt whose mark begins with "read", unless the engine is stopped on the way
@@ -26,8 +29,8 @@ TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "
 
 def engine():
     """The stand-in: `asm-llm --serve` as serve.py sees it (main.s: .Lsrv_loop, srv_stopped). An answer is TOKENS times " mark", its prompt takes PROMPT_S.
-    The mark is the last [...] of the text; LONG: the marks with longer answers (call: in a call). FAKE_LOG: a line for
-    every request, with the number of tokens it sent."""
+    The mark is the last [...] of the text; LONG: the marks with longer answers (call: in a call). With "alone" it gives up
+    its other talks. A byte is a token. FAKE_LOG: a line for every request, with the number of tokens it sent."""
     i, o, log = sys.stdin.buffer.raw, sys.stdout.buffer, open(os.environ["FAKE_LOG"], "a", buffering=1)
 
     def take(n):
@@ -38,8 +41,12 @@ def engine():
                 sys.exit(0)
             b += c
         return b
-    o.write(struct.pack("<6I", READY, 248320, 2048, 0, 0, (0 if "FAKE_OLD" in os.environ else 19 << 8) | 4)); o.flush()
-    had = 0
+    talks = int(sys.argv[sys.argv.index("--talks") + 1]) if "--talks" in sys.argv else 1
+    if "FAKE_OLD" in os.environ:
+        o.write(struct.pack("<6I", READY + 1, 248320, 2048, 0, 0, talks << 16 | 19 << 8 | 4)); o.flush()
+    else:
+        o.write(struct.pack("<8I", READY, 248320, 2048, 0, 0, talks << 16 | 20 << 8 | 4, ROW, SNAP)); o.flush()
+    had, no = {}, 0             # the tokens of its talks by their numbers, the one used last at the end; the last number
     while True:
         while take(1) != b"R":      # (a stop that came after the end of its answer)
             pass
@@ -47,15 +54,17 @@ def engine():
             sys.exit(1)             # out of step with the client
         n, limit, flags = struct.unpack("<III", take(12))
         draw = take(32) if flags & DRAW else b""
-        text = take(n)
+        text, kept = take(n), 0
         if flags & KEEP:
-            kept = struct.unpack("<I", text[:4])[0]
-            text = text[4:]
-            if kept > had:
+            kept, talk = struct.unpack("<II", text[:8])
+            text = text[8:]
+            if not flags & TALK or kept > had.get(talk, 0):
                 o.write(struct.pack("<IIII", ERROR, 4, 0, 0)); o.flush()
                 continue
-        mark = re.findall(rb"\[([a-z0-9-]+)\]", text)[-1]
-        sent, why, ran = 0, 0, len(text)
+        else:
+            no += 1; talk = no
+        mark = (re.findall(rb"\[([a-z0-9-]+)\]", text) or [b"none"])[-1]
+        sent, why, ran = 0, 0, kept + len(text)
         count, word = LONG.get(mark.split(b"-")[0], (TOKENS, b" " + mark))
         if not mark.startswith(b"read"):
             time.sleep(SOLID_S if mark.startswith(b"solid") else PROMPT_S)
@@ -71,9 +80,12 @@ def engine():
             sent += 1
             if not mark.startswith(b"flood"):
                 time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
-        had = ran + sent
-        o.write(struct.pack("<IIIIQQII", END, why, ran, sent, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
-        log.write("%s %d %s %s\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole", draw.hex() or "none"))
+        had.pop(talk, 0); had[talk] = ran + sent
+        gone = len(had) - 1 if mark.startswith(b"alone") else int(len(had) > talks)
+        for k in list(had)[:gone]:
+            del had[k]
+        o.write(struct.pack("<IIIIQQ6I", END, why, ran, sent, 10 ** 8, 10 ** 8, talk << 8, 0, len(had), sum(had.values()), len(had), gone)); o.flush()
+        log.write("%s %d %s %s %d\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole", draw.hex() or "none", talk))
 
 
 class Server:
@@ -83,7 +95,7 @@ class Server:
         with open(d + "/model", "wb") as f:
             f.write(struct.pack("<4sI", b"ASML", 7))
         with open(d + "/engine", "w") as f:
-            f.write("#!/bin/sh\nexec %s %s engine\n" % (sys.executable, os.path.abspath(__file__)))
+            f.write("#!/bin/sh\nexec %s %s engine \"$@\"\n" % (sys.executable, os.path.abspath(__file__)))
         os.chmod(d + "/engine", 0o755)
         s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
         self.log, self.err = d + "/log", open(d + "/err", "w+")
@@ -105,9 +117,12 @@ class Server:
                 time.sleep(0.05)
         sys.exit("serve_check: the server has not started")
 
+    @staticmethod
+    def said(turns, text):
+        return [t for q, a in turns for t in ({"role": "user", "content": q}, {"role": "assistant", "content": a})] + [{"role": "user", "content": text}]
+
     def body(self, mark, stream, turns=()):
-        m = [t for q, a in turns for t in ({"role": "user", "content": q}, {"role": "assistant", "content": a})]
-        return json.dumps(dict({"messages": m + [{"role": "user", "content": "[%s]" % mark}], "stream": stream},
+        return json.dumps(dict({"messages": self.said(turns, "[%s]" % mark), "stream": stream},
                                **({"tools": TOOLS} if mark.startswith("call") else {}))).encode()
 
     def ask(self, *a, **k):
@@ -117,10 +132,12 @@ class Server:
         except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
             return "no answer: %r" % e
 
-    def answer(self, mark, stream=True, turns=()):
-        """The whole answer to a question with this mark."""
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        c.request("POST", "/v1/chat/completions", self.body(mark, stream, turns), {"Content-Type": "application/json"})
+    def answer(self, mark, stream=True, turns=(), who="127.0.0.1"):
+        """The whole answer to a question with this mark (who: the client's address, and after a / its "user")."""
+        at, _, user = who.partition("/")
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30, source_address=(at, 0))
+        c.request("POST", "/v1/chat/completions", json.dumps(dict(json.loads(self.body(mark, stream, turns)), user=user)),
+                  {"Content-Type": "application/json"})
         b = c.getresponse().read().decode()
         c.close()
         if not stream:
@@ -143,6 +160,24 @@ class Server:
             line = [x.split()[3] for x in open(self.log) if x.startswith(mark + " ")]
             if line:
                 return struct.unpack("<fffIffQ", bytes.fromhex(line[0])) if line[0] != "none" else "none"
+            time.sleep(0.02)
+
+    def types(self, text, turns, who):
+        """Whether a question that is being typed by this one was read ("busy": it was not)."""
+        at, _, user = who.partition("/")
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30, source_address=(at, 0))
+        c.request("POST", "/v1/chat/completions", json.dumps({"typing": True, "user": user, "messages": self.said(turns, text)}),
+                  {"Content-Type": "application/json"})
+        told = json.loads(c.getresponse().read())
+        c.close()
+        return "busy" if told.get("busy") else told.get("read", 0) > 0
+
+    def where(self, mark):
+        """How the engine got the question with this mark: "keep" or "whole", and its talk's number."""
+        for _ in range(100):        # (the stand-in writes its line after the answer's end)
+            line = [l.split() for l in open(self.log) if l.startswith(mark + " ")]
+            if line:
+                return line[-1][2], int(line[-1][4])
             time.sleep(0.02)
 
     def leave(self, mark, how, after, stream=True, turns=()):
@@ -277,6 +312,61 @@ def main():
     a, b, c = s.settings("own-1"), s.settings("own-2"), s.settings("own-3", temperature=0)
     if a[:6] != f(.5, .95, 0, 3, 0, 0, 0)[:6] or a[:6] != b[:6] or a[6] == b[6] or c[0] != 0:
         bad.append("the server's own settings: %r, %r, at temperature 0 %r" % (a, b, c))
+    s.close()
+    # several conversations that take turns
+    for places in (3, 2, 1):
+        s = Server(serve, args=("--talks", str(places)))
+        said, at = {k: [] for k in "abc"}, {}
+        for turn in range(3):
+            for k in "abc":
+                m = "talk-%s-%d" % (k, turn)
+                got = s.ask(m, True, said[k])
+                right("%d places, chats that take turns" % places, m, got)
+                said[k].append(("[%s]" % m, got))
+                want = ("keep", at[k]) if turn and places == 3 else "whole"
+                now = s.where(m)
+                if now != want and now[0] != want:
+                    bad.append("%d places, %s: %r in place of %r" % (places, m, now, want))
+                at[k] = now[1]
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=30)
+        c.request("GET", "/health")
+        got = json.loads(c.getresponse().read())["kept"]; c.close()
+        s.err.seek(0)
+        said, n = s.err.read(), min(places, 3)
+        if got["talks"] != n or got["mib"] != (got["tokens"] * ROW + n * SNAP) >> 20 or not got["tokens"]:
+            bad.append("%d places, what is kept after nine questions: %r" % (places, got))
+        if ("%d chats kept: %d tokens, %d MiB" % (n, got["tokens"], got["mib"]) in said) != (places > 1) or (" given up for this one" in said) != (places == 2):
+            bad.append("%d places, the log on what is kept: %r" % (places, said[-300:]))
+        s.close()
+    # a question that is being typed, beside the chats of others
+    for a, b, c in (("127.0.0.2", "127.0.0.3", "127.0.0.4"), ("127.0.0.2/a", "127.0.0.2/b", "127.0.0.2/c")):
+        s = Server(serve, args=("--talks", "2"))
+        got = s.answer("typed-a", False, (), a)
+        told = [s.types("[typed-x] one two", [], b), s.types("[typed-y] one two", [], c), s.types("[typed-z] one two", [], a)]
+        if told != [True, "busy", True]:
+            bad.append("typed beside the chats of others in 2 places: %r" % told)
+        right("the chat of another one", "typed-b", s.ask("typed-b", True, [("[typed-a]", got)], a))
+        s.close()
+    a, b = "127.0.0.2", "127.0.0.3"
+    long = lambda n: [("word " * n, "fine")]
+    s = Server(serve, args=("--talks", "3"))                # its own chat, which the engine has given up for a's
+    mine = long(1200) + [("[typed-d]", s.answer("typed-d", True, long(1200), b))]
+    s.answer("alone-d", True, long(400), a)
+    told = [s.types("[typed-e] one two", mine, b), s.types("[typed-e] one two three", mine, b)]
+    if told != [False, "busy"] or "typed-e" in open(s.log).read():
+        bad.append("typed in a chat that is gone, without room for all of it: %r" % told)
+    s.close()
+    s = Server(serve, args=("--talks", "2"))                # a's chat is not among the last two that were used
+    s.answer("typed-f", True, long(400), a); s.answer("typed-g", True, (), b); s.answer("typed-h", True, (), b)
+    told = s.types("one two", long(600), b)
+    if told != "busy":
+        bad.append("typed without room beside an older chat of another one: %r" % told)
+    s.close()
+    s = Server(serve, args=("--talks", "2"))                # signs of more than a token
+    s.answer("typed-i", True, long(790), a)
+    told = [s.types("\U0001f600" * 190 + " one", [], b), s.types("\u0436" * 190 + " one", [], b)]
+    if told != ["busy", True]:
+        bad.append("typed signs, room for five hundred tokens: %r" % told)
     s.close()
     # an engine that does not know the flags of its requests
     s = Server(serve, old=True)
