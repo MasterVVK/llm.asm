@@ -15,6 +15,7 @@
         .global moe_prefill, fb_mm, mm_item, fb_rows, fb_m
         .global fb_t0
         .global norm_item, fb_norm, fb_res, g_kv_off, g_lmh_ptr, g_lmh_wt, emb_row, g_emb_rs
+        .global g_lmh_kt, g_lmh_late, lmh_settle
         .global emb_ask
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
         .global msg_npu_err, g_ovl_path
@@ -26,19 +27,11 @@
         .endm
 
 // g_ktab = 40 * g_wt[idx]: the kernels of the weight type of projection idx
-// (0 q .. 6 down) for the next matmul job (SET_KTAB_LMH: the LM head's); the
-// main thread sets it before it publishes the job. Clobbers x9, x10.
+// (0 q .. 6 down) for the next matmul job (SET_KTAB_LMH, constants.s: the LM
+// head's); the main thread sets it before it publishes the job. Clobbers x9, x10.
         .macro  SET_KTAB idx
         ADR_L   x9, g_wt
         ldr     w10, [x9, #(4 * \idx)]
-        mov     x9, #40
-        mul     x10, x10, x9
-        ADR_L   x9, g_ktab
-        str     x10, [x9]
-        .endm
-        .macro  SET_KTAB_LMH
-        ADR_L   x9, g_lmh_wt
-        ldr     w10, [x9]
         mov     x9, #40
         mul     x10, x10, x9
         ADR_L   x9, g_ktab
@@ -260,6 +253,10 @@ model_init:
         str     x0, [x1]
         ADR_L   x1, g_lmh_wt
         str     w2, [x1]
+        mov     w1, #40
+        mul     w2, w2, w1
+        ADR_L   x1, g_lmh_kt
+        str     x2, [x1]
         ldr     x0, [x23, #HDR_OFF_LAYERS]
         add     x0, x0, x23
         str     x0, [x19, #CTX_LAYERS_PTR]
@@ -1167,16 +1164,18 @@ repack_model:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x23, x0
         b.lo    35b
-36:     ADR_L   x9, g_lmh_ptr       // LM head
-        ldr     x0, [x9]
-        add     x1, x0, x20
-        ldr     x2, [x19, #CTX_VOCAB_SIZE]
-        mov     x3, x21
-        ADR_L   x9, g_lmh_wt            // Q8_0, Q4_0, or in v7 Q6_K
-        ldr     w4, [x9]
-        bl      repack_rows
-        ADR_L   x0, g_mm_delta
+36:     ADR_L   x0, g_mm_delta
         str     x20, [x0]
+        ADR_L   x9, g_lmh_late          // LM head: of a v7 file with --head-pq
+        ldr     x10, [x9]               // maybe later, or never (lmh_settle)
+        ADR_L   x11, g_lmh_wt
+        ldr     w11, [x11]
+        cmp     w11, #5
+        ccmp    x10, #0, #4, eq
+        b.ne    37f
+        str     xzr, [x9]
+        bl      lmh_copy
+37:
         ldr     x0, [x19, #CTX_IS_MOE]  // experts: the file's pages out of this
         cbz     x0, 33f                 // process (a 20 GB file and its copy
         ldr     x0, [x19, #CTX_MMAP_BASE] // would fill the memory; the norms,
@@ -1192,6 +1191,87 @@ repack_model:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #96
+        ret
+
+// void lmh_copy(void): the LM head's repacked copy (after repack_model's others)
+lmh_copy:
+        ADR_L   x9, g_lmh_ptr
+        ldr     x0, [x9]
+        ADR_L   x9, g_mm_delta
+        ldr     x1, [x9]
+        add     x1, x1, x0
+        ADR_L   x9, g_ctx
+        ldr     x2, [x9, #CTX_VOCAB_SIZE]
+        ldr     x3, [x9, #CTX_DIM]
+        ADR_L   x9, g_lmh_wt            // Q8_0, Q4_0, or in v7 Q6_K
+        ldr     w4, [x9]
+        b       repack_rows
+
+// void lmh_settle(void): after the files of --mtp-pq and --head-pq: the LM head
+// that repack_model left out (g_lmh_late, set by main before it). With heads.s's
+// codes for the trunk's tokens and the drafts' only some groups of 4 rows a token
+// are asked for their exact logits. A copy of all of them would take a sixtieth
+// of the model's memory for these: there is none, the rows are used as they lie in
+// the file (lf_rows, matmulq6.s), whose pages the system can take back and read
+// again. They are read now, all of them, as the copy would have done, and later
+// a page by itself. Without such codes: the copy after all.
+lmh_settle:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        ADR_L   x19, g_lmh_late
+        ldr     x9, [x19]
+        cbz     x9, 9f
+        ADR_L   x9, g_mm_delta          // (--norepack, --tokenize: no copies)
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        ADR_L   x9, hq_map
+        ldr     x9, [x9]
+        ADR_L   x10, sure_on
+        ldr     x10, [x10]
+        cmp     x9, #0
+        ccmp    x10, #0, #4, ne
+        b.ne    2f
+        bl      lmh_copy
+1:      str     xzr, [x19]
+        b       9f
+2:      ADR_L   x9, g_lmh_kt
+        mov     x10, #KT_LMH_FILE
+        str     x10, [x9]
+        bl      lmh_span
+        mov     x2, #MADV_RANDOM
+        bl      sys_madvise
+        bl      lmh_span
+        add     x1, x0, x1
+        bl      load_all
+        mov     x0, #2
+        ADR_L   x1, msg_lmh_1
+        bl      write_cstr
+        bl      lmh_span
+        lsr     x1, x1, #20
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_lmh_2
+        bl      write_cstr
+9:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// lmh_span() -> x0, x1: the whole pages of the file with the LM head's rows of
+// asm Q6_K, their first address and bytes. Leaf, x9-x11.
+lmh_span:
+        ADR_L   x9, g_lmh_ptr
+        ldr     x0, [x9]
+        ADR_L   x9, g_ctx
+        ldr     x1, [x9, #CTX_VOCAB_SIZE]
+        ldr     x10, [x9, #CTX_DIM]
+        lsr     x10, x10, #8
+        mov     x11, #210
+        mul     x10, x10, x11
+        mul     x1, x1, x10
+        and     x9, x0, #4095
+        sub     x0, x0, x9
+        add     x1, x1, x9
         ret
 
 // void transformer_forward(uint32 token w0, uint64 pos x1, int compute_logits x2)
@@ -6697,6 +6777,8 @@ ap3_scores4_h_pf:                       // decode, f16 cache (as ap_scores_h_pf)
 msg_npu_err: .asciz "error: the NPU job failed\n"
 msg_ovl:  .asciz "[asm-llm] overlay: "
 msg_ovl2: .asciz " MiB of pages over the model file's\n"
+msg_lmh_1: .asciz "[asm-llm] mtp    : the LM head's rows from the file, no copy of its "
+msg_lmh_2: .asciz " MiB\n"
 proj_dims:                              // CTX offsets of M and K of q .. down
         .byte   CTX_Q_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM, CTX_KV_DIM, CTX_DIM
         .byte   CTX_DIM, CTX_Q_DIM, CTX_HIDDEN_DIM, CTX_DIM, CTX_HIDDEN_DIM, CTX_DIM
@@ -6753,5 +6835,8 @@ g_kv16:   .skip 8                       // 1: K/V cache in f16 (--kv f16), set b
 g_emb_wt: .skip 4                       // the embedding's
 g_q4_on:  .skip 4                       // the model has Q4 weights
 g_lmh_wt: .skip 4                       // the LM head's weight type
+        .balign 8
+g_lmh_kt: .skip 8                       // its kernels in gemv_kernels (g_ktab)
+g_lmh_late: .skip 8                     // 1: no copy of it (lmh_settle)
 g_lmh_off: .skip 8                      // file offset of an untied LM head (0 = tied)
 g_lmh_ptr: .skip 8                      // the LM head (the embedding when tied)

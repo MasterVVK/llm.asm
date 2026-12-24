@@ -479,6 +479,14 @@ hq_tables:
         ADR_L   x5, hq_xsum
         add     x5, x5, x20, lsl #9
         bl      quantize_core
+        ADR_L   x9, g_lmh_late                  // (no copy of the head: hq_exact's
+        ldr     x9, [x9]                        // x in the order of lf_rows)
+        cbz     x9, 9f
+        ADR_L   x0, hq_xq
+        mov     x9, #HQ_DMAX
+        madd    x0, x20, x9, x0
+        ldr     x1, [x19, #HQ_DIM]
+        bl      lf_order
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
@@ -647,14 +655,11 @@ hq_exact:
         lsl     x3, x0, #2
         add     x4, x3, #4
         sub     x1, x2, x3, lsl #2              // out[r0] at x2
-        ADR_L   x9, g_lmh_ptr
-        ldr     x0, [x9]
-        ADR_L   x9, g_mm_delta                  // the repacked head
-        ldr     x9, [x9]
-        add     x0, x0, x9
         ADR_L   x9, hq
         ldr     x2, [x9, #HQ_DIM]
-        b       matmul_q6k_4x4_x
+        ADR_L   x16, matmul_q6k_4x4_x
+        mov     x17, #LMX_GIVEN
+        b       lmh_call
 
 // hq_keep(uint64 group x0, uint64 x x1, const float *logits x2): when tokens
 // are drawn, the group into x x1's list, unless all of its logits are below the

@@ -561,6 +561,11 @@ _start:
         ldr     x9, [x24, #O_MTP]
         ADR_L   x10, g_mtp_path
         str     x9, [x10]
+        ldr     x9, [x24, #O_HEADPQ]    // with --head-pq a copy of the LM head
+        cmp     x9, #0                  // only after its file, if at all
+        cset    x9, ne                  // (lmh_settle)
+        ADR_L   x10, g_lmh_late
+        str     x9, [x10]
 2:      bl      model_init
         cmp     x0, #0
         b.ge    1f
@@ -596,7 +601,8 @@ _start:
         bl      mtp_pq_open
         cbz     x0, 3f
         ERR     msg_err_hpq
-3:      ldr     x0, [x24, #O_MTPXRMS]   // --mtp-xrms
+3:      bl      lmh_settle
+        ldr     x0, [x24, #O_MTPXRMS]   // --mtp-xrms
         cbz     x0, 6f
         bl      mtp_xrms_init
         cbz     x0, 6f
@@ -3585,7 +3591,8 @@ msg_usage:
         .ascii "  --head-pq <file>     With --mtp-spec and --mtp-pq: the trunk's tokens from these scores and a second layer of\n"
         .ascii "                       them (scripts/export_head_pq.py --after), by the whole head only without a clear margin\n"
         .ascii "                       A file of scripts/export_head_fast.py: both the trunk's tokens and the drafts, no\n"
-        .ascii "                       --mtp-pq; one token in about 50 thousand is not the whole head's\n"
+        .ascii "                       --mtp-pq; one token in about 50 thousand is not the whole head's; no copy of the LM head\n"
+        .ascii "                       in memory (397 MiB of Qwen4)\n"
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
         .ascii "  --head-log <file>    With --mtp: the LM head's inputs, after each token of a prompt and of each head in decode,\n"
         .ascii "                       for scripts/export_head_fast.py: a u32 (0: the trunk's, 1: a draft's), then dim f32\n"

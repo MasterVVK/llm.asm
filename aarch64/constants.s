@@ -467,6 +467,23 @@
         add     \reg, \reg, :lo12:\sym
         .endm
 
+// g_ktab for the next matmul job: the LM head's kernels (Q6_K rows in v7 files
+// with Q4F_LMH6; with KT_LMH_FILE there is no copy of them, matmulq6.s).
+// Clobbers x9, x10.
+        .equ KT_LMH_FILE, 320
+        .equ LMX_GIVEN, 0               // lmh_call: the kernel's x at x14, x15 (heads.s)
+        .equ LMX_Q8,    1               // q8_xq, q8_xs
+        .equ LMX_Q8B,   2               // these and q6h2's second
+        .equ LMX_HN3,   3               // hn_xq's first 3
+        .equ LMX_HN4,   4               // its first 4
+        .equ LMX_HN5,   5               // its fifth alone
+        .macro SET_KTAB_LMH
+        ADR_L   x9, g_lmh_kt
+        ldr     x10, [x9]
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
+        .endm
+
 // R16 rd, layer, off, tmp: rd = the layer's BF16 rows from q4_rows_bf16 (q4.s)
 // at off (R16_ROUTER: its router's, R16_BA: DeltaNet's b and a), or 0: then
 // the F32 rows of the file. Layers from Q4R16_MAX on have none. Clobbers tmp

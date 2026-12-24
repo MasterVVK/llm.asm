@@ -24,7 +24,7 @@
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
-        .global repack_rows
+        .global repack_rows, load_all
         .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
@@ -358,6 +358,24 @@ load_ask:
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// void load_all(const void *p x0, const void *end x1): the reads of all of the
+// file's bytes from p to end started (load_ask)
+load_all:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x20, x1
+1:      mov     x0, x19
+        mov     x1, x20
+        bl      load_ask
+        mov     x9, #LD_AHEAD
+        add     x19, x19, x9
+        cmp     x19, x20
+        b.lo    1b
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // void moe_ffn(uint64 l x0, const float *router x1): layer l's experts for
