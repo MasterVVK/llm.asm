@@ -471,7 +471,8 @@
 // with Q4F_LMH6; with KT_LMH_FILE there is no copy of them, matmulq6.s).
 // Clobbers x9, x10.
         .equ KT_LMH_FILE, 320
-        .equ LMX_GIVEN, 0               // lmh_call: the kernel's x at x14, x15 (heads.s)
+        .equ LMX_GIVEN, 0               // lmh_call: the kernel's x at x14, x15 (heads.s); without a
+                                        // copy at x13 in lf_order's order
         .equ LMX_Q8,    1               // q8_xq, q8_xs
         .equ LMX_Q8B,   2               // these and q6h2's second
         .equ LMX_HN3,   3               // hn_xq's first 3

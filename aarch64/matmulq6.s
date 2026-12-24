@@ -272,43 +272,95 @@ repack_q6k_4x4:
         MM4X4Q6K matmul_q6k_4x4_pf, PLDL1STRM, PF4
         MM4X4Q6K matmul_q6k_4x4_x, PLDL1KEEP, 512, x14, x15    // heads.s
 
-// LF_ORDER src, dst, n: n (a multiple of 64) bytes of an x at x\src to x\dst in
-// lf_rows's order (of 64: 0-3, 8-11, 16-19, 24-27, then 4-7, 12-15, 20-23, 28-31,
-// the same of the second 32); in place too. Both go on; clobbers x\n, v0-v7.
-        .macro  LF_ORDER src, dst, n
-77:     ldp     q0, q1, [x\src], #32
-        ldp     q2, q3, [x\src], #32
-        uzp1    v4.4s, v0.4s, v1.4s
-        uzp2    v5.4s, v0.4s, v1.4s
-        uzp1    v6.4s, v2.4s, v3.4s
-        uzp2    v7.4s, v2.4s, v3.4s
-        stp     q4, q5, [x\dst], #32
-        stp     q6, q7, [x\dst], #32
-        subs    x\n, x\n, #64
-        b.hi    77b
-        .endm
-
 // ----------------------------------------------------------------------------
 // The LM head without a repacked copy (g_lmh_late: lmh_settle in transformer.s):
 // its logits straight from the asm Q6_K rows of the file, 4 rows (a group) at a
-// time: their codes unpacked into bytes once (LF_UNP), then each x over them.
-// Every int32 sum and every float step of a row is that of MM4X4Q6K: the same
-// logits bit for bit.
+// time. Every int32 sum and every float step of a row is that of MM4X4Q6K: the
+// same logits bit for bit.
 //
-// The unpacked codes of 64 weights keep the order in which UZP and three shifts
-// bring their two parts together, 4 vectors: weights 0-3, 8-11, 16-19, 24-27;
-// 4-7, 12-15, 20-23, 28-31; the same of the second 32. An x is put into this
-// order first (lf_order). So the SDOTs of the first two vectors add into one
-// sum with sub-block 0 in lanes 0, 1 and sub-block 1 in lanes 2, 3, those of the
-// last two into one with 2 and 3, and an ADDP makes the four sums.
+// A group is read as it lies in the file, row after row. The codes of 64 weights
+// come in the order in which UZP and shifts with insert bring their two parts
+// together, 4 vectors: weights 0-3, 8-11, 16-19, 24-27; 4-7, 12-15, 20-23,
+// 28-31; the same of the second 32. An x is put into this order first (lf_order).
+// So the SDOTs of the first two vectors add into one sum with sub-block 0 in
+// lanes 0, 1 and sub-block 1 in lanes 2, 3, those of the last two into one with 2
+// and 3, and an ADDP makes the four sums. The codes stay 0 .. 63: the sums start
+// at -32 times those of x, which lie behind each 64 of its bytes. The int32 sums
+// of the blocks of 32 wait on the stack; the floats of the 4 rows are done together.
 //
 // lmh_call: the head's rows r0 x3 .. r1 x4 - 1 (multiples of 4) by the kernel
 // x16 of this file on the copy, its other arguments as it takes them; without a
 // copy the same logits by lf_rows. x17: whose x the kernel takes (LMX_*, constants.s).
 // matmul_q6k_file: the pool's GEMV of the whole head without a copy (KT_LMH_FILE)
 // ----------------------------------------------------------------------------
-        .equ    LF_A, 24                // an x of lf_rows: { int8 *x, f32 *its scales, f32 *out }
+        .equ    LF_X, 96                // 64 weights of an x in lf_order's order and their start values
+        .equ    LF_A, 24                // an x of lf_rows: { int8 *x (lmh_file's), f32 *its scales, f32 *out }
         .equ    LC_SZ, (16 + 4 * LF_A)
+
+// LF_ORDER src, dst, skip, n: n (a multiple of 64) bytes of an x at x\src, 64 at
+// a time in lf_rows's order (of 64: 0-3, 8-11, 16-19, 24-27, then 4-7, 12-15,
+// 20-23, 28-31, the same of the second 32) with the start values of the two sums
+// of 64 weights, to x\dst, x\skip bytes left out after each. Clobbers x\src,
+// x\dst, x\n, v0-v7, v16.
+        .macro  LF_ORDER src, dst, skip, n
+        movi    v16.16b, #0xE0          // -32
+77:     ldp     q0, q1, [x\src], #32
+        ldp     q2, q3, [x\src], #32
+        uzp1    v4.4s, v0.4s, v1.4s
+        uzp2    v5.4s, v0.4s, v1.4s
+        uzp1    v6.4s, v2.4s, v3.4s
+        uzp2    v7.4s, v2.4s, v3.4s
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        sdot    v0.4s, v4.16b, v16.16b
+        sdot    v0.4s, v5.16b, v16.16b
+        sdot    v1.4s, v6.16b, v16.16b
+        sdot    v1.4s, v7.16b, v16.16b
+        stp     q4, q5, [x\dst], #32
+        stp     q6, q7, [x\dst], #32
+        stp     q0, q1, [x\dst], #32
+        add     x\dst, x\dst, x\skip
+        subs    x\n, x\n, #64
+        b.hi    77b
+        .endm
+
+// LF_STEP m, pf: 64 weights of a row (its low bits x5, high bits x6, headers x7,
+// all go on) with each of m x (x8 goes on): the sums of the two blocks of 32,
+// each sub-block's times its scale, as 2 int32 to x9, 32 bytes further each time.
+// The line x10 bytes ahead of x\pf is asked for. v25 = 0x33, v26 = 0x0F; clobbers
+// v0-v7, v16-v21.
+        .macro  LF_STEP m, pf
+        prfm    pldl1keep, [x\pf, x10]
+        ldp     q0, q1, [x5], #32
+        ldr     q2, [x6], #16
+        uzp1    v3.4s, v0.4s, v1.4s     // low 4 bits: v3's below, v7's above
+        uzp2    v4.4s, v0.4s, v1.4s     // v6's below, v5's above
+        ushr    v5.16b, v2.16b, #2
+        and     v6.16b, v2.16b, v25.16b // the high 2: v3's in bits 0-1, v6's in 4-5
+        and     v5.16b, v5.16b, v25.16b // v7's in 0-1, v5's in 4-5
+        shl     v7.16b, v5.16b, #4
+        sri     v5.16b, v4.16b, #4      // the codes: v5 weights 36-39, 44-47, ..
+        sri     v7.16b, v3.16b, #4      // v7 32-35, 40-43, ..
+        sli     v3.16b, v6.16b, #4      // v3 0-3, 8-11, ..
+        bit     v6.16b, v4.16b, v26.16b // v6 4-7, 12-15, ..
+        ldr     s4, [x7], #4            // the scales of the 4 sub-blocks
+        sxtl    v4.8h, v4.8b
+        sxtl    v4.4s, v4.4h
+        .rept   \m
+        ldp     q16, q17, [x8], #32
+        ldp     q18, q19, [x8], #32
+        ldp     q20, q21, [x8], #32
+        sdot    v20.4s, v3.16b, v16.16b
+        sdot    v21.4s, v7.16b, v18.16b
+        sdot    v20.4s, v6.16b, v17.16b
+        sdot    v21.4s, v5.16b, v19.16b
+        addp    v20.4s, v20.4s, v21.4s
+        mul     v20.4s, v20.4s, v4.4s
+        addp    v20.4s, v20.4s, v20.4s
+        str     d20, [x9], #32
+        .endr
+        .endm
+
 lmh_call:
         ADR_L   x9, g_lmh_late
         ldr     x9, [x9]
@@ -377,108 +429,59 @@ lmh_file:
 4:      mov     x0, x3
         mov     x1, x4
         add     x3, sp, #16
+        mov     x4, x13                 // (heads.s's x is in order)
         cbz     x17, 6f
-        ADR_L   x9, g_ctx               // the x in lf_order's order, on the stack
-        ldr     x10, [x9, #CTX_DIM]
-        mul     x9, x2, x10
+        ADR_L   x9, g_ctx               // the x in order, 64 weights of each in
+        ldr     x10, [x9, #CTX_DIM]     // turn: 3/2 K bytes each, on the stack
+        add     x9, x10, x10, lsr #1
+        mul     x9, x9, x2
         sub     sp, sp, x9
-        mov     x11, sp
+        mov     x4, sp
+        mov     x9, #LF_X
+        msub    x9, x9, x2, xzr         // what the other x take
+        neg     x9, x9
+        sub     x9, x9, #LF_X
+        mov     x11, #0
         mov     x12, x3
-        mov     x13, x2
-5:      ldr     x14, [x12]
-        str     x11, [x12], #LF_A
+5:      ldr     x14, [x12], #LF_A
+        mov     x16, #LF_X
+        madd    x16, x16, x11, x4
         mov     x15, x10
-        LF_ORDER 14, 11, 15
-        subs    x13, x13, #1
-        b.ne    5b
+        LF_ORDER 14, 16, 9, 15
+        add     x11, x11, #1
+        cmp     x11, x2
+        b.lo    5b
 6:      bl      lf_rows
         mov     sp, x29
         ldp     x29, x30, [sp], #LC_SZ
         ret
 
-// void lf_order(int8 *x x0, uint64 K x1): x put in lf_rows's order. Leaf.
+// void lf_order(const int8 *x x0, uint64 K x1, void *dst x2): x in lf_rows's
+// order with its start values, 3/2 K bytes. Leaf.
 lf_order:
-        mov     x2, x0
-        LF_ORDER 0, 2, 1
+        mov     x3, #0
+        LF_ORDER 0, 2, 3, 1
         ret
 
-// LF_UNP lo, hi: 64 codes of a row (32 bytes of low bits at x\lo, 16 of high
-// ones at x\hi, both go on), minus 32, to x13. v25 = 0x0F, v26 = 0x30, v27 = 32;
-// clobbers v0-v7, v16.
-        .macro  LF_UNP lo, hi
-        ldp     q0, q1, [x\lo], #32
-        ldr     q2, [x\hi], #16
-        uzp1    v3.4s, v0.4s, v1.4s     // weights 0-3, 8-11, .. | 32 + them << 4
-        uzp2    v4.4s, v0.4s, v1.4s     // 4-7, 12-15, .. | 32 + them << 4
-        shl     v5.16b, v2.16b, #4      // the high bits into place
-        shl     v6.16b, v2.16b, #2
-        ushr    v16.16b, v2.16b, #2
-        and     v5.16b, v5.16b, v26.16b
-        and     v6.16b, v6.16b, v26.16b
-        and     v7.16b, v2.16b, v26.16b
-        and     v16.16b, v16.16b, v26.16b
-        bit     v5.16b, v3.16b, v25.16b // the low ones under them
-        usra    v6.16b, v3.16b, #4
-        bit     v7.16b, v4.16b, v25.16b
-        usra    v16.16b, v4.16b, #4
-        sub     v5.16b, v5.16b, v27.16b
-        sub     v7.16b, v7.16b, v27.16b
-        sub     v6.16b, v6.16b, v27.16b
-        sub     v16.16b, v16.16b, v27.16b
-        stp     q5, q7, [x13], #32
-        stp     q6, q16, [x13], #32
-        .endm
-
-// LF_SC hp, r: the header of row r at x\hp (goes on): its 16 scales as int32 to
-// x13, 4 a line of 64 bytes, and d into v7. Clobbers v0-v6.
-        .macro  LF_SC hp, r
-        ldr     q0, [x\hp], #16
-        ld1     {v7.h}[\r], [x\hp], #2
-        sxtl    v1.8h, v0.8b
-        sxtl2   v2.8h, v0.16b
-        sxtl    v3.4s, v1.4h
-        sxtl2   v4.4s, v1.8h
-        sxtl    v5.4s, v2.4h
-        sxtl2   v6.4s, v2.8h
-        str     q3, [x13, #(16 * \r)]
-        str     q4, [x13, #(16 * \r + 64)]
-        str     q5, [x13, #(16 * \r + 128)]
-        str     q6, [x13, #(16 * \r + 192)]
-        .endm
-
-// LF_DOT acc: the 64 codes at x5 (goes on) with x in v16-v19: the four
-// sub-blocks' sums times their scales (at x6, goes on) into v\acc. Clobbers
-// v0-v4, v28.
-        .macro  LF_DOT acc
-        ldp     q0, q1, [x5], #32
-        ldp     q2, q3, [x5], #32
-        movi    v\acc\().4s, #0
-        movi    v28.4s, #0
-        ldr     q4, [x6], #16
-        sdot    v\acc\().4s, v0.16b, v16.16b
-        sdot    v28.4s, v2.16b, v18.16b
-        sdot    v\acc\().4s, v1.16b, v17.16b
-        sdot    v28.4s, v3.16b, v19.16b
-        addp    v\acc\().4s, v\acc\().4s, v28.4s
-        mul     v\acc\().4s, v\acc\().4s, v4.4s
-        .endm
-
-// void lf_rows(uint64 r0 x0, uint64 r1 x1, uint64 m x2, const void *a x3): the
-// logits of the head's rows r0 .. r1 - 1 for m x, each { x in lf_order's order,
-// its scales, out[r0] } at a. On the stack 5 K + K / 16 bytes: the group's
-// codes, scales and d. While a group is unpacked, the lines of the one after the
-// next are asked for (on the RK3588's four A76, half of Qwen4's head: one x
-// 18.3 ms, with the next one's into L1 17.7; 4 x 18.8 against 22.3; the copy 8.8
-// and 13.5; 648 groups here and there 0.66 against 0.31). v8-v15 stay as they are.
+// void lf_rows(uint64 r0 x0, uint64 r1 x1, uint64 m x2, const void *a x3,
+//              const void *x x4): the logits of the head's rows r0 .. r1 - 1 for
+// m x (1 .. 4), in order at x (64 weights of each in turn), their scales and
+// out[r0] at a. On the stack the sums of a group's blocks of 32 (m K / 2 bytes)
+// and its d. The lines LF_AHEAD rows on are asked for all along: with four A76 of
+// the RK3588 648 groups of this head take 0.37 ms so (0.39 without it, 0.32 by
+// the copy), all rows with one x 20 (24, 18), with four 34 (43, 27). v8-v15 stay
+// as they are.
+        .equ    LF_AHEAD, 2
 lf_rows:
         cmp     x0, x1
         b.hs    9f
-        stp     x29, x30, [sp, #-80]!
+        stp     x29, x30, [sp, #-96]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
         ADR_L   x9, g_ctx
         ldr     x19, [x9, #CTX_DIM]     // K
         lsr     x21, x19, #8            // super-blocks a row
@@ -486,79 +489,91 @@ lf_rows:
         mul     x22, x21, x9            // bytes a row
         ADR_L   x9, g_lmh_ptr
         ldr     x9, [x9]
-        madd    x20, x0, x22, x9        // the group
-        sub     x23, x1, x0
-        lsr     x23, x23, #2            // groups
+        madd    x20, x0, x22, x9        // the row
+        sub     x23, x1, x0             // rows
         mov     x24, x2
         mov     x25, x3
         mov     x26, #0                 // bytes of each output
-        sub     x9, sp, x19, lsl #2
-        sub     x9, x9, x19
-        sub     x9, x9, x19, lsr #4
-        and     sp, x9, #~63
-        movi    v25.16b, #0x0F
-        movi    v26.16b, #0x30
-        movi    v27.16b, #32
-        mov     x9, x20                 // the first group's lines
-        add     x10, x20, x22, lsl #2
+        mov     x27, x4
+        mul     x9, x2, x19             // the sums, above them d
+        lsr     x9, x9, #1
+        sub     x10, sp, #128
+        sub     x10, x10, x21, lsl #4
+        and     x28, x10, #~63
+        sub     sp, x28, x9
+        movi    v25.16b, #0x33
+        movi    v26.16b, #0x0F
+        mov     x9, x20                 // the first rows' lines
+        mov     x10, #LF_AHEAD
+        madd    x10, x10, x22, x20
 0:      prfm    pldl1keep, [x9]
         add     x9, x9, #64
         cmp     x9, x10
         b.lo    0b
-1:      mov     x5, x20                 // the rows' low bits
-        add     x6, x5, x22
-        add     x7, x6, x22
-        add     x8, x7, x22
-        add     x9, x5, x19, lsr #1     // their high bits
-        add     x10, x6, x19, lsr #1
-        add     x11, x7, x19, lsr #1
-        add     x12, x8, x19, lsr #1
-        mov     x13, sp
-        add     x14, x20, x22, lsl #3   // the group after the next (none: this
-        cmp     x23, #2                 // one again)
-        csel    x14, x14, x20, hi
-        lsr     x15, x19, #6
-2:      prfm    pldl2keep, [x14]        // 4 rows of 64 weights: 210 bytes
-        prfm    pldl2keep, [x14, #64]
-        prfm    pldl2keep, [x14, #128]
-        prfm    pldl2keep, [x14, #192]
-        add     x14, x14, #210
-        LF_UNP  5, 9
-        LF_UNP  6, 10
-        LF_UNP  7, 11
-        LF_UNP  8, 12
-        subs    x15, x15, #1
-        b.ne    2b
-        add     x14, x13, x19           // d, after the scales; the headers follow
-        mov     x15, x21                // the high bits
-3:      LF_SC   9, 0
-        LF_SC   10, 1
-        LF_SC   11, 2
-        LF_SC   12, 3
-        fcvtl   v7.4s, v7.4h
-        str     q7, [x14], #16
-        add     x13, x13, #256
-        subs    x15, x15, #1
-        b.ne    3b
-        mov     x15, x24                // each x
-        mov     x16, x25
-4:      ldp     x8, x9, [x16], #16
-        ldr     x12, [x16], #8
-        mov     x5, sp
-        add     x6, sp, x19, lsl #2
-        add     x7, x6, x19
+1:      mov     x11, #0                 // a group's rows
+2:      mov     x5, x20                 // low bits
+        add     x6, x5, x19, lsr #1     // high bits
+        add     x7, x6, x19, lsr #2     // headers
+        mov     x8, x27
+        mov     x9, sp
+        add     x9, x9, x11, lsl #3
+        mov     x10, #LF_AHEAD
+        cmp     x23, x10                // (none left: this one's again)
+        csel    x10, x10, xzr, hi
+        mul     x10, x10, x22
+        mov     x12, x21
+        cmp     x24, #2
+        b.lo    21f
+        b.eq    22f
+        cmp     x24, #4
+        b.eq    24f
+        .irp    m, 3, 4, 2, 1
+2\m:    LF_STEP \m, 5
+        LF_STEP \m, 6
+        LF_STEP \m, 5
+        LF_STEP \m, 7
+        add     x7, x7, #2              // past d
+        subs    x12, x12, #1
+        b.ne    2\m\()b
+        .if     \m != 1
+        b       3f
+        .endif
+        .endr
+3:      add     x20, x20, x22
+        sub     x23, x23, #1
+        add     x11, x11, #1
+        cmp     x11, #4
+        b.lo    2b
+        sub     x9, x20, x22, lsl #2    // d of the 4 rows
+        add     x9, x9, x19, lsr #1
+        add     x9, x9, x19, lsr #2
+        add     x9, x9, #16
+        mov     x10, x28
+        mov     x12, x21
+4:      mov     x11, x9
+        ld1     {v0.h}[0], [x11], x22
+        ld1     {v0.h}[1], [x11], x22
+        ld1     {v0.h}[2], [x11], x22
+        ld1     {v0.h}[3], [x11]
+        fcvtl   v0.4s, v0.4h
+        str     q0, [x10], #16
+        add     x9, x9, #18
+        subs    x12, x12, #1
+        b.ne    4b
+        mov     x13, sp                 // each x's floats
+        mov     x14, x25
+        mov     x15, x24
+        lsl     x16, x24, #5
+5:      ldp     x9, x10, [x14, #8]      // its scales, its output
+        add     x14, x14, #LF_A
+        mov     x11, x13
+        mov     x5, x28
+        mov     x12, x21
         movi    v24.4s, #0
-        mov     x10, x21
-5:      ldr     q31, [x7], #16          // d of rows 0..3
-        mov     x11, #4
-6:      ldp     q16, q17, [x8], #32
-        ldp     q18, q19, [x8], #32
-        LF_DOT  20
-        LF_DOT  21
-        LF_DOT  22
-        LF_DOT  23
-        addp    v20.4s, v20.4s, v21.4s  // the two blocks of 32, rows 0, 1
-        addp    v22.4s, v22.4s, v23.4s  // rows 2, 3
+6:      ldr     q31, [x5], #16
+        .rept   4
+        ldp     q20, q22, [x11]         // rows 0, 1 and 2, 3: the two blocks' sums
+        add     x11, x11, x16
         ldr     d30, [x9], #8           // the blocks' x scales
         uzp1    v21.4s, v20.4s, v22.4s
         uzp2    v23.4s, v20.4s, v22.4s
@@ -568,23 +583,22 @@ lf_rows:
         fmul    v29.4s, v31.4s, v30.s[1]
         fmla    v24.4s, v21.4s, v28.4s
         fmla    v24.4s, v23.4s, v29.4s
-        subs    x11, x11, #1
+        .endr
+        subs    x12, x12, #1
         b.ne    6b
-        subs    x10, x10, #1
-        b.ne    5b
-        str     q24, [x12, x26]
+        str     q24, [x10, x26]
+        add     x13, x13, #32
         subs    x15, x15, #1
-        b.ne    4b
+        b.ne    5b
         add     x26, x26, #16
-        add     x20, x20, x22, lsl #2
-        subs    x23, x23, #1
-        b.ne    1b
+        cbnz    x23, 1b
         mov     sp, x29
+        ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #80
+        ldp     x29, x30, [sp], #96
 9:      ret
 
 // Q6PAIR2: Q6PAIR with a second x (\ya, \yb, its sums \accc, \accd): each code

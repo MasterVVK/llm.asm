@@ -486,6 +486,9 @@ hq_tables:
         mov     x9, #HQ_DMAX
         madd    x0, x20, x9, x0
         ldr     x1, [x19, #HQ_DIM]
+        ADR_L   x2, hq_xo
+        mov     x9, #(HQ_DMAX * 3 / 2)
+        madd    x2, x20, x9, x2
         bl      lf_order
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
@@ -652,6 +655,9 @@ hq_exact:
         madd    x14, x1, x9, x14
         ADR_L   x15, hq_xs
         add     x15, x15, x1, lsl #9
+        ADR_L   x13, hq_xo
+        mov     x9, #(HQ_DMAX * 3 / 2)
+        madd    x13, x1, x9, x13
         lsl     x3, x0, #2
         add     x4, x3, #4
         sub     x1, x2, x3, lsl #2              // out[r0] at x2
@@ -1734,6 +1740,7 @@ hq_thr:     .skip 4 * 16                // the factors
 hq_xq:      .skip HQ_DMAX * SPEC_BMAX   // the x as int8, their scales, sums
 hq_xs:      .skip HQ_DMAX / 8 * SPEC_BMAX
 hq_xsum:    .skip HQ_DMAX / 8 * SPEC_BMAX
+hq_xo:      .skip HQ_DMAX * 3 / 2 * SPEC_BMAX   // the x in lf_order's order
 hq_rlut:    .skip 4 * HQ_DMAX * SPEC_BMAX       // the tables, their f32 values
 hq_slut:    .skip 16 * HQ_NMAX * SPEC_BMAX
 hq_tmp:     .skip 16 * HQ_DMAX * 2 * SPEC_BMAX

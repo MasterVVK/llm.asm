@@ -1213,8 +1213,10 @@ lmh_copy:
 // are asked for their exact logits. A copy of all of them would take a sixtieth
 // of the model's memory for these: there is none, the rows are used as they lie in
 // the file (lf_rows, matmulq6.s), whose pages the system can take back and read
-// again. They are read now, all of them, as the copy would have done, and later
-// a page by itself. Without such codes: the copy after all.
+// again. They are read now, all of them, as the copy would have done. (Not under
+// MADV_RANDOM: when Linux 6.3 or later is short of memory, a page of such a
+// mapping counts as not used, however often it is.) Without such codes: the copy
+// after all.
 lmh_settle:
         stp     x29, x30, [sp, #-32]!
         str     x19, [sp, #16]
@@ -1237,9 +1239,6 @@ lmh_settle:
 2:      ADR_L   x9, g_lmh_kt
         mov     x10, #KT_LMH_FILE
         str     x10, [x9]
-        bl      lmh_span
-        mov     x2, #MADV_RANDOM
-        bl      sys_madvise
         bl      lmh_span
         add     x1, x0, x1
         bl      load_all
