@@ -1823,9 +1823,15 @@ q35_prefill:
         cbz     x0, 16f                         // streams
         ldr     x9, [sp, #QF_START]
         sub     x0, x20, x9
-        ldr     x10, [sp, #QF_PASS]             // one pass on the CPU, a layer
-        cbnz    x10, 19f                        // after this one, and that not
-        cmp     x0, #MOE_SMALL                  // PLE's: with its mixer's norms
+        ldr     x10, [sp, #QF_PASS]             // one pass on the CPU (not two,
+        cbnz    x10, 19f                        // for a snapshot or by --batch),
+        ldr     x10, [sp, #QF_CUT]              // a layer after this one, and
+        cmp     x10, x20                        // that not PLE's: with its
+        b.lo    19f                             // mixer's norms
+        ldr     x10, [sp, #QF_CPUP]
+        cmp     x10, x0
+        b.lo    19f
+        cmp     x0, #MOE_SMALL
         b.hi    19f
         add     x11, x24, #1
         ldr     x10, [x19, #CTX_N_LAYERS]
