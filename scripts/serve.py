@@ -79,6 +79,9 @@ answer, the server waits until the hottest of the system's thermal zones has at 
 C degrees Celsius (four minutes at most). A document that is being read leaves that
 time to the chats. While the board is hotter, a question that is being typed is not
 read ("busy").
+SIGTERM and Ctrl-C end the server when the engine has done the token that it is at, or
+the part of a text (up to 3,072 tokens): a service needs time for its end (systemd:
+TimeoutStopSec=300). The engine itself does not hear them, and ends after that.
 The template is rendered as text, so special-token strings inside messages
 become those tokens (as with the Jinja templates of other servers; Qwen4's
 reference encoder keeps them as text).
@@ -96,6 +99,7 @@ import math
 import os
 import re
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -129,7 +133,7 @@ TURN_END = re.compile(r"<\|im_end\|>")          # after an answer
 WORD_END = re.compile(r" |<\|im_end\|>")        # after a word of a question: a letter more would be another word
 NO_SPACE = re.compile(r"\S")                    # before a question: a space would join the line's end in one token
 STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop", 4: "stop"}
-CUT = 4                         # of them: stopped while a long prompt was read, which ended there
+STOPPED, CUT = 3, 4             # of them: by the server (stop), and that while a long prompt was read, which ended there
 SAVED = 5                       # after a request with SAVE
 NOT_THERE, NOT_WRITTEN, TOO_BIG = 4, 6, 7       # of the errors, those that such a request can have
 FIT, UNFIT = (1, 2), 3          # what became of the file of a request, "file" of the end: the prompt began with it, or memory
@@ -172,7 +176,15 @@ PARAM = re.compile(r"<parameter=([^>]*)>\n?(.*?)\n?</parameter>\s*(?=<parameter=
 
 
 class EngineGone(Exception):
-    pass
+    """The engine is no more, or takes no more requests (Engine.leave)."""
+
+
+def lost(engine, why):
+    """What a thread does then: the server ends too, for whoever supervises both to start them anew. Not when it is just
+    being ended (Engine.leave): main() sees to that."""
+    if not engine.leaving:
+        sys.stderr.write("engine gone: %s\n" % why)
+        os._exit(1)
 
 
 class ClientLeft(Exception):
@@ -223,7 +235,12 @@ class Engine:
     """One `asm-llm --serve` process; requests take turns (self.lock)."""
 
     def __init__(self, argv, cpus=None, stderr=None):
-        pre = (lambda: os.sched_setaffinity(0, cpus)) if cpus else None
+        def pre():
+            for s in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:      # what ends a terminal's or a service's processes
+                signal.signal(s, signal.SIG_IGN)                        # all at once: leave()
+            signal.signal(signal.SIGPIPE, signal.SIG_IGN)               # (the server is gone: the engine ends in order)
+            if cpus:
+                os.sched_setaffinity(0, cpus)
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, preexec_fn=pre)
         old = "the engine is older than this serve.py: build it from the same sources"
         if struct.unpack("<I", self.read(4))[0] != MAGIC_READY:
@@ -239,6 +256,7 @@ class Engine:
         self.state = -(-self.state_bytes // max(self.row_bytes, 1))     # what a snapshot counts in their common room, and
         self.used = 0                                           # they all: in tokens (aarch64/talks.s)
         self.lock = threading.Lock()
+        self.leaving = False            # leave() has been called
         self.count = threading.Lock()   # of waiting
         self.lost = None        # stop()'s timer
         self.losing = threading.Lock()  # of it: stop() comes from other threads too
@@ -281,6 +299,8 @@ class Engine:
         self.now = talk or Talk()
         self.part = bool(flags & TYPING)
         self.asked = self.begun = self.ended = False
+        if self.leaving:
+            raise EngineGone("the server ends")
         try:
             self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0)) + draw + data)
             self.p.stdin.flush()
@@ -386,7 +406,7 @@ class Engine:
             while self.cool_to and not typed:
                 if client and has_left(client):
                     raise ClientLeft()
-                if not self.hot() or time.monotonic() - t0 >= COOL_S:
+                if self.leaving or not self.hot() or time.monotonic() - t0 >= COOL_S:
                     break
                 time.sleep(0.2)
             waited += time.monotonic() - t0
@@ -487,6 +507,17 @@ class Engine:
             self.p.stdin.flush()
         except OSError:
             self.p.kill()
+
+    def leave(self):
+        """The server ends: the request in progress is stopped, no other is run, and the engine, when its input is closed,
+        ends by itself. A job that it has on the NPU or the GPU is over by then; with a signal it would not be."""
+        self.leaving = True
+        while not self.lock.acquire(timeout=0.5):
+            self.stop()                 # (again: one that comes before a request's first byte is none)
+        with contextlib.suppress(OSError):
+            self.p.stdin.close()
+        self.lock.release()
+        self.p.wait()
 
     def hurry(self):
         """LEFT_S begins when the engine is asked to stop and has said something."""
@@ -668,8 +699,8 @@ class Documents:
         while True:
             if client and has_left(client):
                 raise NotKept(499, "the client left")
-            others = eng.talks > 1 and eng.waiting
-            if not others and (waited >= COOL_S or not eng.hot()):
+            others = eng.talks > 1 and eng.waiting and not eng.leaving
+            if eng.leaving or not others and (waited >= COOL_S or not eng.hot()):
                 return
             if eng.talks > 1:
                 eng.lock.release()
@@ -697,8 +728,7 @@ class Documents:
             except (NotKept, OSError) as e:
                 sys.stderr.write("%s is not written anew: %s\n" % (doc["id"], e.args[-1]))
             except EngineGone as e:
-                sys.stderr.write("engine gone: %s\n" % e)
-                os._exit(1)
+                lost(self.engine, e)
 
     def drop(self, no):
         """-> whether there was such a document; it and its file are gone. OSError: the file is not, and so it stays"""
@@ -1067,6 +1097,11 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:             # (the client is gone)
             self.close_connection = True
 
+    def ends(self):
+        """To whoever has no word of an answer yet when the server ends."""
+        self.close_connection = True
+        self.error(503, "the server ends", "server_error")
+
     def error(self, code, message, kind="invalid_request_error", ecode=None):
         self.send_json(code, {"error": {"message": message, "type": kind, "code": ecode}})
 
@@ -1181,8 +1216,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self.error(507, "the document's file: %s" % e.strerror, "server_error")
         except EngineGone as e:
-            sys.stderr.write("engine gone: %s\n" % e)
-            os._exit(1)
+            lost(self.server.engine, e)
+            return self.ends()
         self.send_json(200, docs.told(doc))
 
     def asked_json(self):
@@ -1268,8 +1303,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             told = self.server.engine.read_ahead(text[:end], end - len(text_of(last.get("content"))), self.who, self.connection)
         except EngineGone as e:
-            sys.stderr.write("engine gone: %s\n" % e)
-            os._exit(1)
+            lost(self.server.engine, e)
+            return self.ends()
         self.typed = True
         self.send_json(200, dict({"object": "chat.typing"}, **told))
         self.typed = False
@@ -1289,6 +1324,8 @@ class Handler(BaseHTTPRequestHandler):
         with eng.lock:
             with eng.count:
                 eng.waiting -= 1
+            if eng.leaving:
+                return self.ends()
             if self.gone():
                 self.close_connection = True
                 sys.stderr.write("%s left before its turn\n" % rid)
@@ -1330,8 +1367,13 @@ class Handler(BaseHTTPRequestHandler):
                 sys.stderr.write("%s left while the board cooled down\n" % rid)
                 return
             except EngineGone as e:
-                sys.stderr.write("engine gone: %s\n" % e)
-                os._exit(1)
+                lost(eng, e)
+            cut = eng.leaving and (end is None or end["stop"] in (STOPPED, CUT) and not out.hit)
+            if cut and first is None:
+                return self.ends()
+            if end is None:                             # (in the middle of a stream: it breaks off)
+                self.close_connection = True
+                return
             r, c = out.flush()
             c = calls.add(c)
             left, made = calls.end()
@@ -1339,7 +1381,7 @@ class Handler(BaseHTTPRequestHandler):
             said.append(c)
             if chat and cfg.family == "qwen4" and end["stop"] != CUT:
                 eng.mark(text, out.answer(), end["prompt_tokens"], end["completion_tokens"])
-        finish = "tool_calls" if made else "stop" if out.hit else STOPS.get(end["stop"], "stop")
+        finish = "tool_calls" if made else "stop" if out.hit else "length" if cut else STOPS.get(end["stop"], "stop")
         usage = {"prompt_tokens": end["prompt_tokens"], "completion_tokens": end["completion_tokens"],
                  "total_tokens": end["prompt_tokens"] + end["completion_tokens"],
                  "prompt_tokens_details": {"cached_tokens": end["cached_tokens"]}}
@@ -1549,12 +1591,22 @@ def main():
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
     httpd.daemon_threads = True
     httpd.engine, httpd.cfg = engine, cfg
+
+    def ends(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, ends)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
-    engine.p.stdin.close()
-    engine.p.wait()
+    sys.stderr.write("%s ends when the engine has done the part of the request that it is at\n" % cfg.name)
+    httpd.server_close()
+    with contextlib.suppress(KeyboardInterrupt):    # (asked once more: the engine is left to end alone)
+        engine.leave()
+        t0 = time.monotonic()                       # who has an answer gets the end of it
+        for t in threading.enumerate():
+            if t is not threading.main_thread():
+                t.join(max(t0 + 2 - time.monotonic(), 0))
 
 
 if __name__ == "__main__":

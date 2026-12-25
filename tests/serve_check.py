@@ -12,7 +12,10 @@ read such a text to its end takes its time for it, and the others get their answ
 not end an answer nobody wants: the server has to give up, not to go on. Last, how a request's tokens are to be drawn
 ("temperature" and its neighbours): the engine gets these settings with every request, and a wrong one is refused. And an
 engine that keeps several conversations (--talks): each goes on in its own, one that the engine has given up is sent whole,
-and a question that is being typed takes no place from the others' chats."""
+and a question that is being typed takes no place from the others' chats. And a server that is asked to end, as a service
+manager does it, with a signal to every process at once: the engine hears none of it, ends the answer or the text that it
+is at and leaves when its input closes; the server waits for that, whoever had an answer gets the end of it, and who had
+none yet is told."""
 import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +41,7 @@ def engine():
         while len(b) < n:
             c = i.read(n - len(b))
             if not c:
+                log.write("left by itself\n")
                 sys.exit(0)
             b += c
         return b
@@ -145,6 +149,24 @@ class Server:
             return json.loads(b)["choices"][0]["message"]["content"]
         return "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "") for l in b.split("\n")
                        if l.startswith("data: {"))
+
+    def end_of(self, mark, stream):
+        """How a question with this mark went: the status, the number of words that came (of a call: with its head), and why
+        it ended, or what the refusal says."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            c.request("POST", "/v1/chat/completions", self.body(mark, stream), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            b = r.read().decode()
+        except (OSError, http.client.HTTPException) as e:
+            return "broken off", 0, repr(e)
+        finally:
+            c.close()
+        if r.status != 200:
+            return r.status, 0, json.loads(b)["error"]["message"]
+        parts = [json.loads(l[6:])["choices"][0] for l in b.split("\n") if l.startswith("data: {")] if stream else json.loads(b)["choices"]
+        text = "".join((p.get("delta") or p.get("message") or {}).get("content") or "" for p in parts)
+        return 200, text.count("word") + text.count("<tool_call>"), parts[-1]["finish_reason"]
 
     def settings(self, mark, **fields):
         """What the engine got with a request of these fields (temperature, top-p, min-p, top-k, two penalties, seed), or
@@ -377,6 +399,37 @@ def main():
     if told != ["busy", True]:
         bad.append("typed signs, room for five hundred tokens: %r" % told)
     s.close()
+    # the server is asked to end: at rest, in the middle of an answer (while another one waits), while a text is read to its end
+    for mark, stream, sig in ((None, True, signal.SIGTERM), ("long-1", True, signal.SIGTERM), ("long-2", False, signal.SIGINT),
+                              ("call-3", True, signal.SIGTERM), ("solid-4", True, signal.SIGTERM), ("solid-5", False, signal.SIGTERM)):
+        s, got, ts = Server(serve), {}, []
+        if mark:
+            ts = [threading.Thread(target=lambda m=m, t=t: got.update({m: s.end_of(m, t)})) for m, t in ((mark, stream), ("queued", True))]
+            ts[0].start(); time.sleep(PROMPT_S + 5 * TOKEN_S); ts[1].start(); time.sleep(0.1)
+        with open("/proc/%d/task/%d/children" % (s.p.pid, s.p.pid)) as f:
+            engines = f.read().split()
+        t = time.time()
+        for pid in engines + [s.p.pid]:             # (the engine first)
+            os.kill(int(pid), sig)
+        try:
+            rc = s.p.wait(15)
+        except subprocess.TimeoutExpired:
+            rc = "none"
+        t = time.time() - t
+        [x.join() for x in ts]
+        with open(s.log) as f:
+            log = f.read().splitlines()
+        s.err.seek(0)
+        said = s.err.read()
+        s.p.kill(); s.p.wait(); s.dir.cleanup()
+        if len(engines) != 1 or rc != 0 or log[-1:] != ["left by itself"] or "rror" in said or t > SOLID_S + 3:
+            bad.append("asked to end, %s: engines %r, exit code %r after %.1f s, the engine's log %r, %r" % (mark, engines, rc, t, log[-2:], said[-300:]))
+        if mark:
+            ran = [int(l.split()[1]) for l in log if l.startswith(mark + " ")]
+            whole = LONG.get(mark[:4].encode(), (0,))[0]
+            want = (200, ran[0], "length") if whole and ran else (503, 0, "the server ends")
+            if len(ran) != 1 or bool(ran[0]) != bool(whole) or ran[0] > whole // 2 or got[mark] != want or got["queued"] != (503, 0, "the server ends"):
+                bad.append("asked to end in %s: the engine sent %r tokens; %r to the one, %r to the next" % (mark, ran, got[mark], got["queued"]))
     # an engine that does not know the flags of its requests
     s = Server(serve, old=True)
     try:

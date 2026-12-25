@@ -11,7 +11,7 @@ are written anew after the chat; files that are nobody's; the limits; a chat tha
 leaves meanwhile, two that send the same or one of their own; what is wrong with a request, and who is let through by none: proxies,
 pages in a browser, a request inside another one's body; and --cool: a long text in parts, none of which begins before the board
 (a file of this test) has cooled down, a damaged file, an engine with one talk, one whose parts lead nowhere, a question that is
-typed."""
+typed; and a server that is asked to end meanwhile."""
 import atexit, contextlib, http.client, json, os, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -340,7 +340,15 @@ def main():
     k = len(s.lines()); heated(zone, 200); x = socket.create_connection(("127.0.0.1", s.port)); body = json.dumps({"messages": [user("Ушедший")]}).encode()
     x.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body); time.sleep(0.3); x.close()
     r = s.chat(user("Другой")); check(r[1] == " w w w" and len(s.lines()) == k + 1, "a client that leaves while the board cools down: nothing is run for it", (r, s.lines()[k:]))
-    s.end()
+    # the server is asked to end: while the board cools down, and while a document is read
+    heated(zone, 3000); k, got["late"] = len(s.lines()), None; x = threading.Thread(target=lambda: got.update(late=s.ask("POST", "/v1/chat/completions", {"messages": [user("Поздний")]}))); x.start()
+    time.sleep(0.5); t0 = time.time(); s.end(); took = time.time() - t0; x.join()
+    check(got["late"][0] == 503 and took < 4 and s.p.returncode == 0 and len(s.lines()) == k, "asked to end while the board cools down: nothing is run, the client is told", (got["late"], took, s.p.returncode, s.lines()[k:]))
+    was = sorted(os.listdir(docs)); s = Server(serve, F, ["--docs", docs], FAKE_IDENT=3); x = threading.Thread(target=lambda: got.update(late=s.ask("POST", at, {"text": "Недочитанный. " + big}))); x.start()
+    time.sleep(0.5); parts = [f for f in os.listdir(docs) if f.endswith(".part")]; t0 = time.time(); s.end(); took = time.time() - t0; x.join(); x = [l.split() for l in s.lines()]
+    check(len(parts) == 1 and got["late"][0] == 503 and took < 4 and s.p.returncode == 0 and sorted(os.listdir(docs)) == was and [l[4] for l in x if l[0] == "typed"] == ["cut"],
+          "asked to end while a document is read: that stops, no file of it stays, the client is told", (parts, got["late"], took, s.p.returncode, x))
+    heated(zone, 60)
     # a file whose data is damaged, sent again: it is read once, in parts, and named once
     p = os.path.join(docs, got["doc"][1]["id"] + ".state"); b = open(p, "rb").read(); open(p, "r+b").write(b[:-1] + b"A"); n = got["doc"][1]["tokens"]
     s = Server(mod, F, ["--docs", docs, "--cool", "66"], FAKE_IDENT=3, FAKE_ZONE=zone); c, r = s.ask("POST", at, {"text": "Второй. " + big}); x = [l.split() for l in s.lines()]
