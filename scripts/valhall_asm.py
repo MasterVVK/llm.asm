@@ -208,7 +208,7 @@ SPECIAL_COMPUTE = {'warp_id', 'thread_local_pointer', 'workgroup_local_pointer',
 # Operand kinds: ('sw', counts) staging written, ('sr', counts) staging read,
 # ('d32',) / ('d64',) destination, ('s32', field, srcmods) / ('s64', field, srcmods)
 # source, ('imm', field, kind) immediate. srcmods: dict source modifier class ->
-# Arm field (widen, widenf, lane8, lane16, lanes, lanes0, not, neg, abs, combine).
+# Arm field (widen, widenf, swz16, lane8, lane16, lanes, lanes0, not, neg, abs, combine).
 
 WIDEN_INT = ('none', 'h0', 'h1', 'b0', 'b1', 'b2', 'b3')
 SWZ8 = ('b0123', 'b3210', 'b0101', 'b2323', 'b0000', 'b1111', 'b2222', 'b3333',
@@ -280,8 +280,13 @@ FORMS = {
     'FMA.f32': dict(arm=('FMA', 'f32'), ops=[('d32',)] + [('s32', f'src{i}', {'neg': f'neg{i}', 'abs': f'abs{i}', 'widenf': f'widen{i}'})
                                                           for i in range(3)],
                     mods={**_round_mods(), **{k: ('clamp', v) for k, v in CLAMP.items()}}),
+    # two fp16 results; .h00/.h11 on a source: that half for both of them, .h10: its halves swapped
+    'FMA.v2f16': dict(arm=('FMA', 'v2f16'), ops=[('d32',)] + [('s32', f'src{i}', {'neg': f'neg{i}', 'abs': f'abs{i}', 'swz16': f'swz{i}'})
+                                                              for i in range(3)],
+                      mods={**_round_mods(), **{k: ('clamp', v) for k, v in CLAMP.items()}}),
     # no rounding modifiers on FADD: Mesa's syntax lists round_mode twice there, so they could not be cross-checked
-    'FADD.f32': dict(arm=('FADD', 'f32'), ops=[('d32',)] + [('s32', f'src{i}', {'neg': f'neg{i}', 'abs': f'abs{i}'}) for i in range(2)],
+    'FADD.f32': dict(arm=('FADD', 'f32'), ops=[('d32',)] + [('s32', f'src{i}', {'neg': f'neg{i}', 'abs': f'abs{i}', 'widenf': f'widen{i}'})
+                                                            for i in range(2)],
                      mods={k: ('clamp', v) for k, v in CLAMP.items()}),
     # Arm's description fixes the widening of S32/U32_TO_F32 at none: a byte goes through U8_TO_F32
     'S32_TO_F32': dict(arm=('S32_TO_F32', ''), ops=[('d32',), ('s32', 'src0', {})], mods=_round_mods()),
@@ -710,9 +715,13 @@ def encode_src(ins, src, size, field, smods, where):
             v[smods['lane8']] = m
         elif 'widenf' in smods and m in ('h0', 'h1'):
             v[smods['widenf']] = m
+        elif 'swz16' in smods and m in ('h00', 'h10', 'h01', 'h11'):
+            v[smods['swz16']] = m
         elif 'widen' in smods and m in WIDEN_INT:
             v[smods['widen']] = m
         elif 'widen64' in smods and m in WIDEN_INT + ('w0', 'w1'):
+            if m == 'w1' and src.kind in ('uniform', 'special'):    # Mesa reads that word as reserved
+                raise AsmError('.w1 of a FAU slot as a 64-bit source: give the value a slot of its own', where)
             v[smods['widen64']] = m
         elif 'lanes' in smods and m in LANE_BYTE:
             f = ins.table.byname[smods['lanes']]
@@ -925,8 +934,8 @@ def src_text(ins, s, size, field):
                 t += '.' + cls
         elif cls in ('lane8', 'lane16'):        # Mesa prints these lanes always (implied enums)
             t += '.' + (val or f.default)
-        elif cls in ('widen', 'widen64', 'widenf', 'lanes0', 'combine'):
-            if val not in (None, 'none', 'b0123'):
+        elif cls in ('widen', 'widen64', 'widenf', 'swz16', 'lanes0', 'combine'):
+            if val not in (None, 'none', 'b0123', 'h01'):
                 t += '.' + val
         elif cls == 'lanes':
             if f.type == 'shift_bitwise_i32_lanes_m':

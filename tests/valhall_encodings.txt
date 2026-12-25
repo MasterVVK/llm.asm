@@ -48,7 +48,14 @@ c0 30 05 00 00 f9 a1 00    MKVEC.v2i16 r57, 0x0.h0, r48.h0
 15 87 14 00 07 d4 b2 00    FMA.f32.clamp_0_1 r20, r21, u3.w1, r20.neg
 15 16 14 04 00 d4 b2 00    FMA.f32 r20, r21, r22.h0, r20
 15 16 17 26 60 d4 b2 00    FMA.f32 r20, r21.neg.h1, r22.abs.h0, r23.h1
+15 16 14 2a 00 d4 b3 00    FMA.v2f16 r20, r21, r22, r20
+15 16 14 22 00 d4 b3 00    FMA.v2f16 r20, r21, r22.h00, r20
+15 87 14 2e 00 d4 b3 00    FMA.v2f16 r20, r21, u3.w1.h11, r20
+15 16 17 dd 60 d4 b3 00    FMA.v2f16.rtz r20, r21.neg.h10, r22.abs.h11, r23.h10
+15 16 c0 0a 07 d4 b3 00    FMA.v2f16.clamp_0_1 r20, r21.h00, r22, 0x0.neg
 14 15 00 00 00 d4 a4 00    FADD.f32 r20, r20, r21
+14 15 00 04 00 d4 a4 00    FADD.f32 r20, r20, r21.h0
+14 15 00 28 60 d4 a4 00    FADD.f32 r20, r20.neg.h1, r21.abs.h1
 14 c0 00 00 81 d4 a4 00    FADD.f32.clamp_0_inf r20, r20.abs, 0x0
 0a 00 09 00 00 d5 90 00    S32_TO_F32 r21, r10
 0a 00 09 c0 00 d5 90 00    S32_TO_F32.rtz r21, r10

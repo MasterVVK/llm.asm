@@ -14,8 +14,8 @@ Offline tests of the Valhall tool chain (no GPU, no network, no Docker):
 3. shaders: every variant of aarch64/shaders/shaders.txt assembles, and runs in
    scripts/valhall_emu.py with results checked against Python (the expert kernels
    against scripts/valhall_qk.py and valhall_dq.py, swq8 against valhall_swq8.py, xq8 against
-   valhall_xq8.py, mvb against valhall_mvb.py, aqk against valhall_aqk.py, dnh against
-   valhall_dnh.py);
+   valhall_xq8.py, avl against valhall_avl.py, asc against valhall_asc.py, mvb against valhall_mvb.py, aqk against
+   valhall_aqk.py, dnh against valhall_dnh.py);
 4. emulator: a missing wait is caught at run time ("poison").
 """
 
@@ -23,6 +23,7 @@ import os
 import shlex
 import struct
 import sys
+from fractions import Fraction
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,7 +87,14 @@ FMA.f32.rtz r20, r21.neg, r22.abs, 0x3F800000
 FMA.f32.clamp_0_1 r20, r21, u3.w1, r20.neg
 FMA.f32 r20, r21, r22.h0, r20
 FMA.f32 r20, r21.neg.h1, r22.abs.h0, r23.h1
+FMA.v2f16 r20, r21, r22, r20
+FMA.v2f16 r20, r21, r22.h00, r20
+FMA.v2f16 r20, r21, u3.w1.h11, r20
+FMA.v2f16.rtz r20, r21.neg.h10, r22.abs.h11, r23.h10
+FMA.v2f16.clamp_0_1 r20, r21.h00, r22, 0x0.neg
 FADD.f32 r20, r20, r21
+FADD.f32 r20, r20, r21.h0
+FADD.f32 r20, r20.neg.h1, r21.abs.h1
 FADD.f32.clamp_0_inf r20, r20.abs, 0x0
 S32_TO_F32 r21, r10
 S32_TO_F32.rtz r21, r10
@@ -255,6 +263,10 @@ BAD_PROGRAMS = [
     ('clock source missing', 'needs a source modifier', """
         LD_GCLK_U64.slot0.wait0 @r2:r3
         STORE.i64.slot0.end @r2:r3, u0, offset:0
+    """),
+    ('high word of a uniform as a 64-bit source', 'a slot of its own', """
+        SHADDX.u64 [r0:r1], u1, u2.w1, shift:0x0
+        STORE.i32.slot0.end @r0, u0, offset:0
     """),
     ('message on page-3 special', 'cannot be used by a message instruction', """
         LOAD.i32.unsigned.slot0.wait0 @r2, program_counter, offset:0
@@ -480,6 +492,16 @@ def test_shaders(r):
                 r.check(vs.check(E, slots, seed, verbose=False, rows=rows) == 0,
                         f'{name} (E {E}, {slots} slots, seed {seed}): kernel vs the CPU steps')
             continue
+        if name.startswith('avl'):
+            import valhall_avl as vl
+            for case in vl.TEST_CASES:
+                r.check(vl.check(*case, code=(code, meta), verbose=False) == 0, f'{name}: {case}')
+            continue
+        if name.startswith('asc'):
+            import valhall_asc as vc
+            for case in vc.TEST_CASES:
+                r.check(vc.check(*case, code=(code, meta), verbose=False) == 0, f'{name}: {case}')
+            continue
         if name.startswith('xq8'):
             import valhall_xq8 as vx
             for K, slots, tokens, seed in vx.TEST_CASES:
@@ -556,6 +578,22 @@ join:
 """
 
 
+def round_f16(x, negative_zero):
+    """A fraction rounded to fp16, to nearest even -> its bits; the sign of an exact zero is given."""
+    if x == 0:
+        return 0x8000 if negative_zero else 0
+    sign, x = (0x8000 if x < 0 else 0), abs(x)
+    e = max(-14, min(16, x.numerator.bit_length() - x.denominator.bit_length() - 1))
+    while Fraction(2) ** (e + 1) <= x:
+        e += 1
+    m = x / Fraction(2) ** (e - 10)                         # in units of the last place
+    n = m.numerator // m.denominator
+    rest = m - n
+    n += rest > Fraction(1, 2) or rest == Fraction(1, 2) and n & 1
+    bits = n + ((e + 14) << 10)                             # a carry moves on into the exponent
+    return sign | min(bits, 0x7C00)
+
+
 def test_emulator(r):
     import numpy as np
     import valhall_emu as ve
@@ -568,6 +606,19 @@ def test_emulator(r):
                           (flt_max, 1.0, -thr, flt_max - 2.0 ** 104)):        # a tie below: to even
         got = ve.fma32(np.float32(a), np.float32(b), np.float32(c))
         r.check(got == np.float32(want), f'fma32({a}, {b}, {c}) = {got}, expected {want}')
+    # fma16 against exact arithmetic: random bits, among them subnormals and sums far apart
+    rng, wrong = np.random.default_rng(16), 0
+    x = rng.integers(0, 1 << 16, (3, 6000)).astype(np.uint16)
+    x[2, ::3] = rng.integers(0, 1 << 11, 2000)
+    x[0, ::4] = x[0, ::4] & 0x83FF | 0x3C00                 # 1 .. 2 times c's neighbours: ties
+    x[1, ::4] = x[1, ::4] & 0x7C00 | 0x0200
+    a, b, c = x.view(np.float16)
+    fine = np.isfinite(a) & np.isfinite(b) & np.isfinite(c)
+    got = ve.fma16(a, b, c)
+    for i in np.flatnonzero(fine):
+        wrong += got[i].view(np.uint16) != round_f16(Fraction(float(a[i])) * Fraction(float(b[i])) + Fraction(float(c[i])),
+                                                     np.signbit(a[i]) ^ np.signbit(b[i]) and np.signbit(c[i]))
+    r.check(wrong == 0, f'fma16: {wrong} of {fine.sum()} random sums are not the exact ones rounded once')
     # divergent branches and reconvergence
     prog = assemble_text(DIVERGE, 'diverge')
     emu = ve.Emulator(prog.code(), regs=32, preload_mask=prog.preload_mask(), wg_size=(16, 1, 1))

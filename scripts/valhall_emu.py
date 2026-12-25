@@ -18,7 +18,7 @@ hardware would silently compute garbage:
     converged warp, and CLPER a lane index that is the same in every lane.
 
 FMA.f32 is rounded once, exactly (fma32: the float64 sum and its error term
-decide the float32 ties). Subnormals are kept, as the shader program
+decide the float32 ties), and so is FMA.v2f16 (fma16). Subnormals are kept, as the shader program
 descriptor's flush-to-zero mode 0 does. Not modelled: timing (LD_GCLK returns
 a counter of executed warp instructions; the system timestamp is that counter
 / 40), the other flush-to-zero modes.
@@ -79,6 +79,15 @@ def fma32(a, b, c):
         tie = np.where(np.isinf(r), np.abs(s) == 2.0 ** 128 - 2.0 ** 103, tie)
         flip = tie & (e != 0) & ((e > 0) == (d > 0))
         return np.where(flip, np.where(d > 0, up, dn), r64).astype(np.float32)
+
+
+def fma16(a, b, c):
+    """a * b + c rounded once to float16 (round to nearest even), elementwise; the
+    inputs are float16 values. The product has 22 bits; where the float64 sum is not
+    exact, one of the two is below 2^-30 of the other and cannot decide a float16 tie."""
+    a, b, c = (np.asarray(x, dtype=np.float16).astype(np.float64) for x in (a, b, c))
+    with np.errstate(all='ignore'):
+        return (a * b + c).astype(np.float16)
 
 
 class Memory:
@@ -547,6 +556,16 @@ class Emulator:
             v = v ^ np.uint32(0x80000000)
         return v.view(np.float32).astype(np.float64)
 
+    def _hsrc(self, w, op, i, mask):            # the fp16 halves [lanes][2] of a v2f16 source
+        v = self.src32(w, op, f'src{i}', mask)
+        how = op.e(f'swz{i}')                   # hXY: X for the low result, Y for the high one
+        h = np.stack([v >> np.uint32(16 * int(how[k])) & np.uint32(0xFFFF) for k in (1, 2)], axis=1).astype(np.uint16)
+        if op.f.get(f'abs{i}'):
+            h = h & np.uint16(0x7FFF)
+        if op.f.get(f'neg{i}'):
+            h = h ^ np.uint16(0x8000)
+        return h.view(np.float16)
+
     def _fresult(self, w, op, r, mask):
         if op.e('round') != 'none':
             raise EmuError(f'pc {op.pc}: rounding mode {op.e("round")} not emulated (only round to nearest even)')
@@ -561,6 +580,11 @@ class Emulator:
         self._dest(w, op, r.view(np.uint32), mask)
 
     def op_FMA(self, w, op, mask, var):
+        if var == 'v2f16':
+            if op.e('round') != 'none' or op.e('clamp') != 'none':
+                raise EmuError(f'pc {op.pc}: rounding/clamp on FMA.v2f16 not emulated')
+            r = fma16(*(self._hsrc(w, op, i, mask) for i in range(3))).view(np.uint16).astype(np.uint32)
+            return self._dest(w, op, r[:, 0] | (r[:, 1] << np.uint32(16)), mask)
         a, b, c = (self._fsrc(w, op, i, mask) for i in range(3))
         self._fresult(w, op, fma32(a, b, c), mask)
 

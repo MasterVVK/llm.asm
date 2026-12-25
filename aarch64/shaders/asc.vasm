@@ -1,0 +1,177 @@
+; SPDX-License-Identifier: MIT
+; asc: the scores of the half-precision attention, the bits of ah_tiles of aarch64/attnh.s:
+; for a row of K and a query head, both 256 values in fp16, eight sums of every eighth product
+; (32 fused multiply-adds each), then
+;   score = (fp32((c0 + c1) + (c2 + c3)) + fp32((c4 + c5) + (c6 + c7))) * scale
+; the additions inside in fp16, the last one and the product in fp32.
+;
+; A warp has a token and the 8 query heads of one of K's heads, a quad of its lanes a block of 4
+; rows: 4 rows x 8 heads, each lane two of the eight sums of all 32, in registers. K and q lie
+; with every 64-byte line transposed as 4 x 4 pairs of fp16 (st4 of 4 steps of the CPU's), so
+; that the 16 bytes a lane loads are its two sums' values of 4 steps in a row. For 4 steps a lane
+; loads 4 rows of K and 8 of q and does 128 FMAs: 48 cycles of the load/store unit against 32.
+;
+; A token's blocks: its list, 8 bytes each, padded to a multiple of 16 with the last one again:
+;   word 0  where its rows lie in K's first head, in units of 2 KiB (row r of it at + 512 r)
+;   word 1  its number among the token's own | 1 << 31 in the last 16
+; Warp s of the 4 that share a list takes blocks 4 s .. 4 s + 3 of every 16, so that the warps
+; of all tokens, resident at once, read a line of K one soon after the other.
+;
+; Launch:
+;   SPD   .regs 64, flush-to-zero mode 0 (word 0 = 0x00000018: fp16 subnormals count),
+;         preload r60 (word 1 = 0x1000)
+;   WG    64 x 1 x 1 (4 warps); 2 workgroups a token: warp w = 8 k + 4 g + s does token k, query
+;         heads 8 g .. 8 g + 7
+;   FAU   u0 = the scores: fp32 [4 heads] of own row i of token k and quad q (heads 4 q ..) at
+;              k * u5.w0 + q * u5.w1 + 16 i
+;         u1 = K's rows, 2 KiB aligned; head g's from g * u4.w1 units of 2 KiB on
+;         u2 = the lists: token k's at k * u4.w0
+;         u3 = q: fp16 [k][16 heads][256], the lines as above
+;         u4 = bytes of a token's list | K's rows of a head in units of 2 KiB << 32
+;         u5 = bytes of a token's scores | of a quad's << 32
+;         u6 = 1.0 in fp16 twice (0x3C003C00) | the scale, fp32 << 32
+;         u7 = 7 | 1 << 32
+; Check: scripts/valhall_asc.py runs it in the emulator against a NumPy model of ah_tiles.
+
+.regs 64
+.preload r60
+.wg_size 64
+.memorder relaxed                       ; the scores never alias the inputs
+.fau 0 out fp32 the scores
+.fau 1 kbase K's rows
+.fau 2 list u32 pairs, a token's own blocks
+.fau 3 qs fp16 q
+.fau 4 step w0 = bytes of a list, w1 = 2 KiB units of a head of K
+.fau 5 ostep bytes of the scores: w0 a token's, w1 a quad's
+.fau 6 num w0 = 1.0 twice in fp16, w1 = the scale
+.fau 7 mask w0 = 7, w1 = 1
+.meta heads 8
+.meta warps_per_token 8
+
+; registers
+;   r0-r31  the sums, two in fp16 each: row r and head h at 8 r + h
+;   r32-r47 K, row r's 4 steps at 32 + 4 r     r48-r55 q of two heads
+;   r56:r57 where K's come from     r58:r59 q's
+;   r60 the lane's number: 128 k + 64 g + 16 s + 4 b + j     r61 anything
+;   r62 the lane's place in the lists     r63 word 1 of its block's entry
+
+; head \h: the rows times q in r\q ..
+.macro HEAD h q
+.irp t, 0, 1, 2, 3
+.irp r, 0, 1, 2, 3
+    FMA.v2f16 r{8 * \r + \h}, r{32 + 4 * \r + \t}, r{\q + \t}, r{8 * \r + \h}
+.endr
+.endr
+.endm
+
+    ; ---- the lane's place in its token's list and in q ----------------------------------------
+    RSHIFT_AND.i32 r32, r60, 0x07060504.b33, 0xFFFFFFFF   ; k
+    IMUL.i32 r32, r32, step.w0
+    LSHIFT_AND.i32 r33, r60, 0x1B1A1918.b22, 0xFFFFFFFF
+    RSHIFT_AND.i32 r33, r33, 0x1f1e1d1c.b00, 0xFFFFFFFF   ; 4 s + b
+    LSHIFT_OR.i32 r62, r33, 0x3020100.b33, r32
+    RSHIFT_AND.i32 r32, r60, 0x07060504.b22, 0xFFFFFFFF   ; 2 k + g
+    LSHIFT_AND.i32 r33, r60, 0x1f1e1d1c.b22, 0xFFFFFFFF
+    RSHIFT_AND.i32 r33, r33, 0x1B1A1918.b22, 0xFFFFFFFF   ; 16 j
+    LSHIFT_OR.i32 r58, r32, 0xF0E0D0C.b00, r33
+    SHADDX.u64.reconverge [r58:r59], qs, [r58:r59].w0, shift:0x0
+
+    ; ---- a block: its rows' place in K, the sums +0 -------------------------------------------
+block:
+    SHADDX.u64 [r56:r57], list, [r62:r63].w0, shift:0x0
+    LOAD.i64.unsigned.slot0.wait0 @r32:r33, [r56:r57], offset:0
+    MOV.i32 r63, r33
+    RSHIFT_AND.i32 r34, r60, 0x07060504.b22, mask.w1       ; g
+    IMUL.i32 r34, r34, step.w1
+    IADD.u32 r32, r32, r34
+    LSHIFT_AND.i32 r33, r60, 0x1f1e1d1c.b22, 0xFFFFFFFF
+    RSHIFT_AND.i32 r33, r33, 0x1f1e1d1c.b11, 0xFFFFFFFF   ; 2 j
+    LSHIFT_OR.i32 r56, r32, 0xb0a0908.b00, r33
+    SHADDX.u64 [r56:r57], kbase, [r56:r57].w0, shift:0x3
+.irp r, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    MOV.i32 r\r, 0x0
+.endr
+.irp r, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+    MOV.i32 r\r, 0x0
+.endr
+    MOV.i32.reconverge r31, 0x0
+
+    ; ---- 4 steps of the lane's two sums of every row and head ---------------------------------
+steps:
+    LOAD.i128.unsigned.slot0 @r32:r33:r34:r35, [r56:r57], offset:0
+    LOAD.i128.unsigned.slot0 @r36:r37:r38:r39, [r56:r57], offset:512
+    LOAD.i128.unsigned.slot0 @r40:r41:r42:r43, [r56:r57], offset:1024
+    LOAD.i128.unsigned.slot0 @r44:r45:r46:r47, [r56:r57], offset:1536
+    LOAD.i128.unsigned.slot1 @r48:r49:r50:r51, [r58:r59], offset:0
+    LOAD.i128.unsigned.slot2.wait01 @r52:r53:r54:r55, [r58:r59], offset:512
+    HEAD 0, 48
+    LOAD.i128.unsigned.slot1.wait2 @r48:r49:r50:r51, [r58:r59], offset:1024
+    HEAD 1, 52
+    LOAD.i128.unsigned.slot2.wait1 @r52:r53:r54:r55, [r58:r59], offset:1536
+    HEAD 2, 48
+    LOAD.i128.unsigned.slot1.wait2 @r48:r49:r50:r51, [r58:r59], offset:2048
+    HEAD 3, 52
+    LOAD.i128.unsigned.slot2.wait1 @r52:r53:r54:r55, [r58:r59], offset:2560
+    HEAD 4, 48
+    LOAD.i128.unsigned.slot1.wait2 @r48:r49:r50:r51, [r58:r59], offset:3072
+    HEAD 5, 52
+    LOAD.i128.unsigned.slot2.wait1 @r52:r53:r54:r55, [r58:r59], offset:3584
+    HEAD 6, 48
+    NOP.wait2
+    HEAD 7, 52
+    IADD_IMM.i32 r58, r58, #64
+    IADD_IMM.i32 r56, r56, #64
+    RSHIFT_AND.i32 r61, r56, 0x07060504.b22, mask.w0       ; (a row is 512 bytes, a block 2 KiB aligned)
+    BRANCHZ.reconverge r61, offset:steps
+    IADD_IMM.i32 r58, r58, #-512
+
+    ; ---- the lane's two sums added, the pairs of two heads in a register: row r, heads h, h + 1
+    ;      at 32 + 4 r + h / 2 ------------------------------------------------------------------
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    FMA.v2f16 r{2 * \n}, r{2 * \n}, num.w0, r{2 * \n}.h10
+    FMA.v2f16 r{2 * \n + 1}, r{2 * \n + 1}, num.w0, r{2 * \n + 1}.h10
+    MKVEC.v2i16 r{32 + \n}, r{2 * \n}.h0, r{2 * \n + 1}.h0
+.endr
+    ; lanes 0, 1 and lanes 2, 3 of the quad add theirs, still in fp16: an even one those of rows
+    ; 0 and 1, an odd one those of rows 2 and 3
+    RSHIFT_AND.i32 r61, r60, 0x0.b00, mask.w1
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    CSEL.u32.eq r\n, r61, 0x0, r{32 + \n}, r{40 + \n}
+    CSEL.u32.eq r{8 + \n}, r61, 0x0, r{40 + \n}, r{32 + \n}
+    CLPER.i32.xor r{8 + \n}, r{8 + \n}, 0x3020100.b11
+    FMA.v2f16 r\n, r\n, num.w0, r{8 + \n}
+.endr
+    ; lanes 0, 2 and lanes 1, 3 in fp32: each one row
+    RSHIFT_AND.i32 r61, r60, 0x3020100.b11, mask.w1
+.irp n, 0, 1, 2, 3
+    CSEL.u32.eq r{16 + \n}, r61, 0x0, r\n, r{4 + \n}
+    CSEL.u32.eq r{20 + \n}, r61, 0x0, r{4 + \n}, r\n
+    CLPER.i32.xor r{20 + \n}, r{20 + \n}, 0x3020100.b22
+    FADD.f32 r{24 + 2 * \n}, r{16 + \n}.h0, r{20 + \n}.h0
+    FADD.f32 r{25 + 2 * \n}, r{16 + \n}.h1, r{20 + \n}.h1
+.endr
+.irp n, 24, 25, 26, 27, 28, 29, 30, 31
+    FMA.f32 r\n, r\n, num.w1, 0x0.neg                      ; fmul
+.endr
+
+    ; ---- to its row: 2 (j mod 2) + j / 2 of the block, both quads -------------------------------
+    RSHIFT_AND.i32 r32, r60, 0x07060504.b33, 0xFFFFFFFF
+    IMUL.i32 r32, r32, ostep.w0
+    RSHIFT_AND.i32 r34, r60, 0x07060504.b22, mask.w1
+    LSHIFT_AND.i32 r34, r34, 0x3020100.b11, 0xFFFFFFFF
+    IMUL.i32 r34, r34, ostep.w1
+    IADD.u32 r32, r32, r34
+    LSHIFT_AND.i32 r34, r60, 0x1f1e1d1c.b33, 0xFFFFFFFF
+    RSHIFT_AND.i32 r34, r34, 0x1B1A1918.b22, 0xFFFFFFFF   ; 32 (j mod 2)
+    LSHIFT_OR.i32 r34, r61, 0x07060504.b00, r34            ; 16 (j / 2)
+    LSHIFT_OR.i32 r34, r63, 0x07060504.b22, r34            ; 64 its number (the top bit goes)
+    IADD.u32 r32, r32, r34
+    IADD.u32 r34, r32, ostep.w1
+    SHADDX.u64 [r36:r37], out, [r32:r33].w0, shift:0x0
+    SHADDX.u64 [r38:r39], out, [r34:r35].w0, shift:0x0
+    STORE.i128.slot0 @r24:r25:r26:r27, [r36:r37], offset:0
+    STORE.i128.slot0 @r28:r29:r30:r31, [r38:r39], offset:0
+    IADD_IMM.i32 r62, r62, #128
+    RSHIFT_AND.i32 r61, r63, 0x1f1e1d1c.b33, 0xFFFFFFFF   ; the last 16?
+    BRANCHZ.eq.reconverge r61, offset:block
+    NOP.end

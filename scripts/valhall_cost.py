@@ -51,6 +51,12 @@ def jobs(name, src, d):
     if name.startswith('xq8'):
         import valhall_xq8 as vx
         return [('K 2048', '8 slots', 1, lambda: vx.check(d['K'], 8, 8, 1, verbose=False))]
+    if name.startswith('avl'):
+        import valhall_avl as vl
+        return [('40 blocks', 'a warp and block', 8 * 40, lambda: vl.check(1, 40, 1, code=code, verbose=False))]
+    if name.startswith('asc'):
+        import valhall_asc as vc
+        return [('16 blocks', 'a warp and 4 blocks', 8, lambda: vc.check(1, 16, 1, code=code, verbose=False))]
     if name.startswith('mvb'):
         import valhall_mvb as vm
         return [('K 2048', '32 rows x 16 k', 4 * d['K'] // 16, lambda: vm.check(32, d['K'], 4, 1, code=code, verbose=False))]

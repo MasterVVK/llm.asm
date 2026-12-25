@@ -15,6 +15,8 @@ rows by f32 activation rows with the bits of `moe_dot4_a16` and `moe_dot4_bf16`:
 the router's logits and PLE's key and value projections. `aqk` (§16) computes the
 prompt attention's scores q · K with the bits of `ap_scores` and `ap_scores4`.
 `dnh` (§17) runs Gated DeltaNet's heads of a prompt pass with the bits of `dn_head_core`.
+`asc` and `avl` (§19) are the scores and the sums over V of its half-precision attention,
+with the bits of `ah_tiles` and `ah_vals`.
 
 Terms: `K` is the input length of a matrix and `M` its number of rows. The
 gate/up matrix of an expert has `M = 2 * exp_dim` rows (the gate's first) of
@@ -1680,3 +1682,61 @@ Together with groups of one and two pairs for the GPU after the passes, that too
   and on 4096 slots of SwiGLU, every output equal; in a test build of the engine the threads
   computed 23,845 of the GPU's groups again, every output equal (`--gpu-check` is for `--gpu`,
   with `--gpu-direct` it compares nothing).
+
+## 19. Half-precision attention: scores and sums over V (`asc.vasm`, `avl.vasm`)
+
+With an fp16 cache Qwen4's attention runs in fp16 sums that are cut short where they would
+round too much (`aarch64/attnh.s`): each token of a group of 32 has up to 512 blocks of 4 rows
+that its query picked, and its own last block. Two of the five stages are most of the work: the
+scores q · K of those rows, and the sums of the rows of V times their weights. They are arithmetic
+in registers, not a stream from the memory (the 32 tokens share most rows), which is what the GPU
+has to offer: 128 fp16 FMA lanes a cycle and core. `aarch64/gxattn.s` gives it both, and the
+threads keep the picks, the softmax and its corrections.
+
+| | `asc` | `avl` |
+|---|---|---|
+| Does | scores of a token's rows, 8 query heads for a head of K | outputs of 4 heads of a token |
+| Sums | 8 fp16 sums a score, 32 products each, added in pairs in fp16 and at the end in fp32 | fp16 sums of up to 32 blocks, into fp32 where a block's flag says so |
+| A warp | 4 blocks × 4 rows × 8 heads | 4 heads × 128 outputs, all blocks |
+| Warps a token | 8 | 8 |
+| Reads | K, q, a list of the token's blocks | V, weights, the same blocks with flags, norms |
+
+The layouts and the launch constants are in the kernels' headers.
+
+### The CPU's bits
+
+A score of `ah_tiles` is eight sums, one for each eighth of the values, and `faddp` adds them:
+(c0 + c1) + (c2 + c3) and (c4 + c5) + (c6 + c7) in fp16, those two in fp32, times the scale.
+A lane of `asc` has two of the eight sums (a register of two fp16) for each of 4 rows and 8 heads,
+and the four lanes of a quad add theirs in that order by `CLPER` xor 1 and xor 2. An addition's
+operands may change places, its order may not. In `avl` a head's fp16 sum goes into its fp32 sum
+after the blocks that the CPU's softmax marked, and starts again from +0: the flag is in the
+block's entry of the list, so the GPU decides nothing.
+
+### Lines
+
+The load/store unit takes a line of 64 bytes for each quad of lanes at a time (§18), and here it,
+not the FMAs, sets the bound. The CPU's rows would give a lane of `asc` 4 bytes of every 16: a
+load of 16 bytes a lane would touch four lines. So the engine keeps K, and writes the queries, with
+every 64-byte line transposed as 4 × 4 pairs of fp16 (one `st4`): a lane's 16 bytes are then its two
+sums' values of four steps, and a quad stays on one line. `avl` reads V as it is: 16 bytes a lane
+are 8 outputs of a row.
+
+The tokens of a group have about the same blocks. Their warps are resident at once and go through
+their lists at the same pace, so a line of K or V that the first of them brings from the memory is
+in the cache for the others.
+
+| Cycles of a core, from the emulated instructions and lines | Load/store | FMAs and the rest |
+|---|---:|---:|
+| `asc`, 4 blocks of a token × 8 heads | 396 | 336 |
+| `avl`, a block of a token × 4 heads × 128 outputs | 26 | 25.5 |
+
+For a token with 512 blocks that is about 101,000 and 106,000 cycles of a core, or 25 and 27 µs of
+the four cores at 1000 MHz.
+
+### Validation
+
+- `scripts/valhall_asc.py`, `scripts/valhall_avl.py`: random keys, queries, values and weights with
+  subnormals and signed zeros, every token with blocks of its own, against NumPy models of the CPU's
+  steps with fused fp16 products, bit for bit; nothing written outside the outputs.
+- `scripts/valhall_mesa_check.py`: every instruction encoded as Mesa's assembler does.
