@@ -84,6 +84,7 @@ def engine():
         gone = len(had) - 1 if mark.startswith(b"alone") else int(len(had) > talks)
         for k in list(had)[:gone]:
             del had[k]
+        why |= 1234 << 8 if mark.startswith(b"rest") else 0         # (the ms of its rests)
         o.write(struct.pack("<IIIIQQ6I", END, why, ran, sent, 10 ** 8, 10 ** 8, talk << 8, 0, len(had), sum(had.values()), len(had), gone)); o.flush()
         log.write("%s %d %s %s %d\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole", draw.hex() or "none", talk))
 
@@ -242,6 +243,14 @@ def main():
     right("the chat again", "chat-c", s.ask("chat-c", True, [("[chat-a]", a)]))
     s.leave("chat-d", "fin", PROMPT_S + 5 * TOKEN_S, True, [("[chat-a]", a)])
     right("the chat with a part of an answer", "chat-e", s.ask("chat-e", True, [("[chat-a]", a), ("[chat-d]", " chat-d chat-d")]))
+    # the engine's rests, when it made some (--rest)
+    for m, want in (("rest", (1234, "stop")), ("work", (None, "stop"))):
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=30)
+        c.request("POST", "/v1/chat/completions", s.body(m, False), {"Content-Type": "application/json"})
+        d = json.loads(c.getresponse().read()); c.close()
+        got = d.get("timings", {}).get("rested_ms"), d["choices"][0]["finish_reason"]
+        if got != want:
+            bad.append("%s: rests and finish reason %r, not %r" % (m, got, want))
     # many at once
     random.seed(1)
 

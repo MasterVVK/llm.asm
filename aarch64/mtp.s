@@ -662,6 +662,8 @@ mtp_prefill:
 2:      sub     x9, x22, x21
         cmp     x9, #MPB
         b.lo    1f
+        mov     x0, #MPB                        // (--rest: work like a prompt's, a
+        bl      rest_look                       // second of it after 2,048 tokens)
         mov     x0, x20
         mov     x1, x21
         mov     x2, #MPB

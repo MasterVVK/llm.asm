@@ -1389,6 +1389,8 @@ transformer_forward:
         ADR_L   x9, tf_first
         ldr     x24, [x9]               // layer (0 but in mtp_step)
 .Llayer:
+        mov     x0, #1                  // --rest: when the board is too hot
+        bl      rest_look
         ldr     x0, [x19, #CTX_N_LAYERS]
         ADR_L   x9, tf_end
         ldr     x9, [x9]
@@ -2637,6 +2639,8 @@ transformer_forward_batch:
         mov     x2, #0
         bl      npa_pass
 .Lfb_layer:
+        mov     x0, x20
+        bl      rest_look
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
         b.hs    .Lfb_layers_done
@@ -3178,6 +3182,8 @@ moe_prefill:
         b       1b
 2:      mov     x24, #0                 // layer
 .Lmp_layer:
+        mov     x0, x20
+        bl      rest_look
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
         b.hs    .Lmp_done
@@ -3535,6 +3541,8 @@ moe_prefill:
         ldr     x9, [x9]
         cbnz    x9, .Lfbq_layer
 .Lfbp_layer:
+        mov     x0, x20
+        bl      rest_look
         mov     x0, x24                 // Q/K/V(0) | norm(1)
         mov     x1, #0
         bl      npu_mm_submit
@@ -3706,6 +3714,8 @@ moe_prefill:
         FBP_MARK 3
         .endm
 .Lfbq_layer:
+        mov     x0, x20
+        bl      rest_look
         mov     x0, x24                 // Q/K/V(0) | norm(1)
         mov     x1, #0
         bl      npu_mm_submit

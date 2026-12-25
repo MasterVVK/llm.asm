@@ -233,6 +233,7 @@ _start:
         FLAG    flg_gpudnh, .Lopt_gpudnh
         FLAG    flg_gpuple, .Lopt_gpuple
         FLAG    flg_hold, .Lopt_hold
+        FLAG    flg_rest, .Lopt_rest
         FLAG    flg_serve, .Lopt_serve
         FLAG    flg_ple, .Lopt_ple
         FLAG    flg_ovl, .Lopt_ovl
@@ -319,6 +320,15 @@ _start:
         ADR_L   x1, npu_mem_cap
         str     x0, [x1]
         b       .Lnext
+.Lopt_rest: NEXT_INT                    // rest.s: at more than so many degrees
+        sub     x1, x0, #30             // (30 to 110)
+        cmp     x1, #80
+        b.hi    2f
+        bl      rest_init
+        cbz     x0, 1f
+        b       .Lnext
+1:      ERR     msg_err_rest
+2:      ERR     msg_err_restc
 .Lopt_side: NEXT_ARG x0
         bl      parse_u64
         str     x0, [x24, #O_SIDE]
@@ -1773,6 +1783,7 @@ _start:
         cbnz    x0, .Lsrv_done
         bl      mtp_xrms_write          // --mtp-xrms
         bl      lk_report               // --lookup: its passes and drafts
+        bl      rest_report             // --rest: how many, how long
         ldr     x0, [x24, #O_GPU]       // --gpu: the thread ends, the context
         cbz     x0, .Lgpu_closed        // closes
         bl      gpux_close
@@ -1844,8 +1855,8 @@ _start:
         //   token    ID, byte count, the bytes (maybe part of a character)
         //   end      0xffffffff, stop (0 end token, 1 max tokens, 2 KV
         //            cache full, 3 stopped, 4 stopped while the prompt was
-        //            read, no token came, 5 the file is written), prompt tokens
-        //            (4: those run),
+        //            read, no token came, 5 the file is written; from bit 8 on
+        //            the ms of its rests, --rest), prompt tokens (4: those run),
         //            generated tokens, prefill and decode ns (u64 each), NPU in
         //            the prompt (bit 0), what became of the file of flags bit 20
         //            (bits 1 and 2: 0 none was named, 1 the prompt began with it, 2
@@ -1944,6 +1955,7 @@ _start:
         bl      sys_read_all
         cmp     x0, #15
         b.ne    .Lsrv_exit
+        bl      rest_start
         ADR_L   x9, srv_hdr
         ldr     w10, [x9]
         movz    w11, #(SRV_MAGIC & 0xffff)
@@ -2159,6 +2171,10 @@ _start:
         bl      sys_write_all
         b       .Lsrv_loop
 .Lsrv_done:
+        bl      rest_ms                 // the rests of this request
+        mov     x12, #0xffffff
+        cmp     x0, x12
+        csel    x12, x0, x12, lo
         ADR_L   x9, srv_cut
         ldr     x9, [x9]
         mov     x10, #4
@@ -2166,7 +2182,8 @@ _start:
         csel    x21, x21, x10, eq
         ADR_L   x9, srv_rec
         movn    w10, #0
-        stp     w10, w21, [x9]
+        orr     w12, w21, w12, lsl #8
+        stp     w10, w12, [x9]
         csel    w10, w28, wzr, eq
         stp     w23, w10, [x9, #8]
         ldp     x0, x1, [x24, #O_T0]    // O_T0, O_T1
@@ -2198,6 +2215,7 @@ _start:
         bl      srv_trim
         b       .Lsrv_loop
 .Lsrv_exit:
+        bl      rest_report
         ldr     x0, [x24, #O_GPU]
         cbz     x0, .Lsrv_gpu_closed
         bl      gpux_close
@@ -3657,6 +3675,7 @@ flg_gpucheck: .asciz "--gpu-check"
 flg_gpudnh: .asciz "--gpu-dnh"
 flg_gpuple: .asciz "--gpu-ple"
 flg_hold: .asciz "--hold"
+flg_rest: .asciz "--rest"
 flg_serve: .asciz "--serve"
 flg_ple: .asciz "--ple"
 flg_ovl: .asciz "--overlay"
@@ -3692,6 +3711,8 @@ msg_sure2: .asciz " then in full\n"
 msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
 msg_smp1: .asciz "[asm-llm] tokens : temperature "
 msg_err_num: .asciz "error: not a number: "
+msg_err_rest: .asciz "error: --rest: no sensor can be read (/sys/class/thermal/thermal_zone*/temp)\n"
+msg_err_restc: .asciz "error: --rest: 30 to 110 degrees Celsius\n"
 msg_nl0:  .asciz "\n"
 msg_smp2: .asciz ", top-k "
 msg_smp3: .asciz ", top-p "
@@ -3771,6 +3792,9 @@ msg_usage:
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved (Q8_0 only)\n"
         .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default: by core type and thread count)\n"
         .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone and for models with experts, else 16; 1 = per token)\n"
+        .ascii "  --rest <C>           Rest for some ms between two layers whenever the board's hottest sensor shows more than C\n"
+        .ascii "                       degrees Celsius (30 to 110), until it is a little lower: a long prompt or answer then slows\n"
+        .ascii "                       down instead of heating the board on; what is computed stays the same (default: no rests)\n"
         .ascii "  --side <n>           With --npu and experts: threads beside those of -t that convert weights for the NPU and help\n"
         .ascii "                       with the experts of long prompts (default: one on each A55 of the taskset mask that -t and\n"
         .ascii "                       --gpu leave; 0: none)\n"

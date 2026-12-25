@@ -1332,6 +1332,9 @@ q35_prefill:
         str     x1, [x28, #QP_ROW]
         ldr     x25, [sp, #QF_START]            // pos0 of the pass
 .Lqp_pass:
+        ldr     x0, [sp, #QF_START]             // --rest: when the board is too hot
+        sub     x0, x20, x0
+        bl      rest_look
         cmp     x25, x20
         b.hs    .Lqp_experts
         ldr     x9, [sp, #QF_CUT]               // at a snapshot's position: what

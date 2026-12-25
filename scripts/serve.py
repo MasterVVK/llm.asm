@@ -334,6 +334,7 @@ class Engine:
         self.begun = True
         self.hurry()
         if a == MAGIC_END:
+            b, rested = b & 255, b >> 8             # (why it ended, and the ms of its rests)
             n_prompt, n_gen, t_prompt, t_gen, npu, cached, talks, tokens, states, gone = struct.unpack("<IIQQ6I", self.read(48))
             self.ended = True
             no, npu, file = npu >> 8, npu & 1, npu >> 1 & 3
@@ -353,7 +354,7 @@ class Engine:
                     self.speed = (n_prompt - cached) / max(t_prompt / 1e9, 0.001)
             return ("end", {"stop": b, "prompt_tokens": n_prompt, "completion_tokens": n_gen,
                             "prompt_s": t_prompt / 1e9, "decode_s": t_gen / 1e9, "npu": npu,
-                            "cached_tokens": cached, "given_up": gone, "file": file, "talk": no})
+                            "cached_tokens": cached, "given_up": gone, "file": file, "talk": no, "rested_ms": rested})
         if a == MAGIC_ERROR:
             n_prompt, _ = struct.unpack("<II", self.read(8))
             self.ended = True
@@ -378,7 +379,7 @@ class Engine:
         nothing is waited for, and nothing is run twice."""
         doc = self.documents.find(text) if chat and self.documents else None
         typed = flags & TYPING
-        waited, read_s, cached, from_file, unfit = 0, 0, None, False, False
+        waited, rested, read_s, cached, from_file, unfit = 0, 0, 0, None, False, False
         reached, further = 0, True
         while True:
             t0 = time.monotonic()
@@ -405,11 +406,12 @@ class Engine:
                         from_file = from_file or end["file"] == FIT[0]
                         if end["file"] == UNFIT:
                             doc, unfit = None, True
+                        rested += end["rested_ms"]
                         read_s, cached = read_s + end["prompt_s"], end["cached_tokens"] if cached is None else cached
                         if end["stop"] == CUT and not self.asked and not typed:         # (nobody stopped it: there is more to read,
                             reached, further = end["prompt_tokens"], end["prompt_tokens"] > reached     # all at once if a part
                             break                                                       # came no further than the one before it)
-                        end.update(prompt_s=read_s, cached_tokens=cached, cooled_s=waited if self.cool_to else None, from_file=from_file)
+                        end.update(prompt_s=read_s, cached_tokens=cached, cooled_s=waited if self.cool_to else None, from_file=from_file, rested_ms=rested)
                         if unfit and end["stop"] != CUT:                # (this chat has the document's state now, as a rule)
                             threading.Thread(target=self.documents.renew, args=(text,), daemon=True).start()
                     yield ev
@@ -1351,9 +1353,13 @@ class Handler(BaseHTTPRequestHandler):
                    "queued_ms": round((t_start - t0) * 1e3, 2), "npu": bool(end["npu"])}
         if end["cooled_s"] is not None:
             timings["cooled_ms"] = round(end["cooled_s"] * 1e3, 2)
+        if end["rested_ms"]:
+            timings["rested_ms"] = end["rested_ms"]
         held = "; %(talks)d chats kept: %(tokens)d tokens, %(mib)d MiB" % eng.held if eng.talks > 1 else ""
         if held and end["given_up"]:
             held += ", %d given up for this one" % end["given_up"]
+        if end["rested_ms"] >= 500:
+            held = ", %.1f s of rests" % (end["rested_ms"] / 1e3) + held
         if end["cooled_s"] and end["cooled_s"] >= 0.5:
             held = ", after %.0f s of cooling down" % end["cooled_s"] + held
         if end["from_file"]:
