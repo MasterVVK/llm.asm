@@ -45,7 +45,7 @@ def engine():
     if "FAKE_OLD" in os.environ:
         o.write(struct.pack("<6I", READY + 1, 248320, 2048, 0, 0, talks << 16 | 19 << 8 | 4)); o.flush()
     else:
-        o.write(struct.pack("<8I", READY, 248320, 2048, 0, 0, talks << 16 | 20 << 8 | 4, ROW, SNAP)); o.flush()
+        o.write(struct.pack("<8I", READY, 248320, 2048, 0, 0, talks << 16 | 23 << 8 | 4, ROW, SNAP)); o.flush()
     had, no = {}, 0             # the tokens of its talks by their numbers, the one used last at the end; the last number
     while True:
         while take(1) != b"R":      # (a stop that came after the end of its answer)
