@@ -1119,7 +1119,7 @@ q35_prefill:
         ldr     x9, [x9]                        // --gpu-ahead the GPU starts
         cmp     x11, x24                        // while the passes run
         csel    x9, x9, xzr, hi
-        ADR_L   x10, gd_ahead
+        ADR_L   x10, gd_aheadp
         str     x9, [x10]
         sub     x0, x23, x4
         mov     x1, x24
@@ -1299,6 +1299,10 @@ q35_prefill:
         ldr     x0, [x19, #CTX_N_LAYERS]
         cmp     x24, x0
         b.hs    .Lqp_done
+        mov     x0, x24                 // what the GPU does while its passes run
+        ldr     x1, [sp, #QF_START]
+        mov     x2, x20
+        bl      gd_layer
         ldr     x27, [x19, #CTX_LAYERS_PTR]
         add     x27, x27, x24, lsl #7           // descriptor
         ADR_L   x9, g_kv_off

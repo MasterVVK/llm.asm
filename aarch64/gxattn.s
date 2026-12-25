@@ -31,8 +31,9 @@
 // have of them first (DC CIVAC) and never writes there.
 //
 // The main thread drives the GPU here. The thread of gxdirect.s has no work
-// while the passes run without --gpu-ahead and once the experts' rows are
-// imported; before that, and with that option, the threads make all of it.
+// while the passes run, once the experts' rows are imported (before that the
+// threads make all of it). With --gpu-ahead it has, in the layers and texts that
+// gd_layer names, none of them one whose attention is made here.
 //
 // A job that fails: ga_pass says so, q35_prefill runs the pass's attention on the
 // threads, and the GPU takes no more.
@@ -97,7 +98,7 @@
         .equ GAD_FAUN,  8               // entries
 
         .text
-        .global ga_init, ga_run, ga_pass, ga_place, ga_quad, ga_report, ga_cnt
+        .global ga_init, ga_run, ga_pass, ga_place, ga_quad, ga_report, ga_cnt, ga_can
 
 // void ga_init(void): --gpu-direct, the device and its queue open (gd_init): the
 // kernels, the buffers. Without one of them the attention stays on the threads
@@ -198,6 +199,9 @@ ga_init:
         bl      gx_load_code
         cbz     x0, 8f
         .endr
+        mov     x9, #1                  // (for gd_layer, whether there is room for
+        ADR_L   x10, ga_can             // the rest or not)
+        str     x9, [x10]
         mov     x0, x26
         ldr     x1, =GMEM_DATA_CACHED   // (the CPU's address is the GPU's)
         bl      gpu_alloc
@@ -1265,6 +1269,7 @@ ga_st:  .skip   GA_U
 
         .bss
         .balign 8
+ga_can: .skip   8                       // 1: the kernels are there
 ga_cnt: .skip   32                      // the prompt's tokens (of each layer) whose sums
                                         // the GPU made, whose scores; its ticks, cycles
 ga_set: .skip   GA_SETS * GAS_SZ

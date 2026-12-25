@@ -95,6 +95,9 @@
         .equ GD_STACK,  WORKER_STACK_SIZE // (it runs moe_group too: gd_run)
         .equ GD_WAIT_NS, 2000000000     // for a batch
         .equ GD_SPIN,   2000            // us in gd_finish before it sleeps
+        .ifndef GD_AFROM
+        .equ GD_AFROM,  800             // gd_layer: twice the tokens' mean position
+        .endif                          // from which on the attention is the GPU's
         .equ GD_KMAX,   16384           // bytes of a kernel at most
         .equ GD_META,   4096            // gx_meta's size (gpux.s)
         .equ GD_TASK,   4               // task increment, workgroups
@@ -176,7 +179,7 @@
         .global gd_count0
         .global gd_close, gd_ends
         .global gd_fresh, gd_up, gd_mq8, gd_src, gd_my0, gd_y
-        .global gd_elay, gd_kick, gd_own, gd_hang, gd_sides, gd_aopt, gd_ahead, gd_few
+        .global gd_elay, gd_kick, gd_own, gd_layer, gd_hang, gd_sides, gd_aopt, gd_aheadp, gd_few
         .global gd_stop, gd_idle, gd_meta_num, gx_load_meta, gx_load_code, gx_begin
         .global gx_end, gx_emit, gd_put_ms, gd_tpu
 
@@ -1243,9 +1246,33 @@ gd_thread:
         mov     x8, #SYS_exit
         svc     #0
 
+// void gd_layer(uint64 layer x0, uint64 start x1, uint64 end x2): a prompt's
+// tokens start .. end - 1 come to a layer: what the GPU does there while the
+// passes run (gd_ahead). With --gpu-ahead, groups of its experts; but its
+// attention where gxattn.s has the kernels for it and the tokens come late
+// enough in the text: that spares the threads more, and it cannot have both.
+// What makes the difference are the run's numbers alone, not what the GPU has
+// time for: it decides which experts are the NPU's. Leaf, x9-x11.
+gd_layer:
+        ADR_L   x9, gd_aheadp
+        ldr     x10, [x9]
+        ADR_L   x9, ga_can
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        ADR_L   x9, qsa_pk              // (0: a layer without attention)
+        ldr     x9, [x9, x0, lsl #3]
+        cbz     x9, 1f
+        add     x9, x1, x2
+        mov     x11, #GD_AFROM
+        cmp     x9, x11
+        csel    x10, x10, xzr, lo
+1:      ADR_L   x9, gd_ahead
+        str     x10, [x9]
+        ret
+
 // uint64 gd_own(uint64 layer x0) -> x0: 1 when the layer's experts are none of
 // the NPU's, and groups of them run on the GPU while the passes do (nx_worth,
-// me_pass): --gpu-ahead, a prompt of several passes (gd_ahead: q35_prefill), with
+// me_pass): --gpu-ahead, a prompt of several passes (gd_ahead: gd_layer), with
 // the GPU at work, where it has kernels for their types. Whether their rows are
 // imported yet, or a job failed, makes no difference: the results would hang on
 // it. As gd_kernel.
@@ -2499,8 +2526,8 @@ gd_all: .skip   8                       // 1: the GPU is one of the workers
 gd_aopt: .skip  8                       // 1: --gpu-ahead
 gd_few: .skip   8                       // 1: a prompt without it: below --gpu-min, or the
                                         // request says so (--serve's bit 10): gpux_hold
-gd_ahead: .skip 8                       // the same in a prompt of several passes
-                                        // (gd_own)
+gd_aheadp: .skip 8                      // the same in a prompt of several passes
+gd_ahead: .skip 8                       // and in the layer (gd_layer, gd_own)
 gd_cnt: .skip   8 * GDC_N
 gd_size: .skip  8 * GDB_N + 16          // of a batch's buffers, of buf_mq8, gd_y
 gd_rows: .skip  8                       // rows of gd_y
