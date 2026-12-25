@@ -12,7 +12,8 @@
 # layers on the GPU (GPU window 8, window 74); 17: a profile of that build (window 75); 18: the router on the GPU
 # (GPU window 9, windows 76-77); 19: the CPU's steps beside the NPU (window 77); 20: both (window 78);
 # 21: DeltaNet's heads (GPU window 11); 22: the attention, DeltaNet and PLE in the engine (GPU window 10,
-# windows 81-82); 23: the share again, the mixers' profile and their gates from a table (windows 86, 88, 89).
+# windows 81-82); 23: the share again, the mixers' profile and their gates from a table (windows 86, 88, 89); 24-28:
+# windows 90-94; 29: the GPU as one more worker beside the A76 and the NPU (--gpu-direct, windows 179-192).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -306,3 +307,78 @@
 # SoC read 66 C before timed requests (A waited 1-13 s, B 29-47 s). Peaks: SoC 83.1 C,
 # A76 86.7 C, GPU 78.5 C. Least MemAvailable 8004 MiB. One monitoring-tool allocation failure
 # during A, none during B. No OOM or new IOVA messages.
+#
+# 29. --gpu-direct (gxdirect.s, early.s): the Mali beside the four A76 and the NPU, windows 179 and 182 (24
+# December). Qwen4-35B-A3B with the 6-bit overlay, --npu --npu-mem 0 -t 4 --kv f16 and drafts with --head-pq, one
+# --serve process a window. The GPU reads the CPU's packed Q4_K and Q5_K rows of 32 layers' experts where they
+# lie: 14848 MiB imported (4.4 s, in the background of the first prompt) and pinned from then on. Prompts of 128
+# to 1750 tokens in rounds a to d, each round with the order of the ways turned round, every request from the SoC
+# at 66 C or below, the n-gram table's pages of a prompt read before it. The CPU's clocks, the DDR's and, but where
+# 1000 MHz is noted, the GPU's lower bound (300 MHz) as they are.
+# The seconds of a prompt, medians of rounds b to d (window 179 at 1750 tokens: b and c). us: what the plan for the
+# NPU's experts counts for a (token, expert) pair of the other workers in those 32 layers (22 without the GPU; none:
+# no expert of theirs on the NPU). early: while the NPU has the next pass of a layer, the GPU takes groups of up
+# to 32 pairs of the passes that are over; the others only after the layer's last pass:
+#                                     128     250     556     886     1750
+#   without the GPU (179)            1.589   2.802   4.990   7.638   14.740
+#   22 us, 1000 MHz                  1.520   2.633   4.768   7.310
+#   9 us, early, 1000 MHz                            4.679   7.369   14.198
+#   9 us, early                                      4.701   7.221   14.119
+#   4 us, early, 1000 MHz                            4.653   7.058   13.837
+#   4 us, early (182)                                4.722   7.086   13.869
+#   2 us, early (182)                                4.539   7.004   13.648
+#   none, early (182)                                4.496   6.883   13.710
+# Equal requests differed by 2 to 7 %. Without the GPU the same choices of the NPU's experts took longer than 22 us:
+# at 886 tokens 7.988 (9 us), 8.484 (4), 9.067 (2) and 10.171 s (none), one run each.
+# The logits were those of the same choice without the GPU in every request (22 us: those without --gpu-direct), and
+# 23845 pairs of the GPU in three requests, computed again by the CPU's kernels, had no value different.
+# The GPU's clock by its cycle counter: about 330 MHz when it works after the passes alone (250 tokens), 940 to 970
+# with no expert of the 32 layers on the NPU: the governor (simple_ondemand, every 100 ms) raises it by itself once
+# there is enough to do, so a raised lower bound gained nothing.
+# A batch at 1000 MHz: 270 us and 60 for each block of 8 slots and 90 for each group (its weights), least squares
+# over 28 requests. 4, 8 and 16 blocks a batch took the same time; so did the GPU's thread on an A76 or on its A55.
+# The phases of the 1750 tokens in ms, without the GPU | none, early: the experts 3970 | 1919 (about 790 of them in
+# the 8 layers with IQ4_XS, which the GPU has no kernel for here), but the steps with the NPU's matmuls longer: the
+# projection 1516 | 1754, the attention mixer 1623 | 1719, O 730 | 879, the MLP mixer 1588 | 1978; DeltaNet's heads
+# (the A76 alone) 2274 | 2370.
+# The three processors read one memory: the GPU busy 6.40 s of the 13.71 cost the NPU's steps about 1 s.
+# Peaks: SoC 84.0 C, A76 87.6 C, GPU 80.3 C. Least MemAvailable 7644 MB. No fault lines of the GPU.
+#
+# --gpu-direct --gpu-ahead, windows 184 to 186 (24 and 25 December): 22 us in one pass, no expert of the 32 layers on
+# the NPU with several; early groups by experts, one expert's side by side; batches of up to 16 blocks, three under
+# way; no clock raised. 184 and 185: builds that can switch the way with each request, -c 4352, medians of three
+# rounds; 186: a release build, -c 65536 --talks 3 --head-pq, medians of three rounds (250, 1750: two):
+#                                     250     556     886     1750
+#   without the GPU (184)           2.682   5.008   7.524   14.627
+#   --gpu-direct --gpu-ahead        2.600   4.442   6.772   13.543
+#   without the GPU (185)           2.782   5.002   7.565   14.640
+#   --gpu-direct --gpu-ahead        2.630   4.429   6.794   13.486
+#   without the GPU (186)           2.639   5.007   7.559   14.498
+#   --gpu-direct --gpu-ahead        2.628   4.430   6.739   13.281
+# A document of 19750 tokens read in ten parts of about 2000 (186; the two ways in turn, each part from 66 C or
+# below and with the n-gram table out of the page cache): 203.6 s without the GPU, 191.0 with it (-6.2%).
+# Part by part, without | with: 17.17 | 15.76, 20.22 | 19.07, 19.25 | 18.18, 21.47 | 19.80, 20.34 | 18.97,
+#   19.70 | 18.52, 19.33 | 18.05, 21.59 | 20.44, 22.64 | 21.66, 21.88 | 20.56.
+#
+# --gpu-direct alone, window 189 (25 December): the NPU gets the experts that it has without the GPU, and the GPU only
+# groups that the threads would have run, after a layer's last pass; so every logits sum was the one without the GPU
+# (107 requests compared). A release build, -c 65536 --talks 3 --head-pq, no clock raised, the two ways in turn; after
+# a cold round the medians of five (34 to 250 tokens), four (556, 886) and three rounds (1750):
+#                                     34      47      64      96      128     169     250     556     886     1750
+#   without the GPU                 0.953   0.978   1.141   1.411   1.634   2.094   2.831   5.241   7.634   14.839
+#   --gpu-direct                    0.984   1.001   1.161   1.397   1.595   2.052   2.674   4.988   7.500   14.433
+# At 250 tokens (one pass) windows 184 to 186 had the same work: their -3.1, -5.5 and -0.4% and the -5.6% here are
+# the spread of the runs. The GPU had 82% of the 32 layers' pairs at 34 tokens, 37% at 128, 31% at 250, 17% at 556,
+# 14% at 886 and 11% at 1750, at about 330 MHz from 556 on: it works for a few ms at a time, and the governor leaves
+# its clock low. The shortest prompts lose 2 to 3%, hence --gpu-min 128.
+# Seven parts of the document, 13584 tokens: 139.5 s without the GPU, 138.3 with it (-0.9%): 17.14 | 16.86, 20.58 |
+#   19.95, 19.41 | 19.41, 21.42 | 22.09, 21.09 | 21.10, 20.57 | 19.77, 19.29 | 19.10.
+# Peaks: SoC 83.1 C, A76 87.6 C, GPU 76.6 C. Least MemAvailable 7135 MB. No fault lines of the GPU.
+# The release build with that limit in it, window 192 (25 December): 16 requests, prompts of 64 to 1750 tokens, two
+# answers of 128 tokens and parts of the document. Every logits sum and token was as before, and the GPU had nothing
+# to do at 64 tokens. Least MemAvailable 7564 MB.
+#
+# Tried beside it and not in the code: passes of a prompt overlapped (while the NPU has a matmul of one, the A76 do
+# the steps of the next; 184): 4.879, 7.801 and 13.591 s with the GPU at 556, 886 and 1750 tokens, 5.002, 7.725 and
+# 14.199 without; and the four A55 as helpers in the A76's steps of a pass (185): 4.498, 6.791 and 13.432 s with the
+# GPU, 5.008, 7.692 and 14.786 without.

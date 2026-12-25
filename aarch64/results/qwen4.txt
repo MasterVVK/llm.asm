@@ -1548,3 +1548,16 @@
 #   1,750 tokens                                                    14.61             0.039
 # Nothing is run the second time; before, the engine ran all that it had run the first time.
 # Least memory available after an answer: 8,113 MB.
+#
+# Which experts the NPU has, and the accuracy (window 180): the comparison of window 140 (14 pieces of 512
+# tokens, the model file as it is, the KV cache in f32) with fewer experts of layers 8 to 39 on the NPU, as
+# --gpu-ahead wants them: those are computed in int8 then, by the A76 or the Mali, the bits are the same.
+# us: what the plan counts for a (token, expert) pair of theirs; 22 without --gpu-ahead (with --gpu-direct too),
+# none of these layers' experts on the NPU with it when a prompt has several passes.
+#                            positions 0 to 511           256 to 510
+#   22 us                    0.0147 +- 0.0010 95.56%     0.0125 +- 0.0011 96.22%
+#   9 us                     0.0143 +- 0.0008 95.59%     0.0126 +- 0.0011 96.13%
+#   4 us                     0.0151 +- 0.0010 95.10%     0.0128 +- 0.0011 95.83%
+#   none                     0.0159 +- 0.0010 95.15%     0.0149 +- 0.0017 95.97%
+#   paired, none - 22 us    +0.0012 +- 0.0006 -0.42%    +0.0024 +- 0.0011 -0.25%
+# llama.cpp b13171 in window 140, positions 256 to 510: 0.0259 +- 0.0025 93.8%.
