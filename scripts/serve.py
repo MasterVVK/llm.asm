@@ -114,6 +114,11 @@ REQ = b"REQ1"
 STOP_BYTE = b"S"
 LEFT_S = 900                    # an engine that says something and does not stop in this time is lost (before its first
                                 # token it may be reading a long prompt that it cannot leave: that takes what it takes)
+DRIVERS = re.compile(r"mali|kbase|rknpu|iommu", re.I)   # the lines of the NPU's and the GPU's drivers in the kernel's log
+USUAL = re.compile(r"takes longer than time interval|switch iommu domain|[Ff]irmware|Register LUT|shader.present|"
+                   r"PROGRESS_TIMEOUT is capped|Clearing BASE_MEM_UNCACHED_GPU", re.I)
+                                # and those that mean nothing (the third and on: when the GPU is opened for the first time)
+STAMP = re.compile(r"\[ *(\d+\.\d+)\] \S+ [^ :]+: ")      # what a line of that log begins with (-o short-monotonic)
 CLIENT_S = 60                   # a client that takes or sends nothing for this long is gone (it may have left the
                                 # network without a word, and the others wait for its answer to end)
 BODY_MOST = 1 << 24             # bytes of a request's body
@@ -175,14 +180,35 @@ CALL = re.compile(r"<tool_call>\s*<function=([^>]*)>(.*?)</function>\s*</tool_ca
 PARAM = re.compile(r"<parameter=([^>]*)>\n?(.*?)\n?</parameter>\s*(?=<parameter=|$)", re.S)
 
 
+def drivers_said(since):
+    """What the drivers of the NPU and the GPU have written to the kernel's log since that time (time.monotonic(): the
+    clock of a board without a battery is set some seconds after its start, maybe by a year, and lines from before would
+    count), but for the usual lines. None: it cannot be read here."""
+    try:
+        r = subprocess.run(["journalctl", "-k", "--no-pager", "-b", "-o", "short-monotonic"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode or r.stderr.strip():        # (without the right to: a hint there)
+        return None
+    said, stamped, late = [], False, False
+    lines = [x for x in r.stdout.splitlines() if not x.startswith("-- ")]
+    for x in lines:                             # (one without a time belongs to the one before it)
+        if m := STAMP.match(x):
+            stamped, late = True, float(m[1]) >= since
+        if late and DRIVERS.search(x, m.end() if m else 0) and not USUAL.search(x):
+            said.append(x)
+    return said if stamped or not lines else None
+
+
 class EngineGone(Exception):
     """The engine is no more, or takes no more requests (Engine.leave)."""
 
 
 def lost(engine, why):
     """What a thread does then: the server ends too, for whoever supervises both to start them anew. Not when it is just
-    being ended (Engine.leave): main() sees to that."""
-    if not engine.leaving:
+    being ended (Engine.leave): main() sees to that, nor when the engine is left as it is (Engine.lose)."""
+    if not engine.leaving and not engine.stuck:
         sys.stderr.write("engine gone: %s\n" % why)
         os._exit(1)
 
@@ -241,6 +267,8 @@ class Engine:
             signal.signal(signal.SIGPIPE, signal.SIG_IGN)               # (the server is gone: the engine ends in order)
             if cpus:
                 os.sched_setaffinity(0, cpus)
+        self.heard, self.wake = b"", os.pipe()                          # (read())
+        self.began = time.monotonic()
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, preexec_fn=pre)
         old = "the engine is older than this serve.py: build it from the same sources"
         if struct.unpack("<I", self.read(4))[0] != MAGIC_READY:
@@ -257,6 +285,9 @@ class Engine:
         self.used = 0                                           # they all: in tokens (aarch64/talks.s)
         self.lock = threading.Lock()
         self.leaving = False            # leave() has been called
+        self.stuck = False              # the engine does not stop, and may not be killed: lose()
+        self.gone = None                # (and why)
+        self.drivers = bool(self.npu) or any(a.startswith("--gpu") for a in argv)
         self.count = threading.Lock()   # of waiting
         self.lost = None        # stop()'s timer
         self.losing = threading.Lock()  # of it: stop() comes from other threads too
@@ -273,9 +304,15 @@ class Engine:
         self.now = Talk()       # that of the request in progress
 
     def read(self, n):
-        b = self.p.stdout.read(n)
-        if len(b) != n:
-            raise EngineGone("the engine closed its output")
+        """The next n bytes that the engine says. EngineGone: it says no more, or lose()."""
+        while len(self.heard) < n:
+            if self.wake[0] in select.select([self.p.stdout, self.wake[0]], [], [])[0]:
+                raise EngineGone(self.gone)
+            b = os.read(self.p.stdout.fileno(), 1 << 16)
+            if not b:
+                raise EngineGone("the engine closed its output")
+            self.heard += b
+        b, self.heard = self.heard[:n], self.heard[n:]
         return b
 
     def run(self, text, max_tokens, flags=0, draw=b"", client=None, talk=None, path=None, yields=False, most=0):
@@ -299,8 +336,8 @@ class Engine:
         self.now = talk or Talk()
         self.part = bool(flags & TYPING)
         self.asked = self.begun = self.ended = False
-        if self.leaving:
-            raise EngineGone("the server ends")
+        if self.leaving or self.stuck:
+            raise EngineGone(self.gone or "the server ends")
         try:
             self.p.stdin.write(REQ + struct.pack("<III", len(data), max_tokens, flags | (DRAW if draw else 0)) + draw + data)
             self.p.stdin.flush()
@@ -498,15 +535,33 @@ class Engine:
     def stop(self):
         """Stops the request in progress after its current token, or after the
         part of its prompt that runs. An engine that does not end it in LEFT_S
-        from its first frame on is killed: then event() raises EngineGone, and
-        nobody gets what it still had to say."""
+        from its first frame on is lost (lose): then event() raises EngineGone,
+        and nobody gets what it still had to say."""
         self.asked = True
         self.hurry()
         try:
             self.p.stdin.write(STOP_BYTE)
             self.p.stdin.flush()
         except OSError:
+            self.lose()
+
+    def lose(self):
+        """An engine that does not stop: it is killed, and the server ends (lost). Not when the driver of the NPU or the GPU
+        has reported something since it began, or nobody can tell: to kill a process whose job the driver has lost can
+        take the NPU and the GPU from every other one until the board is started anew. Then both stay as they are, for
+        somebody to look at, and every request is told so."""
+        said = drivers_said(self.began) if self.drivers else []
+        if said == []:
             self.p.kill()
+            return
+        with self.losing:
+            if self.stuck:
+                return
+            self.gone = "the engine does not stop, and is not killed: " + (
+                "the kernel's log has lines of the NPU's or the GPU's driver" if said else "the kernel's log cannot be read")
+            self.stuck = True
+        sys.stderr.write("%s; process %d\n%s" % (self.gone, self.p.pid, "".join("  %s\n" % x for x in (said or [])[-20:])))
+        os.write(self.wake[1], b"!")            # (whoever listens to it hears this instead, from now on)
 
     def leave(self):
         """The server ends: the request in progress is stopped, no other is run, and the engine, when its input is closed,
@@ -523,7 +578,7 @@ class Engine:
         """LEFT_S begins when the engine is asked to stop and has said something."""
         with self.losing:
             if self.asked and self.begun and not self.lost:
-                self.lost = threading.Timer(LEFT_S, self.p.kill)
+                self.lost = threading.Timer(LEFT_S, self.lose)
                 self.lost.daemon = True
                 self.lost.start()
 
@@ -1098,9 +1153,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def ends(self):
-        """To whoever has no word of an answer yet when the server ends."""
+        """To whoever has no word of an answer yet when the server ends, or has lost its engine."""
         self.close_connection = True
-        self.error(503, "the server ends", "server_error")
+        self.error(503, self.server.engine.gone or "the server ends", "server_error")
 
     def error(self, code, message, kind="invalid_request_error", ecode=None):
         self.send_json(code, {"error": {"message": message, "type": kind, "code": ecode}})
@@ -1132,7 +1187,8 @@ class Handler(BaseHTTPRequestHandler):
         if any(self.headers.get(h, "0") != "0" for h in ("Content-Length", "Transfer-Encoding")):
             self.close_connection = True        # (the body, which is not read, would be the next request, and not a proxy's)
         if self.path == "/health":
-            self.send_json(200, {"status": "ok", "model": cfg.name, "ctx": eng.ctx, "npu": bool(eng.npu),
+            self.send_json(503 if eng.stuck else 200, {"status": eng.gone if eng.stuck else "ok",
+                                 "model": cfg.name, "ctx": eng.ctx, "npu": bool(eng.npu),
                                  "npu_attention": bool(eng.npu_attention), "threads": eng.threads, "talks": eng.talks,
                                  "kept": eng.held,
                                  "busy": eng.lock.locked(), "waiting": eng.waiting, "served": eng.served})
@@ -1368,7 +1424,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             except EngineGone as e:
                 lost(eng, e)
-            cut = eng.leaving and (end is None or end["stop"] in (STOPPED, CUT) and not out.hit)
+            cut = (eng.leaving or eng.stuck) and (end is None or end["stop"] in (STOPPED, CUT) and not out.hit)
             if cut and first is None:
                 return self.ends()
             if end is None:                             # (in the middle of a stream: it breaks off)

@@ -9,7 +9,9 @@ flag). Then many clients at once, a third of which leave. A long answer has to e
 where nothing is written to it for long (no stream, a call of a tool), and when the client stays connected and takes
 nothing (as one that has lost its network). Who leaves while a long text is read stops that too; an engine that has to
 read such a text to its end takes its time for it, and the others get their answers after that. Then an engine that does
-not end an answer nobody wants: the server has to give up, not to go on. Last, how a request's tokens are to be drawn
+not end an answer nobody wants: the server has to give up, not to go on; but when the kernel's log (a stand-in too) has
+a line of the NPU's driver from after the engine's start, or cannot be read, that engine must not be killed, and the
+server stays and says so. Last, how a request's tokens are to be drawn
 ("temperature" and its neighbours): the engine gets these settings with every request, and a wrong one is refused. And an
 engine that keeps several conversations (--talks): each goes on in its own, one that the engine has given up is sent whole,
 and a question that is being typed takes no place from the others' chats. And a server that is asked to end, as a service
@@ -49,7 +51,7 @@ def engine():
     if "FAKE_OLD" in os.environ:
         o.write(struct.pack("<6I", READY + 1, 248320, 2048, 0, 0, talks << 16 | 19 << 8 | 4)); o.flush()
     else:
-        o.write(struct.pack("<8I", READY, 248320, 2048, 0, 0, talks << 16 | 23 << 8 | 4, ROW, SNAP)); o.flush()
+        o.write(struct.pack("<8I", READY, 248320, 2048, int("FAKE_NPU" in os.environ), 0, talks << 16 | 23 << 8 | 4, ROW, SNAP)); o.flush()
     had, no = {}, 0             # the tokens of its talks by their numbers, the one used last at the end; the last number
     while True:
         while take(1) != b"R":      # (a stop that came after the end of its answer)
@@ -93,8 +95,11 @@ def engine():
         log.write("%s %d %s %s %d\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole", draw.hex() or "none", talk))
 
 
+JOURNAL = ["-k", "--no-pager", "-b", "-o", "short-monotonic"]     # what the server asks journalctl for
+
+
 class Server:
-    def __init__(self, serve, left_s=None, client_s=None, args=(), old=False):
+    def __init__(self, serve, left_s=None, client_s=None, args=(), old=False, kernel=None, unread=False):
         self.dir = tempfile.TemporaryDirectory()
         d = self.dir.name
         with open(d + "/model", "wb") as f:
@@ -104,6 +109,15 @@ class Server:
         os.chmod(d + "/engine", 0o755)
         s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
         self.log, self.err = d + "/log", open(d + "/err", "w+")
+        path = os.environ["PATH"]
+        if kernel is not None:          # an engine with the NPU, and what journalctl says then
+            with open(d + "/journalctl", "w") as f:             # (lines: a time from now on, or one since the start)
+                f.write("#!%s\nimport sys, time\nassert sys.argv[1:] == %r, sys.argv\nfor t, x in %r:\n" % (sys.executable, JOURNAL, kernel) +
+                        "    print('[%12.6f] board kernel: %s' % (t or time.monotonic(), x) if t is not None else x)\n")
+                if unread:
+                    f.write("print('Hint: no rights', file=sys.stderr)\n")
+            os.chmod(d + "/journalctl", 0o755)
+            path = d + ":" + path
         code = "import sys; sys.argv[0] = %r; sys.path.insert(0, %r); import serve\n" % (serve, os.path.dirname(serve))
         if left_s:
             code += "serve.LEFT_S = %r\n" % left_s
@@ -111,7 +125,8 @@ class Server:
             code += "if serve.Handler.timeout: serve.Handler.timeout = %r\n" % client_s    # (none: the test finds that)
         self.p = subprocess.Popen([sys.executable, "-c", code + "serve.main()", "--engine", d + "/engine", "--model",
                                    d + "/model", "--port", str(self.port), *args], stderr=self.err, cwd=os.path.dirname(serve),
-                                  env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1", **({"FAKE_OLD": "1"} if old else {})))
+                                  env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1", PATH=path, **({"FAKE_OLD": "1"} if old else {}),
+                                           **({"FAKE_NPU": "1"} if kernel is not None else {})))
         if old:
             return
         for _ in range(100):
@@ -326,6 +341,39 @@ def main():
         if s.p.poll() is None:
             bad.append("a deaf engine: the server goes on")
     s.close()
+    # the same with the NPU: killed only when its driver has said nothing unusual
+    usual = [(0, x) for x in (
+        "mali fb000000.gpu: Loading Mali firmware 0x1010000", "RKNPU: switch iommu domain from 0 to 1", "eth0: link up",
+        "mali fb000000.gpu: CSF_SCHED_PROTM_PROGRESS_TIMEOUT is capped from 8738ms to 4500ms",
+        "mali fb000000.gpu: Clearing BASE_MEM_UNCACHED_GPU flag to avoid MMA violation",
+        "mali fb000000.gpu: GPU activity takes longer than time interval: 130085970 ns > 106503250 ns")]
+    fault = [(0, "RKNPU: job timeout")]
+    for what, kernel, stays in (("usual lines", usual, False), ("a line of a fault", usual + fault, True),
+                                ("a fault before its start", [(0.5, "RKNPU: job timeout"), (None, "  and more of it: mali")] + usual, False),
+                                ("a fault before its start and one after", [(0.5, "RKNPU: job timeout")] + usual + fault, True),
+                                ("no lines", [(None, "-- No entries --")], False), ("an empty log", [], False),
+                                ("lines without a time", [(None, "RKNPU: job timeout")], True),
+                                ("a log that cannot be read", None, True)):
+        s = Server(serve, left_s=1, kernel=kernel or [], unread=kernel is None)
+        s.leave("deaf-2", "rst", 0.03)
+        got = s.ask("after-deaf")
+        e = [int(x) for x in subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True, text=True).stdout.split()]
+        time.sleep(0.5)
+        if not stays and not got.startswith("no answer") or stays and got:
+            bad.append("a deaf engine, %s: %r" % (what, got[:90]))
+        if (s.p.poll() is None) != stays or stays != bool(e):
+            bad.append("a deaf engine, %s: the server %s, its engine %s" % (what, s.p.poll(), e))
+        if stays:
+            c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=5)
+            for ask in ("GET", "/health"), ("POST", "/v1/chat/completions", s.body("told", True), {"Content-Type": "application/json"}):
+                c.request(*ask)
+                r = c.getresponse()
+                told = r.read().decode()
+                if r.status != 503 or "is not killed" not in told:
+                    bad.append("a deaf engine, %s: %s %d, %r" % (what, ask[1], r.status, told[:90]))
+                c.close()
+            [os.kill(x, signal.SIGKILL) for x in e]         # (this test's own stand-in)
+        s.close()
     # how the tokens are drawn
     f = lambda *v: struct.unpack("<fffIffQ", struct.pack("<fffIffQ", *v))
     s = Server(serve)
