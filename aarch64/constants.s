@@ -11,6 +11,11 @@
         .equ SYS_close,         57
         .equ SYS_read,          63
         .equ SYS_pread64,       67
+        .equ SYS_pwrite64,      68
+        .equ SYS_ftruncate,     46
+        .equ SYS_fallocate,     47
+        .equ SYS_fadvise64,     223
+        .equ POSIX_FADV_WILLNEED, 3
         .equ SYS_write,         64
         .equ SYS_fstat,         80
         .equ SYS_ppoll,         73
@@ -360,6 +365,7 @@
         .equ TK_USED,   (TK_TOKS + 80)          // was used last
         .equ TK_ASKED,  (TK_TOKS + 88)          // tk_asked of its last prompt
         .equ TK_COMMON, (TK_TOKS + 96)          // its tokens that the prompt begins with
+        .equ TK_LATER,  (TK_TOKS + 104)         // srv_later
         .equ TK_SZ,     (TK_TOKS + 112)
 
 // --- Runtime context (g_ctx) ---

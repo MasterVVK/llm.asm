@@ -45,8 +45,10 @@
         .include "constants.s"
 
         .global talk_init, talk_pick, talk_find, talk_held, tk_here, tk_common, tk_n
-        .global tk_cost
+        .global tk_cost, tk_rows_back, tk_snap_back, tk_place, tk_sync, tk_state, tk_mh
+        .global tk_rows
         .global srv_slot, srv_toks, srv_live_n, srv_all_n, srv_mfrom, srv_part
+        .global srv_later, tk_gone
 
         .equ TK_FEW,    1024                    // a question that is being typed stays
                                                 // in its talk when its change loses
@@ -317,7 +319,18 @@ talk_pick:
         ADR_L   x9, tk_common
         str     x22, [x9]
         mov     x26, x16                        // x26: where the prompt is run
-        cbz     x26, 5f
+        ldr     x9, [sp, #64]
+        tbnz    x9, #14, 5f                     // (x26 and x20 are 0)
+        str     x17, [sp, #72]
+        mov     x0, x20
+        bl      tf_want
+        ldr     x17, [sp, #72]
+        cbz     x0, 12f
+        mov     x19, #0                         // a file has a state further on:
+        mov     x20, #0                         // a new talk begins with it
+        mov     x21, #0
+        b       5f
+12:     cbz     x26, 5f
         lsr     x0, x17, #24                    // (its tokens in common)
         TK_STATES                               // from a state of its own, when that
         cmp     x10, x20                        // is as far on
@@ -361,9 +374,14 @@ talk_pick:
         mov     x0, x26
         bl      tk_give_up
 53:     str     x27, [x26, #TK_NO]
+        ADR_L   x9, tf_use
+        ldr     x9, [x9]
+        cbnz    x9, 54f
         cbz     x20, 7f
         bl      tk_fork
         b       62f
+54:     bl      tf_load                         // x20: its tokens, 0 when it is damaged
+        b       7f
 6:      bl      tk_leave
         cbz     x20, 7f
         cmp     x19, x26
@@ -672,13 +690,7 @@ tk_park:
         ADR_L   x9, tk_here
         ldr     x9, [x9, #TK_NO]
         cbz     x9, 2f                          // no request yet
-        ADR_L   x9, srv_live_n
-        ldr     x0, [x9]
-        ADR_L   x9, srv_slot
-        ldr     x10, [x9, #(16 * SLOT_LAST + 8)]
-        cmp     x0, #0
-        csel    x0, x0, x10, ne
-        bl      srv_entries
+        bl      tk_entries
         ADR_L   x9, srv_live_n
         ldr     x1, [x9]
         ADR_L   x9, srv_slot
@@ -726,6 +738,66 @@ tk_park:
 2:      ADR_L   x9, tk_cur
         str     xzr, [x9]
         ldp     x29, x30, [sp], #16
+        ret
+
+// tk_entries: the entries of the MTP block that the talk in place lacks, up to its
+// last state's
+tk_entries:
+        ADR_L   x9, srv_live_n
+        ldr     x0, [x9]
+        ADR_L   x9, srv_slot
+        ldr     x10, [x9, #(16 * SLOT_LAST + 8)]
+        cmp     x0, #0
+        csel    x0, x0, x10, ne
+        b       srv_entries
+
+// void tk_sync(void): the talk in place stays there, and its record and snapshots
+// become what those of a talk are that is not in place: with all that a state needs
+tk_sync:
+        stp     x29, x30, [sp, #-16]!
+        ADR_L   x9, tk_here
+        ldr     x9, [x9, #TK_NO]
+        cbz     x9, 1f                          // no request yet
+        bl      tk_entries
+        mov     x0, #0
+        bl      tk_streams
+        ADR_L   x0, tk_here
+        ADR_L   x1, tk_cur
+        ldr     x1, [x1]
+        bl      tk_copy
+1:      ldp     x29, x30, [sp], #16
+        ret
+
+// const talk *tk_state(void) -> x0: a talk with the state after the prompt's x23
+// tokens, x1: its snapshot's buffer; 0: none has it. After tk_sync; x23, x25 as in
+// main.
+tk_state:
+        stp     x29, x30, [sp, #-48]!
+        stp     x26, x27, [sp, #16]
+        ADR_L   x26, tk_rec
+        ADR_L   x27, tk_n
+        ldr     x27, [x27]
+1:      cbz     x27, 4f
+        ldr     x9, [x26, #TK_NO]
+        cbz     x9, 3f
+        .irp    slot, SLOT_SYS, SLOT_PREV, SLOT_LAST
+        ldp     x1, x9, [x26, #(TK_SLOT + 16 * \slot)]
+        cmp     x9, x23
+        b.eq    2f
+        .endr
+        b       3f
+2:      str     x1, [sp, #32]
+        bl      tk_alike
+        ldr     x1, [sp, #32]
+        cmp     x0, x23
+        mov     x0, x26
+        b.eq    5f
+3:      add     x26, x26, #TK_SZ
+        sub     x27, x27, #1
+        b       1b
+4:      mov     x0, #0
+5:      ldp     x26, x27, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // void tk_go(talk *t x0): it comes into place: its record, the caches' pointers,
@@ -888,6 +960,7 @@ tk_give_up:
         str     xzr, [x19, #(TK_SLOT + 16 * SLOT_SYS + 8)]
         stp     xzr, xzr, [x19, #TK_LIVE]       // and TK_ALL
         stp     xzr, xzr, [x19, #TK_MFROM]      // and TK_PART
+        str     xzr, [x19, #TK_LATER]
         str     xzr, [x19, #TK_NO]
         mov     x0, x19
         ldp     x21, x22, [sp, #32]
@@ -1064,6 +1137,9 @@ tk_here:  .skip TK_SZ                           // the talk in place (TK_*):
         .set    srv_all_n, tk_here + TK_ALL     // all of srv_toks
         .set    srv_mfrom, tk_here + TK_MFROM   // the first entry the MTP block lacks
         .set    srv_part, tk_here + TK_PART     // the last prompt was a part of a question
+        .set    srv_later, tk_here + TK_LATER   // where the rest of a prompt that ended
+                                                // after a part of it is to leave the
+                                                // snapshot of SLOT_PREV (0: nowhere)
 tk_rec:   .skip TALKS_MAX * TK_SZ               // all of them (that of the one in place
                                                 // is as it was when it came there)
 tk_n:     .skip 8                               // places

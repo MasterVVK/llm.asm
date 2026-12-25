@@ -63,7 +63,7 @@
         .global mtp_sure_heads, sure_n, sure_two, sure_full, sure_off, sure_on
         .global pq_scan, pq_range, pq_fill, mtp_full_head, mtp_log_open, mtp_log
         .global g_hlog_fd
-        .global tf_kvonly
+        .global tf_kvonly, mtp_st
         .global mtp_trunk_nextn, mtp_chain, hn_tok, hn_xq, hn_xs, mtp_dr, mtp_prob, mtp_wantp
         .global mtp_csteps
 

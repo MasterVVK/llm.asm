@@ -18,7 +18,7 @@
         .global g_lmh_kt, g_lmh_late, g_lmh_lazy, lmh_settle
         .global emb_ask
         .global attn_pair_item, ap_qsrc, npu_norm_item, npu_silu_item, fb_post
-        .global msg_npu_err, g_ovl_path
+        .global msg_npu_err, g_ovl_path, g_ovl_sum
         .global ap_scores4, ap_scores4_256, ap_vl4k, kv_f16_f32
 
         .macro ALIGN64 reg
@@ -614,10 +614,11 @@ model_init:
 // int64 ovl_map(const char *path x0, uint8 *base x1, uint64 size x2) -> 0, or
 // -1: the pages of an overlay (scripts/make_overlay.py) mapped over those of
 // the model file of size bytes at base, so everything after it reads the other
-// file they make. Its header: "ASMOVL1\0", the size, n, 0; then n entries of an
-// offset, bytes (whole pages) and the 16 bytes that the model file has there;
-// from the next whole page on, the entries' pages one after the other. All
-// entries are checked before the first page is mapped.
+// file they make. Its header: "ASMOVL1\0", the size, n, the CRC-32 of the pages
+// (0 in older ones); then n entries of an offset, bytes (whole pages) and the
+// 16 bytes that the model file has there; from the next whole page on, the
+// entries' pages one after the other. All entries are checked before the first
+// page is mapped.
 ovl_map:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -703,6 +704,12 @@ ovl_map:
         b.hi    7f
         subs    x27, x27, #1
         b.ne    2b
+        mov     x0, x23                 // which pages of which size (tkfile.s:
+        lsl     x1, x24, #5             // tf_ident)
+        add     x1, x1, #32
+        bl      tf_crc
+        ADR_L   x9, g_ovl_sum
+        str     x0, [x9]
         mov     x0, x23
         mov     x1, x22
         bl      sys_munmap
@@ -6848,6 +6855,7 @@ g_proj_off: .skip 8 * 7                 // q, k, v, o, gate, up, down: offset in
 g_router_off: .skip 8                   // experts (.asmbin v5): the router's offset
 g_emb_rs: .skip 8                       // row stride of the embedding
 g_ovl_path: .skip 8                     // --overlay: the file, set before model_init
+g_ovl_sum: .skip 8                      // and the CRC-32 of its table
 g_wt:     .skip 4 * 7                   // their weight types (0 Q8_0, 1 Q4_0, 2 Q4_K)
 g_kv16:   .skip 8                       // 1: K/V cache in f16 (--kv f16), set before model_init
 g_emb_wt: .skip 4                       // the embedding's

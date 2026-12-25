@@ -84,7 +84,7 @@
 
 // uint32 q4_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the fields of an .asmbin v7 after q35_validate: HC streams, the low rank a
-// multiple of 32 up to 256, every layer's two mixers and the final one (and
+// multiple of 64 up to 256, every layer's two mixers and the final one (and
 // the PLE layer's tensors, the indexers' with QSA) 64-byte aligned inside the
 // file; the PLE shapes the code below assumes (3-grams, 8 rows each of 128
 // IQ4_NL values, 2 x 8 x 128 = dim, 4 taps, each head inside the table) and
@@ -96,7 +96,7 @@ q4_validate:
         b.ne    9f
         ldr     w15, [x0, #HDR7_LR]
         cbz     w15, 9f
-        tst     w15, #31
+        tst     w15, #63
         b.ne    9f
         cmp     w15, #256
         b.hi    9f

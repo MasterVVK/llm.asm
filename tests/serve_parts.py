@@ -16,7 +16,9 @@ class Engine:
     def __init__(self, cmd, name):
         self.lg = os.path.join(tempfile.gettempdir(), f"serve_parts.{os.getpid()}.{name}")
         self.p = subprocess.Popen(cmd + ["--serve", "--dump-logits", self.lg], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        if self.u32(8)[0] != 0xFFFFFFFC: sys.exit(name + ": no ready frame")
+        ready = self.u32(8)
+        if ready[0] != 0xFFFFFFFC: sys.exit(name + ": no ready frame")
+        self.knows = ready[5] >> 8 & 255                            # the flag bits that it knows
 
     def u32(self, n):
         b = self.p.stdout.read(4 * n)
@@ -63,8 +65,8 @@ def check(what, got, want, start=None):
     print(f"{what}: {'as it has to be' if ok else 'WRONG'}, {got[1]} tokens not run" + ("" if ok else f"; {got} for {want}, start {start}"), flush=True)
 
 
-codes = [eng.refused(1 << 20), eng.refused(1 << 31 | 1 << 17 | KEEP, bytes(32))]    # (what comes after them shows that it is in step)
-if codes != [5, 5]: bad += 1; print(f"WRONG: errors {codes} for flags that no engine knows yet, not 5")
+codes = [eng.refused(1 << eng.knows), eng.refused(1 << 31 | 1 << 17 | KEEP, bytes(32))]    # (what comes after them shows that it is in step)
+if codes != [5, 5]: bad += 1; print(f"WRONG: errors {codes} for flags that the engine does not know, not 5")
 rnd = random.Random(5)
 q1 = first; w1 = ref.ask(q1, N, FROM0)
 q2 = q1 + w1[0][:N - 1] + [rnd.choice(first) for _ in range(30)]; w2 = ref.ask(q2, N, FROM0)
