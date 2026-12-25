@@ -32,6 +32,7 @@ Layout (offsets absolute in this file, 64-byte aligned):
   128  u64 file size
   136  u32 the GGUF's block count (the trunk's layers + 1), u32 type of the dense
        rows (0 Q8_0, 4 Q5_K)
+  144  u64 CRC-32 of what was written before the header (0 in older files)
   Every norm's weight is (1 + w), as in the GGUF.
 
   python3 scripts/export_gguf_q4_mtp.py MODEL.gguf OUT.mtp [--dense-q8] [--exact-map MAP.json]
@@ -110,7 +111,7 @@ def main():
     t0 = time.time()
     rec = [] if a.exact_map else None
     with open(a.out, "wb") as raw_out:
-        out = q4.Recorder(raw_out, rec)
+        out = q4.Recorder(ew.Summed(raw_out), rec)
         out.write(b"\0" * HEADER)
         d = [0] * q4.DESC
         d7 = [0] * q4.DESC
@@ -175,6 +176,7 @@ def main():
         hdr += struct.pack("<3Q", off_desc, off_desc7, off_table)
         hdr += struct.pack("<6Q", *nextn)
         hdr += struct.pack("<QII", size, blocks, q4.TYPE_Q5_K if q5 else 0)
+        hdr += struct.pack("<Q", out.f.crc)
         assert len(hdr) <= HEADER, len(hdr)
         out.seek(0)
         out.write(hdr + b"\0" * (HEADER - len(hdr)))

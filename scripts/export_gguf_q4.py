@@ -51,7 +51,7 @@ descriptors' input and post-attention norms 0, a 512-byte header and:
               8: the LM head at 112 in asm Q6_K rows, 16: every code of the
               dense Q8_0 rows is in [-32, 31])
          240  u64 offset of the v7 descriptors (16 u64 per layer)
-         248  u64 0
+         248  u64 CRC-32 of what was written before the header (0 in older files)
          256  u64 offsets of the final mixer: its norm (F32 [streams x dim]),
               down (Q8_0 [low rank][streams x dim]), up (Q8_0 [streams x
               dim][low rank])
@@ -500,7 +500,7 @@ def main():
     t0 = time.time()
     rec = [] if a.exact_map else None
     with open(a.out, "wb") as raw_out:
-        out = Recorder(raw_out, rec)
+        out = Recorder(ew.Summed(raw_out), rec)
         out.write(b"\0" * HEADER_V7)
         off_tok = ew.pad64(out)
         out.write(tok_blob)
@@ -640,7 +640,7 @@ def main():
         hdr += b"\0" * (192 - len(hdr))
         hdr += struct.pack("<8I", *chat)
         hdr += struct.pack("<IIII", tokf, hc, hc_lr, flags7)
-        hdr += struct.pack("<QQ", off_desc7, 0)
+        hdr += struct.pack("<QQ", off_desc7, out.f.crc)
         hdr += struct.pack("<3Q", *off_fin)
         hdr += struct.pack("<6I", ple_layer, ngram, per_gram, ple_taps, ple_eos, ple_hd)
         hdr += struct.pack(f"<{ngram}Q", *mult)

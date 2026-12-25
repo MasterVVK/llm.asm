@@ -25,7 +25,8 @@ Layout (v6):
             convolution taps of DeltaNet; at 192 the chat tokens (u32
             im_start, im_end, think, /think, user, assistant, "\\n",
             "\\n\\n") and at 224 u32 tokenizer flags (1: \\p{M} joins \\p{L}
-            in the pre-split); 256 bytes
+            in the pre-split), at 248 u64 CRC-32 of what was written before
+            the header (0 in older files); 256 bytes
   layers    per layer a descriptor of 16 u64 (the layer stride, 128 bytes):
             [0] kind: 0 Gated DeltaNet, 1 full attention; then absolute file
             offsets (0 = none): [1] input norm, [2] post-attention norm,
@@ -200,7 +201,8 @@ def main():
     hq = np.arange(qd * 2).reshape(n_heads, 2, head_dim)
     q_rows, gate_rows = hq[:, 0].reshape(-1), hq[:, 1].reshape(-1)
     t0 = time.time()
-    with open(a.out, "wb") as out:
+    with open(a.out, "wb") as raw_out:
+        out = ew.Summed(raw_out)
         out.write(b"\0" * HEADER_V6)
         off_tok = ew.pad64(out)
         out.write(tok_blob)
@@ -302,6 +304,7 @@ def main():
         hdr += b"\0" * (192 - len(hdr))
         hdr += struct.pack("<8I", *chat)
         hdr += struct.pack("<I", 1)
+        hdr += b"\0" * (248 - len(hdr)) + struct.pack("<Q", out.crc)
         out.seek(0)
         out.write(hdr + b"\0" * (HEADER_V6 - len(hdr)))
     print(f"{a.out}: {size / 2**30:.2f} GiB, {n_layers} layers, {time.time() - t0:.0f} s")

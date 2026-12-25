@@ -9,7 +9,9 @@ maps the overlay's pages over the base file's, so the board keeps one large
 file and a small one. --apply writes the whole other file again.
 
 Layout, little-endian, pages of 4096 bytes:
-  "ASMOVL1\\0", u64 size of the base file, u64 extents n, u64 0
+  "ASMOVL1\\0", u64 size of the base file, u64 extents n, u64 CRC-32 of the
+    extents' pages (0 in older ones), by which the engine tells a text that was
+    kept with another overlay of the same pages (--docs of scripts/serve.py)
   n entries of 32 bytes: u64 offset in the base file, u64 bytes (both whole
     pages; the last page of the file filled with zeros), 16 bytes: the base
     file's own at that offset, which the engine compares before it maps
@@ -19,6 +21,7 @@ Layout, little-endian, pages of 4096 bytes:
 import argparse
 import os
 import struct
+import zlib
 
 import numpy as np
 
@@ -60,11 +63,16 @@ def make(base, other, out):
     head = struct.pack("<8sQQQ", MAGIC, size, len(runs), 0)
     for a, b in runs:
         head += struct.pack("<QQ16s", a, b - a, read(base, a, 16).tobytes())
+    crc = 0
     with open(out, "wb") as f:
         f.write(whole_pages(head))
         for a, b in runs:
             for at in range(a, b, CHUNK):
-                f.write(whole_pages(read(other, at, min(CHUNK, b - at)).tobytes()))
+                pages = whole_pages(read(other, at, min(CHUNK, b - at)).tobytes())
+                crc = zlib.crc32(pages, crc)
+                f.write(pages)
+        f.seek(24)
+        f.write(struct.pack("<Q", crc))
     total = sum(b - a for a, b in runs)
     print(f"{out}: {len(runs)} extents, {total / 2**20:.1f} MiB over {size / 2**30:.2f} GiB")
 

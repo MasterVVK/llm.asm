@@ -37,6 +37,7 @@ import json
 import os
 import struct
 import time
+import zlib
 import numpy as np
 
 MAGIC = b"ASML"
@@ -68,6 +69,25 @@ def pad64(f) -> int:
     if aligned > pos:
         f.write(b"\x00" * (aligned - pos))
     return aligned
+
+
+class Summed:
+    """An output file, and the CRC-32 of all that was written to it. The headers of
+    .asmbin v6 and v7 and of the MTP file have it: the engine tells files of one
+    size apart by it (a text kept with one of them is not for the other)"""
+
+    def __init__(self, f):
+        self.f, self.crc = f, 0
+
+    def write(self, data):
+        self.crc = zlib.crc32(data, self.crc)
+        return self.f.write(data)
+
+    def tell(self):
+        return self.f.tell()
+
+    def seek(self, *a):
+        return self.f.seek(*a)
 
 
 def bytes_to_unicode():
