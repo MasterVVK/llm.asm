@@ -347,6 +347,7 @@
         .global gpux_amode
         .global gx_stop, gx_gen, gx_path, gx_meta_find, gx_num, gx_pathbuf  // (gxdnh.s)
         .global gx_meta, gx_ticks_ns
+        .global gx_pick_cpus, gx_ncpus_req, gx_sw_fau   // (gxdirect.s)
 
 // void gpux_init(void): --gpu, after tp_init: the context, the GPU memory, the
 // kernels and the threads, then gx_on = 1; on any failure a message and the
@@ -4445,8 +4446,18 @@ gx_b16t:
 // parts are asked: a prompt of fewer than gx_min tokens to run (--gpu-min), of
 // a request without the GPU (gx_none, --serve's flags bit 10), or that is
 // faster without it (out), leaves it out: gx_on is 0 until gpux_free, at its
-// end (its experts one by one: mx_open). Leaves, x9-x11.
+// end (its experts one by one: mx_open). gd_few: the first two keep a prompt from
+// --gpu-direct too. Leaves, x9-x11.
 gpux_hold:
+        ADR_L   x10, gx_min
+        ldr     x10, [x10]
+        cmp     x9, x10
+        cset    x10, lo
+        ADR_L   x11, gx_none
+        ldr     x11, [x11]
+        orr     x10, x10, x11
+        ADR_L   x11, gd_few
+        str     x10, [x11]
         ADR_L   x10, gx_on
         ldr     x11, [x10]
         cbz     x11, 9f

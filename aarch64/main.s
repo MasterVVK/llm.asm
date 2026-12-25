@@ -50,6 +50,7 @@
         .equ O_SEEDED,  368             // 1: --seed was given
         .equ O_KEEP,    376             // f32 --keep-script (script.s; 0: off)
         .equ O_TALKS,   384             // --talks (talks.s; 0: one)
+        .equ O_GPUDIR,  392             // 1: --gpu-direct
         .equ O_SIZE,    400
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
@@ -66,8 +67,6 @@
         .equ SRV_FLAGS, 20                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
         .equ ROWS_KEPT, 512                     // rows_back: these tokens' rows stay
-        .equ RUN_TOKENS, 2048                   // pr_part: tokens of a long prompt run
-                                                // at a time
 
 
         .text
@@ -214,6 +213,8 @@ _start:
         FLAG    flg_npumin, .Lopt_npumin
         FLAG    flg_side, .Lopt_side
         FLAG    flg_gpu, .Lopt_gpu
+        FLAG    flg_gpudir, .Lopt_gpudir
+        FLAG    flg_gpuahead, .Lopt_gpuahead
         FLAG    flg_gpushare, .Lopt_gpushare
         FLAG    flg_gpumin, .Lopt_gpumin
         FLAG    flg_gpucpu, .Lopt_gpucpu
@@ -325,6 +326,15 @@ _start:
 .Lopt_gpu:
         mov     x0, #1
         str     x0, [x24, #O_GPU]
+        b       .Lnext
+.Lopt_gpudir:
+        mov     x0, #1
+        str     x0, [x24, #O_GPUDIR]
+        b       .Lnext
+.Lopt_gpuahead:                         // gxdirect.s: long prompts' experts on
+        mov     x0, #1                  // the GPU while their passes run
+        ADR_L   x1, gd_aopt
+        str     x0, [x1]
         b       .Lnext
 .Lopt_gpushare: NEXT_ARG x0              // gpux.s: percent of a layer's pairs,
         ADR_L   x1, str_auto            // or "auto"
@@ -666,9 +676,17 @@ _start:
         bl      write_cstr
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
+        bl      npu_mem_avail           // what npu_init divides, read before the
+        ADR_L   x9, npu_mem0            // GPU takes its part: what the NPU gets
+        str     x0, [x9]                // must not hang on the GPU
         ldr     x0, [x24, #O_GPU]       // --gpu: the GPU's context and thread, on
-        cbz     x0, .Lgpu_ready         // a CPU the pool leaves
+        cbz     x0, .Lgpu_direct        // a CPU the pool leaves
         bl      gpux_init
+.Lgpu_direct:
+        ldr     x9, [x24, #O_GPUDIR]    // --gpu-direct: one more worker for the
+        cbz     x9, .Lgpu_ready         // experts (gxdirect.s), not with --gpu
+        ldr     x0, [x24, #O_GPU]
+        bl      gd_init
 .Lgpu_ready:
         ADR_L   x25, g_ctx
         ldr     x0, [x24, #O_NPU]       // --npu, a model with experts: side
@@ -681,6 +699,16 @@ _start:
         ADR_L   x9, gx_nt
         ldr     x2, [x9]
         bl      tp_side_init
+        ADR_L   x9, gd_up               // --gpu-direct whose thread was given the
+        ldr     x9, [x9]                // only CPU a side thread could have
+        cmp     x9, #0                  // (--gpu-cpus): they share it, for
+        ccmp    x0, #0, #0, ne          // without side threads the NPU would get
+        b.ne    1f                      // other experts (npux.s: nx_bytes)
+        ldr     x0, [x24, #O_SIDE]
+        ADR_L   x1, gx_tcpu
+        mov     x2, #0
+        bl      tp_side_init
+1:      bl      gd_sides                // (--gpu-direct: too many of them?)
 .Lside_ready:
         ldr     x0, [x24, #O_SERVE]
         cbnz    x0, .Lsrv_init
@@ -790,7 +818,8 @@ _start:
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
 .Lprompt:
-39:     mov     x26, #0
+39:     bl      gd_count0               // (--gpu-direct: its report's counts)
+        mov     x26, #0
         ldr     x0, [x24, #O_START]     // --serve: the last prompt once more: the
         cmp     x0, x23                 // state after it is in place (srv_same),
         b.ne    390f                    // there is nothing to run
@@ -960,6 +989,7 @@ _start:
         cbz     x0, .Lgpu_reported
         bl      gpux_report
 .Lgpu_reported:
+        bl      gd_report               // --gpu-direct: the same
         .ifdef NPU_PROF
         bl      npu_prof_print
         .endif
@@ -1731,6 +1761,7 @@ _start:
         cbz     x0, .Lgpu_closed        // closes
         bl      gpux_close
 .Lgpu_closed:
+        bl      gd_close                // --gpu-direct: the same
         mov     x0, #0
         b       sys_exit_group
 
@@ -1754,7 +1785,10 @@ _start:
         //            8) and --gpu-attn-cpu (bit 9), else those given at start
         //            (so 0: the text, as at start), and with bit 11 the trunk's
         //            tokens by the whole head in spite of --head-pq; bit 10:
-        //            v6 and v7, without the GPU in spite of --gpu; bit 12:
+        //            v6 and v7, without the GPU in spite of --gpu and
+        //            --gpu-direct (the tokens of an engine without it, unless
+        //            the kept text it goes on from was read with --gpu or
+        //            --gpu-ahead); bit 12:
         //            v6 and v7, the prompt on the CPU in spite of --npu;
         //            bit 13: v6 and v7, the text begins with a u32 k: the
         //            prompt is the first k tokens of the last prompt and its
@@ -2098,6 +2132,7 @@ _start:
         cbz     x0, .Lsrv_gpu_closed
         bl      gpux_close
 .Lsrv_gpu_closed:
+        bl      gd_close
         mov     x0, #0
         b       sys_exit_group
 
@@ -2461,7 +2496,7 @@ pr_part:
         cbnz    x9, 9f
         ldr     x4, [x24, #O_START]
         sub     x9, x23, x4
-        cmp     x9, #(RUN_TOKENS + RUN_TOKENS / 2)
+        cmp     x9, #RUN_MAX
         b.ls    9f
         add     x19, x4, #RUN_TOKENS    // the part's end
         ldr     x0, [x25, #CTX_BUF_PROMPT]
@@ -2549,9 +2584,10 @@ srv_entries:
 1:      ret
 
 // void rows_back(void): v6 and v7: the rows of the prompt's per-token buffers
-// from ROWS_KEPT on go back to the system. They are indexed by position and take
-// over 110 KiB a token (the residual, the experts' inputs and outputs, the
-// streams), so those of a long text, read in parts or in turns that each go on
+// from ROWS_KEPT on go back to the system. They are indexed by position (but
+// buf_mq8's: q35_q8rows) and take over 110 KiB a token (the residual, the
+// experts' inputs and outputs, the streams), so those of a long text, read in
+// parts or in turns that each go on
 // from the last one, would all stay beside the KV cache. The next run writes
 // rows of its own. Of the ones before its start only the MTP block reads any,
 // for the entries that it makes again there (mtp_from): of the streams the rows
@@ -2578,11 +2614,14 @@ rows_back:
         ldr     x1, [x25, #CTX_N_USED]
         mul     x1, x1, x19
         bl      rows_free
+        ADR_L   x9, gd_mq8              // (--gpu-direct: in the GPU's memory,
+        ldr     x9, [x9]                // which stays)
+        cbnz    x9, 7f
         ldr     x0, [x25, #CTX_BUF_MQ8]
         lsr     x1, x19, #2
         add     x1, x1, x1, lsr #2      // a quantized row: dim * 5 / 4
         bl      rows_free
-        ldr     x9, [x25, #CTX_IS_Q4]
+7:      ldr     x9, [x25, #CTX_IS_Q4]
         cbz     x9, 9f
         mov     x19, #ROWS_KEPT         // the streams: from x19 up to the next
 3:      ldr     x20, [x25, #CTX_MAX_SEQ] // rows that stay, x20 .. x21 - 1
@@ -3459,6 +3498,8 @@ flg_npumem: .asciz "--npu-mem"
 flg_npumin: .asciz "--npu-min"
 flg_side: .asciz "--side"
 flg_gpu: .asciz "--gpu"
+flg_gpudir: .asciz "--gpu-direct"
+flg_gpuahead: .asciz "--gpu-ahead"
 flg_gpushare: .asciz "--gpu-share"
 str_auto:   .asciz "auto"
 flg_gpumin: .asciz "--gpu-min"
@@ -3598,10 +3639,18 @@ msg_usage:
         .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 34)\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
+        .ascii "  --gpu-direct         The Mali-G610 as one more worker for the prompt's experts (Q4_K gate/up, Q4_K or Q5_K\n"
+        .ascii "                       down), their weights read where the threads read them; beside --npu too, not with --gpu;\n"
+        .ascii "                       it computes what the threads would have, so the tokens are those of a run without it\n"
+        .ascii "                       (its kernels: --gpu-kernels; its thread shares an A55 with a side thread, or has the\n"
+        .ascii "                       first of --gpu-cpus alone)\n"
+        .ascii "  --gpu-ahead          With --gpu-direct and --npu: in prompts of more tokens than a pass on the NPU (256) the\n"
+        .ascii "                       GPU gets all the experts it has kernels for, and starts while the passes run: faster,\n"
+        .ascii "                       but in int8 where a run without it has the NPU's fp16, so the tokens may be others\n"
         .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the\n"
         .ascii "                       last layer's times; none in a Qwen4 prompt on the NPU, which is faster without the GPU,\n"
         .ascii "                       unless --gpu-dnh or --gpu-check is given)\n"
-        .ascii "  --gpu-min <n>        With --gpu: Qwen3.6/Qwen4 prompts of fewer tokens without the GPU (default 128)\n"
+        .ascii "  --gpu-min <n>        With --gpu or --gpu-direct: Qwen3.6/Qwen4 prompts of fewer tokens without the GPU (default 128)\n"
         .ascii "  --gpu-cpus <list>    With --gpu: the CPUs of the GPU thread (the first) and of its helpers, which make the\n"
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"
         .ascii "                       that the threads leave, else the first CPU they leave); --gpu-cpu <n> is one CPU\n"

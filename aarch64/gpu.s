@@ -1460,7 +1460,7 @@ gpu_wait:
         mov     x0, x22
         mov     x1, #8
         bl      gpu_cache_inval
-1:      ldr     w9, [x22]
+1:      ldr     x9, [x22]               // the value and its error at once
         sub     w10, w9, w20            // reached when value - seq >= 0 (s32)
         tbz     w10, #31, .Lw_done
         cbnz    x23, .Lw_err
@@ -1494,7 +1494,7 @@ gpu_wait:
         add     x23, x23, x0
         b       .Lw_loop
 .Lw_done:
-        ldr     w24, [x22, #4]          // the sync object's error
+        lsr     x24, x9, #32            // the sync object's error
         mov     x0, #0
         cbz     w24, .Lw_ret
         mov     x0, #2

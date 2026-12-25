@@ -26,6 +26,8 @@
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
         .global repack_rows, load_all
         .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
+        .global moe_group, moe_q8_item
+        .global mo_ends
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -1323,7 +1325,8 @@ iq4xs_x_kernels:
 // NPU makes them itself (moe_nsel_item): mr_npu says for how many tokens from
 // the prompt's first one.
 // In a prompt whose passes run on the NPU (nx_go) nx_select gives it the
-// experts with the most tokens (npux.s), and nx_run runs both.
+// experts with the most tokens (npux.s), and nx_run runs both. With
+// --gpu-direct the GPU takes some of the threads' groups (gxdirect.s).
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
 // At most MOE_SMALL tokens (the passes of --mtp-spec) run as decode's moe_ffn
 // each, on their rows copied into buf_xb and buf_x: the same choices, weights
@@ -1424,8 +1427,12 @@ moe_layer_batch:
         csel    x9, x9, xzr, eq
         ADR_L   x10, nx_hf
         str     x9, [x10]
-        ADR_L   x0, moe_q8_item                 // each token's row quantized once
-        mov     x1, x21
+        mov     x0, x20                         // no more groups ahead of it
+        bl      me_end                          // (early.s); each token's row
+        ADR_L   x9, me_q0                       // quantized once, those that it
+        str     x0, [x9]                        // did not do
+        sub     x1, x21, x0
+        ADR_L   x0, me_rest_item
         bl      tp_for
         ldr     x22, [x19, #CTX_BUF_MGRP]       // start
         ldr     x23, [x19, #CTX_N_EXP]
@@ -1447,10 +1454,11 @@ moe_layer_batch:
         mov     x1, #0                          // j
 3:      add     x2, x1, x0, lsl #4
         ldr     w3, [x26, x2, lsl #2]
+        tbnz    w3, #31, 31f                    // (its output is there: early.s)
         ldr     w4, [x24, x3, lsl #2]
         add     w4, w4, #1
         str     w4, [x24, x3, lsl #2]
-        add     x1, x1, #1
+31:     add     x1, x1, #1
         cmp     x1, x27
         b.lo    3b
         add     x0, x0, #1
@@ -1471,11 +1479,12 @@ moe_layer_batch:
         mov     x1, #0
 7:      add     x2, x1, x0, lsl #4              // t << 4 | j
         ldr     w3, [x26, x2, lsl #2]
+        tbnz    w3, #31, 71f
         ldr     w4, [x24, x3, lsl #2]
         str     w2, [x25, x4, lsl #2]
         add     w4, w4, #1
         str     w4, [x24, x3, lsl #2]
-        add     x1, x1, #1
+71:     add     x1, x1, #1
         cmp     x1, x27
         b.lo    7b
         add     x0, x0, #1
@@ -1523,8 +1532,16 @@ moe_layer_batch:
         ADR_L   x2, nx_sel
         mov     x3, #0
         bl      mo_order
+        str     x0, [sp, #ML_G]
+        mov     x1, x20                         // --gpu-direct: the Mali too
+        mov     x2, x21                         // (gxdirect.s)
+        bl      gd_plan
+        ldr     x0, [sp, #ML_G]
         mov     x1, x21
         bl      nx_run
+        str     x0, [sp, #ML_G]
+        bl      gd_finish
+        ldr     x0, [sp, #ML_G]
         MPROF   2
         cbz     x0, .Lml_acc
         mov     x0, x22                         // it failed: its experts here
@@ -1546,7 +1563,16 @@ moe_layer_batch:
         csel    x2, x2, xzr, ne
         ldr     x3, [sp, #ML_PASS]
         bl      mo_order
-        mov     x1, x0
+        str     x0, [sp, #ML_G]
+        mov     x1, x20                         // --gpu-direct: the Mali too
+        mov     x2, x21
+        bl      gd_plan
+        cbz     x0, 15f
+        mov     x0, x21
+        bl      gd_groups
+        MPROF   2
+        b       .Lml_end
+15:     ldr     x1, [sp, #ML_G]
         ADR_L   x0, moe_own_item
         mov     x2, #MO_SIDE                    // many tokens: the side threads help
         mov     x9, #-1                         // (threads.s); few: most groups are
@@ -1664,9 +1690,11 @@ moe_layer_batch:
 .Lml_chk:
         bl      gpux_check                      // --gpu-check: the GPU's outputs
 .Lml_acc:
+        bl      me_wait                         // (groups that began before)
         ADR_L   x0, moe_acc_item
         mov     x1, x21
         bl      tp_for
+        bl      gd_fresh
         MPROF   6
 .Lml_ret:
         ldp     x27, x28, [sp, #80]
@@ -1691,7 +1719,6 @@ moe_layer_batch:
 // (MO_FEWT) takes the groups of at most MO_FEW pairs, from the list's end, and
 // the others those with the most, from its start: together they use both.
         .equ MO_B,      32                      // pairs of a group at most
-        .equ MO_AREAS,  8                       // threads at most
         .equ MO_FEW,    3
         .equ MO_FEWT,   1
         .equ MO_SIDE,   16                      // groups left for a side thread to take
@@ -1738,8 +1765,8 @@ mo_open:
         ldr     x9, [x9]
         cmp     x9, #4
         b.ne    8f
-        ADR_L   x9, tp_n_sum                    // (and the side threads)
-        ldr     x9, [x9]
+        ADR_L   x9, tp_n_sum                    // (and the side threads; that of
+        ldr     x9, [x9]                        // the GPU: gd_sides)
         cmp     x9, #MO_AREAS
         b.hi    8f
         ldr     x20, [x19, #CTX_MOE_TAB]
@@ -1875,12 +1902,16 @@ mo_order:
 // void moe_own_item(uint64 i x0, uint64 variant x1): one of mo_order's groups.
 // i only counts the calls: the group is the first or the last of those left
 // (mo_ends: u16 the first, u16 the end, u16 the threads with one of the few).
-// A side thread, on an A55 (variant 0), takes the last
+// A side thread, on an A55 (variant 0), takes the last. With --gpu-direct some
+// are the GPU's (gd_ends, gxdirect.s): when no other is left, the last of them,
+// if there is one
         .equ MOS_OWN,   96                      // the kernels' own[4]
         .equ MOS_AREA,  128                     // the area's bit
         .equ MOS_FEW,   136                     // 1: one of the few
         .equ MOS_DN,    144                     // the expert's down rows
-        .equ MOS_SZ,    160
+        .equ MOS_MQ8,   160                     // buf_mq8, buf_my as the pairs count
+        .equ MOS_MY,    168                     // their tokens
+        .equ MOS_SZ,    176
 moe_own_item:
         stp     x29, x30, [sp, #-MOS_SZ]!
         stp     x19, x20, [sp, #16]
@@ -1896,6 +1927,8 @@ moe_own_item:
         ldr     x9, [x13]
 1:      and     x10, x9, #0xFFFF                // the first group left
         ubfx    x11, x9, #16, #16               // their end
+        cmp     x10, x11
+        b.hs    31f
         cbz     x1, 21f
         ubfx    x12, x9, #32, #16
         cmp     x12, #MO_FEWT
@@ -1914,6 +1947,22 @@ moe_own_item:
         mov     x15, #0
         sub     x10, x9, #0x10000
         b       3f
+31:     ADR_L   x13, gd_ends                    // none: the GPU's
+        ldr     x9, [x13]
+32:     and     x10, x9, #0xFFFF
+        ubfx    x11, x9, #16, #16
+        cmp     x10, x11
+        b.hs    .Lmo_ret
+        sub     x11, x11, #1
+        ldr     x22, [x14, x11, lsl #3]
+        mov     x15, #0
+        sub     x10, x9, #0x10000
+        mov     x11, x9
+        casal   x11, x10, [x13]
+        cmp     x11, x9
+        mov     x9, x11
+        b.ne    32b
+        b       33f
 2:      ldr     x22, [x14, x10, lsl #3]
         mov     x15, #0
         add     x10, x9, #1
@@ -1922,7 +1971,13 @@ moe_own_item:
         cmp     x11, x9
         mov     x9, x11
         b.ne    1b
-        str     x15, [x29, #MOS_FEW]
+33:     str     x15, [x29, #MOS_FEW]
+        ldr     x24, [x20, #MO_LIST]
+        add     x24, x24, w22, uxtw #2          // its pairs
+        ldr     x9, [x19, #CTX_BUF_MQ8]
+        ldr     x10, [x19, #CTX_BUF_MY]
+        stp     x9, x10, [x29, #MOS_MQ8]
+.Lmo_group:
         ADR_L   x10, mo_used                    // an area: there are as many as
 4:      ldr     x9, [x10]                       // threads
         mvn     x11, x9                         // the first free one
@@ -1938,8 +1993,6 @@ moe_own_item:
         ldr     x9, =MOA_SZ
         madd    x21, x11, x9, x21
         lsr     x23, x22, #48                   // e
-        ldr     x24, [x20, #MO_LIST]
-        add     x24, x24, w22, uxtw #2          // its pairs
         ubfx    x22, x22, #32, #16              // how many
         ldp     x10, x11, [x20, #MO_DNW]
         madd    x10, x23, x11, x10
@@ -1953,7 +2006,7 @@ moe_own_item:
         b.ls    .Lmo_few
         // five pairs or more: their rows into the slots
         ldr     x0, [x19, #CTX_DIM]
-        ldr     x10, [x19, #CTX_BUF_MQ8]
+        ldr     x10, [x29, #MOS_MQ8]
         add     x11, x0, x0, lsr #2             // bytes of a quantized row
         add     x12, x21, #MOA_XQ
         ldr     x13, =MOA_XS
@@ -2038,7 +2091,7 @@ moe_own_item:
         add     x5, x29, #MOS_OWN
         ldr     x9, [x20, #MO_DNC]
         blr     x9
-        ldr     x9, [x19, #CTX_BUF_MY]          // to buf_my[t][j]
+        ldr     x9, [x29, #MOS_MY]              // to buf_my[t][j]
         ldr     x10, [x19, #CTX_N_USED]
         ldr     x11, [x19, #CTX_DIM]
         mov     x12, #0
@@ -2070,7 +2123,7 @@ moe_own_item:
         lsr     x13, x12, #4                    // t
         and     x12, x12, #15                   // j
         ldr     x3, [x19, #CTX_DIM]
-        ldr     x10, [x19, #CTX_BUF_MQ8]
+        ldr     x10, [x29, #MOS_MQ8]
         add     x11, x3, x3, lsr #2
         madd    x14, x13, x11, x10              // the token's int8
         add     x0, x14, x3
@@ -2092,7 +2145,7 @@ moe_own_item:
         ldr     x16, [x19, #CTX_N_USED]
         madd    x12, x13, x16, x12
         mul     x12, x12, x3
-        ldr     x16, [x19, #CTX_BUF_MY]
+        ldr     x16, [x29, #MOS_MY]
         add     x12, x16, x12, lsl #2           // buf_my[t][j]
         str     x12, [x9, #112]
         mov     x2, x15
@@ -2150,6 +2203,7 @@ moe_own_item:
         lsl     x12, x12, #32
         ADR_L   x10, mo_ends
         staddl  x12, [x10]
+.Lmo_ret:
 13:     ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
@@ -2157,6 +2211,26 @@ moe_own_item:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #MOS_SZ
         ret
+
+// void moe_group(uint64 group x0, const uint32 *pairs x1, uint8 *mq8 x2,
+// float *my x3): moe_own_item for a group that the caller has (early.s): its
+// pairs' number and expert as in MO_GRP; mq8, my: the rows of token 0 of the
+// pairs in buf_mq8 and buf_my. After mo_open of the layer
+moe_group:
+        stp     x29, x30, [sp, #-MOS_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x29, sp
+        ADR_L   x19, g_ctx
+        ADR_L   x20, mo_st
+        mov     x22, x0
+        mov     x24, x1
+        stp     x2, x3, [x29, #MOS_MQ8]
+        str     xzr, [x29, #MOS_FEW]
+        b       .Lmo_group
 
         .section .rodata
         .balign 8
@@ -2211,13 +2285,26 @@ moe_q8_item:
         mov     x0, x10
         ADR_L   x9, nx_hf
         ldr     x9, [x9]
-        cbz     x9, quantize_core
-        stp     x29, x30, [sp, #-32]!
+        ADR_L   x10, gd_mq8                     // (--gpu-direct: the GPU reads
+        ldr     x10, [x10]                      // them)
+        orr     x11, x9, x10
+        cbz     x11, quantize_core
+        stp     x29, x30, [sp, #-48]!
         stp     x0, x1, [sp, #16]
+        stp     x9, x10, [sp, #32]
+        str     x2, [sp, #-16]!
         bl      quantize_core
-        ldp     x0, x1, [sp, #16]
-        ldp     x29, x30, [sp], #32
-        b       nx_half
+        ldr     x0, [sp], #16
+        ldr     x10, [sp, #40]
+        cbz     x10, 1f
+        ldr     x1, [sp, #24]
+        add     x1, x1, x1, lsr #2
+        bl      gpu_cache_clean
+1:      ldp     x0, x1, [sp, #16]
+        ldr     x9, [sp, #32]
+        ldp     x29, x30, [sp], #48
+        cbnz    x9, nx_half
+        ret
 
 // void moe_slots(void): the q8b slots of moe_layer_batch's group (mlb: its
 // pairs, their count) from buf_mq8: slot i the quantized row of pair i's
@@ -2590,14 +2677,51 @@ moe_nsel_item:
         b       .Lmr_sel
 
 // void moe_acc_item(uint64 t x0): buf_mbx[t] += w_tj buf_my[t][j] for j = 0,
-// 1, .. n_used - 1 in turn (moe_ffn's order)
+// 1, .. n_used - 1 in turn (moe_ffn's order). A row that the GPU made is in its
+// own area (gxdirect.s: gd_src): the caches have older values of that at most,
+// so its lines are dropped first.
 moe_acc_item:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
         ADR_L   x19, g_ctx
         mov     x20, x0
         mov     x21, #0
+        ADR_L   x22, gd_up
+        ldr     x22, [x22]
+        cbz     x22, 1f                         // no --gpu-direct
+        ADR_L   x22, gd_src
+        ldr     x22, [x22]
+        ldr     x9, [x19, #CTX_N_USED]
+        ldr     x10, [x19, #CTX_DIM]
+        lsl     x24, x10, #2                    // bytes of a row
+        ldr     x11, [x19, #CTX_BUF_MY]
+        ADR_L   x12, gd_my0
+        ldr     x12, [x12]
+        sub     x11, x11, x12
+        udiv    x11, x11, x24
+        madd    x11, x20, x9, x11
+        add     x22, x22, x11, lsl #2           // the token's entries
+        ADR_L   x23, gd_y
+        ldr     x23, [x23]
+        sub     x23, x23, x24                   // (entries from 1)
+        mov     x12, #0
+        mov     x13, #0
+11:     ldr     w10, [x22, x12, lsl #2]
+        cbz     w10, 13f
+        mov     x13, #1
+        madd    x10, x10, x24, x23
+        add     x11, x10, x24
+12:     dc      civac, x10
+        add     x10, x10, #64
+        cmp     x10, x11
+        b.lo    12b
+13:     add     x12, x12, #1
+        cmp     x12, x9
+        b.lo    11b
+        cbz     x13, 1f
+        dsb     sy
 1:      ldr     x9, [x19, #CTX_N_USED]
         cmp     x21, x9
         b.hs    2f
@@ -2609,7 +2733,11 @@ moe_acc_item:
         mul     x4, x4, x2
         ldr     x1, [x19, #CTX_BUF_MY]
         add     x1, x1, x4, lsl #2
-        ldr     x5, [x19, #CTX_BUF_MSEL]
+        cbz     x22, 14f
+        ldr     w4, [x22, x21, lsl #2]
+        cbz     w4, 14f
+        madd    x1, x4, x24, x23
+14:     ldr     x5, [x19, #CTX_BUF_MSEL]
         ldr     x6, [x19, #CTX_MAX_SEQ]
         add     x5, x5, x6, lsl #6
         add     x5, x5, x20, lsl #6
@@ -2617,9 +2745,10 @@ moe_acc_item:
         bl      moe_axpy
         add     x21, x21, #1
         b       1b
-2:      ldp     x21, x22, [sp, #32]
+2:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
 // void moe_copy(void *dst x0, const void *src x1, uint64 bytes x2) (a

@@ -45,6 +45,8 @@
         .global nx_init, nx_bytes, nx_select, nx_run, nx_sel, nx_go, nx_ready
         .global nx_fewer
         .global nx_plan, nx_ahead, nx_hf, nx_half, nx_half_item
+        .global nx_planned, nx_slot, nx_cnt
+        .global nx_cold                         // (gxdirect.s)
 
         .equ NX_T,      352                     // tokens of a unit at most
         .equ NX_UMAX,   512                     // units of a layer
@@ -93,6 +95,7 @@
         .equ NXS_PL,    256                     // the layer of the plan + 1 (0: none)
         .equ NXS_PD,    264                     // the items its threads have taken
         .equ NXS_LC,    272                     // places that the plan may have now
+        .equ NXS_PAIR,  280                     // the layer's NXC_PAIR (nx_worth)
         .equ NXS_SZ,    320
         // nx_cost: us of the threads together for a pair of a token and an
         .equ NXC_PAIR,  0                       // expert,
@@ -239,6 +242,22 @@ nx_ready:
 886:
         .endm
 
+// uint64 nx_worth(uint64 layer x0) -> x0: NXS_PAIR, what a pair of the layer
+// costs without the NPU: 0 where all of them are for the GPU and the threads
+// (gd_own). Leaf but for that, x9, x10.
+nx_worth:
+        stp     x29, x30, [sp, #-16]!
+        bl      gd_own
+        ADR_L   x9, nx_cost
+        ldr     w10, [x9, #NXC_PAIR]
+        cmp     x0, #0
+        csel    x10, x10, xzr, eq
+        ADR_L   x9, nx_st
+        str     x10, [x9, #NXS_PAIR]
+        mov     x0, x10
+        ldp     x29, x30, [sp], #16
+        ret
+
 // nx_open: what nx_select and nx_plan have in common, with the experts' tokens
 // in nx_cnt: x19 = nx_st, x20 = experts, x21 = nx_cnt, x22 = nx_slot, x24, x26 =
 // the threads' and the memory's time with all experts on the threads, x25 (the
@@ -250,7 +269,8 @@ nx_open:
         ADR_L   x21, nx_cnt
         ADR_L   x22, nx_slot
         ADR_L   x9, nx_cost
-        ldp     w9, w10, [x9, #NXC_PAIR]
+        ldr     w10, [x9, #NXC_EXP]
+        ldr     w9, [x19, #NXS_PAIR]
         mov     x24, #0
         mov     x25, #0
         mov     x26, #0
@@ -343,7 +363,8 @@ nx_pick:
 4:      mov     x25, x13
         mov     x26, x14
         ADR_L   x13, nx_cost
-        ldp     w13, w14, [x13, #NXC_PAIR]
+        ldr     w14, [x13, #NXC_EXP]
+        ldr     w13, [x19, #NXS_PAIR]
         mul     w13, w13, w9
         cmp     w13, w14
         csel    w13, w13, w14, hi
@@ -450,6 +471,8 @@ nx_select:
         bl      nx_close                        // the plan's list ends
         ldr     x0, [sp, #96]
         bl      nx_types
+        ldr     x0, [sp, #96]
+        bl      nx_worth
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_N_EXP]
         ADR_L   x10, nx_cnt
@@ -464,6 +487,9 @@ nx_select:
         mov     w13, w14
         cmp     x12, x9
         b.lo    2b
+        ldr     x0, [sp, #96]                   // and those that ran before
+        bl      me_counts                       // (early.s): then the plan's
+        str     x0, [sp, #104]                  // experts are all it may have
         bl      nx_open
         ldr     x9, [x19, #NXS_PL]
         ldr     x10, [sp, #96]
@@ -474,9 +500,10 @@ nx_select:
         bl      nx_pick
         b       4f
 3:      bl      nx_noslot                       // (another layer's plan)
-4:      mov     x0, #0
+4:      ldr     x0, [sp, #104]
+        cbnz    x0, 41f
         bl      nx_pick
-        bl      nx_noslot
+41:     bl      nx_noslot
         str     xzr, [x19, #NXS_PL]
         cbz     x27, 9f
         str     x27, [x19, #NXS_H]
@@ -541,29 +568,39 @@ nx_noslot:
 // the side threads their weights to convert (nx_ahead). A layer's first plan
 // stays; none with the GPU's experts, or when the threads do not run groups of
 // an expert's tokens (mo_open). As many as the side threads can convert while
-// the other passes run: a place for NX_LT tokens to come.
+// the other passes run: a place for NX_LT tokens to come. In a layer whose
+// experts are the GPU's (gd_own) a plan has no places: it tells early.s and
+// nx_select that groups of all of them may run ahead there.
         .equ NX_LT,     12
 nx_plan:
         ADR_L   x9, nx_st
         ldp     x10, x11, [x9, #NXS_LN]
         ldr     x9, [x9, #NXS_ON]
-        cmp     x9, #0
-        ccmp    x10, #0, #4, ne
-        b.eq    1f
+        cbz     x9, 1f
         add     x9, x0, #1
         cmp     x9, x11
         b.eq    1f
         ADR_L   x9, gx_on
         ldr     x9, [x9]
-        cbz     x9, 2f
+        cbnz    x9, 1f
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x1, [sp, #16]
+        bl      gd_own                          // (no places: neither the memory
+        mov     x9, x0                          // for them nor side threads, or
+        ldp     x0, x1, [sp, #16]               // the results would hang on both)
+        ldp     x29, x30, [sp], #32
+        cbnz    x9, 2f
+        ADR_L   x9, nx_st
+        ldr     x9, [x9, #NXS_LN]
+        cbz     x9, 1f
+        ADR_L   x9, tp_n_side                   // (who would convert them)
+        ldr     x9, [x9]
+        cbnz    x9, 2f
 1:      ret
         .if     NXS_PL != NXS_LN + 8
         .error  "nx_plan: LN, PL"
         .endif
-2:      ADR_L   x9, tp_n_side                   // (who would convert them)
-        ldr     x9, [x9]
-        cbz     x9, 1b
-        NX_SAVE
+2:      NX_SAVE
         stp     x0, x1, [sp, #96]
         stp     x2, x3, [sp, #112]
         bl      nx_still
@@ -572,6 +609,14 @@ nx_plan:
         ldr     x0, [sp, #96]
         bl      mo_open
         cbz     x0, 9f
+        ldr     x0, [sp, #96]
+        bl      nx_worth
+        cbz     x0, 81f
+        ldr     x9, [x19, #NXS_LN]
+        cbz     x9, 81f
+        ADR_L   x9, tp_n_side
+        ldr     x9, [x9]
+        cbz     x9, 81f
         ldr     x0, [sp, #96]
         bl      nx_types
         ADR_L   x9, g_ctx
@@ -619,8 +664,12 @@ nx_plan:
         str     x9, [x19, #NXS_LC]
         mov     x0, #2
         bl      nx_pick
-        cbz     x27, 9f
-        ADR_L   x9, nx_sdone
+        cbnz    x27, 71f
+        ldr     x0, [sp, #96]                   // none is worth a place: groups
+        bl      gd_own                          // may run ahead on the GPU all
+        cbz     x0, 9f                          // the same
+        b       82f
+71:     ADR_L   x9, nx_sdone
         mov     x10, #0
 8:      str     wzr, [x9, x10, lsl #2]
         add     x10, x10, #1
@@ -639,7 +688,23 @@ nx_plan:
         orr     x11, x11, x9, lsl #24
         stlr    x11, [x10]
         bl      tp_side_kick
+        b       9f
+81:     bl      nx_open                         // a plan without places
+        bl      nx_noslot
+82:     ldr     x9, [sp, #96]
+        add     x9, x9, #1
+        str     x9, [x19, #NXS_PL]
 9:      NX_REST
+        ret
+
+// uint64 nx_planned(uint64 layer x0) -> 1: nx_plan gave experts of the layer a
+// place. Leaf, x9.
+nx_planned:
+        ADR_L   x9, nx_st
+        ldr     x9, [x9, #NXS_PL]
+        add     x0, x0, #1
+        cmp     x0, x9
+        cset    x0, eq
         ret
 
 // void nx_still(void): the plan's list closed (that of a prompt that ended may
@@ -787,6 +852,7 @@ nx_run:
         str     xzr, [x9, #NXS_FIN]
         str     xzr, [x9, #NXS_ERR]
         bl      nx_lists
+        bl      gd_post                         // the GPU's part (gxdirect.s)
         ADR_L   x0, nx_work
         ADR_L   x1, tp_n_sum
         ldr     x1, [x1]

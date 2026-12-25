@@ -1087,6 +1087,8 @@ q35_prefill:
         mov     x1, x4                          // the embedding's rows asked for
         mov     x2, x20                         // first: the prompt waits for
         bl      emb_ask                         // them below
+        ldr     x0, [sp, #QF_START]             // buf_mq8 from its first row
+        bl      q35_q8rows
         ldr     x0, [sp, #QF_TOKS]
         mov     x1, x20                         // v7: the n-gram table's rows
         ldr     x2, [sp, #QF_START]             // of the prompt asked for by a
@@ -1111,6 +1113,12 @@ q35_prefill:
         cmp     x10, #0
         ccmp    x11, #NPU_MIN_B, #0, ne
         csel    x24, x3, xzr, hs
+        ADR_L   x9, gd_aopt                     // more of them than a pass: with
+        ldr     x9, [x9]                        // --gpu-ahead the GPU starts
+        cmp     x11, x24                        // while the passes run
+        csel    x9, x9, xzr, hi
+        ADR_L   x10, gd_ahead
+        str     x9, [x10]
         sub     x0, x23, x4
         mov     x1, x24
         bl      qp_even
@@ -1832,6 +1840,9 @@ q35_prefill:
         add     x24, x24, #1
         b       .Lqp_layer
 .Lqp_done:
+        ldr     x0, [sp, #QF_START]             // (buf_mq8 as it was)
+        neg     x0, x0
+        bl      q35_q8rows
         bl      gpux_rend                       // (and PLE's)
         bl      gpux_aend
         bl      gx_dend
@@ -2102,7 +2113,19 @@ q35_prefill:
         ADR_L   x0, q35_shadd_item
         mov     x1, x26
         bl      tp_for
-        ADR_L   x9, fb_npu
+        add     x9, x25, x26                    // tokens to come: groups of the
+        cmp     x9, x20                         // experts of those so far need not
+        b.hs    23f                             // wait for them (early.s)
+        ldr     x1, [sp, #QF_START]
+        sub     x2, x9, x1
+        ADR_L   x9, mr_npu
+        ldr     x9, [x9]
+        cmp     x9, x2
+        b.ne    23f
+        and     x2, x2, #~3                     // (moe_rrest_item chooses again
+        mov     x0, x24                         // from a multiple of 4 on)
+        bl      me_pass
+23:     ADR_L   x9, fb_npu
         str     xzr, [x9]
         b       .Lqp_next
 .Lqp_npu_in7:                                   // v7: the attention mixer of the
@@ -2200,6 +2223,20 @@ q35_shift:
         ldr     x13, [x9, #CTX_BUF_INJF]
         add     x13, x13, x12
         str     x13, [x9, #CTX_BUF_INJF]
+        ret
+
+// void q35_q8rows(int64 rows x0): buf_mq8 back by that many rows. They hold the
+// experts' inputs of one layer, which nothing reads after it, so those of a run
+// begin at the buffer's first row, wherever the run starts: q35_prefill moves it
+// back by its start, and forth at the end. (In the GPU's memory it has as many
+// rows as the longest run and no more: gxdirect.s.) Leaf, x9-x11.
+q35_q8rows:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_DIM]
+        add     x10, x10, x10, lsr #2           // a quantized row: dim * 5 / 4
+        ldr     x11, [x9, #CTX_BUF_MQ8]
+        msub    x11, x10, x0, x11
+        str     x11, [x9, #CTX_BUF_MQ8]
         ret
 
 // uint64 q35_snap_bytes(void) -> x0: the bytes of a snapshot of the state a

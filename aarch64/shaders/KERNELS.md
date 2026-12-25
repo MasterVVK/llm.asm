@@ -1578,3 +1578,105 @@ The checks catch mistakes. Each of these gave differing outputs: a step's 16 row
 reverse order; the q chain of segment 0 not restarted from +0; o as `fma(stq, decay,
 delta kq)`; delta's fmul as an FMA with +0 (signed zeros); a wrong threshold in delta's
 broadcast; the update with the decay applied after the product.
+
+## 18. Experts from the CPU's own rows (`mm_dq.vasm`, `xq8.vasm`, `swq8.vasm -DROWS`)
+
+`mm_qk` (§3–§7) reads tiles, which someone has to make from the model's rows before each
+batch: at 2.4–2.7 GB/s on an A76 that takes longer than the kernel does for an expert of a
+few tokens. `mm_dq` reads the experts' rows where they lie in the CPU's packed copy of the
+model (`repack_q4k_4x4`, `repack_q5k_4x4`), which the engine imports into the GPU's address
+space once. Nothing is converted, and the memory for tiles is not needed. With it the GPU is
+one more worker for a prompt's groups of up to 32 (token, expert) pairs (`--gpu-direct`,
+`aarch64/gxdirect.s`). A batch of it runs four kernels, one after the other (its groups are of
+one type of down):
+
+| Kernel | Does | Reads | Writes |
+|---|---|---|---|
+| `xq8_dq4` | gathers the slots' rows of x | the tokens' quantized rows (`buf_mq8`), a table: which token a slot has | gate/up's rows |
+| `dq4_gu` | gate and up, Q4_K, 1024 × 2048 | the packed weights, those rows, the work list | f32 `[slots][1024]` |
+| `swq8_dq4`, `swq8_dq5` | SwiGLU and its quantization (§12) | gate/up's outputs | down's rows |
+| `dq4_dn`, `dq5_dn` | down, Q4_K or Q5_K, 2048 × 512 | the packed weights, those rows, the work list | the slots' outputs, f32 |
+
+The layouts of the weights, of the rows and of the work list, and the launch constants, are in
+the kernels' own headers. `dq4_dn_sc` and `dq5_dn_sc` scatter their outputs as §13 does (the
+engine does not use them), `dq4_gu_nt` is `dq4_gu` without TOUCH.
+
+### The CPU's bits
+
+The sums of a sub-block are integers, so their order is free: two lanes take the even and the
+odd k-groups of a pair of sub-blocks for four slots, swap the halves that the other one goes on
+with (`CLPER` xor 1), and each does the float steps of two slots in the order of the CPU's batch
+kernels. The rows differ from those kernels' own only in their layout. So which worker runs a
+group changes no value.
+
+### A line for each quad
+
+The first form of the kernel took 210 cycles of a core for the work that is 75 of
+instructions. The load/store unit serves a quad of lanes at a time, one line of 64 bytes a
+cycle: a warp whose quads each touch four lines pays 16 cycles for a load that costs 4 when a
+quad stays on one line (`probe_ls`, measured: 4.8 cycles with 0 or 16 bytes between a quad's
+lanes, 8.0 with 32, 16.0 with 64). The rows' layout follows from that. In mode 2 (16 rows × 8
+slots a warp) a quad's lanes read the four quarters of a line of x, and the codes and headers of
+one group of rows are one line a quad too; in mode 1 (32 rows × 4 slots, for a block with at most
+4 slots in use) two. `scripts/valhall_cost.py` counts a kernel's lines this way, beside its
+instructions:
+
+| Cycles of a core, from the emulated instructions and lines | |
+|---|---|
+| `dq4_gu`, 16 rows × 64 weights × 8 slots | 75.1 |
+| `dq4_dn`, the same | 77.0 |
+| `dq5_dn`, the same | 95.0 |
+| `xq8_dq4`, 8 slots | 2304 |
+| `swq8_dq4`, `swq8_dq5`, 4 slots | 1604 |
+
+### Measured on the board
+
+`gputest dq` (one matrix of 64 experts a batch, 1000 MHz, the CPU idle), the rate in 10⁹
+operations a second, two for each weight and token; beside it the tile kernel on the same
+experts, whose tiles were made before:
+
+| Slots an expert | gate/up Q4_K | its tiles | down Q4_K | its tiles | down Q5_K | its tiles |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 171 | 164 | 190 | 157 | 151 | 125 |
+| 8 | 398 | 425 | 437 | 391 | 353 | 324 |
+| 12 | 598 | 698 | 587 | 617 | 448 | 508 |
+| 16 | 652 | 773 | 617 | 737 | 474 | 612 |
+| 32 | 658 | 789 | 626 | 780 | 482 | 632 |
+
+- One A76 with the engine's own kernels: 48–80 for gate/up, 41–77 for down.
+- Below about 8 slots an expert's weights set the time, not the sums: 4 slots take 1.16 times
+  as long as 8.
+- At 328 MHz `dq4_gu` does 211 with 8 slots; beside four busy A76 186, and the A76 lose
+  nothing. At 1000 MHz it does 354 beside them, and they lose 47 %: both live on the same DRAM.
+- `swq8_dq4` takes 5 % longer than the form for tiles (905,000 against 865,000 cycles for 4096
+  slots).
+- 64 MiB of weights are imported and pinned in 53–69 ms (24–26 with huge pages).
+
+In the engine, beside the threads and the NPU, a batch of n blocks of 8 slots in g groups took
+about 270 + 60 n + 90 g µs at 1000 MHz, all four kernels together (the medians of least squares
+over the batches of 28 prompts). A group's weights are 1.8 MB, so half of the time of a full group
+of 32 pairs goes with its size and a quarter with having to read them.
+
+Groups of one expert that are neighbours in a batch therefore share a part of the work list: for
+each 32 rows of a matrix it names all their blocks of slots one after the other, so that only the
+first of them reads these weights from DRAM and the others find them in the GPU's cache. The
+engine orders the groups that it hands over during the passes (`--gpu-ahead`) by expert for this.
+Together with groups of one and two pairs for the GPU after the passes, that took prompts of 556,
+886 and 1750 tokens with `--gpu-ahead` from 4.77, 7.23 and 13.81 s to 4.64, 7.14 and 13.67 s
+(medians of three, beside the NPU and four A76, no raised clock).
+
+### Validation
+
+- `scripts/valhall_dq.py`: random rows packed by the model of the CPU's repack (§9), edge values
+  (`--extreme`), experts of 1–12 slots, both modes, against the NumPy reference of the CPU's
+  kernels, bit for bit; every buffer ends at memory that is not there, so a load past an end
+  stops the run. `--saved` runs the kernel on the buffers that `gputest dq` made with the
+  engine's own code, against the engine's own outputs.
+- `scripts/valhall_xq8.py`: the gathered rows against `gx_split8`'s bytes; `valhall_swq8.py
+  --rows`: SwiGLU's rows in this layout. `scripts/valhall_test.py` runs all of them on the built
+  variants.
+- `scripts/valhall_mesa_check.py`: every instruction encoded as Mesa's assembler does.
+- On the board: `gputest kq` on small batches of the variants of `mm_dq`, also with edge values,
+  and on 4096 slots of SwiGLU, every output equal; in a test build of the engine the threads
+  computed 23,845 of the GPU's groups again, every output equal (`--gpu-check` is for `--gpu`,
+  with `--gpu-direct` it compares nothing).

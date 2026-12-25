@@ -150,7 +150,8 @@
         .equ NPU_MAX_DOM, 16                    // domains of the driver
         .equ NPU_DOM_MIB, 4032                  // device addresses of a domain
                                                 // (21 buffers of 192 MiB fit)
-        .equ NPU_MEM_SPARE, 1024                // MiB left to the system
+        .equ NPU_MEM_SPARE, 1024                // MiB left to the system (and to
+                                                // the GPU: --gpu-direct, 250)
         .equ NPU_MEM_DEF, 2048                  // v6, v7: MiB of fp16 weights pinned by
                                                 // default (--npu-mem), the rest a ring
 
@@ -372,7 +373,7 @@
         .global npu_finite, npu_prompt_save, npu_prompt_reset, npa_rewind
         .global npa_pass, npa_half, npa_use, npa_head, npa_qk_submit, npa_pv_submit
         .global npa_smax, npa_out, npa_act, npa_wr, npa_head_rows
-        .global npu_mem_cap, npu_mem_avail, npu_nrt, npu_ple
+        .global npu_mem_cap, npu_mem_avail, npu_mem0, npu_nrt, npu_ple
         .global npu_nxb, npu_xj_new, npu_xj_add, npu_xj_go, npu_hgen, npu_hdone, npu_hres
         .ifdef NPU_PROF
         .global npu_prof_print, npu_prof_mark
@@ -1047,7 +1048,8 @@ npu_init:
         str     x9, [sp, #128]
 21:     ldr     x0, [sp, #128]
         mul     x28, x0, x21            // weight bytes (and K and V)
-        bl      npu_mem_avail
+        ADR_L   x9, npu_mem0            // (read at the start, main.s)
+        ldr     x0, [x9]
         cbz     x0, 1f                  // unknown: no check
         mov     x1, #NPU_MEM_SPARE
         add     x1, x28, x1, lsl #20
@@ -3863,6 +3865,8 @@ npu_mm_end:
         b.eq    2f
         bl      npu_ring_chunk
         cbnz    x0, 1b
+        bl      me_chunk                // or the GPU's next groups (early.s)
+        cbnz    x0, 1b
 2:      bl      npu_mm_wait
         cbnz    x0, 9f
         .ifdef NPU_PROF
@@ -5416,6 +5420,7 @@ npu_xsub:  .skip 112                    // the job's struct rknpu_submit
 npu_ple:   .skip 8                      // bytes of PLE's weights here (0: on the CPU)
 npu_zrow:  .skip NPU_ZROW               // zeros: the rows past a matmul's in the file
 npu_mem_cap: .skip 8                    // --npu-mem: MiB + 1 (0: none)
+npu_mem0: .skip 8                       // MemAvailable at the start (main.s)
 npu_ring:  .skip 8                      // layers take turns in the last two blocks
 npu_nres:  .skip 8                      // layers with blocks of their own
 npu_rnext: .skip 8                      // 1: --serve, other prompts may follow

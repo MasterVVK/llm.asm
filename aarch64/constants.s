@@ -173,6 +173,13 @@
         .equ D_SHG,     104             // its gate vector (F32)
         .equ DESC_SZ,   128
         .equ MOE_MAX_USED,      16
+        .equ MO_AREAS,          9               // threads that run groups at most (moe.s):
+                                                // eight and the GPU's (gxdirect.s)
+        .ifndef GD_LIMIT_S
+        .equ GD_LIMIT_S,        10              // s that the GPU's thread may take for what
+        .endif                                  // it has (gxdirect.s, early.s)
+        .equ ME_MIN,            8               // pairs of a group at least that a prompt's
+                                                // earlier passes give (early.s; CTX_BUF_MGRP)
         .equ HDR_MAGIC,         0
         .equ HDR_VERSION,       4
         .equ HDR_DIM,           8
@@ -233,6 +240,9 @@
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
         .equ MAX_BATCH,         32              // prompt tokens per weight pass, at most
+        .equ RUN_TOKENS,        2048            // tokens of a long prompt run at a
+                                                // time (main.s: pr_part), and the
+        .equ RUN_MAX,           (RUN_TOKENS + RUN_TOKENS / 2) // most of a run
         .equ GX_SHARE_AUTO,     255             // --gpu-share auto (gpux.s)
         .equ NPU_BATCH,         256             // with --npu (npu.s): the fp16 tiles of
                                                 // the NPU need passes of a few hundred
