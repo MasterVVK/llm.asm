@@ -1089,6 +1089,8 @@ q35_prefill:
         bl      emb_ask                         // them below
         ldr     x0, [sp, #QF_START]             // buf_mq8 from its first row
         bl      q35_q8rows
+        mov     x0, x20                         // (the GPU's copy of V: none)
+        bl      ga_run
         ldr     x0, [sp, #QF_TOKS]
         mov     x1, x20                         // v7: the n-gram table's rows
         ldr     x2, [sp, #QF_START]             // of the prompt asked for by a
@@ -1552,7 +1554,12 @@ q35_prefill:
         ldr     x0, [x28, #QP_DNB]
         ldr     x1, [x28, #QP_ROW]
         stp     x0, x1, [x9]
-        str     xzr, [sp, #QF_SAVE_N]
+        mov     x0, x24                         // with the GPU (gxattn.s), or
+        mov     x1, x26
+        mov     x2, x25
+        bl      ga_pass
+        cbnz    x0, 2f
+        str     xzr, [sp, #QF_SAVE_N]           // the threads alone
 1:      ldr     x3, [sp, #QF_SAVE_N]
         mov     x0, x24
         sub     x1, x26, x3

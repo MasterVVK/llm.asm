@@ -40,7 +40,7 @@
         .include "constants.s"
 
         .text
-        .global qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
+        .global qsa_bl, qsa_init, qsa_dec, qsa_pf, qsa_pf_grp, qsa_mask_rows, qsa_st, qsa_ring, qsa_rl
         .global qsa_pf_pre, qsa_pass, qsa_keep, qsa_pk, qsa_sc, qsa_scs, qsa_q
         .global qsa_k0, qsa_kn
 
@@ -229,6 +229,7 @@ qsa_init:
         .irp    sym, qsa_k0, qsa_ring, qsa_q, qsa_kb, qsa_sc, qsa_hist, qsa_sel, qsa_rbm, qsa_rl, qsa_gbm, qsa_mask, qsa_bl, "aq_st + AQ_BM", "aq_st + AQ_BR", ah_q16, ah_k16, ah_sc, ah_fl, ah_nm
         QRELOC  \sym
         .endr
+        bl      ga_place                        // (the weights where the scores are)
         ADR_L   x9, qsa_st
         str     xzr, [x9]
         str     xzr, [x9, #32]

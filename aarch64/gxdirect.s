@@ -177,6 +177,8 @@
         .global gd_close, gd_ends
         .global gd_fresh, gd_up, gd_mq8, gd_src, gd_my0, gd_y
         .global gd_elay, gd_kick, gd_own, gd_hang, gd_sides, gd_aopt, gd_ahead, gd_few
+        .global gd_stop, gd_idle, gd_meta_num, gx_load_meta, gx_load_code, gx_begin
+        .global gx_end, gx_emit, gd_put_ms, gd_tpu
 
 // GD_ADD f, x: x added to field f of the prompt's counts; clobbers x9, x10
         .macro  GD_ADD f, x
@@ -417,7 +419,8 @@ gd_init:
         ADR_L   x10, gd_tpu
         str     x9, [x10]
         bl      gd_rank_init
-        bl      gx_pick_cpus            // gx_tcpu[0]: its CPU
+        bl      ga_init                 // the attention's part (gxattn.s), before
+        bl      gx_pick_cpus            // the thread; gx_tcpu[0]: its CPU
         mov     x0, #GD_STACK
         bl      sys_mmap_anon
         cmn     x0, #4095
@@ -509,22 +512,8 @@ gd_load:
         ADR_L   x20, gd_knames
         add     x20, x20, x19, lsl #5   // name, key and type, key of the size
         ldr     x0, [x20]
-        ADR_L   x1, gds_meta
-        bl      gx_path
-        ADR_L   x0, gx_pathbuf          // the meta, NUL-terminated
-        bl      sys_open_ro
-        tbnz    x0, #63, 8f
-        mov     x21, x0
-        ADR_L   x1, gx_meta
-        mov     x2, #(GD_META - 1)
-        bl      sys_read_all
-        mov     x22, x0
-        mov     x0, x21
-        bl      sys_close
-        cmp     x22, #0
-        b.le    8f
-        ADR_L   x9, gx_meta
-        strb    wzr, [x9, x22]
+        bl      gx_load_meta
+        cbz     x0, 8f
         ldr     x0, [x20, #8]           // the type
         bl      gx_meta_find
         cbz     x0, 8f
@@ -567,7 +556,61 @@ gd_load:
         ADR_L   x1, gds_slots
         bl      gx_word_is
         cbz     x0, 8f
-2:      ADR_L   x0, gds_spd0            // SPD word 0, preload mask
+2:      ldr     x0, [x20]
+        ADR_L   x9, gd_desc
+        ldr     x1, [x9]
+        add     x1, x1, #GDD_SPD
+        add     x1, x1, x19, lsl #6
+        bl      gx_load_code
+        cbz     x0, 8f
+        ADR_L   x9, gd_kern
+        str     x1, [x9, x19, lsl #3]
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// uint64 gx_load_meta(const char *name x0) -> 1 if NAME.meta is in gx_meta,
+// NUL-terminated
+gx_load_meta:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x1, gds_meta
+        bl      gx_path
+        ADR_L   x0, gx_pathbuf
+        bl      sys_open_ro
+        tbnz    x0, #63, 8f
+        mov     x19, x0
+        ADR_L   x1, gx_meta
+        mov     x2, #(GD_META - 1)
+        bl      sys_read_all
+        mov     x20, x0
+        mov     x0, x19
+        bl      sys_close
+        cmp     x20, #0
+        b.le    8f
+        ADR_L   x9, gx_meta
+        strb    wzr, [x9, x20]
+        mov     x0, #1
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 gx_load_code(const char *name x0, void *spd x1) -> x0 1, x1 the code's
+// GPU address, if NAME.bin is there: its SPD by what gx_meta says of it
+gx_load_code:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x20, x0
+        mov     x19, x1
+        ADR_L   x0, gds_spd0            // SPD word 0, preload mask
         bl      gd_meta_num
         cbz     x1, 8f
         mov     x22, x0
@@ -575,7 +618,7 @@ gd_load:
         bl      gd_meta_num
         cbz     x1, 8f
         orr     x22, x22, x0, lsl #32
-        ldr     x0, [x20]               // the code
+        mov     x0, x20                 // the code
         ADR_L   x1, gds_bin
         bl      gx_path
         ADR_L   x0, gx_pathbuf
@@ -611,14 +654,9 @@ gd_load:
         mov     x0, x20
         bl      sys_close
         dsb     sy
-        ADR_L   x9, gd_kern
-        str     x24, [x9, x19, lsl #3]
-        ADR_L   x9, gd_desc
-        ldr     x9, [x9]
-        add     x9, x9, #GDD_SPD
-        add     x9, x9, x19, lsl #6
-        stp     x22, x24, [x9]
-        stp     xzr, xzr, [x9, #16]
+        stp     x22, x24, [x19]
+        stp     xzr, xzr, [x19, #16]
+        mov     x1, x24
         mov     x0, #1
         b       9f
 7:      mov     x0, x20
@@ -1373,8 +1411,8 @@ gd_import:
         b       8f
 61:     bl      gpu_import_drop         // whatever stage it reached
 6:      GD_SAY  gdm_imp0
-7:      mov     x9, #-1                 // the end
-        str     x9, [x19]
+7:      mov     x9, #-1                 // the end (gd_idle: no call of gpu.s
+        stlr    x9, [x19]               // comes after it)
         GD_SAY  gdm_imp1
         mov     x0, #2
         ldr     x1, [x19, #32]
@@ -1462,11 +1500,7 @@ gd_run:
         cbz     x22, 1b
         bl      me_took
         b       1b
-8:      ADR_L   x9, gd_on
-        str     xzr, [x9]
-        ADR_L   x9, gd_im               // (nor another import)
-        mov     x10, #-1
-        str     x10, [x9]
+8:      bl      gd_stop
         GD_SAY  gdm_fail
         cbnz    x22, 84f
         ADR_L   x9, gd_set              // what is not done, for the threads
@@ -1511,6 +1545,33 @@ gd_run:
 9:      ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
+        ret
+
+// void gd_stop(void): the GPU takes no more groups, and no other import starts
+// (after a failure). Leaf.
+gd_stop:
+        ADR_L   x9, gd_on
+        str     xzr, [x9]
+        ADR_L   x9, gd_im
+        mov     x10, #-1
+        stlr    x10, [x9]
+        ret
+
+// uint64 gd_idle(void) -> x0: 1 while a prompt's passes run and the GPU's thread
+// makes no call of gpu.s: the imports are done, no early groups. Then the main
+// thread may (gxattn.s). Leaf.
+gd_idle:
+        ADR_L   x9, gd_on
+        ldr     x9, [x9]
+        ADR_L   x10, gd_ahead
+        ldr     x10, [x10]
+        cmp     x9, #0
+        ccmp    x10, #0, #0, ne
+        ADR_L   x11, gd_im
+        ldar    x11, [x11]
+        mov     x12, #-1
+        ccmp    x11, x12, #0, eq
+        cset    x0, eq
         ret
 
 // uint64 gd_eclaim(gd_set *s x0) -> the blocks of a batch, 0: none: the next
@@ -1838,30 +1899,14 @@ gd_submit:
         mov     x19, x0
         bl      gd_set_fau
         mov     x20, x0
-        ADR_L   x9, gpu_st              // its times: 0 until written
+        ADR_L   x9, gpu_st              // its times
         ldr     x10, [x9, #GS_EVT_CPU]
-        ldr     x21, [x9, #GS_EVT_GPU]
-        lsl     x11, x1, #6
+        add     x0, x10, x1, lsl #6
         .if     GDT_SET != 64
         .error  "gd_submit: the times"
         .endif
-        add     x11, x11, #GDT_BASE
-        add     x0, x10, x11
-        add     x21, x21, x11
-        stp     xzr, xzr, [x0]
-        stp     xzr, xzr, [x0, #16]
-        mov     x1, #GDT_SET
-        bl      gpu_cache_clean
-        bl      gpu_cs_begin
-        ldr     x0, =((CS_REQ_RESOURCE << 56) | 1)
-        bl      gpu_cs_emit
-        movz    x0, #(CS_SET_SB_ENTRY << 8), lsl #48 // endpoint 0, other 0
-        bl      gpu_cs_emit
-        mov     x0, #CSR_DATA
-        mov     x1, x21
-        bl      gpu_cs_move48
-        mov     x0, #0
-        bl      gd_stamp
+        add     x0, x0, #GDT_BASE
+        bl      gx_begin
         ldr     x22, [x19, #GDS_BL]
         ldr     x9, [x19, #GDS_JOB]
         ldr     x23, [x9, #GDJ_Q5]
@@ -1897,19 +1942,9 @@ gd_submit:
         add     x1, x20, #(2 * GDD_FAUN)
         mov     x2, #8
         bl      gd_emit
-        mov     x0, #CSR_FLUSH_ID
-        mov     x1, #0
-        bl      gpu_cs_move32
-        ldr     x0, =(GD_FLUSH | CS_FLUSH_CLEAN_INV)
-        bl      gpu_cs_emit
-        ldr     x0, =((CS_WAIT << 56) | (1 << 16))
-        bl      gpu_cs_emit
-        mov     x0, #16
-        bl      gd_stamp
-        bl      gpu_cs_tail
+        bl      gx_end
         str     x0, [x19, #GDS_SEQ]
-        bl      gpu_submit
-        mov     x20, x0
+        mov     x20, x1
         ADR_L   x9, gd_tb               // when it will be done
         ldr     x9, [x9]
         mov     x10, #GD_FIX
@@ -1931,6 +1966,57 @@ gd_submit:
         ldp     x29, x30, [sp], #64
         ret
 
+// void gx_begin(uint64 *times x0): a job begins: its times (in the event page) are 0
+// until written; the GPU's timestamp and cycle count go there
+gx_begin:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        stp     xzr, xzr, [x0]
+        stp     xzr, xzr, [x0, #16]
+        mov     x1, #64
+        bl      gpu_cache_clean
+        bl      gpu_cs_begin
+        ldr     x0, =((CS_REQ_RESOURCE << 56) | 1)
+        bl      gpu_cs_emit
+        movz    x0, #(CS_SET_SB_ENTRY << 8), lsl #48 // endpoint 0, other 0
+        bl      gpu_cs_emit
+        ADR_L   x9, gpu_st
+        ldr     x10, [x9, #GS_EVT_CPU]
+        ldr     x1, [x9, #GS_EVT_GPU]
+        sub     x10, x19, x10
+        add     x1, x1, x10
+        mov     x0, #CSR_DATA
+        bl      gpu_cs_move48
+        mov     x0, #0
+        bl      gd_stamp
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// gx_end(void) -> x0 the job's number, x1 0 or -errno: the GPU's caches
+// cleaned, the time and count again, the completion, and into the ring with it
+gx_end:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x0, #CSR_FLUSH_ID
+        mov     x1, #0
+        bl      gpu_cs_move32
+        ldr     x0, =(GD_FLUSH | CS_FLUSH_CLEAN_INV)
+        bl      gpu_cs_emit
+        ldr     x0, =((CS_WAIT << 56) | (1 << 16))
+        bl      gpu_cs_emit
+        mov     x0, #16
+        bl      gd_stamp
+        bl      gpu_cs_tail
+        mov     x19, x0
+        bl      gpu_submit
+        mov     x1, x0
+        mov     x0, x19
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
 // void gd_stamp(uint64 offset x0): STORE_STATE of the GPU's timestamp to
 // [r44:r45 + offset], of its cycle counter behind it
 gd_stamp:
@@ -1949,19 +2035,28 @@ gd_stamp:
         ret
 
 // void gd_emit(uint64 k x0, void *fau x1, uint64 entries x2, uint64 n x3):
-// kernel k's dispatch of n workgroups of 64 along x into the command stream:
-// the GPU's caches cleaned and invalidated (it sees what the CPU and the
-// dispatch before wrote), SRT 0, its FAU table, SPD, TSD, the size,
-// RUN_COMPUTE, the WAIT for it
+// kernel k's dispatch of n workgroups: gx_emit
 gd_emit:
+        orr     x2, x1, x2, lsl #56
+        ADR_L   x9, gd_desc
+        ldr     x9, [x9]
+        add     x1, x9, #GDD_TSD
+        add     x9, x9, #GDD_SPD
+        add     x0, x9, x0, lsl #6
+
+// void gx_emit(void *spd x0, void *tsd x1, uint64 fau x2, uint64 n x3): a
+// dispatch of n workgroups of 64 along x into the command stream (fau: the
+// table's address, its entries << 56): the GPU's caches cleaned and invalidated
+// (it sees what the CPU and the dispatch before wrote), SRT 0, the FAU table,
+// SPD, TSD, the size, RUN_COMPUTE, the WAIT for it
+gx_emit:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         mov     x19, x0
-        orr     x20, x1, x2, lsl #56
+        mov     x20, x2
         mov     x21, x3
-        ADR_L   x9, gd_desc
-        ldr     x22, [x9]
+        mov     x22, x1
         dsb     sy
         mov     x0, #CSR_FLUSH_ID
         mov     x1, #0
@@ -1977,11 +2072,10 @@ gd_emit:
         mov     x1, x20
         bl      gpu_cs_move64
         mov     x0, #CSR_SPD
-        add     x1, x22, #GDD_SPD
-        add     x1, x1, x19, lsl #6
+        mov     x1, x19
         bl      gpu_cs_move64
         mov     x0, #CSR_TSD
-        add     x1, x22, #GDD_TSD
+        mov     x1, x22
         bl      gpu_cs_move64
         mov     x0, #CSR_GAO
         mov     x1, #0
@@ -2128,7 +2222,7 @@ gd_take:
 // --- reports, the end -------------------------------------------------------
 
 // void gd_report(void): after a prompt, a line about the GPU's part in it, if
-// it had one
+// it had one, and one about the attention's
 gd_report:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
@@ -2147,7 +2241,8 @@ gd_report:
         blr     x9
         b       1b
 2:      GD_SAY  gdm_nl
-9:      ldp     x19, x20, [sp, #16]
+9:      bl      ga_report
+        ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
 
@@ -2176,6 +2271,9 @@ gd_count0:
 1:      str     xzr, [x9], #8
         subs    x10, x10, #1
         b.ne    1b
+        ADR_L   x9, ga_cnt              // (the attention's)
+        stp     xzr, xzr, [x9]
+        stp     xzr, xzr, [x9, #16]
         b       gd_fresh                // (of a prompt that was stopped)
 
 // gdr_*(counts x0): its numbers

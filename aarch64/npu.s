@@ -151,7 +151,8 @@
         .equ NPU_DOM_MIB, 4032                  // device addresses of a domain
                                                 // (21 buffers of 192 MiB fit)
         .equ NPU_MEM_SPARE, 1024                // MiB left to the system (and to
-                                                // the GPU: --gpu-direct, 250)
+                                                // the GPU: --gpu-direct, 250; 410
+                                                // when a prompt fills 65536 rows)
         .equ NPU_MEM_DEF, 2048                  // v6, v7: MiB of fp16 weights pinned by
                                                 // default (--npu-mem), the rest a ring
 

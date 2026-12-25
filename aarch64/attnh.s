@@ -26,6 +26,9 @@
 //     more than AH_BIG of its weight and after each AH_FL-th block of the token,
 //     and ah_nm times the outputs is the result.
 //
+// With --gpu-direct the GPU makes the scores of 3 and the sums of 5, or most of
+// them, for two groups at a time; stages 1, 2 and 4 are these here (gxattn.s).
+//
 // Every sum is over a token's own rows in their order, so an output does not
 // depend on the group: the prompt's passes, decode (attn_h_dec) and the passes
 // of --mtp-spec give the same bits.
@@ -56,6 +59,7 @@
 
         .text
         .global attn_h_pass, attn_h_dec, ah_on, ah_q16, ah_k16, ah_sc, ah_qs, ah_ss, ah_fl, ah_nm, qsa_scd
+        .global ah_w, ah_from, ah_pick, ah_sm_item, ah_vl_item, ah_iq
 
 // uint64 attn_h_dec(uint64 layer x0, uint64 pos x1) -> x0 as attn_h_pass: the
 // attention of decode's token at pos, q in buf_q, the output into buf_att_out
@@ -92,12 +96,46 @@ attn_h_pass:
         ADR_L   x9, qsa_pk
         ldr     x9, [x9, x0, lsl #3]
         cbz     x9, 8f
+        stp     x29, x30, [sp, #-32]!
+        mov     x29, sp
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, g_ctx
+        ADR_L   x20, aq_st
+        ADR_L   x4, ah_q_item
+        bl      ah_pick
+        MPROF   36
+        ADR_L   x0, ah_sc_item
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        ldr     x9, [x20, #AQ_NW]
+        mul     x1, x1, x9
+        bl      tp_for
+        ADR_L   x0, ah_sm_item
+        ldr     x1, [x19, #CTX_N_HEADS]
+        lsr     x1, x1, #2
+        ldr     x9, [x20, #AQ_M]
+        mul     x1, x1, x9
+        bl      tp_for
+        ADR_L   x0, ah_vl_item
+        ldr     x1, [x19, #CTX_N_KV_HEADS]
+        lsl     x1, x1, #2              // (slices of 64 of a head's 256)
+        bl      tp_for
+        MPROF   37
+        mov     x0, #1
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+8:      mov     x0, #0
+        ret
+
+// void ah_pick(uint64 layer x0, uint64 n x1, uint64 pos0 x2, uint64 b0 x3, item
+// x4): the group in aq_st, its queries by item (ah_q_item) and the blocks that
+// they pick: stages 1 and 2
+ah_pick:
         stp     x29, x30, [sp, #-64]!
         mov     x29, sp
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
-        str     x23, [sp, #48]
-        ADR_L   x19, g_ctx
+        stp     x23, x4, [sp, #48]
         ADR_L   x20, aq_st
         mov     x21, x1
         mov     x22, x0
@@ -105,6 +143,7 @@ attn_h_pass:
         str     x2, [x20, #AQ_POS]
         str     x3, [x20, #AQ_B0]
         str     x0, [x20, #AQ_LAYER]
+        str     xzr, [x20, #AQ_K0]
         add     x9, x2, x1              // the last token's visible blocks, 0
         lsr     x9, x9, #2              // within the budget: no scores
         ADR_L   x10, qsa_keep
@@ -116,9 +155,9 @@ attn_h_pass:
         cmp     x1, #1                  // the queries as f16
         b.ne    2f
         mov     x0, #0
-        bl      ah_q_item
+        blr     x4
         b       3f
-2:      ADR_L   x0, ah_q_item
+2:      mov     x0, x4
         bl      tp_for
 3:      cbz     x23, 1f
         add     x1, x23, #(AH_KC - 1)
@@ -134,32 +173,14 @@ attn_h_pass:
         ldr     x3, [x20, #AQ_B0]
         bl      qsa_pass
         str     xzr, [x23]
-        MPROF   36
         ldr     x9, [x20, #AQ_NB]
         add     x9, x9, #15
-        lsr     x22, x9, #4
-        str     x22, [x20, #AQ_NW]
-        ADR_L   x0, ah_sc_item
-        ldr     x1, [x19, #CTX_N_KV_HEADS]
-        mul     x1, x1, x22
-        bl      tp_for
-        ADR_L   x0, ah_sm_item
-        ldr     x1, [x19, #CTX_N_HEADS]
-        lsr     x1, x1, #2
-        mul     x1, x1, x21
-        bl      tp_for
-        ADR_L   x0, ah_vl_item
-        ldr     x1, [x19, #CTX_N_KV_HEADS]
-        lsl     x1, x1, #2              // (slices of 64 of a head's 256)
-        bl      tp_for
-        MPROF   37
-        mov     x0, #1
+        lsr     x9, x9, #4
+        str     x9, [x20, #AQ_NW]
         ldr     x23, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
-        ret
-8:      mov     x0, #0
         ret
 
 // ah_narrow: x2 f32 at x1 as f16 at x0, x2 a multiple of 16. Touches x0-x2,
@@ -177,8 +198,8 @@ ah_narrow:
         b.ne    1b
         ret
 
-// ah_q_item(token k x0 of the group): its q and, past the budget, its query of
-// the indexer as f16, at ah_q16 + k heads 512 and ah_k16 + k QSA_H QSA_D 2
+// ah_q_item(token k x0 of the group): its q as f16 at ah_q16 + k heads 512 and,
+// past the budget (ah_iq), its query of the indexer at ah_k16 + k QSA_H QSA_D 2
 ah_q_item:
         stp     x29, x30, [sp, #-32]!
         str     x19, [sp, #16]
@@ -197,23 +218,24 @@ ah_q_item:
         ldr     x0, [x0]
         madd    x0, x19, x10, x0
         bl      ah_narrow
-        ADR_L   x9, ah_nv
+        mov     x0, x19
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+ah_iq:  ADR_L   x9, ah_nv
         ldr     x9, [x9]
         cbz     x9, 1f
         ADR_L   x9, aq_st
         ldr     x9, [x9, #AQ_B0]
-        add     x9, x9, x19
+        add     x9, x9, x0
         ADR_L   x1, qsa_q
         ldr     x1, [x1]
         add     x1, x1, x9, lsl #11
-        ADR_L   x0, ah_k16
-        ldr     x0, [x0]
-        add     x0, x0, x19, lsl #10
+        ADR_L   x9, ah_k16
+        ldr     x9, [x9]
+        add     x0, x9, x0, lsl #10
         mov     x2, #(QSA_H * QSA_D)
-        bl      ah_narrow
-1:      ldr     x19, [sp, #16]
-        ldp     x29, x30, [sp], #32
-        ret
+        b       ah_narrow
+1:      ret
 
 // AH_TILE from, d: the 16 sums of a tile over d values from that one on, d / 8
 // products a lane: v16 + 4 r + h that of row r (x0, x9, x10, x11) with head h
@@ -533,24 +555,47 @@ ah_sc_item:
         fmul    v\a\().4s, v\a\().4s, v11.4s
         .endm
 ah_sm_item:
-        sub     sp, sp, #AHM_SZ
+        sub     sp, sp, #(AHM_SZ + AH_SCB) // (behind the list: the GPU's scores)
         ADR_L   x9, g_ctx
         ldr     x9, [x9, #CTX_N_HEADS]
         lsr     x9, x9, #2
         udiv    x6, x0, x9              // k
         msub    x7, x6, x9, x0          // j
-        ADR_L   x0, ah_sc
-        ldr     x0, [x0]
         ADR_L   x9, ah_ss
         ldr     x9, [x9]
-        madd    x0, x6, x9, x0
+        mul     x16, x6, x9
         ADR_L   x9, ah_qs
         ldr     x9, [x9]
-        madd    x0, x7, x9, x0
+        madd    x16, x7, x9, x16        // where its scores are in ah_sc
+        ADR_L   x0, ah_sc
+        ldr     x0, [x0]
+        add     x0, x0, x16
         ADR_L   x15, aq_st
         add     x9, x15, #AQ_N
         ldr     x1, [x9, x6, lsl #3]    // n
-        add     x9, x0, x1, lsl #4
+        ADR_L   x9, ah_from             // or in the GPU's memory: onto the stack,
+        ldr     x9, [x9]                // nothing is written there
+        cbz     x9, 23f
+        add     x9, x9, x16
+        add     x10, x1, #3
+        lsr     x10, x10, #2            // a line a block
+        mov     x11, x9
+        mov     x12, x10
+        dsb     sy                      // (after the reads that told of the job's end)
+21:     dc      civac, x11
+        add     x11, x11, #64
+        subs    x12, x12, #1
+        b.ne    21b
+        dsb     sy
+        add     x0, sp, #AHM_SZ
+        mov     x11, x0
+22:     ldp     q0, q1, [x9], #32
+        ldp     q2, q3, [x9], #32
+        stp     q0, q1, [x11], #32
+        stp     q2, q3, [x11], #32
+        subs    x10, x10, #1
+        b.ne    22b
+23:     add     x9, x0, x1, lsl #4
         mvni    v0.4s, #0x80, lsl #16   // -FLT_MAX
 1:      tst     x1, #3
         b.eq    2f
@@ -586,19 +631,22 @@ ah_sm_item:
         fadd    v17.4s, v17.4s, v18.4s
         fmov    v15.4s, #1.0
         fdiv    v17.4s, v15.4s, v17.4s
-        ADR_L   x9, ah_sc               // (a block's scores take 64 bytes)
-        ldr     x9, [x9]
-        sub     x9, x0, x9
-        ADR_L   x10, ah_fl
+        ADR_L   x10, ah_fl              // (a block's scores take 64 bytes)
         ldr     x10, [x10]
-        add     x10, x10, x9, lsr #6
-        add     x12, x10, #(AH_FL - 1)
+        add     x10, x10, x16, lsr #6
         ADR_L   x9, ah_bit
         ldr     q19, [x9]
         mov     w9, #AH_BIG
         dup     v18.4s, w9
+        ADR_L   x11, ah_w               // the weights: in place or in a buffer of
+        ldp     x9, x11, [x11]          // the GPU's
+        ADR_L   x12, ah_w + 16
+        ldr     x12, [x12]
+        madd    x9, x6, x12, x9
+        madd    x2, x7, x11, x9
         mov     x9, x0
-        mov     x2, x0                  // the weights from here on
+        mov     x0, x2
+        add     x12, x10, #(AH_FL - 1)
         mov     x13, sp                 // the list's end
         mov     x14, #0                 // a block's number
 5:      ldp     q0, q1, [x9]
@@ -806,8 +854,12 @@ ah_sm_item:
         ADR_L   x10, ah_nm
         ldr     x10, [x10]
         str     q14, [x10, x9, lsl #4]
-        add     sp, sp, #AHM_SZ
-        ret
+        add     sp, sp, #(AHM_SZ + AH_SCB)
+        ADR_L   x9, ga_cur              // (a job of the GPU's: its part of it)
+        ldr     x9, [x9]
+        cbz     x9, 24f
+        b       ga_quad
+24:     ret
 
 // ah_vals(float *out x0, f16 *acc x1, const f16 *weights x2, const uint64
 // *masks x3, uint64 words x4, const f16 *rows x5, const uint8 *flags x6): 32
@@ -985,9 +1037,11 @@ ah_vl_item:
         add     x14, x14, x11, lsl #12
         add     x14, x14, x21, lsl #8
         str     x14, [sp, #AHV_OUT]
-        ldr     x22, [x28, #AQ_M]       // the outputs from zero
+        ldr     x22, [x28, #AQ_M]       // the outputs from zero, of the tokens
+        ldr     x13, [x28, #AQ_K0]      // from K0 on
+        madd    x14, x13, x12, x14
+        sub     x13, x22, x13
         movi    v0.16b, #0
-        mov     x13, x22
 1:      mov     x15, x14
         mov     x16, x9
 2:      .set    ah_o, 0
@@ -1054,7 +1108,7 @@ ah_vl_item:
         add     x9, x9, #1
         cmp     x9, x10
         b.lo    5b
-        mov     x24, #0                 // token k
+        ldr     x24, [x28, #AQ_K0]      // token k
 8:      ldp     x9, x10, [x28, #AQ_BM]
         ldr     x11, [x28, #AQ_WS]
         madd    x11, x24, x11, x23
@@ -1080,10 +1134,12 @@ ah_vl_item:
         add     x10, x10, x9, lsr #6
         add     x10, x10, x26, lsr #2
         str     x10, [sp, #AHV_FL]
-        ADR_L   x10, ah_sc
-        ldr     x10, [x10]
-        add     x9, x10, x9
-        add     x27, x9, x26, lsl #3    // its weights there of quad j
+        ADR_L   x10, ah_w               // its weights there of quad j
+        ldp     x9, x12, [x10]
+        ldr     x10, [x10, #16]
+        madd    x9, x24, x10, x9
+        madd    x9, x11, x12, x9
+        add     x27, x9, x26, lsl #3
         ldr     x9, [sp, #AHV_OS]
         ldr     x20, [sp, #AHV_OUT]
         madd    x20, x24, x9, x20       // its outputs
@@ -1106,9 +1162,11 @@ ah_vl_item:
         add     x5, sp, #(AHV_SZ + 64)
         ldr     x6, [sp, #AHV_FL]
         bl      ah_vals
-        ADR_L   x9, ah_qs
+        ADR_L   x9, ah_w + 8
         ldr     x9, [x9]
         add     x27, x27, x9
+        ADR_L   x9, ah_qs
+        ldr     x9, [x9]
         ldr     x10, [sp, #AHV_FL]
         add     x10, x10, x9, lsr #6
         str     x10, [sp, #AHV_FL]
@@ -1125,7 +1183,7 @@ ah_vl_item:
         ldr     x9, [x28, #AQ_NW]
         cmp     x23, x9
         b.lo    4b
-        mov     x24, #0                 // what is left in the sums
+        ldr     x24, [x28, #AQ_K0]      // what is left in the sums
 12:     ldr     x9, [sp, #AHV_OS]
         ldr     x20, [sp, #AHV_OUT]
         madd    x20, x24, x9, x20
@@ -1179,5 +1237,8 @@ ah_qs:    .skip 8               // bytes of a quad's
 ah_ss:    .skip 8               // of a token's
 ah_fl:    .skip 8               // [AH_G][quads][blocks] heads whose sums end there
 ah_nm:    .skip 8               // [AH_G][quads][4] 1 / a head's sum of weights
+ah_w:     .skip 24              // where the weights are, bytes of a quad's, of a
+                                // token's: ah_sc, ah_qs, ah_ss or gxattn.s's
+ah_from:  .skip 8               // the GPU's scores, laid out as in ah_sc (0: there)
 ah_nv:    .skip 8               // the visible blocks of its last token
 qsa_scd:  .skip 8               // 1: qsa_pick_item finds the scores in qsa_sc
