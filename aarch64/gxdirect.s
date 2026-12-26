@@ -30,7 +30,8 @@
 // the passes run the thread gives the GPU groups of these (gd_eclaim), and of the
 // layers with a kernel (gd_own) the NPU gets no expert (npux.s: nx_worth), so
 // all of them run in int8, whoever takes them. In a layer of types without a
-// kernel the NPU has its experts as before.
+// kernel the NPU has its experts as before, and so it has where the GPU makes the
+// layer's attention instead (gd_layer).
 //
 // Whoever reads the memory makes the others wait for it, and a group's weights
 // are most of what the GPU reads. So groups of one expert that follow each other

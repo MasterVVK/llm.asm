@@ -13,7 +13,8 @@
 # (GPU window 9, windows 76-77); 19: the CPU's steps beside the NPU (window 77); 20: both (window 78);
 # 21: DeltaNet's heads (GPU window 11); 22: the attention, DeltaNet and PLE in the engine (GPU window 10,
 # windows 81-82); 23: the share again, the mixers' profile and their gates from a table (windows 86, 88, 89); 24-28:
-# windows 90-94; 29: the GPU as one more worker beside the A76 and the NPU (--gpu-direct, windows 179-192).
+# windows 90-94; 29: the GPU as one more worker beside the A76 and the NPU (--gpu-direct, windows 179-192);
+# 30: a prompt's half-precision attention with it (window 191).
 #
 # 1. Memory bandwidth (11-12 December): the CPU alone read 21.4 GB/s, the CPU and the GPU together 20.7 GB/s.
 # Decode is bound by memory bandwidth on the CPU, and the GPU adds none, so decode stays on the CPU.
@@ -382,3 +383,18 @@
 # the steps of the next; 184): 4.879, 7.801 and 13.591 s with the GPU at 556, 886 and 1750 tokens, 5.002, 7.725 and
 # 14.199 without; and the four A55 as helpers in the A76's steps of a pass (185): 4.498, 6.791 and 13.432 s with the
 # GPU, 5.008, 7.692 and 14.786 without.
+#
+# 30. The half-precision attention of a prompt with the Mali (gxattn.s; kernels asc and avl), window 191 (25 December).
+# As in section 29 (-c 65536 --talks 3 --kv f16, the 6-bit overlay, drafts, no clock raised), four ways in turn by a
+# request's flags: without the GPU, only its experts, only its attention, both. 56 requests, 48 with a logits sum to
+# compare: every one as without the GPU. Seconds, medians of 2 to 4 requests:
+#                                      250      556      886     1750
+#   without the GPU                  2.695    5.013    7.598   14.640
+#   the experts                               4.881    7.317   14.014
+#   the attention                             4.982    7.429   14.079
+#   both                             2.580    4.685    7.195   13.752
+#   both, against without the GPU    -4.2%    -6.5%    -5.3%    -6.1%
+# A document of 15597 tokens in eight parts of 1876 to 2078: 158.2 s without the GPU, 143.0 with both (-9.6%; 98.6
+# and 109.1 tokens a second). The first part gains 4.1%, the others 9 to 11%: the later in the text, the more blocks
+# a query picks from. The GPU made the scores of every token of the ten layers, and of the sums over V 12% at 1750
+# tokens and 72% in the last part of the document; its clock was 326 to 352 MHz in the prompts, up to 749 there.
