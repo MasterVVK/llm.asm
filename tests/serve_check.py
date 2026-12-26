@@ -18,6 +18,7 @@ and a question that is being typed takes no place from the others' chats. And a 
 manager does it, with a signal to every process at once: the engine hears none of it, ends the answer or the text that it
 is at and leaves when its input closes; the server waits for that, whoever had an answer gets the end of it, and who had
 none yet is told."""
+import concurrent.futures
 import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -98,8 +99,14 @@ def engine():
 JOURNAL = ["-k", "--no-pager", "-b", "-o", "short-monotonic"]     # what the server asks journalctl for
 
 
+def at_once(f, cases):
+    """f of every case, eight at a time."""
+    with concurrent.futures.ThreadPoolExecutor(8) as p:
+        list(p.map(f, cases))
+
+
 class Server:
-    def __init__(self, serve, left_s=None, client_s=None, args=(), old=False, kernel=None, unread=False):
+    def __init__(self, serve, left_s=None, client_s=None, args=(), old=False, kernel=None, unread=False, limbo=False):
         self.dir = tempfile.TemporaryDirectory()
         d = self.dir.name
         with open(d + "/model", "wb") as f:
@@ -121,6 +128,8 @@ class Server:
         code = "import sys; sys.argv[0] = %r; sys.path.insert(0, %r); import serve\n" % (serve, os.path.dirname(serve))
         if left_s:
             code += "serve.LEFT_S = %r\n" % left_s
+        if limbo:                       # a thread that is just being started: Python lists it already
+            code += "import threading; t = threading.Thread(); threading._limbo[t] = t; assert t in threading.enumerate()\n"
         if client_s:
             code += "if serve.Handler.timeout: serve.Handler.timeout = %r\n" % client_s    # (none: the test finds that)
         self.p = subprocess.Popen([sys.executable, "-c", code + "serve.main()", "--engine", d + "/engine", "--model",
@@ -348,12 +357,8 @@ def main():
         "mali fb000000.gpu: Clearing BASE_MEM_UNCACHED_GPU flag to avoid MMA violation",
         "mali fb000000.gpu: GPU activity takes longer than time interval: 130085970 ns > 106503250 ns")]
     fault = [(0, "RKNPU: job timeout")]
-    for what, kernel, stays in (("usual lines", usual, False), ("a line of a fault", usual + fault, True),
-                                ("a fault before its start", [(0.5, "RKNPU: job timeout"), (None, "  and more of it: mali")] + usual, False),
-                                ("a fault before its start and one after", [(0.5, "RKNPU: job timeout")] + usual + fault, True),
-                                ("no lines", [(None, "-- No entries --")], False), ("an empty log", [], False),
-                                ("lines without a time", [(None, "RKNPU: job timeout")], True),
-                                ("a log that cannot be read", None, True)):
+    def deaf(case):
+        what, kernel, stays = case
         s = Server(serve, left_s=1, kernel=kernel or [], unread=kernel is None)
         s.leave("deaf-2", "rst", 0.03)
         got = s.ask("after-deaf")
@@ -374,6 +379,13 @@ def main():
                 c.close()
             [os.kill(x, signal.SIGKILL) for x in e]         # (this test's own stand-in)
         s.close()
+    at_once(deaf, (
+        ("usual lines", usual, False), ("a line of a fault", usual + fault, True),
+        ("a fault before its start", [(0.5, "RKNPU: job timeout"), (None, "  and more of it: mali")] + usual, False),
+        ("a fault before its start and one after", [(0.5, "RKNPU: job timeout")] + usual + fault, True),
+        ("no lines", [(None, "-- No entries --")], False), ("an empty log", [], False),
+        ("lines without a time", [(None, "RKNPU: job timeout")], True),
+        ("a log that cannot be read", None, True)))
     # how the tokens are drawn
     f = lambda *v: struct.unpack("<fffIffQ", struct.pack("<fffIffQ", *v))
     s = Server(serve)
@@ -447,10 +459,28 @@ def main():
     if told != ["busy", True]:
         bad.append("typed signs, room for five hundred tokens: %r" % told)
     s.close()
+    # the server is asked to end just when somebody connects: that one is taken whole, or not at all
+    def knock(n):
+        s = Server(serve)
+        c = [socket.create_connection(("127.0.0.1", s.port), 5) for _ in range(3)]
+        time.sleep(n % 8 / 5000)
+        s.p.terminate()
+        try:
+            rc = s.p.wait(15)
+        except subprocess.TimeoutExpired:
+            rc = "none"
+            s.p.kill()
+        [x.close() for x in c]
+        s.err.seek(0)
+        said = s.err.read()
+        if rc != 0 or "rror" in said:
+            bad.append("asked to end while somebody connects: exit code %r, %r" % (rc, said[-100:]))
+        s.dir.cleanup()
+    at_once(knock, range(24))
     # the server is asked to end: at rest, in the middle of an answer (while another one waits), while a text is read to its end
-    for mark, stream, sig in ((None, True, signal.SIGTERM), ("long-1", True, signal.SIGTERM), ("long-2", False, signal.SIGINT),
+    for mark, stream, sig in ((None, True, signal.SIGTERM), (None, False, signal.SIGTERM), ("long-1", True, signal.SIGTERM), ("long-2", False, signal.SIGINT),
                               ("call-3", True, signal.SIGTERM), ("solid-4", True, signal.SIGTERM), ("solid-5", False, signal.SIGTERM)):
-        s, got, ts = Server(serve), {}, []
+        s, got, ts = Server(serve, limbo=not mark and not stream), {}, []
         if mark:
             ts = [threading.Thread(target=lambda m=m, t=t: got.update({m: s.end_of(m, t)})) for m, t in ((mark, stream), ("queued", True))]
             ts[0].start(); time.sleep(PROMPT_S + 5 * TOKEN_S); ts[1].start(); time.sleep(0.1)

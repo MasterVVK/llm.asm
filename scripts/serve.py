@@ -1549,6 +1549,17 @@ def cpu_list(s):
     return cpus
 
 
+class Listener(ThreadingHTTPServer):
+    """The server's socket. A signal that asks for the end is seen between two connections, half a second later at most:
+    in the middle of one its thread would be there and its socket gone, or neither."""
+    daemon_threads = True
+    asked = False
+
+    def service_actions(self):
+        if self.asked:
+            raise KeyboardInterrupt
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--engine", required=True, help="the asm-llm binary")
@@ -1644,13 +1655,15 @@ def main():
     sys.stderr.write("%s ready in %.1f s: ctx %d%s, npu %d, npu attention %d, %d threads; http://%s:%d/v1\n" % (
         cfg.name, time.time() - t0, engine.ctx, room, engine.npu, engine.npu_attention, engine.threads, cfg.host,
         cfg.port))
-    httpd = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
-    httpd.daemon_threads = True
+    httpd = Listener((cfg.host, cfg.port), Handler)
     httpd.engine, httpd.cfg = engine, cfg
 
     def ends(*_):
-        raise KeyboardInterrupt
+        if engine.leaving:
+            raise KeyboardInterrupt
+        httpd.asked = True
     signal.signal(signal.SIGTERM, ends)
+    signal.signal(signal.SIGINT, ends)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1662,7 +1675,8 @@ def main():
         t0 = time.monotonic()                       # who has an answer gets the end of it
         for t in threading.enumerate():
             if t is not threading.main_thread():
-                t.join(max(t0 + 2 - time.monotonic(), 0))
+                with contextlib.suppress(RuntimeError):     # (one that another thread is just starting)
+                    t.join(max(t0 + 2 - time.monotonic(), 0))
 
 
 if __name__ == "__main__":
